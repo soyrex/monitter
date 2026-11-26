@@ -103,6 +103,7 @@ impl Service {
                 bool_arg(args, "active_only")?.unwrap_or(false),
             ),
             "list_agent_models" => self.list_agent_models_protocol(caller_task, &required_string(args, "to_agent_id")?, bool_arg(args, "refresh")?.unwrap_or(false)),
+            "delegation_register" => self.delegation_register_protocol(caller_task, string_arg(args, "category")?, bool_arg(args, "refresh_allowance")?.unwrap_or(false)),
             "delegate_task" => self.queue_protocol(caller_task, args, "delegation"),
             "send_message" => self.queue_protocol(caller_task, args, "message"),
             "get_task_result" => {
@@ -1372,6 +1373,7 @@ fn validate_tool_args(tool: &str, args: &serde_json::Map<String, Value>) -> Resu
         "interface_settings_update" => &["domain", "patch", "expected_revision"],
         "list_agents" => &["query", "active_only"],
         "list_agent_models" => &["to_agent_id", "refresh"],
+        "delegation_register" => &["category", "refresh_allowance"],
         "delegate_task" => &["to_agent_id", "title", "message", "request_id", "model", "reasoning_effort"],
         "send_message" => &["to_agent_id", "message", "request_id", "task_id"],
         "get_task_result" | "cancel_delegation" => &["collaboration_id"],
@@ -1512,13 +1514,13 @@ fn depth(snapshot: &Snapshot, task_id: &str) -> usize {
     }
     count
 }
-fn enforce_creation_depth(snapshot: &Snapshot, task_id: &str) -> Result<(), String> {
+pub(crate) fn enforce_creation_depth(snapshot: &Snapshot, task_id: &str) -> Result<(), String> {
     if depth(snapshot, task_id) >= MAX_DEPTH {
         return Err("This collaboration chain has reached its maximum depth.".into());
     }
     Ok(())
 }
-fn is_agent_ancestor(snapshot: &Snapshot, task_id: &str, agent_id: &str) -> bool {
+pub(crate) fn is_agent_ancestor(snapshot: &Snapshot, task_id: &str, agent_id: &str) -> bool {
     let mut current = Some(task_id);
     while let Some(task_id) = current {
         let Some(task) = snapshot.tasks.iter().find(|task| task.id == task_id) else {
@@ -1558,7 +1560,7 @@ fn profile_matches(agent: &Agent, needle: &str) -> bool {
             .chain(agent.skills.iter().map(String::as_str))
             .any(|value| value.to_lowercase().contains(needle))
 }
-fn truncate(value: &str, maximum: usize) -> String {
+pub(crate) fn truncate(value: &str, maximum: usize) -> String {
     if value.len() <= maximum {
         return value.into();
     }
@@ -1908,6 +1910,48 @@ mod tests {
         let snap=service.snapshot().unwrap();
         assert!(snap.tasks.iter().find(|t|t.id==result["to_task_id"].as_str().unwrap()).unwrap().model_settings.is_none());
         drop(service);let _=fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delegation_register_recommends_a_delegable_recipient_without_delegating() {
+        let (service, dir) = service("delegation-register");
+        let recipient = add_agent(&service, "Reviewer");
+        let caller = service.snapshot().unwrap().agents[0].clone();
+        let root = task(&service, &caller, "Root", None, None);
+        running(&service, &root.id);
+        seed_delegation_catalog(&service, &root.id, &recipient);
+        // Only the seeded recipient is delegable, so no real CLI is probed.
+        service
+            .mutate(None, |snapshot| {
+                for agent in &mut snapshot.agents {
+                    if agent.id != recipient.id && agent.id != caller.id {
+                        agent.collaboration_enabled = false;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let before = service.snapshot().unwrap().tasks.len();
+        let result = service
+            .protocol(&root.id, "delegation_register", json!({"category":"lookup"}))
+            .unwrap();
+        assert_eq!(result["recipients"].as_array().unwrap().len(), 1);
+        assert_eq!(result["recipients"][0]["agentId"], recipient.id.as_str());
+        assert_eq!(result["recipients"][0]["models"][0]["cost"]["status"], "unknown");
+        assert_eq!(result["recipients"][0]["allowance"]["status"], "unknown");
+        assert_eq!(result["recommendation"]["toAgentId"], recipient.id.as_str());
+        assert_eq!(result["recommendation"]["model"], "fixture-model");
+        assert_eq!(result["recommendation"]["reasoningEffort"], "low");
+        let table = service
+            .protocol(&root.id, "delegation_register", json!({}))
+            .unwrap();
+        assert!(table["recommendation"].is_null() && table["noRecommendationReason"].is_null());
+        for invalid in [json!({"category":"unknown"}), json!({"project_id":"spoof"})] {
+            assert!(service.protocol(&root.id, "delegation_register", invalid).is_err());
+        }
+        assert_eq!(service.snapshot().unwrap().tasks.len(), before);
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

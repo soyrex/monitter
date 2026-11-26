@@ -58,6 +58,7 @@ mod collaboration;
 mod user_questions;
 mod delegation_models;
 mod delegation_catalog;
+mod delegation_register;
 #[cfg(test)]
 mod collaboration_client_tests;
 mod collaboration_mcp;

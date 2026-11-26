@@ -9,7 +9,7 @@ const MAX_BRIEF_BYTES: usize = 8192;
 const MAX_STATE_BYTES: usize = 24 * 1024;
 const MIN_CONFIDENCE: f64 = 0.80;
 
-fn tiers(agent: &Agent) -> [(&str, &str); 4] {
+pub(crate) fn tiers(agent: &Agent) -> [(&str, &str); 4] {
     let t = &agent.jev_model_tiers;
     [
         ("fast", &t.fast),

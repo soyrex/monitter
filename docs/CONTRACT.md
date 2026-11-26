@@ -1889,6 +1889,34 @@ The same Rust catalogue supplies the native harness tool allowlists:
   underlying model cannot think: some harnesses control effort internally or do not expose it.
   Consult `modelCatalog.warning` for provider limitations. `complete` describes model-ID menu
   coverage only, not completeness of the provider's private capabilities.
+- `delegation_register { category?, refresh_allowance? }`: read-only table of the recipients this
+  caller could delegate to (collaboration-enabled, non-internal, with a usable host and folder,
+  excluding the caller's own profile and its ancestors; at most 12, `recipientsTruncated`). It
+  uses the same targets and model catalogs as `list_agent_models`, discovering uncached catalogs
+  in parallel, and never creates a task or sends a prompt. Each recipient reports `agentId`,
+  `agentName`, `harness`, `hostId`, `hostName`, `defaultModel`, `catalogSource`, `catalogWarning`,
+  `allowance`, `models` (at most 32, defaults and tier-mapped first, `modelsTruncated`).
+  Models report `id`, `name`, `description`, `tiers` (operator mappings), `suitedFor`,
+  `selectable`, `reasoningEffort` and `cost`. `cost` is `{status:"unknown",reason}` or
+  `{status:"known",amount,unit,source,asOf}`; no price source exists yet, so it is unknown.
+  Categories and their built-in preferred tiers, best first: `lookup` and `focused_check`
+  (fast, balanced, strong, frontier); `writing` (balanced, fast, strong, frontier);
+  `implementation` and `investigation` (balanced, strong, frontier); `review` (strong, frontier,
+  balanced); `architecture` (frontier, strong). Capability is never inferred from model names or
+  descriptions.
+  `allowance.status` is `unknown`, `stale`, `available`, `low` or `exhausted`, with `reason`,
+  `accountLabel`, `fetchedAt` and the usage `windows`/`balances` and their units. It is associated
+  only with local Codex recipients whose effective account home matches a quota source; account
+  paths are not returned. `additional-*` windows are shown but not ranked. By default only the
+  cached reading is used; `refresh_allowance: true` applies the `if-stale` local usage probes.
+  With `category`, `recommendation` returns `toAgentId`, `model`, `reasoningEffort`,
+  `matchedTier`, `allowanceStatus`, `cost` and `reasons`, otherwise `noRecommendationReason`
+  explains why (including the collaboration depth limit). Ranking excludes exhausted accounts,
+  unselectable models and models mapped only to unsuited tiers; then orders by known fit before
+  unknown fit, healthy or unknown allowance before low, and category tier order. Price breaks a
+  tie only when every tied model has a known price in one unit. Remaining ties prefer the
+  recipient's default model, then agent ID and model ID. The result is advisory: delegation still
+  requires an explicit `delegate_task` call, and model selection there is unchanged.
 - `delegate_task { to_agent_id, title, message, request_id, model?, reasoning_effort? }`: create a
   child chat, inherit its parent's project, apply the recipient's saved host/folder/permissions,
   and durably queue the supplied brief. The recipient may be the caller’s own profile: each
