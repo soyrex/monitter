@@ -1326,20 +1326,20 @@ fields are never copied into the message.
 Agent settings offer searchable presets and a custom ACP launcher. The catalog
 is convenience metadata, not a restriction on which compatible executables can
 be used. Bridges (including Pi ACP) are labelled separately from native ACP.
-The local Gemini preset uses Monitter's bundled `monitter-agy-acp` bridge over
-the installed, authenticated `agy` CLI's resident headless stream. The bridge
-is local only, requires Node.js, retains the AGY conversation ID for ACP
-`session/load`, and does not advertise HTTP MCP or interactive approval support.
-New bridge profiles have collaboration and Jev Decisions MCP disabled. The
-normal permission level maps to AGY `accept-edits`; explicit Full access maps
-to AGY's skip-permissions flag. The catalog also offers Google's separate
-Antigravity ACP server (`agy_acp_server.par`, no arguments), which has its own
-authentication flow and supports richer ACP capabilities. Startup upgrades
-only local agent profiles with the exact old `gemini --acp` preset when the
-bundled bridge, AGY, and Node.js are available, clears their old model
-selection, and disables unsupported MCP opt-ins. Existing chats retain their
-pinned launcher and native session; start a new chat for AGY. Custom launchers
-and SSH agent profiles are not rewritten.
+The Gemini preset launches the installed AGY CLI's native ACP server
+(`{ command: "agy", args: ["acp"] }`). AGY 1.5.18 omits `mcpCapabilities` from
+`initialize` although it connects to per-session HTTP MCP servers, so Monitter
+treats an omitted value as HTTP support only when the launch is `agy acp` and
+the agent names itself `Antigravity ACP Server`. An advertised value always
+wins, and no other agent is assumed to support HTTP MCP. SSH profiles chosen from the mobile or web picker still use
+`agy_acp_server.par`. The catalog keeps the bundled `monitter-agy-acp` headless
+bridge for local use; it requires Node.js, retains the AGY conversation ID for
+ACP `session/load`, and cannot attach HTTP MCP servers or relay approvals.
+Startup upgrades only local agent profiles with the exact old `gemini --acp`
+preset to that bridge when it, AGY, and Node.js are available, clears their old
+model selection, and disables unsupported MCP opt-ins. Existing chats retain
+their pinned launcher and native session; start a new chat after changing a
+profile. Custom launchers and SSH agent profiles are not rewritten.
 Pi's native `--mode rpc` must never be treated as ACP.
 OMP (Oh My Pi) is a named provider preset stored as `provider: "acp"` with
 `{ command: "omp", args: ["acp"] }`. It uses OMP's native ACP server, separately

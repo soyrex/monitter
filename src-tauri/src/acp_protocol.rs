@@ -1,6 +1,7 @@
 //! Provider-independent ACP v1 wire helpers. No processes, persistence or UI.
+use crate::model::AcpLaunch;
 use serde_json::{Value, json};
-use std::io::BufRead;
+use std::{io::BufRead, path::Path};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -464,6 +465,22 @@ pub struct Capabilities {
     pub embedded_context: bool,
 }
 
+/// Whether per-session HTTP MCP servers may be sent to this agent. Support
+/// must be advertised, with one exception: the AGY CLI's native `agy acp`
+/// omits `mcpCapabilities` although it connects to HTTP servers, headers
+/// included (verified with 1.5.18). Both the launch and the reported agent name
+/// must match, and an advertised `mcpCapabilities` always wins.
+pub fn supports_http_mcp(launch: &AcpLaunch, result: &Value) -> bool {
+    match result["agentCapabilities"].get("mcpCapabilities") {
+        Some(advertised) => advertised["http"] == true,
+        None => {
+            Path::new(&launch.command).file_name().is_some_and(|name| name == "agy")
+                && launch.args.first().is_some_and(|arg| arg == "acp")
+                && result["agentInfo"]["name"] == "Antigravity ACP Server"
+        }
+    }
+}
+
 impl Capabilities {
     pub fn from_initialize(result: &Value) -> Result<Self, String> {
         if result["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
@@ -531,6 +548,28 @@ pub fn cancelled_permission() -> Value {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn http_mcp_requires_advertisement_except_for_native_agy() {
+        let supports = |command: &str, args: &[&str], name: &str, caps: Value| {
+            let launch = AcpLaunch {
+                command: command.into(),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+            };
+            let result = json!({"agentInfo":{"name":name},"agentCapabilities":caps});
+            supports_http_mcp(&launch, &result)
+        };
+        let agy = "Antigravity ACP Server";
+        assert!(supports("other", &[], "other", json!({"mcpCapabilities":{"http":true}})));
+        assert!(!supports("other", &[], "other", json!({})));
+        assert!(supports("agy", &["acp"], agy, json!({})));
+        assert!(supports("/opt/bin/agy", &["acp", "--sandbox"], agy, json!({})));
+        assert!(!supports("agy", &["acp"], agy, json!({"mcpCapabilities":{"http":false}})));
+        assert!(!supports("agy", &["acp"], agy, json!({"mcpCapabilities":{}})));
+        assert!(!supports("agy", &["acp"], "other", json!({})));
+        assert!(!supports("custom-agent", &["acp"], agy, json!({})));
+        assert!(!supports("agy", &[], agy, json!({})));
+    }
 
     #[test]
     fn input_request_acp_minimax_questionnaire_roundtrip_preserves_native_ids_and_multiple() {

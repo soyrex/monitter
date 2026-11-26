@@ -147,17 +147,22 @@ CARGO_TARGET_DIR="$PWD/.cargo-target" cargo test --manifest-path src-tauri/Cargo
 opt-in, initialize-only installed-agent check without a session or model request.
 Gemini CLI 0.59.0 and OpenCode 1.18.30 completed that handshake during development;
 these checks do not establish authenticated model-turn or Pi-bridge compatibility.
-For local Gemini agents, the bundled `monitter-agy-acp` bridge starts the
-installed `agy` CLI in its documented resident stream-JSON mode. It uses AGY's
+New Gemini profiles launch the installed AGY CLI as `agy acp`, a native ACP
+server that uses the AGY CLI sign-in. Version 1.5.18 omits `mcpCapabilities`
+but connects to per-session HTTP MCP servers; Monitter fills in only that
+omitted value, and only for an `agy acp` launch that names itself
+`Antigravity ACP Server`. Session grants and tool authorization are unchanged.
+
+The older headless fallback remains in the catalog. The bundled
+`monitter-agy-acp` bridge starts the installed `agy` CLI in its documented resident stream-JSON mode. It uses AGY's
 existing sign-in and keeps the AGY conversation ID for subsequent turns and
 `session/load`. The bridge requires a local Node.js executable and an installed,
 authenticated AGY CLI. The normal Monitter permission level starts AGY with
 `--mode=accept-edits`; an explicitly selected Full access level starts it with
 `--dangerously-skip-permissions`. AGY's headless mode cannot relay interactive
 permission requests or accept Monitter's per-session HTTP MCP server. The local
-bridge therefore disables Monitter collaboration and Jev Decisions MCP for new
-Gemini profiles. AGY's own configured MCP servers and permission rules still
-govern its tools; shell commands that require approval may be denied in
+bridge therefore needs Monitter collaboration and Jev Decisions MCP turned off.
+AGY's own configured MCP servers and permission rules still govern its tools; shell commands that require approval may be denied in
 headless mode.
 
 Google's separate native `antigravity-acp` distribution remains available in

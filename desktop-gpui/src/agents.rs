@@ -935,8 +935,8 @@ impl Render for AgentHostPane {
                     "gemini",
                     "acp",
                     "Gemini",
-                    Some("monitter-agy-acp"),
-                    Some(""),
+                    Some("agy"),
+                    Some("acp"),
                 ),
                 (
                     "custom",
@@ -1023,6 +1023,7 @@ impl Render for AgentHostPane {
             let hermes = provider == "hermes" || command.rsplit('/').next() == Some("hermes");
             let omp = provider == "acp" && command.rsplit(['/', '\\']).next() == Some("omp");
             let gemini = command.contains("gemini")
+                || command.rsplit(['/', '\\']).next() == Some("agy")
                 || command.contains("monitter-agy-acp")
                 || command.contains("antigravity");
             let current = match text(&draft, "sandbox").as_str() {

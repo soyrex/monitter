@@ -1892,10 +1892,10 @@ fn run(
                 let recovery_method = capabilities.recovery_method();
                 control.set_resume_supported(recovery_method.is_ok());
                 if (grant.is_some() || extensions.has_http())
-                    && value
-                        .pointer("/result/agentCapabilities/mcpCapabilities/http")
-                        .and_then(Value::as_bool)
-                        != Some(true)
+                    && !acp_protocol::supports_http_mcp(
+                        launch,
+                        value.get("result").unwrap_or(&Value::Null),
+                    )
                 {
                     fail(
                         &service,

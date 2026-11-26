@@ -136,8 +136,8 @@ export const UI_PROVIDER_CATALOG: readonly UiProviderOption[] = [
     friendlyName: 'Gemini',
     subtitle: 'by Google',
     storedProvider: 'acp',
-    acpCommand: 'monitter-agy-acp',
-    acpArgs: [],
+    acpCommand: 'agy',
+    acpArgs: ['acp'],
     searchTerms: ['gemini', 'google', 'antigravity', 'agy'],
   },
 ];
@@ -174,6 +174,7 @@ export function detectProviderFromLaunch(launch: AcpLaunch | null | undefined): 
   if (/(?:^|[/\\])omp(?:\.exe)?$/.test(command)) return 'omp';
   if (/(?:^|[\W_])mona-acp(?:$|[\W_])/.test(command)) return 'mona';
   if (/(?:^|[\W_])(?:mcode|minimax)(?:$|[\W_])/.test(command)) return 'minimax';
+  if (/(?:^|[/\\])agy(?:\.exe)?$/.test(command)) return 'gemini';
   if (/(?:^|[\W_])(?:gemini|agy_acp_server|antigravity-acp|monitter-agy-acp)(?:\.par)?(?:$|[\W_])/.test(command)) return 'gemini';
   if (/(?:^|[\W_])claude(?:$|[\W_])/.test(command)) return 'claude-code';
   if (/(?:^|[\W_])codex(?:$|[\W_])/.test(command)) return 'codex';
@@ -367,11 +368,6 @@ export function applyProviderChoice(agent: Agent, key: ProviderKey): void {
   }
   // Reset model so the user re-picks one for the new provider.
   agent.model = '';
-  if (key === 'gemini') {
-    // The local headless bridge cannot consume Monitter's HTTP MCP grants.
-    agent.collaborationEnabled = false;
-    agent.jevDecisionsEnabled = false;
-  }
 }
 
 export function isAgyHeadlessLaunch(launch: AcpLaunch | null | undefined): boolean {

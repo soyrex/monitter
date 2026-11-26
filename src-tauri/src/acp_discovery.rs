@@ -78,6 +78,15 @@ pub fn catalog() -> Vec<AcpCandidate> {
             vec![],
         ),
         (
+            "agy-native",
+            "Antigravity CLI",
+            "Native ACP in the installed AGY CLI, with Monitter collaboration and live approvals",
+            "https://antigravity.google/docs/cli/",
+            "native",
+            "agy",
+            vec!["acp"],
+        ),
+        (
             "agy-headless",
             "AGY CLI (Monitter bridge)",
             "Uses your existing AGY CLI sign-in for local chats; Monitter collaboration and live approvals are unavailable",
@@ -175,15 +184,6 @@ pub fn catalog() -> Vec<AcpCandidate> {
             "bridge",
             "pi-acp",
             vec![],
-        ),
-        (
-            "omp",
-            "OMP (Oh My Pi)",
-            "Native ACP server using your existing OMP models, authentication, and tool approval policy",
-            "https://github.com/can1357/oh-my-pi",
-            "native",
-            "omp",
-            vec!["acp"],
         ),
         (
             "claude-acp",
@@ -608,6 +608,10 @@ mod tests {
                 command: "hermes".into(),
                 args: vec!["acp".into()]
             }
+        );
+        assert_eq!(
+            candidates.iter().find(|c| c.id == "agy-native").unwrap().launch,
+            AcpLaunch { command: "agy".into(), args: vec!["acp".into()] }
         );
         assert_eq!(
             candidates
