@@ -47,6 +47,9 @@ pub struct TerminalSession {
     /// A title set by Auto-name is an intentional opt-out from automatic
     /// process titles for the life of this terminal session.
     pub custom_title: Option<String>,
+    /// Basename of the selected local launch executable; never in shared projections.
+    #[serde(skip_serializing)]
+    pub launch_shell: Option<String>,
     pub host_id: String,
     pub cwd: String,
     pub status: String,
@@ -173,6 +176,11 @@ fn open_with_shell(
         })
         .map_err(|e| format!("Could not open terminal PTY: {e}"))?;
     let mut command = build_command(host, &cwd, test_shell)?;
+    let launch_shell = if host.kind == "local" {
+        command.get_argv().first().and_then(|arg| Path::new(arg).file_name())
+            .and_then(|name| name.to_str()).filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    } else { None };
     command.env("TERM", "xterm-256color");
     #[cfg(feature = "experimental-gpui")]
     command.env(
@@ -200,6 +208,7 @@ fn open_with_shell(
             title: "Terminal".into(),
             auto_title: None,
             custom_title: None,
+            launch_shell,
             host_id: host.id.clone(),
             cwd,
             status: "running".into(),
@@ -745,6 +754,8 @@ mod tests {
     fn native_pty_projects_custom_and_auto_titles_through_exit() {
         let session = open_test_shell();
         assert_eq!(session.snapshot().unwrap().title, "Terminal");
+        assert_eq!(session.snapshot().unwrap().launch_shell.as_deref(), Some("bash"));
+        assert!(serde_json::to_value(session.snapshot().unwrap()).unwrap().get("launchShell").is_none());
         session.set_auto_title("Terminal: zsh".into()).unwrap();
         session.rename("Build logs".into()).unwrap();
         let before_exit = session.snapshot().unwrap();

@@ -1454,6 +1454,19 @@ impl BackendService {
                 args["taskId"].as_str().ok_or("taskId is required.")?,
                 args["agentId"].as_str().ok_or("agentId is required.")?,
             )?).map_err(|e| e.to_string()),
+            "list_terminals" => {
+                let sessions = service.list_terminals()?;
+                let mut rows = Vec::with_capacity(sessions.len());
+                for session in sessions {
+                    let shell = session.launch_shell.clone();
+                    let mut row = encode(session)?;
+                    if let (Some(shell), Some(object)) = (shell, row.as_object_mut()) {
+                        object.insert("launchShell".into(), Value::String(shell));
+                    }
+                    rows.push(row);
+                }
+                Ok(Value::Array(rows))
+            }
             name if crate::neovim::COMMANDS.contains(&name) => crate::neovim::invoke(name, args),
             "get_command_capabilities" => {
                 let mut capabilities = command_capabilities("lan")?;

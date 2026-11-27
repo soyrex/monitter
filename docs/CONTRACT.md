@@ -2490,7 +2490,10 @@ ordinary `read_terminal`/`list_terminals` projections. `TerminalSession.title` i
 it also returns `autoTitle` and `customTitle`. An explicit terminal Auto-name is stored as
 `customTitle`, takes display precedence for that session, and is never overwritten by automatic
 process tracking; automatic tracking continues in `autoTitle`. Each terminal read includes its
-current TerminalSession projection.
+current TerminalSession projection. The private native desktop `list_terminals` projection may also
+include `launchShell`, the basename of the selected local launch executable, for the Ctrl-P label.
+It is launch metadata, not a current foreground observation; SSH and unknown values omit it.
+Shared/LAN terminal projections do not include this field, and custom titles take precedence.
 Process-group leaders can disappear before another member of a pipeline; when the native single-PID
 lookup cannot resolve a reliable leader, the existing title is retained rather than guessing.
 

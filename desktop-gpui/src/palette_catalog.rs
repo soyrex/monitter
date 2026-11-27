@@ -73,13 +73,19 @@ fn terminal_label(session: &Value) -> String {
     let title = field(session, "title");
     let auto_title = field(session, "autoTitle");
     let title = title.trim().strip_prefix("Terminal: ").unwrap_or(title.trim());
+    let launch_shell = session["launchShell"].as_str().filter(|name| !name.is_empty());
+    let title = if title.is_empty() || title == "Terminal" {
+        launch_shell.unwrap_or("Untitled Session")
+    } else {
+        title
+    };
     let auto_title = auto_title.trim().strip_prefix("Terminal: ").unwrap_or(auto_title.trim());
     // The backend reports the settled foreground executable, not command args.
     // A custom title keeps its name and adds that live process context.
     let context = if !auto_title.is_empty() && auto_title != title {
         format!(" ({auto_title})")
     } else { String::new() };
-    format!("Terminal: {}{context}", if title.is_empty() || title == "Terminal" { "Untitled Session" } else { title })
+    format!("Terminal: {title}{context}")
 }
 
 #[cfg(target_os = "macos")]
@@ -422,7 +428,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     }
     for pane in view.terminal.iter().chain(view.terminal_panes.values()) {
         for session in pane.read(cx).palette_sessions() {
-            sessions.insert(field(session, "id"), session.clone());
+            sessions.entry(field(session, "id")).or_insert_with(|| session.clone());
         }
     }
     for (id, session) in sessions {
@@ -1133,6 +1139,15 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_palette_uses_launch_shell_only_without_custom_title() {
+        use super::terminal_label;
+        use serde_json::json;
+        assert_eq!(terminal_label(&json!({"title":"Terminal", "launchShell":"bash"})), "Terminal: bash");
+        assert_eq!(terminal_label(&json!({"title":"Build logs", "customTitle":"Build logs", "launchShell":"bash"})), "Terminal: Build logs");
+        assert_eq!(terminal_label(&json!({"title":"Terminal: ssh"})), "Terminal: ssh");
+        assert_eq!(terminal_label(&json!({"title":"Terminal", "launchShell":""})), "Terminal: Untitled Session");
+    }
     use super::*;
     #[::core::prelude::v1::test]
     fn rename_all_chat_targets_deduplicate_and_exclude_private_closed_or_nonchat_panes() {
