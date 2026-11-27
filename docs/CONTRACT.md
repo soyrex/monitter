@@ -1913,9 +1913,11 @@ The same Rust catalogue supplies the native harness tool allowlists:
   `matchedTier`, `allowanceStatus`, `cost` and `reasons`, otherwise `noRecommendationReason`
   explains why (including the collaboration depth limit). Ranking excludes exhausted accounts,
   unselectable models and models mapped only to unsuited tiers; then orders by known fit before
-  unknown fit, healthy or unknown allowance before low, and category tier order. Price breaks a
-  tie only when every tied model has a known price in one unit. Remaining ties prefer the
-  recipient's default model, then agent ID and model ID. The result is advisory: delegation still
+  unknown fit and category tier order. Ties prefer default models, then healthy or unknown
+  allowance over low. Price breaks a tie only when every tied model has a known price in one unit.
+  When all remaining candidates have fresh available account-wide percentage windows with future
+  resets, the earliest reset breaks a tie and the chosen window and reset appear in reasons.
+  Otherwise agent ID and model ID break ties. No balances are pooled. The result is advisory: delegation still
   requires an explicit `delegate_task` call, and model selection there is unchanged.
 - `delegate_task { to_agent_id, title, message, request_id, model?, reasoning_effort? }`: create a
   child chat, inherit its parent's project, apply the recipient's saved host/folder/permissions,

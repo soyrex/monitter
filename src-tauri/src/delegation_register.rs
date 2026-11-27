@@ -350,14 +350,9 @@ struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
-    /// Known fit beats unknown fit, then healthy allowance beats low, then the
-    /// category's tier order. Unknown allowance is neither rewarded nor penalised.
-    fn primary_rank(&self) -> (bool, bool, usize) {
-        (
-            self.tier_rank.is_none(),
-            self.recipient.allowance.status == AllowanceStatus::Low,
-            self.tier_rank.unwrap_or(0),
-        )
+    /// Task fit and tier order precede quota; unknown allowance is neutral.
+    fn primary_rank(&self) -> (bool, usize) {
+        (self.tier_rank.is_none(), self.tier_rank.unwrap_or(0))
     }
 
     fn is_default(&self) -> bool {
@@ -369,6 +364,14 @@ impl Candidate<'_> {
 pub(crate) fn recommend(
     category: TaskCategory,
     recipients: &[RegisterRecipient],
+) -> Result<Recommendation, String> {
+    recommend_at(category, recipients, now())
+}
+
+fn recommend_at(
+    category: TaskCategory,
+    recipients: &[RegisterRecipient],
+    at: i64,
 ) -> Result<Recommendation, String> {
     let preferred = category.preferred_tiers();
     let candidates: Vec<_> = recipients
@@ -395,6 +398,15 @@ pub(crate) fn recommend(
         .iter()
         .filter(|candidate| candidate.primary_rank() == best_rank)
         .collect();
+    if best.iter().any(|candidate| candidate.is_default()) {
+        best.retain(|candidate| candidate.is_default());
+    }
+    if best
+        .iter()
+        .any(|candidate| candidate.recipient.allowance.status != AllowanceStatus::Low)
+    {
+        best.retain(|candidate| candidate.recipient.allowance.status != AllowanceStatus::Low);
+    }
     // Cost decides only when every tied candidate has a price in the same unit.
     let prices: Option<Vec<_>> = best
         .iter()
@@ -417,6 +429,52 @@ pub(crate) fn recommend(
             cost_compared = true;
         }
     }
+    // Defaults and comparable prices take precedence over expiring capacity.
+    // Require complete usable evidence for every tied candidate. Never add
+    // balances, compare raw units, or treat unknown telemetry as zero.
+    let windows: Option<Vec<_>> = best
+        .iter()
+        .map(|candidate| {
+            let allowance = &candidate.recipient.allowance;
+            if allowance.status != AllowanceStatus::Available {
+                return None;
+            }
+            allowance
+                .windows
+                .iter()
+                .filter(|window| !window.key.starts_with("additional-"))
+                .filter(|window| {
+                    window
+                        .used_percent
+                        .is_some_and(|used| used.is_finite() && (0.0..90.0).contains(&used))
+                })
+                .filter_map(|window| {
+                    window
+                        .resets_at
+                        .filter(|reset| *reset > at)
+                        .map(|reset| (reset, window.key.clone(), window.label.clone()))
+                })
+                .min()
+        })
+        .collect();
+    let mut quota_reset = None;
+    if let Some(windows) = windows {
+        if best.len() > 1 {
+            let earliest = windows.iter().map(|(reset, _, _)| *reset).min().unwrap();
+            if windows.iter().any(|(reset, _, _)| *reset != earliest) {
+                best.retain(|candidate| {
+                    candidate.recipient.allowance.windows.iter().any(|window| {
+                        !window.key.starts_with("additional-")
+                            && window.resets_at == Some(earliest)
+                            && window
+                                .used_percent
+                                .is_some_and(|used| used.is_finite() && (0.0..90.0).contains(&used))
+                    })
+                });
+                quota_reset = Some(earliest);
+            }
+        }
+    }
     let chosen = best
         .into_iter()
         .min_by_key(|candidate| {
@@ -436,6 +494,27 @@ pub(crate) fn recommend(
         None => "No tier-mapped model is eligible, so task fit is unknown.".into(),
     }];
     reasons.push(format!("Allowance: {}", chosen.recipient.allowance.reason));
+    if let Some(reset) = quota_reset {
+        if let Some(window) = chosen
+            .recipient
+            .allowance
+            .windows
+            .iter()
+            .filter(|window| {
+                !window.key.starts_with("additional-")
+                    && window.resets_at == Some(reset)
+                    && window
+                        .used_percent
+                        .is_some_and(|used| used.is_finite() && (0.0..90.0).contains(&used))
+            })
+            .min_by(|a, b| a.key.cmp(&b.key))
+        {
+            reasons.push(format!(
+                "Usable account window {} resets at {} (Unix ms); earlier reset broke a tie.",
+                window.label, reset
+            ));
+        }
+    }
     reasons.push(if cost_compared {
         "Lowest known price among equally ranked models.".into()
     } else {
@@ -753,7 +832,7 @@ mod tests {
         recipients[0].allowance.status = AllowanceStatus::Low;
         assert_eq!(
             pick(TaskCategory::Implementation, &recipients),
-            both("b", "next")
+            both("a", "best")
         );
         recipients[1].allowance.status = AllowanceStatus::Exhausted;
         assert_eq!(
@@ -843,6 +922,57 @@ mod tests {
             windows,
             balances: vec![],
             error: None,
+        }
+    }
+
+    #[test]
+    fn quota_tie_break_respects_unknown_fit_and_default() {
+        let mut a = recipient("a", vec![model("a", &["balanced"])]);
+        let mut b = recipient("b", vec![model("b", &["balanced"])]);
+        let mut wa = window("weekly", 10.0);
+        let mut wb = window("five_hour", 10.0);
+        wa.resets_at = Some(NOW + 20_000);
+        wb.resets_at = Some(NOW + 10_000);
+        a.allowance =
+            recipient_allowance("codex", true, Some("/a"), &[source("/a", vec![wa])], NOW);
+        b.allowance =
+            recipient_allowance("codex", true, Some("/b"), &[source("/b", vec![wb])], NOW);
+        let choose = |a: &RegisterRecipient, b: &RegisterRecipient| {
+            recommend_at(TaskCategory::Implementation, &[a.clone(), b.clone()], NOW).unwrap()
+        };
+        let choice = choose(&a, &b);
+        assert_eq!(choice.to_agent_id, "b");
+        assert!(choice
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("five_hour")
+                && reason.contains(&(NOW + 10_000).to_string())));
+        for status in [AllowanceStatus::Stale, AllowanceStatus::Unknown] {
+            b.allowance.status = status;
+            assert_eq!(choose(&a, &b).to_agent_id, "a");
+        }
+        b.allowance.status = AllowanceStatus::Available;
+        a.default_model = Some("a".into());
+        assert_eq!(choose(&a, &b).to_agent_id, "a");
+        a.default_model = None;
+        b.models[0].tiers = vec!["strong".into()];
+        assert_eq!(choose(&a, &b).to_agent_id, "a");
+    }
+
+    #[test]
+    fn short_or_long_window_can_bind() {
+        for (short, long) in [(95.0, 20.0), (20.0, 95.0)] {
+            let allowance = recipient_allowance(
+                "codex",
+                true,
+                Some("/a"),
+                &[source(
+                    "/a",
+                    vec![window("five_hour", short), window("weekly", long)],
+                )],
+                NOW,
+            );
+            assert_eq!(allowance.status, AllowanceStatus::Low);
         }
     }
 
