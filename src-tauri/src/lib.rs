@@ -5102,7 +5102,11 @@ impl Service {
             sample_id: format!("{run_id}:{:x}", hasher.finish()),
             run_id,
             task_id: task_id.into(),
-            provider: task.provider.clone(),
+            provider: if task.provider == "acp" {
+                acp_discovery::usage_provider(task.acp.as_ref())
+            } else {
+                task.provider.clone()
+            },
             configured_model: (!task.model.trim().is_empty()).then_some(task.model),
             started_at,
             observed_at: now(),

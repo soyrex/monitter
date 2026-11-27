@@ -72,6 +72,20 @@ fn usage(id: &str, classification: &str, total: i64) -> RunUsageSample {
     .unwrap()
 }
 
+#[test]
+fn usage_totals_preserve_generic_and_named_acp_runs() {
+    let mut old = usage("old", "cumulative", 10);
+    old.provider = "acp".into();
+    old.run_id = "old-run".into();
+    let mut known = usage("known", "cumulative", 20);
+    known.provider = "goose (ACP)".into();
+    known.run_id = "known-run".into();
+    let overview = aggregate_usage(vec![old, known], None);
+    assert_eq!(overview.provider_totals.len(), 2);
+    assert_eq!(overview.provider_totals.iter().find(|v| v.provider == "acp").unwrap().tokens.total, 10);
+    assert_eq!(overview.provider_totals.iter().find(|v| v.provider == "goose (ACP)").unwrap().tokens.total, 20);
+}
+
 fn subagent_session(id: &str) -> SubagentSession {
     SubagentSession {
         id: id.into(),
