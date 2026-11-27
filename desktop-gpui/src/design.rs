@@ -511,6 +511,16 @@ mod text_selection_tests {
             assert!(contrast(gpui_kit::rgb(purple.ink), purple_fill, gpui_kit::rgb(purple.card)) >= 4.5);
         }
     }
+    #[test]
+    fn default_light_muted_text_is_readable_on_soft_and_sidebar() {
+        let palette = palette(&serde_json::json!({"theme":"light","accent":"#a78bfa"}), WindowAppearance::Light);
+        for surface in [palette.soft, palette.sidebar] {
+            let ink = luminance(gpui_kit::rgb(palette.muted));
+            let background = luminance(gpui_kit::rgb(surface));
+            let ratio = (ink.max(background) + 0.05) / (ink.min(background) + 0.05);
+            assert!(ratio >= 4.5, "muted text contrast on {surface:#08x}: {ratio}");
+        }
+    }
 }
 
 const fn light(
@@ -565,14 +575,15 @@ const fn dark(
     }
 }
 
-// Presets mirror `appThemes` in src/lib/app-theme.ts. Tauri-side name casing
-// is preserved here so a future settings bridge can pass the id verbatim.
+// Presets generally mirror `appThemes` in src/lib/app-theme.ts. The desktop
+// Monitter light muted color is darker for readable text on its surfaces.
+// Tauri-side name casing is preserved for a future settings bridge.
 pub const PRESETS: &[(&str, Palette, Palette)] = &[
     (
         "monitter",
         light(
             0x00a8f0, 0xf7f7f7, 0xf0f0f0, 0xffffff, 0xd8d8d8, 0xeeeeee, 0xe8e8e8, 0x252525,
-            0x747474,
+            0x6a6a6a,
         ),
         dark(
             0x00a8f0, 0x151515, 0x0f0f0f, 0x202020, 0x3d3d3d, 0x272727, 0x292929, 0xeeeeee,
