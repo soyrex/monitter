@@ -613,7 +613,7 @@ impl Render for WorkspacePane {
             .debug_selector(|| "project-settings-list".into())
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(8.))
             .w_full()
             .when(!compact, |list| list.w(ui::master_detail_index_width(self.width_design)).min_w_0().flex_shrink_0())
             .child(
