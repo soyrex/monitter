@@ -85,6 +85,8 @@ fn label(value: &Value, key: &str, fallback: &str) -> String {
 fn provider_source_label(source: &Value) -> String {
     let provider = label(source, "provider", "Provider");
     match source.get("accountLabel").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) {
+        Some(name) if provider == "codex" && name.contains(['/', '\\']) => "codex · account".into(),
+        Some(name) if provider == "codex" => format!("codex · Profile: {name}"),
         Some(name) => format!("{provider} · {name}"),
         None => provider,
     }
@@ -97,7 +99,7 @@ mod usage_account_label_tests {
     fn account_label_is_omitted_when_unknown() {
         assert_eq!(provider_source_label(&json!({"provider": "claude"})), "claude");
         assert_eq!(provider_source_label(&json!({"provider": "claude", "accountLabel": "  "})), "claude");
-        assert_eq!(provider_source_label(&json!({"provider": "codex", "accountLabel": "Work"})), "codex · Work");
+        assert_eq!(provider_source_label(&json!({"provider": "codex", "accountLabel": "Work"})), "codex · Profile: Work");
     }
 }
 
@@ -608,7 +610,7 @@ impl Render for AppResourcePane {
                 .px(px(crate::design::space::GROUP)).border_b_1().border_color(rgb(palette.line)).border_blend_mode(crate::surface_blend::separator_mode())
                 .font_family(cx.theme().font_family.clone())
                 .child(Icon::new(IconName::Activity).with_size(px(20.)))
-                .child(div().min_w_0().truncate().text_size(px(13.2)).font_weight(FontWeight::BOLD)
+                .child(div().min_w_0().truncate().text_size(px(13.2)).font_weight(FontWeight::SEMIBOLD)
                     .child("App resource usage")))
             .child(div().id("app-resource-usage-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll()
                 .track_scroll(&self.scroll)

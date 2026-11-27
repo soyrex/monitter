@@ -1386,7 +1386,8 @@ impl ChatPane {
                             .xsmall()
                             .ghost()
                             .justify_start()
-                            .h(px(22.))
+                            .min_w(px(24.))
+                            .h(px(24.))
                             .px(px(2.))
                             .icon(
                                 Icon::new(if expanded {

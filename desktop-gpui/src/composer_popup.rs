@@ -80,12 +80,13 @@ fn permission_choice_icon(level: &str) -> &'static [u8] {
 #[derive(Clone)]
 pub(crate) struct PermissionPopupHost {
     apply: Rc<dyn Fn(String, String, &mut App)>,
+    preview: Option<Rc<dyn Fn(String, &mut App)>>,
 }
 impl PermissionPopupHost {
     /// `apply(level, stored_sandbox, cx)` runs once when a changed choice is
     /// committed by closing the popup.
     pub(crate) fn new(apply: impl Fn(String, String, &mut App) + 'static) -> Self {
-        Self { apply: Rc::new(apply) }
+        Self { apply: Rc::new(apply), preview: None }
     }
 }
 
@@ -171,8 +172,11 @@ impl PermissionPopupState {
         if self.props.disabled {
             return;
         }
-        self.draft = Some(choice.level);
+        self.draft = Some(choice.level.clone());
         self.hovered_level = None;
+        if let Some(preview) = self.host.preview.clone() {
+            preview(choice.level, cx);
+        }
         cx.notify();
     }
 
@@ -738,13 +742,24 @@ pub(super) fn permissions_menu(
     let host = {
         let entity = entity.clone();
         let task_id = pane.task_id.clone();
-        PermissionPopupHost::new(move |_level, stored, cx| {
+        let preview_entity = entity.clone();
+        let preview_task_id = task_id.clone();
+        let mut host = PermissionPopupHost::new(move |_level, stored, cx| {
             entity.update(cx, |pane, cx| {
                 if pane.selected_task().is_some() && pane.task_id == task_id && !pane.disabled() {
                     pane.save_sandbox(stored, cx);
                 }
             });
-        })
+        });
+        host.preview = Some(Rc::new(move |level, cx| {
+            preview_entity.update(cx, |pane, cx| {
+                if pane.task_id == preview_task_id {
+                    pane.permission_display_draft = Some((preview_task_id.clone(), level));
+                    cx.notify();
+                }
+            });
+        }));
+        host
     };
     let task_id = pane.task_id.clone();
     permission_popover(
@@ -1147,6 +1162,7 @@ impl Render for ModelPopupState {
         let track = cx.theme().muted;
         let edge = cx.theme().border;
         let secondary = cx.theme().muted_foreground;
+        let foreground = cx.theme().popover_foreground;
         // The popup is clamped to the window height below; shorten the
         // absolutely placed Fast rail by the same amount so it never runs
         // into the caption in short windows.
@@ -1223,7 +1239,8 @@ impl Render for ModelPopupState {
                             .max_w_full()
                             .truncate()
                             .text_size(popup_px(8. * font_ratio))
-                            .text_color(if id == caption_effort_id { rgb(effort_color(index)).into() } else { secondary })
+                            .when(id == caption_effort_id, |label| label.font_weight(FontWeight::SEMIBOLD))
+                            .text_color(if id == caption_effort_id { foreground } else { secondary })
                             .child(label.to_owned()),
                     )
             });
@@ -1283,6 +1300,7 @@ impl Render for ModelPopupState {
                             }),
                     )
                     .child(
+                        div().debug_selector(|| "model-picker-close-control".into()).child(
                         Button::new("model-picker-close")
                             .compact()
                             .ghost()
@@ -1293,7 +1311,7 @@ impl Render for ModelPopupState {
                                 move |_, _, cx| {
                                     popup_state.update(cx, |state, cx| state.close(cx));
                                 }
-                            }),
+                            })),
                     ),
             );
 
@@ -1434,7 +1452,7 @@ impl Render for ModelPopupState {
                 Button::new(SharedString::from(format!("model-no-effort-{id}"))).ghost().compact().label(name.clone()).disabled(props.disabled)
                     .accessibility_label(format!("{name}, default effort")).tooltip(format!("{name} · harness-selected effort"))
                     .on_click(move |_, _, cx| state.update(cx, |state, cx| state.choose_model_without_effort(model_id.clone(), cx))).into_any_element()
-            } else { div().min_w_0().truncate().font_weight(if chosen { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if chosen { rgb(effort_color(selected_index)).into() } else { cx.theme().foreground }).child(name.clone()).into_any_element() };
+            } else { div().min_w_0().truncate().font_weight(if chosen { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(foreground).child(name.clone()).into_any_element() };
             let effort_controls = if supported.is_empty() || columns.is_empty() {
                 div().w(popup_px(matrix_width)).h(popup_px(28.)).flex().items_center().text_color(secondary).child("Default effort").into_any_element()
             } else {
@@ -1519,7 +1537,7 @@ impl Render for ModelPopupState {
                 .unwrap_or(if fast_on { 0. } else { travel });
             let thumb_y = gpui_kit::base::spring("fast-toggle-thumb", target,
                 cx.theme().motion_tokens().spring_control.with_damping(0.72), window, cx);
-            let fast_button = v_flex().w(popup_px(50.)).gap_y(popup_px(6.)).items_center()
+            let fast_button = v_flex().debug_selector(|| "model-picker-fast".into()).w(popup_px(50.)).gap_y(popup_px(6.)).items_center()
                 .opacity(if supports_fast { 1. } else { 0.4 })
                 .child(div().text_size(popup_px(9. * font_ratio)).text_color(secondary).child("FAST"))
                 .child(div().id("fast-mode-drag").w(popup_px(50.)).h(popup_px(fast_rail_height))
@@ -1558,7 +1576,7 @@ impl Render for ModelPopupState {
                     .border_1()
                     .border_color(edge)
                     .gap_y(popup_px(2.))
-                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(rgb(columns.iter().position(|id| id == caption_effort_id).map(effort_color).unwrap_or(0x82919f))).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).opacity(0.15)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
+                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(foreground).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).opacity(0.15)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
                     .when(!description.is_empty(), |this| {
                         this.child(
                             div()
@@ -1935,9 +1953,9 @@ mod native_model_popup_tests {
                 service: DesktopService::disconnected_for_ui_fixture(),
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"popup-task","provider":"codex","status":"idle","archived":false,"model":"model-0"}],"agents":[]}).into(),
                 task_id: "popup-task".into(), context_cleared_at: None,
-                catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"high","name":"High","description":"More reasoning for difficult tasks."}]})).collect::<Vec<_>>()})),
+                catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"medium","name":"Medium"},{"id":"high","name":"High","description":"More reasoning for difficult tasks."},{"id":"xhigh","name":"Extra high"},{"id":"max","name":"Max"}]})).collect::<Vec<_>>()})),
                 usage_overview: None, catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });
@@ -1957,6 +1975,21 @@ mod native_model_popup_tests {
             .expect("full retained popover opened");
         assert!(panel.size.height >= px(300.), "popup collapsed: {panel:?}");
         assert!(panel.top() >= px(0.) && panel.bottom() <= px(800.));
+        assert_eq!(panel.size.width, px(550.), "wide layout retains its original width");
+        visual.simulate_resize(size(px(480.), px(800.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let narrow = visual.debug_bounds("composer-model-picker").unwrap();
+        let fast = visual.debug_bounds("model-picker-fast").unwrap();
+        let toolbar = visual.debug_bounds("model-picker-toolbar").unwrap();
+        let close = visual.debug_bounds("model-picker-close-control").unwrap();
+        assert!(close.left() >= narrow.left() && close.right() <= narrow.right(), "{close:?}");
+        assert!(narrow.left() >= px(0.) && narrow.right() <= px(480.), "{narrow:?}");
+        assert!(fast.left() >= narrow.left() && fast.right() <= narrow.right(), "{fast:?}");
+        assert_eq!(toolbar.size.width, narrow.size.width);
+        visual.simulate_resize(size(px(1000.), px(800.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
             visual.debug_bounds("model-picker-header").is_none(),
             "redundant title block removed"
@@ -2146,7 +2179,7 @@ mod native_model_popup_tests {
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"permission-task","provider":"codex","status":"running","archived":false,"sandbox":"read-only"}],"agents":[]}).into(),
                 task_id: "permission-task".into(), context_cleared_at: None, catalog: None, usage_overview: None,
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });

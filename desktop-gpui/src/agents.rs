@@ -843,10 +843,12 @@ impl Render for AgentHostPane {
                 let id = text(&record, "id");
                 let mode = self.mode;
                 let is_selected = id == selected;
+                let label = format!("{}{}", text(&record, "name"),
+                    if record["internal"] == true { " · internal" } else { "" });
                 nav = nav.child(ui::button(SharedString::from(format!("record-{id}")))
                     .compact().w_full().justify_start().selected(is_selected)
-                    .child(div().min_w_0().whitespace_normal().text_left().child(format!("{}{}", text(&record, "name"),
-                        if record["internal"] == true { " · internal" } else { "" })))
+                    .accessibility_label(label.clone())
+                    .child(div().w_full().min_w_0().whitespace_nowrap().text_left().text_ellipsis().child(label))
                     .disabled(self.busy)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if mode == Mode::Agents { pane.select_agent(&id, window, cx); }

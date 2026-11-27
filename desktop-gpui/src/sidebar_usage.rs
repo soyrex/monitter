@@ -165,7 +165,11 @@ const QUOTA_REFRESH_INTERVAL_MS: i64 = 65_000;
 const RING_IMAGE_CACHE_LIMIT: usize = 512;
 const PROVIDER_RING_COUNT: usize = 5;
 const RING_MAX_DIAMETER: f32 = 64.0;
-const CODEX_ACCOUNT_ARROWS_WIDTH: f32 = 44.0;
+// Layout is expressed in design pixels; keep each arrow at least 24 logical
+// pixels even when the interface scale is below 100%.
+fn account_arrow_width() -> f32 {
+    24.0_f32.max(24.0 / (crate::design::interface_scale() as f32 / 100.0))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RingRowLayout {
@@ -186,7 +190,7 @@ fn provider_ring_layout(sidebar_width: f32, has_codex_account_arrows: bool) -> R
     let edge_padding = crate::design::space::TIGHT;
     let base_gap = crate::design::space::TIGHT;
     let arrows = if has_codex_account_arrows {
-        CODEX_ACCOUNT_ARROWS_WIDTH
+        2.0 * account_arrow_width()
     } else {
         0.0
     };
@@ -607,6 +611,26 @@ fn account_label_for(source: &Value) -> String {
         home
     } else {
         "Default account".into()
+    }
+}
+
+// Resolve the account once so the ring and its details use the same reading.
+fn selected_ring(ring: &SidebarUsageRing, key: Option<&str>) -> SidebarUsageRing {
+    let account = key
+        .and_then(|key| ring.accounts.iter().find(|account| account.key == key))
+        .or_else(|| ring.accounts.first());
+    match account {
+        Some(account) => SidebarUsageRing {
+            provider: ring.provider,
+            status: account.status,
+            active: account.active.clone(),
+            weekly: account.weekly.clone(),
+            message: account.message.clone(),
+            updated_at: account.updated_at,
+            account_label: Some(account.label.clone()),
+            accounts: ring.accounts.clone(),
+        },
+        None => ring.clone(),
     }
 }
 
@@ -1534,6 +1558,10 @@ impl SidebarUsageWidget {
         if let Some(error) = &self.usage_error {
             root = root.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(crate::design::space::INSET))
+                    .whitespace_normal()
                     .text_size(px(10.))
                     .text_color(rgb(palette.err()))
                     .child(format!("Allowance refresh failed: {error}")),
@@ -1568,7 +1596,7 @@ impl SidebarUsageWidget {
         let layout = RingRowLayout { diameter: 28., gap: 5., edge_padding: 0. };
         let width = SidebarUsageProvider::ALL.len() as f32 * layout.diameter
             + (SidebarUsageProvider::ALL.len() - 1) as f32 * layout.gap
-            + if account_controls { CODEX_ACCOUNT_ARROWS_WIDTH } else { 0. };
+            + if account_controls { 2.0 * account_arrow_width() } else { 0. };
         div().id("workspace-usage-rings").flex_shrink_0()
             .w(px(width))
             .child(self.render_rings_row(&merged, layout, palette, true, cx))
@@ -1627,6 +1655,8 @@ impl SidebarUsageWidget {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let selected = selected_ring(ring, self.account_selection.get(&provider).map(String::as_str));
+        let ring = &selected;
         let active = ring.active.as_ref();
         let weekly = ring.weekly.as_ref();
         let fallback = Rgb(
@@ -1646,17 +1676,6 @@ impl SidebarUsageWidget {
         let weekly_percent = weekly.and_then(|w| w.used_percent).unwrap_or(0.0);
         let active_image = ring_active_svg(active_percent, active_color, active_dim);
         let weekly_image = ring_weekly_svg(weekly_percent, weekly_color, active_dim);
-
-        let selection_key = self
-            .account_selection
-            .get(&provider)
-            .cloned()
-            .or_else(|| ring.accounts.first().map(|a| a.key.clone()));
-        let selected_account = ring
-            .accounts
-            .iter()
-            .find(|account| Some(&account.key) == selection_key.as_ref())
-            .cloned();
 
         // Match the production icon-only view: provider artwork is centered
         // inside the usage strokes rather than replacing it with a letter.
@@ -1682,8 +1701,9 @@ impl SidebarUsageWidget {
                     .ghost()
                     .xsmall()
                     .compact()
-                    .w(if compact { gpui_kit::px(16.) } else { px(22.) })
-                    .h(if compact { gpui_kit::px(24.) } else { px(30.) })
+                    .w(if compact { gpui_kit::px(24.) } else { px(account_arrow_width()) })
+                    .h(if compact { gpui_kit::px(24.) } else { px(30.0_f32.max(account_arrow_width())) })
+                    .flex_shrink_0()
                     .when(compact, |button| button.min_w_0())
                     .p_0()
                     .icon(
@@ -1698,7 +1718,6 @@ impl SidebarUsageWidget {
                     })),
             );
         }
-        let selected_window = selected_account.clone();
         let menu_ring = ring.clone();
         let menu_provider = provider;
         let face_content = div()
@@ -1777,7 +1796,7 @@ impl SidebarUsageWidget {
                     .child(provider_usage_menu_content(
                         menu_provider,
                         &menu_ring,
-                        selected_window.as_ref(),
+                        None,
                         palette,
                     ))
             }),
@@ -1788,8 +1807,9 @@ impl SidebarUsageWidget {
                     .ghost()
                     .xsmall()
                     .compact()
-                    .w(if compact { gpui_kit::px(16.) } else { px(22.) })
-                    .h(if compact { gpui_kit::px(24.) } else { px(30.) })
+                    .w(if compact { gpui_kit::px(24.) } else { px(account_arrow_width()) })
+                    .h(if compact { gpui_kit::px(24.) } else { px(30.0_f32.max(account_arrow_width())) })
+                    .flex_shrink_0()
                     .when(compact, |button| button.min_w_0())
                     .p_0()
                     .icon(
@@ -3038,7 +3058,7 @@ mod tests {
             let occupied = layout.diameter * PROVIDER_RING_COUNT as f32
                 + layout.gap * (PROVIDER_RING_COUNT - 1) as f32
                 + layout.edge_padding * 2.0
-                + if account_arrows { CODEX_ACCOUNT_ARROWS_WIDTH } else { 0.0 };
+                + if account_arrows { 2.0 * account_arrow_width() } else { 0.0 };
             assert!(
                 layout.diameter >= 1.0 && layout.diameter <= RING_MAX_DIAMETER
             );
@@ -3261,6 +3281,37 @@ mod tests {
         assert_eq!(codex.accounts[1].label, "Work");
         // Primary entry is the first source.
         assert_eq!(codex.account_label.as_deref(), Some("Alex"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn selected_account_reading_tracks_failure_and_recovery() {
+        let mut overview = json!({"subscriptions": [
+            {"provider":"codex", "codexHome":"first", "accountLabel":"First", "state":"available", "windows":[{"label":"5h", "usedPercent":25}]},
+            {"provider":"codex", "codexHome":"second", "accountLabel":"Second", "state":"available", "windows":[{"label":"5h", "usedPercent":55}]}
+        ]});
+        let read = |overview: &Value| {
+            let map = project_sidebar_usage_map(Some(overview), false, "", 0);
+            selected_ring(&map[&SidebarUsageProvider::Codex], Some("second"))
+        };
+        let selected = read(&overview);
+        assert_eq!(selected.account_label.as_deref(), Some("Second"));
+        assert_eq!(selected.active.unwrap().used_percent, Some(55.0));
+
+        overview["subscriptions"][1]["state"] = json!("error");
+        overview["subscriptions"][1]["windows"] = json!([]);
+        let failed = read(&overview);
+        assert_eq!(failed.status, SidebarUsageStatus::Error);
+        assert!(failed.active.is_none());
+        assert_eq!(failed.account_label.as_deref(), Some("Second"));
+
+        overview["subscriptions"][1]["state"] = json!("available");
+        overview["subscriptions"][1]["windows"] = json!([{"label":"5h", "usedPercent":0}]);
+        let recovered = read(&overview);
+        assert_eq!(recovered.status, SidebarUsageStatus::Ready);
+        assert_eq!(recovered.active.unwrap().used_percent, Some(0.0));
+        let map = project_sidebar_usage_map(Some(&overview), false, "", 0);
+        let fallback = selected_ring(&map[&SidebarUsageProvider::Codex], Some("removed"));
+        assert_eq!(fallback.account_label.as_deref(), Some("First"));
     }
 
     #[::core::prelude::v1::test]

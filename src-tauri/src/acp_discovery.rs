@@ -26,6 +26,44 @@ pub struct AcpCandidate {
     pub detected: bool,
 }
 
+/// Label only launch snapshots matching a reviewed catalog entry. Custom
+/// launchers and arguments remain generic; model names do not identify a harness.
+pub(crate) fn recorded_usage_provider(provider: &str, launch: Option<&AcpLaunch>) -> String {
+    let recorded = crate::usage_quota::recorded_usage_provider(
+        provider,
+        launch.map(|launch| launch.command.as_str()),
+    );
+    if recorded == "acp" {
+        usage_provider(launch)
+    } else {
+        recorded.to_owned()
+    }
+}
+
+fn usage_provider(launch: Option<&AcpLaunch>) -> String {
+    let Some(launch) = launch else {
+        return "acp".into();
+    };
+    let Some(command) = Path::new(&launch.command)
+        .file_name()
+        .and_then(|v| v.to_str())
+    else {
+        return "acp".into();
+    };
+    let matches: Vec<_> = catalog()
+        .into_iter()
+        .filter(|candidate| {
+            candidate.launch.command == command && candidate.launch.args == launch.args
+        })
+        .collect();
+    match matches.first() {
+        Some(first) if matches.iter().all(|candidate| candidate.id == first.id) => {
+            format!("{} (ACP)", first.id)
+        }
+        _ => "acp".into(),
+    }
+}
+
 pub fn catalog() -> Vec<AcpCandidate> {
     // Reviewed against upstream documentation/package bin fields, 2026-09-26.
     // In particular the Qwen npm package is qwen-code, but its binary is qwen.
@@ -487,6 +525,32 @@ fn bounded_discovery_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_labels_only_reviewed_launch_snapshots() {
+        for candidate in catalog() {
+            assert_eq!(
+                usage_provider(Some(&candidate.launch)),
+                format!("{} (ACP)", candidate.id)
+            );
+        }
+        let known = AcpLaunch {
+            command: "/usr/local/bin/goose".into(),
+            args: vec!["acp".into()],
+        };
+        assert_eq!(usage_provider(Some(&known)), "goose (ACP)");
+        let custom = AcpLaunch {
+            command: "goose".into(),
+            args: vec!["--custom".into()],
+        };
+        assert_eq!(usage_provider(Some(&custom)), "acp");
+        let wrapper = AcpLaunch {
+            command: "custom-wrapper".into(),
+            args: vec!["goose".into(), "acp".into()],
+        };
+        assert_eq!(usage_provider(Some(&wrapper)), "acp");
+        assert_eq!(usage_provider(None), "acp");
+    }
 
     #[test]
     fn discovery_requires_successful_process_exit_not_just_stdout_eof() {

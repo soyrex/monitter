@@ -348,3 +348,5 @@ Validate the router without touching the compositor:
 ```sh
 lua desktop-gpui/omarchy/shortcuts_test.lua
 ```
+
+For an optional local Apple GPU Laya SystemOne service, see the [offline MLX adapter instructions](../scripts/laya-mlx/README.md).

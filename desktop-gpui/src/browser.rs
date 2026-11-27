@@ -2474,7 +2474,7 @@ impl Render for BrowserPane {
                 Button::new(SharedString::from(format!("browser-close-tab-{id}")))
                     .text()
                     .compact()
-                    .w(px(22.))
+                    .w(px(24.))
                     .h(px(24.))
                     .p_0()
                     .min_w(px(0.))

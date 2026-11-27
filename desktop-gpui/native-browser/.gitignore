@@ -1,0 +1,4 @@
+Makefile*
+*.o
+.qmake.stash
+monitter-native-browser

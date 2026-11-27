@@ -551,8 +551,8 @@ impl Render for IdeasPane {
                 let mut nav = div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .px_3()
+                    .gap(px(4.))
+                    .px(px(12.))
                     .h(px(28.))
                     .child(
                         Button::new("ideas-back")

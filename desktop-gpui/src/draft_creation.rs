@@ -51,6 +51,9 @@ fn field(value: &Value, key: &str) -> String {
         .unwrap_or_default()
         .to_owned()
 }
+fn picker_matches(label: &str, query: &str) -> bool {
+    label.to_lowercase().contains(&query.to_lowercase())
+}
 fn rows(snapshot: &Value, key: &str) -> Vec<Value> {
     let values = snapshot
         .get(key)
@@ -1403,9 +1406,15 @@ impl DraftCreationPane {
                     ),
             )
             .disabled(self.busy || self.created_task_id.is_some());
+        let search_focus = if kind == "agent" {
+            self.agent_search.read(cx).focus_handle(cx)
+        } else {
+            self.project_search.read(cx).focus_handle(cx)
+        };
         Popover::new(SharedString::from(format!("draft-{kind}-picker")))
             .anchor(Anchor::TopLeft)
             .overlay_closable(true)
+            .track_focus(&search_focus)
             .open(self.picker_open == Some(kind))
             .on_open_change(move |open, window, cx| {
                 opener.update(cx, |pane, cx| {
@@ -1454,7 +1463,7 @@ impl DraftCreationPane {
         } else {
             self.project_search.clone()
         };
-        let query = search.read(cx).value().to_lowercase();
+        let query = search.read(cx).value().to_string();
         let ratio = self.font_ratio();
         // Never wider than the window, so narrow panes and windows stay usable.
         let width = (window.viewport_size().width - px(24.)).min(px(300.)).max(px(160.));
@@ -1519,7 +1528,7 @@ impl DraftCreationPane {
         ) {
             let id = field(&item, "id");
             let label = field(&item, "name");
-            if !label.to_lowercase().contains(&query) {
+            if !picker_matches(&label, &query) {
                 continue;
             }
             let selected = if kind == "agent" {
@@ -2578,5 +2587,57 @@ mod draft_composer_tests {
                 assert!(pickers.size.height < px(80.), "wide pickers share a row: {pickers:?}");
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "visual-export"))]
+mod picker_focus_tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, component::Root};
+
+    struct PickerFixture(Entity<DraftCreationPane>);
+
+    impl Render for PickerFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = design::palette(&Value::Null, window.appearance());
+            let picker = self.0.update(cx, |pane, cx| {
+                pane.picker_trigger("agent", "Agent".into(), palette, cx)
+            });
+            div().size_full().flex().child(div().debug_selector(|| "agent-trigger".into()).child(picker))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn agent_picker_routes_typed_input_to_filter_and_escape_closes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut pane = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let draft = cx.new(|cx| DraftCreationPane::new(
+                DesktopService::disconnected_for_ui_fixture(),
+                json!({"agents":[{"id":"a","name":"Mariner"},{"id":"b","name":"Cobalt"}],"projects":[],"hosts":[]}),
+                window, cx,
+            ));
+            pane = Some(draft.clone());
+            let fixture = cx.new(|_| PickerFixture(draft));
+            Root::new(fixture, window, cx)
+        });
+        let pane = pane.unwrap();
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = visual.debug_bounds("agent-trigger").unwrap();
+        visual.simulate_click(trigger.center(), Default::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, cx| {
+            assert!(pane.read(cx).agent_search.read(cx).focus_handle(cx).is_focused(window));
+        });
+        visual.simulate_input("Mari");
+        visual.update(|_, cx| {
+            let query = pane.read(cx).agent_search.read(cx).value();
+            assert_eq!(query, "Mari");
+            assert!(picker_matches("Mariner", &query));
+            assert!(!picker_matches("Cobalt", &query));
+        });
+        visual.simulate_keystrokes("escape");
+        visual.update(|_, cx| assert_eq!(pane.read(cx).picker_open, None));
     }
 }

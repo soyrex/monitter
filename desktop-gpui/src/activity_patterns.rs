@@ -4,6 +4,10 @@ use crate::{activity_sparkles::PaintBounds, design::Palette};
 use gpui_kit::*;
 use std::f32::consts::TAU;
 
+#[path = "activity_pattern_geometry.rs"]
+mod geometry;
+use geometry::{GLYPHS, MATRIX_TRAIL, grid_line_alpha, grid_pulse, grid_spacing, matrix_columns, matrix_glyph_alpha, matrix_pixel};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanePattern {
     Liquid,
@@ -100,18 +104,6 @@ const WAVE_FEATHERS: usize = 4;
 /// Samples per wave contour. The painted contour is the polyline through them.
 const WAVE_SAMPLES: usize = 48;
 
-/// Alpha of a grid line at rest in 0-255, before the pulse, fade and strength.
-const GRID_ALPHA: f32 = 18.;
-
-/// Extra grid alpha at the pulse peak, in 0-255.
-const GRID_PULSE_ALPHA: f32 = 30.;
-
-/// Alpha of the matrix trail head in 0-255, before the edge fade and strength.
-const MATRIX_ALPHA: f32 = 62.;
-
-/// Glyphs in one matrix trail.
-const MATRIX_TRAIL: usize = 12;
-
 /// Distance from the bottom of the animation area to the crest of the back
 /// contour, which is the visible height of the wave form.
 fn wave_form_extent(area_height: f32) -> f32 {
@@ -132,36 +124,6 @@ fn wave_line_offset(area_height: f32, layer: usize, u: f32, phase: f32) -> f32 {
 /// always describes the paint that ships.
 fn wave_fill_alpha(feather: usize, strength: f32) -> f32 {
     (WAVE_ALPHA - feather as f32 * WAVE_FEATHER_FALLOFF) * strength
-}
-
-/// Alpha of one grid line, before the 8-bit quantisation the painter applies.
-fn grid_line_alpha(pulse: f32, fade: f32, strength: f32) -> f32 {
-    (GRID_ALPHA + pulse * GRID_PULSE_ALPHA) * fade * strength
-}
-
-/// Alpha of one matrix trail glyph, before the 8-bit quantisation.
-fn matrix_glyph_alpha(trail: usize, edge: f32, strength: f32) -> f32 {
-    (1. - trail as f32 / MATRIX_TRAIL as f32) * MATRIX_ALPHA * edge * strength
-}
-
-/// Pulse of the grid: 0 at rest, 1 at its peak.
-fn grid_pulse(phase: f32) -> f32 {
-    0.5 + 0.5 * (phase * TAU).sin()
-}
-
-/// Distance between grid lines.
-fn grid_spacing(width: f32, height: f32, unit: f32) -> f32 {
-    (30. * unit).max(width / 48.).max(height / 32.)
-}
-
-/// Side of one matrix glyph pixel.
-fn matrix_pixel(unit: f32) -> f32 {
-    (1.25 * unit).max(1.)
-}
-
-/// Matrix columns across the pane width.
-fn matrix_columns(width: f32, unit: f32) -> usize {
-    ((width / (12. * unit)).ceil() as usize).clamp(1, 72)
 }
 
 /// The wave contour as the painter draws it: one height above the bottom of
@@ -202,112 +164,14 @@ fn liquid(window: &mut Window, bounds: Bounds<Pixels>, rgb: u32, phase: f32, str
     }
 }
 
-// Small vector bitmap letters avoid per-frame font shaping or glyph-cache work.
-// Glyphs: M, O, N, I, T, R, A, X, 0, 1. Each row contains five pixels.
-const GLYPHS: [[u8; 7]; 10] = [
-    [17, 27, 21, 21, 17, 17, 17],
-    [14, 17, 17, 17, 17, 17, 14],
-    [17, 25, 25, 21, 19, 19, 17],
-    [14, 4, 4, 4, 4, 4, 14],
-    [31, 4, 4, 4, 4, 4, 4],
-    [30, 17, 17, 30, 20, 18, 17],
-    [14, 17, 17, 31, 17, 17, 17],
-    [17, 17, 10, 4, 10, 17, 17],
-    [14, 17, 19, 21, 25, 17, 14],
-    [4, 12, 4, 4, 4, 4, 14],
-];
-
-fn matrix(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    rgb: u32,
-    phase: f32,
-    strength: f32,
-    unit: f32,
-) {
-    let left = f32::from(bounds.origin.x);
-    let top = f32::from(bounds.origin.y);
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let pixel = matrix_pixel(unit);
-    let row_height = pixel * 11.;
-    let columns = matrix_columns(width, unit);
-    for col in 0..columns {
-        let seed = ((col * 37 + 11) % 101) as f32 / 101.;
-        let head = ((phase + seed).fract() * (height + row_height * MATRIX_TRAIL as f32))
-            - row_height;
-        for trail in 0..MATRIX_TRAIL {
-            let y = head - trail as f32 * row_height;
-            if y + pixel * 7. < 0. || y > height {
-                continue;
-            }
-            let edge = (y / height * 3.).clamp(0., 1.);
-            let alpha = matrix_glyph_alpha(trail, edge, strength);
-            let glyph = GLYPHS[(col * 7 + trail * 3 + (phase * 10.) as usize) % GLYPHS.len()];
-            let x = left + (col as f32 + 0.5) * width / columns as f32;
-            for (row, bits) in glyph.into_iter().enumerate() {
-                for bit in 0..5 {
-                    if bits & (1 << (4 - bit)) != 0 {
-                        rect(
-                            window,
-                            x + bit as f32 * pixel,
-                            top + y + row as f32 * pixel,
-                            pixel * 0.8,
-                            pixel * 0.8,
-                            rgb,
-                            alpha,
-                        );
-                    }
-                }
-            }
-        }
-    }
+fn matrix(window: &mut Window, bounds: Bounds<Pixels>, rgb: u32, phase: f32, strength: f32, unit: f32) {
+    geometry::matrix(|x, y, w, h, alpha| rect(window, x, y, w, h, rgb, alpha),
+        bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into(), phase, strength, unit);
 }
 
-fn grid(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    rgb: u32,
-    phase: f32,
-    strength: f32,
-    unit: f32,
-) {
-    let left = f32::from(bounds.origin.x);
-    let top = f32::from(bounds.origin.y);
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let spacing = grid_spacing(width, height, unit);
-    let pulse = grid_pulse(phase);
-    for row in 0..=((height / spacing) as usize).min(32) {
-        let y = row as f32 * spacing;
-        let fade = (y / height).powf(1.5);
-        rect(
-            window,
-            left,
-            top + y,
-            width,
-            0.65 * unit,
-            rgb,
-            grid_line_alpha(pulse, fade, strength),
-        );
-    }
-    for col in 0..=((width / spacing) as usize).min(48) {
-        let x = left + col as f32 * spacing;
-        // Segment vertical lines so the entire grid fades softly towards text.
-        for segment in 0..8 {
-            let y = segment as f32 / 8. * height;
-            let fade = ((segment as f32 + 0.5) / 8.).powf(1.5);
-            rect(
-                window,
-                x,
-                top + y,
-                0.65 * unit,
-                height / 8.,
-                rgb,
-                grid_line_alpha(pulse, fade, strength),
-            );
-        }
-    }
+fn grid(window: &mut Window, bounds: Bounds<Pixels>, rgb: u32, phase: f32, strength: f32, unit: f32) {
+    geometry::grid(|x, y, w, h, alpha| rect(window, x, y, w, h, rgb, alpha),
+        bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into(), phase, strength, unit);
 }
 
 // --- Contrast measurement -------------------------------------------------

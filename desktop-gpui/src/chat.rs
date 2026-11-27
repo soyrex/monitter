@@ -4976,17 +4976,18 @@ impl ChatPane {
                                     .font_weight(FontWeight::SEMIBOLD);
                                 if user {
                                     if participant_name.is_some() {
+                                        let fill = mix_rgb(
+                                            palette.panel,
+                                            participant_colour.unwrap_or(palette.accent),
+                                            0.25,
+                                        );
                                         metadata = metadata.child(
                                             div()
                                                 .w(px(21.))
                                                 .h(px(21.))
                                                 .rounded_md()
-                                                .bg(rgb(mix_rgb(
-                                                    palette.panel,
-                                                    participant_colour.unwrap_or(palette.accent),
-                                                    0.25,
-                                                )))
-                                                .text_color(rgb(palette.ink))
+                                                .bg(rgb(fill))
+                                                .text_color(rgb(design::avatar_foreground(fill)))
                                                 .text_size(px(10.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .flex()
@@ -5016,7 +5017,7 @@ impl ChatPane {
                                                 .h(px(21.))
                                                 .rounded_md()
                                                 .bg(rgb(palette.accent))
-                                                .text_color(rgb(0xffffff))
+                                                .text_color(rgb(design::avatar_foreground(palette.accent)))
                                                 .text_size(px(11.))
                                                 .flex()
                                                 .items_center()
@@ -5037,16 +5038,16 @@ impl ChatPane {
                                             .take(2)
                                             .collect::<String>()
                                             .to_uppercase();
+                                        let fill = design::parse_color(
+                                            &field(agent, "color"), palette.accent,
+                                        );
                                         metadata = metadata.child(
                                             div()
                                                 .w(px(21.))
                                                 .h(px(21.))
                                                 .rounded_md()
-                                                .bg(rgb(design::parse_color(
-                                                    &field(agent, "color"),
-                                                    palette.accent,
-                                                )))
-                                                .text_color(rgb(0xffffff))
+                                                .bg(rgb(fill))
+                                                .text_color(rgb(design::avatar_foreground(fill)))
                                                 .text_size(px(10.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .flex()
@@ -7763,7 +7764,7 @@ impl ChatPane {
                 .flex_shrink_0()
                 .rounded_md()
                 .bg(rgb(color))
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(design::avatar_foreground(color)))
                 .text_size(px(13.))
                 .flex()
                 .items_center()
@@ -7857,7 +7858,7 @@ impl ChatPane {
                         .font_weight(if tern_tiles {
                             FontWeight::MEDIUM
                         } else {
-                            FontWeight::BOLD
+                            FontWeight::SEMIBOLD
                         })
                         .truncate()
                         .child(title),

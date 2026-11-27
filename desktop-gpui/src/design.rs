@@ -10,9 +10,33 @@
 //! modules that pre-date the rename still resolve.
 use super::field;
 use gpui_kit::{Pixels, Rgba, WindowAppearance, px, rgba};
+use gpui_kit::{Div, div, prelude::*, rgb};
 use monitter_lib::experimental_desktop::NativeTileTheme;
 use serde_json::Value;
 use std::cell::Cell;
+
+/// Compact, non-interactive subsection caption. The caller supplies its scaled size.
+pub fn section_label(label: &'static str, size: Pixels, palette: Palette) -> Div {
+    div()
+        .text_size(size)
+        .font_family(FONT_MONO)
+        .text_color(rgb(palette.muted))
+        .child(label)
+}
+
+/// A non-interactive inline error with a stable accessibility identity.
+pub fn inline_error(id: &'static str, message: String, palette: Palette) -> impl gpui_kit::IntoElement {
+    use gpui_kit::{div, rgb, InteractiveElement, ParentElement, Role, StatefulInteractiveElement, Styled};
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .px(ui_scaled_px(10.))
+        .py(ui_scaled_px(8.))
+        .rounded(ui_scaled_px(radius::CONTROL))
+        .bg(rgb(palette.err()).opacity(0.12))
+        .text_color(rgb(palette.err()))
+        .child(message)
+}
 
 /// Shared layout rhythm in design pixels. Scale at the rendering boundary with
 /// `ui_scaled_px`; GPUI's rem-based `_1` / `_2` helpers are not these tokens.
@@ -472,6 +496,33 @@ pub fn mix_rgb(under: u32, over: u32, t: f32) -> u32 {
     channel(16) << 16 | channel(8) << 8 | channel(0)
 }
 
+/// Choose the higher-contrast black or white foreground for an opaque RGB fill.
+pub fn avatar_foreground(fill: u32) -> u32 {
+    let linear = |shift: u32| {
+        let channel = ((fill >> shift) & 0xff) as f32 / 255.;
+        if channel <= 0.04045 { channel / 12.92 }
+        else { ((channel + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+    if luminance > 0.1791288 { 0x000000 } else { 0xffffff }
+}
+
+#[cfg(test)]
+mod avatar_foreground_tests {
+    use super::avatar_foreground;
+
+    #[test]
+    fn picks_readable_foreground_for_light_dark_and_midrange_fills() {
+        for (fill, expected) in [
+            (0xffffff, 0x000000), (0x000000, 0xffffff),
+            (0xffff00, 0x000000), (0x0000ff, 0xffffff),
+            (0x777777, 0x000000), (0x757575, 0xffffff),
+        ] {
+            assert_eq!(avatar_foreground(fill), expected, "fill {fill:06x}");
+        }
+    }
+}
+
 /// Selected text shares the resolved theme accent, including custom and
 /// wallpaper accents. Keep the text's own foreground visible through the fill.
 /// This opacity is independent of window surface transparency.
@@ -583,6 +634,16 @@ mod text_selection_tests {
             assert!(contrast(gpui_kit::rgb(purple.ink), purple_fill, gpui_kit::rgb(purple.card)) >= 4.5);
         }
     }
+    #[test]
+    fn default_light_muted_text_is_readable_on_soft_and_sidebar() {
+        let palette = palette(&serde_json::json!({"theme":"light","accent":"#a78bfa"}), WindowAppearance::Light);
+        for surface in [palette.soft, palette.sidebar] {
+            let ink = luminance(gpui_kit::rgb(palette.muted));
+            let background = luminance(gpui_kit::rgb(surface));
+            let ratio = (ink.max(background) + 0.05) / (ink.min(background) + 0.05);
+            assert!(ratio >= 4.5, "muted text contrast on {surface:#08x}: {ratio}");
+        }
+    }
 }
 
 const fn light(
@@ -637,14 +698,15 @@ const fn dark(
     }
 }
 
-// Presets mirror `appThemes` in src/lib/app-theme.ts. Tauri-side name casing
-// is preserved here so a future settings bridge can pass the id verbatim.
+// Presets generally mirror `appThemes` in src/lib/app-theme.ts. The desktop
+// Monitter light muted color is darker for readable text on its surfaces.
+// Tauri-side name casing is preserved for a future settings bridge.
 pub const PRESETS: &[(&str, Palette, Palette)] = &[
     (
         "monitter",
         light(
             0x00a8f0, 0xf7f7f7, 0xf0f0f0, 0xffffff, 0xd8d8d8, 0xeeeeee, 0xe8e8e8, 0x252525,
-            0x747474,
+            0x6a6a6a,
         ),
         dark(
             0x00a8f0, 0x151515, 0x0f0f0f, 0x202020, 0x3d3d3d, 0x272727, 0x292929, 0xeeeeee,

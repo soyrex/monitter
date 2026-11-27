@@ -963,10 +963,10 @@ pub(super) fn render(
     }
 
     if let Some(error) = &desktop.preferences_error {
-        content = content.child(div().text_color(rgb(palette.err())).child(error.clone()));
+        content = content.child(crate::design::inline_error("appearance-preferences-error", error.clone(), palette));
     }
     if let Some(error) = &desktop.error {
-        content = content.child(div().text_color(rgb(palette.err())).child(error.clone()));
+        content = content.child(crate::design::inline_error("appearance-desktop-error", error.clone(), palette));
     }
     let _ = window;
     content.into_any_element()
