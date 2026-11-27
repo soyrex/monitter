@@ -719,7 +719,7 @@ impl Render for ChannelPane {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(8.))
             .child(
                 Button::new("channel-new")
                     .label("New channel")
