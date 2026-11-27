@@ -165,7 +165,11 @@ const QUOTA_REFRESH_INTERVAL_MS: i64 = 65_000;
 const RING_IMAGE_CACHE_LIMIT: usize = 512;
 const PROVIDER_RING_COUNT: usize = 5;
 const RING_MAX_DIAMETER: f32 = 64.0;
-const CODEX_ACCOUNT_ARROWS_WIDTH: f32 = 44.0;
+// Layout is expressed in design pixels; keep each arrow at least 24 logical
+// pixels even when the interface scale is below 100%.
+fn account_arrow_width() -> f32 {
+    24.0_f32.max(24.0 / (crate::design::interface_scale() as f32 / 100.0))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RingRowLayout {
@@ -186,7 +190,7 @@ fn provider_ring_layout(sidebar_width: f32, has_codex_account_arrows: bool) -> R
     let edge_padding = crate::design::space::TIGHT;
     let base_gap = crate::design::space::TIGHT;
     let arrows = if has_codex_account_arrows {
-        CODEX_ACCOUNT_ARROWS_WIDTH
+        2.0 * account_arrow_width()
     } else {
         0.0
     };
@@ -1572,7 +1576,7 @@ impl SidebarUsageWidget {
         let layout = RingRowLayout { diameter: 28., gap: 5., edge_padding: 0. };
         let width = SidebarUsageProvider::ALL.len() as f32 * layout.diameter
             + (SidebarUsageProvider::ALL.len() - 1) as f32 * layout.gap
-            + if account_controls { CODEX_ACCOUNT_ARROWS_WIDTH } else { 0. };
+            + if account_controls { 2.0 * account_arrow_width() } else { 0. };
         div().id("workspace-usage-rings").flex_shrink_0()
             .w(px(width))
             .child(self.render_rings_row(&merged, layout, palette, true, cx))
@@ -1686,8 +1690,9 @@ impl SidebarUsageWidget {
                     .ghost()
                     .xsmall()
                     .compact()
-                    .w(if compact { gpui_kit::px(16.) } else { px(22.) })
-                    .h(if compact { gpui_kit::px(24.) } else { px(30.) })
+                    .w(if compact { gpui_kit::px(24.) } else { px(account_arrow_width()) })
+                    .h(if compact { gpui_kit::px(24.) } else { px(30.0_f32.max(account_arrow_width())) })
+                    .flex_shrink_0()
                     .when(compact, |button| button.min_w_0())
                     .p_0()
                     .icon(
@@ -1792,8 +1797,9 @@ impl SidebarUsageWidget {
                     .ghost()
                     .xsmall()
                     .compact()
-                    .w(if compact { gpui_kit::px(16.) } else { px(22.) })
-                    .h(if compact { gpui_kit::px(24.) } else { px(30.) })
+                    .w(if compact { gpui_kit::px(24.) } else { px(account_arrow_width()) })
+                    .h(if compact { gpui_kit::px(24.) } else { px(30.0_f32.max(account_arrow_width())) })
+                    .flex_shrink_0()
                     .when(compact, |button| button.min_w_0())
                     .p_0()
                     .icon(
@@ -3039,7 +3045,7 @@ mod tests {
             let occupied = layout.diameter * PROVIDER_RING_COUNT as f32
                 + layout.gap * (PROVIDER_RING_COUNT - 1) as f32
                 + layout.edge_padding * 2.0
-                + if account_arrows { CODEX_ACCOUNT_ARROWS_WIDTH } else { 0.0 };
+                + if account_arrows { 2.0 * account_arrow_width() } else { 0.0 };
             assert!(
                 layout.diameter >= 1.0 && layout.diameter <= RING_MAX_DIAMETER
             );
