@@ -290,11 +290,20 @@ impl UsagePane {
                 div()
                     .flex()
                     .justify_between()
-                    .child(format!(
-                        "{} · {}",
-                        label(source, "provider", "Provider"),
-                        label(source, "accountLabel", "account")
-                    ))
+                    .child(if text(source, "provider") == "codex" {
+                        let profile = text(source, "accountLabel");
+                        if profile.trim().is_empty() || profile.contains(['/', '\\']) {
+                            "codex · account".to_owned()
+                        } else {
+                            format!("codex · Profile: {profile}")
+                        }
+                    } else {
+                        format!(
+                            "{} · {}",
+                            label(source, "provider", "Provider"),
+                            label(source, "accountLabel", "account")
+                        )
+                    })
                     .child(if stale {
                         "stale".to_owned()
                     } else {
