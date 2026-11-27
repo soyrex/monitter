@@ -1534,6 +1534,10 @@ impl SidebarUsageWidget {
         if let Some(error) = &self.usage_error {
             root = root.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(crate::design::space::INSET))
+                    .whitespace_normal()
                     .text_size(px(10.))
                     .text_color(rgb(0xf87171))
                     .child(format!("Allowance refresh failed: {error}")),
