@@ -1355,8 +1355,8 @@ impl Render for MailPane {
             })
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
+            .gap(px(12.))
+            .p(px(16.))
             .child(
                 div()
                     .flex()
