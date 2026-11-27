@@ -370,7 +370,7 @@ impl Render for SchedulePane {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(8.))
             .child(
                 Button::new("new-schedule")
                     .label("New schedule")
