@@ -971,6 +971,7 @@ impl Render for ModelPopupState {
         let track = cx.theme().muted;
         let edge = cx.theme().border;
         let secondary = cx.theme().muted_foreground;
+        let foreground = cx.theme().popover_foreground;
         let fast_rail_height = (models.len().min(7) as f32 * 30. - 52.).max(48.);
         let font_ratio = props.font_ratio;
         let popup_state = cx.entity();
@@ -1035,7 +1036,8 @@ impl Render for ModelPopupState {
                     .child(
                         div()
                             .text_size(popup_px(8. * font_ratio))
-                            .text_color(if id == caption_effort_id { rgb(effort_color(index)).into() } else { secondary })
+                            .when(id == caption_effort_id, |label| label.font_weight(FontWeight::SEMIBOLD))
+                            .text_color(if id == caption_effort_id { foreground } else { secondary })
                             .child(label.to_owned()),
                     )
             });
@@ -1247,7 +1249,7 @@ impl Render for ModelPopupState {
                 Button::new(SharedString::from(format!("model-no-effort-{id}"))).ghost().compact().label(name.clone()).disabled(props.disabled)
                     .accessibility_label(format!("{name}, default effort")).tooltip(format!("{name} · harness-selected effort"))
                     .on_click(move |_, _, cx| state.update(cx, |state, cx| state.choose_model_without_effort(model_id.clone(), cx))).into_any_element()
-            } else { div().min_w_0().truncate().font_weight(if chosen { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if chosen { rgb(effort_color(selected_index)).into() } else { cx.theme().foreground }).child(name.clone()).into_any_element() };
+            } else { div().min_w_0().truncate().font_weight(if chosen { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(foreground).child(name.clone()).into_any_element() };
             let effort_controls = if supported.is_empty() || columns.is_empty() {
                 div().w(popup_px(matrix_width)).h(popup_px(28.)).flex().items_center().text_color(secondary).child("Default effort").into_any_element()
             } else {
@@ -1369,7 +1371,7 @@ impl Render for ModelPopupState {
                     .border_1()
                     .border_color(edge)
                     .gap_y(popup_px(2.))
-                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(rgb(columns.iter().position(|id| id == caption_effort_id).map(effort_color).unwrap_or(0x82919f))).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(0x32c8ff).opacity(0.15)).text_color(rgb(0x32c8ff)).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
+                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(foreground).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(0x32c8ff).opacity(0.15)).text_color(rgb(0x32c8ff)).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
                     .when(!description.is_empty(), |this| {
                         this.child(
                             div()
