@@ -3,6 +3,7 @@
 //! This uses GPUI's renderer output, not a desktop screenshot API. The module is
 //! gated by the parent crate's `visual-export` development feature.
 
+use gpui_kit as gpui;
 use gpui_kit::{AnyWindowHandle, App, AppContext, KeyBinding};
 use std::{
     path::PathBuf,

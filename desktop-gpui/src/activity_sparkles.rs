@@ -47,6 +47,9 @@ fn surface_stars(id: &SharedString, layout: SparkleLayout) -> Stars {
 
 const CYCLE: f32 = 3.4;
 const VISIBILITY_FADE: Duration = Duration::from_millis(500);
+/// The tallest pane star offset. Pane stars are scaled into the animation area
+/// so a smaller area keeps the same spread instead of clipping the upper ones.
+const PANE_STAR_SPAN: f32 = 215.;
 const PANE_STARS: [(f32, f32, f32, f32); 21] = [
     (6., 40., 11., 0.),
     (92., 90., 9., 0.5),
@@ -138,6 +141,7 @@ pub fn build_sparkles(
         mirror,
         palette,
         animation: crate::native_motion::ActivityAnimation::Sparkles,
+        extent: crate::native_motion::ActivityExtent::new(None),
         accent: palette.accent,
         ink: readable_accent(palette),
         dark: palette.dark,
@@ -151,6 +155,18 @@ pub fn build_sparkles(
 }
 
 pub(crate) type PaintBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// The animation area inside a pane: the bottom `extent` share of the pane.
+///
+/// The effect fades out inside this area, so the area height is what the owner
+/// sees the animation occupy.
+pub(crate) fn animation_area(pane: Bounds<Pixels>, extent: f32) -> Bounds<Pixels> {
+    let share = extent.clamp(0.05, 1.);
+    let mut area = pane;
+    area.origin.y += area.size.height * (1. - share);
+    area.size.height *= share;
+    area
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ChatDecorationBounds {
@@ -172,6 +188,7 @@ pub struct SparkleField {
     mirror: bool,
     palette: Palette,
     animation: crate::native_motion::ActivityAnimation,
+    extent: crate::native_motion::ActivityExtent,
     ink: u32,
     motion_allowed: bool,
     target_visible: bool,
@@ -228,6 +245,7 @@ impl SparkleField {
             mirror,
             palette,
             animation: crate::native_motion::ActivityAnimation::Sparkles,
+            extent: crate::native_motion::ActivityExtent::new(None),
             ink: readable_accent(palette),
             motion_allowed,
             target_visible: false,
@@ -268,6 +286,14 @@ impl SparkleField {
     pub fn set_animation(&mut self, animation: crate::native_motion::ActivityAnimation) -> bool {
         if self.animation == animation { return false; }
         self.animation = animation;
+        true
+    }
+
+    /// Set the share of the pane the animation occupies. The pane layout uses
+    /// it as the height of its animation area; other layouts ignore it.
+    pub fn set_extent(&mut self, extent: crate::native_motion::ActivityExtent) -> bool {
+        if self.extent == extent { return false; }
+        self.extent = extent;
         true
     }
 
@@ -363,6 +389,7 @@ impl Render for SparkleField {
             mirror: self.mirror,
             palette: self.palette,
             animation: self.animation,
+            extent: self.extent,
             accent: self.palette.accent,
             ink: self.ink,
             dark: self.palette.dark,
@@ -384,6 +411,7 @@ struct SparkleFieldRender {
     mirror: bool,
     palette: Palette,
     animation: crate::native_motion::ActivityAnimation,
+    extent: crate::native_motion::ActivityExtent,
     accent: u32,
     ink: u32,
     dark: bool,
@@ -410,6 +438,7 @@ fn build_field(config: SparkleFieldRender) -> AnyElement {
         mirror: config.mirror,
         palette: config.palette,
         animation: config.animation,
+        extent: config.extent,
         motion_allowed: config.motion_allowed,
         accent: config.accent,
         ink: config.ink,
@@ -459,7 +488,7 @@ fn build_field(config: SparkleFieldRender) -> AnyElement {
         .right(px(0.))
         .bottom(px(0.))
         .when(layout == SparkleLayout::Pane && config.paint_bounds.is_none(), |field| {
-            field.top(relative(0.5))
+            field.top(relative(1. - config.extent.fraction()))
         })
         .when(layout != SparkleLayout::Pane || config.paint_bounds.is_some(), |field| field.top(px(0.)))
         .overflow_hidden()
@@ -522,6 +551,7 @@ struct SparkleCanvas {
     mirror: bool,
     palette: Palette,
     animation: crate::native_motion::ActivityAnimation,
+    extent: crate::native_motion::ActivityExtent,
     motion_allowed: bool,
     accent: u32,
     ink: u32,
@@ -543,7 +573,7 @@ impl RenderOnce for SparkleCanvas {
             if let Some(pattern) = pattern {
                 return crate::activity_patterns::build_pattern(
                     SharedString::from("pane-activity-pattern"), pattern, self.palette,
-                    self.motion_allowed, self.phase, self.paint_bounds,
+                    self.motion_allowed, self.phase, self.paint_bounds, self.extent,
                 );
             }
         }
@@ -559,12 +589,12 @@ impl RenderOnce for SparkleCanvas {
         let prepaint_anchor = anchor.clone();
         let paint_bounds = self.paint_bounds.clone();
         let external_bounds = paint_bounds.is_some();
+        let extent = self.extent.fraction();
         canvas(
             move |bounds, _, _| {
                 let mut bounds = paint_bounds.as_ref().and_then(|value| value.get()).unwrap_or(bounds);
                 if external_bounds && layout == SparkleLayout::Pane {
-                    bounds.origin.y += bounds.size.height * 0.5;
-                    bounds.size.height *= 0.5;
+                    bounds = animation_area(bounds, extent);
                 }
                 if layout == SparkleLayout::Tab {
                     if let Some(anchor) = prepaint_anchor.as_ref() {
@@ -677,10 +707,16 @@ impl RenderOnce for SparkleCanvas {
                     let position_bounds = shared_geometry.unwrap_or(bounds);
                     let position_width = f32::from(position_bounds.size.width);
                     let mut center_x = f32::from(position_bounds.origin.x) + position_width * x / 100.;
+                    // Pane stars keep their spread inside the animation area.
+                    let star_scale = if layout == SparkleLayout::Pane {
+                        height / (PANE_STAR_SPAN * unit)
+                    } else {
+                        1.
+                    };
                     let mut center_y = if layout == SparkleLayout::Compact {
                         f32::from(bounds.origin.y) + height * (1. - source_y / 100.)
                     } else {
-                        star_center_y(position_bounds, source_y, unit, mirror)
+                        star_center_y(position_bounds, source_y * star_scale, unit, mirror)
                     };
                     // CSS translateY(+14px .. -18px), reversed by the tab's
                     // vertical mirror.
@@ -761,6 +797,42 @@ mod anchor_tests {
         assert!(adjacent_tab_bounds(tab, header));
         assert_eq!(y_in_tab, 145.);
         assert_eq!(y_in_tab, y_in_header);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_animation_area_is_the_bottom_share_of_the_pane() {
+        let pane = Bounds::new(point(px(10.), px(100.)), size(px(400.), px(600.)));
+
+        for percent in [20i64, 45, 90] {
+            let area = animation_area(pane, percent as f32 / 100.);
+            assert!((f32::from(area.size.height) - 600. * percent as f32 / 100.).abs() < 0.01);
+            assert!((f32::from(area.bottom()) - 700.).abs() < 0.01);
+            assert!(f32::from(area.origin.y) >= f32::from(pane.origin.y));
+            assert!(
+                f32::from(area.origin.y) + f32::from(area.size.height)
+                    <= f32::from(pane.bottom())
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_animation_area_keeps_the_default_share_without_a_saved_value() {
+        let extent = crate::native_motion::ActivityExtent::new(None);
+        assert_eq!(extent.percent(), 20);
+        assert!((extent.fraction() - 0.2).abs() < 0.0001);
+
+        let pane = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(500.)));
+        let area = animation_area(pane, extent.fraction());
+        assert!((f32::from(area.size.height) - 100.).abs() < 0.01);
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_animation_extent_clamps_to_the_supported_range() {
+        use crate::native_motion::ActivityExtent;
+        assert_eq!(ActivityExtent::new(Some(19)).percent(), 20);
+        assert_eq!(ActivityExtent::new(Some(91)).percent(), 90);
+        assert_eq!(ActivityExtent::new(Some(55)).percent(), 55);
+        assert_eq!(ActivityExtent::new(Some(0)).percent(), 20);
     }
 }
 

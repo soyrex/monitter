@@ -308,8 +308,8 @@ impl PaneEvents {
             .id("captured-events")
             .w_full()
             .flex_1()
-            .px(px(14.))
-            .py(px(10.))
+            .px(px(crate::design::space::GROUP))
+            .py(px(crate::design::space::INSET))
             .min_h_0()
             .flex()
             .flex_col()
@@ -584,7 +584,7 @@ mod tests {
                 None,
                 body,
                 palette,
-                &json!({}),
+                false,
                 &self.focus,
                 self.motion.clone(),
                 window,

@@ -109,6 +109,25 @@ export interface Project {
   ideas?: ProjectIdea[];
   ideasRevision?: number;
 }
+/** Owner-local project coordinator controls; never accepted through shared-client commands. */
+export interface ProjectOrchestratorInput {
+  projectId: string;
+  agentId: string;
+  modelId: string | null;
+  /** Explicit user-approved scope. Idea/queue text does not expand this mandate. */
+  mandate: string;
+  intervalSeconds: number;
+  maxCycles: number;
+}
+export type ProjectOrchestratorAction = 'start' | 'runNow' | 'pause';
+export interface ProjectOrchestrator extends ProjectOrchestratorInput {
+  enabled: boolean;
+  taskId: string | null;
+  cyclesUsed: number;
+  lastRunAt: number | null;
+  lastError: string | null;
+  pending: boolean;
+}
 export interface Host {
   id: string; name: string; kind: 'local' | 'ssh'; address: string;
   user: string; port: number; identityFile: string; defaultCwd: string;
@@ -133,6 +152,8 @@ export interface Agent {
   jevDecisionsEnabled?: boolean;
   /** Advisory backend override; omitted or inherit uses the global System One backend. */
   decisionBackend?: 'inherit' | 'type_safe' | 'laya';
+  /** Omit to preserve stored picker curation on save; a list replaces it. */
+  modelCuration?: ModelCurationEntry[] | null;
   /** Internal agents are configurable in Settings but hidden from conversation surfaces. */
   internal?: boolean;
 }
@@ -140,7 +161,7 @@ export interface AgentWorktree { root: string; path: string; branch: string; bas
 export interface Task {
   agentWorktree?: AgentWorktree | null;
   id: string; agentId: string; title: string; nativeSessionId: string | null;
-  archived: boolean; status: TaskStatus; createdAt: number; updatedAt: number;
+  archived: boolean; pinned: boolean; status: TaskStatus; createdAt: number; updatedAt: number;
   parentTaskId: string | null; channelId: string | null; projectId: string | null;
   hostId: string; cwd: string; provider: Provider; model: string; sandbox: Sandbox;
   /** Account home pinned when this chat was created. */
@@ -152,7 +173,7 @@ export interface Task {
 }
 export interface Message {
   streamStatus?: 'streaming' | 'complete' | 'interrupted';
-  phase?: 'commentary' | 'final_answer';
+  phase?: 'commentary' | 'final_answer' | 'orchestrator_cycle';
   id: string; taskId: string; role: 'user' | 'assistant' | 'system';
   text: string; createdAt: number;
   senderAgentId?: string | null; collaborationId?: string | null;
@@ -250,7 +271,7 @@ export interface Collaboration {
 /** Durable, provider-normalized delegated work. `source` is diagnostic and is never a UI label. */
 export interface SubagentSession {
   id: string;
-  source: 'codex' | 'acp' | 'native' | 'collaboration';
+  source: 'codex' | 'claude' | 'acp' | 'native' | 'collaboration';
   parentTaskId: string;
   parentThreadId?: string | null;
   collaborationId?: string | null;
@@ -395,6 +416,8 @@ export interface Settings {
   showActivePaneBorder?: boolean; activePaneBorderWidth?: number; dimInactivePanes?: boolean; inactivePaneOpacity?: number; focusFollowsMouse?: boolean;
   /** Decorative effect shown while an agent is working. */
   activityAnimation?: 'sparkles' | 'liquid' | 'grid' | 'matrix';
+  /** Vertical share of the pane occupied by the working animation, 20-90 percent. */
+  activityAnimationExtent?: number;
   /** Native macOS voice mode; absent settings retain Whisper. Remote voice remains on desktop Whisper. */
   voiceTranscriptionEngine?: 'whisper' | 'apple';
   accent: string; theme: 'light' | 'dark' | 'system'; interfaceScale: number;
@@ -402,6 +425,43 @@ export interface Settings {
   /** Legacy migration seed; active sidebar selection is client-local UI state. */
   sidebarView: SidebarView; busyMessageMode?: 'queue' | 'steer';
 }
+/** Owner-local native theme data. Colors are validated as #RRGGBB at the backend. */
+export interface ThemeVariant {
+  ui: {
+    paper: string; sidebar: string; panel: string; ink: string; muted: string; line: string;
+    soft: string; code: string; accent: string; selection: string; success: string;
+    warning: string; error: string; info: string; cyan: string; magenta: string;
+  };
+  activity: { fill: [string, string, string, string]; text: [string, string, string, string]; hairline: [string, string]; tint: string; glow: string };
+  syntax: { keyword: string; string: string; type: string; function: string; number: string; comment: string; special: string; text: string };
+  terminal: { background: string; foreground: string; cursor: string; selection: string;
+    ansi: [string, string, string, string, string, string, string, string, string, string, string, string, string, string, string, string] };
+  style: { controlRadius: number; cardRadius: number };
+}
+export type ThemeVisualSettings = Partial<Pick<Settings,
+  'terminalFontSize' | 'chatFontSize' | 'interfaceFontSize' | 'interfaceFontWeight' |
+  'chatFontWeight' | 'terminalFontWeight' | 'chatLineHeight' | 'terminalLineHeight' |
+  'terminalFont' | 'chatFont' | 'interfaceFont' | 'windowSurface' | 'windowTransparency' |
+  'theme' | 'interfaceScale' | 'tintUserMessages' | 'sidebarView' | 'showActivePaneBorder' |
+  'activePaneBorderWidth' | 'dimInactivePanes' | 'inactivePaneOpacity' |
+  'showTabCloseButtons' | 'autoHideTabs' | 'tabStyle' | 'interfaceDensity' | 'activityAnimation' | 'activityAnimationExtent'>>;
+export interface ThemeDocument {
+  version: 1; name: string; light: ThemeVariant; dark: ThemeVariant;
+  settings: ThemeVisualSettings;
+  appearance: { borderOpacity?: number; interfaceScale?: number };
+  device: {
+    motion?: 'system' | 'subtle' | 'on' | 'off'; workspaceTabAccent?: boolean;
+    activePaneBorderOpacity?: number;
+    surfaceBlend?: Partial<Record<'workspace' | 'sidebar' | 'pane' | 'bubbles' | 'composer' | 'separators', 'normal' | 'screen' | 'multiply'>>;
+  };
+}
+export interface SavedTheme { id: string; document: ThemeDocument; createdAt: number; updatedAt: number; }
+export interface CustomThemeState {
+  active: ThemeDocument | null; saved: SavedTheme[]; previous: ThemeDocument | null;
+  /** Optional on older stored state; distinguishes disabled from missing undo history. */
+  hasPrevious?: boolean;
+}
+
 /** Native-owner configuration, deliberately not part of any workspace snapshot. */
 export interface McpServerConfig {
   id: string; name: string; enabled: boolean; agentIds: string[];
@@ -591,16 +651,30 @@ export interface ModelSettings {
   reasoningEffort: string | null;
   fastMode: boolean | null;
 }
-export interface ModelTarget { taskId?: string; agentId?: string; projectId?: string | null; codexHome?: string | null; refresh?: boolean; }
+export interface ModelTarget { taskId?: string; agentId?: string; projectId?: string | null; codexHome?: string | null; refresh?: boolean; /** Editors read the full catalog; pickers omit this so hidden models stay out. */ includeHidden?: boolean; }
+/** Saved per-agent visibility and specialty note, scoped to provider/host/account and catalog model ID. Absent means enabled with no note. */
+export interface ModelCurationEntry { scope: string; modelId: string; enabled: boolean; note?: string | null; }
+export interface ModelCurationItem { modelId: string; enabled: boolean; note: string | null; }
+export interface ModelCurationView {
+  scope: string; entries: ModelCurationItem[]; hiddenCount: number;
+  /** Every model is hidden: pickers keep only the active selection. */
+  allHidden: boolean;
+  /** The active/default model is hidden but kept selectable so it is not lost. */
+  currentHidden: boolean;
+}
 export interface HarnessModel {
   id: string; name: string; description: string;
   reasoningEfforts: { id: string; description: string }[];
   defaultEffort: string | null;
   supportsFast: boolean; fastDescription: string | null;
 }
+/** Wire name of the curated `get_model_catalog` response. */
+export type CuratedModelCatalog = ModelCatalog;
 export interface ModelCatalog {
   models: HarnessModel[]; current: ModelSettings;
   source: string; warning: string | null;
+  /** Present for agent-backed targets; `entries` always covers the full discovered catalog. */
+  curation?: ModelCurationView | null;
 }
 
 

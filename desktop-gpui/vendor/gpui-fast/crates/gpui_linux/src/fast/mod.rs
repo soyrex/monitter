@@ -8,6 +8,10 @@
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) mod composition;
+#[cfg(feature = "wayland")]
+pub(crate) mod scroll_gesture;
+#[cfg(feature = "wayland")]
+pub(crate) mod scroll_hold;
 #[cfg(feature = "x11")]
 pub(crate) mod x11_scale;
 #[cfg(feature = "x11")]

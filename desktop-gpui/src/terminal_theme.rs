@@ -110,39 +110,40 @@ pub fn choose(id: &str) -> Option<&'static TerminalTheme> {
 
     let generation = SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let id = THEMES[index].id;
-    let _ = thread::Builder::new()
-        .name("gpui-terminal-theme-preference".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
-            let Ok(_guard) = SAVE_LOCK.lock() else { return; };
-            if SAVE_GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            let Ok(directory) = monitter_lib::experimental_desktop::profile_dir() else {
-                return;
-            };
-            let temp = directory.join(format!(
-                ".{PREFERENCE_FILE}.{}.{}.tmp",
-                std::process::id(),
-                generation
-            ));
-            let target = directory.join(PREFERENCE_FILE);
-            let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
-                return;
-            };
-            let written = file.write_all(format!("{id}\n").as_bytes()).is_ok()
-                && file.sync_all().is_ok();
-            drop(file);
-            if written {
-                if std::fs::rename(&temp, target).is_err() {
-                    let _ = std::fs::remove_file(temp);
-                }
-            } else {
-                let _ = std::fs::remove_file(temp);
-            }
-        });
+    let _ = thread::Builder::new().name("gpui-terminal-theme-preference".into()).stack_size(8 * 1024 * 1024)
+        .spawn(move || { let _ = write_theme(id, generation); });
 
     Some(&THEMES[index])
+}
+
+pub(crate) fn choose_confirmed(id: &str, cx: &mut gpui_kit::App) -> gpui_kit::Task<Result<(), String>> {
+    let index = index_for_id(id);
+    if let Some(index) = index {
+        CURRENT.get_or_init(|| AtomicUsize::new(read_saved_theme())).store(index, Ordering::Release);
+        let generation = SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = THEMES[index].id;
+        cx.background_executor().spawn(async move { write_theme(id, generation) })
+    } else {
+        cx.background_executor().spawn(async { Err("Unknown terminal theme.".into()) })
+    }
+}
+
+fn write_theme(id: &'static str, generation: u64) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().map_err(|_| "Could not save terminal theme.".to_owned())?;
+    if SAVE_GENERATION.load(Ordering::SeqCst) != generation { return Err("Terminal theme change was superseded.".into()); }
+    let directory = monitter_lib::experimental_desktop::profile_dir()?;
+    let temp = directory.join(format!(".{PREFERENCE_FILE}.{}.{}.tmp", std::process::id(), generation));
+    let target = directory.join(PREFERENCE_FILE);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(format!("{id}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result.map_err(|_| "Could not save terminal theme.".to_owned())?;
+    if SAVE_GENERATION.load(Ordering::SeqCst) != generation { return Err("Terminal theme change was superseded.".into()); }
+    Ok(())
 }
 
 #[cfg(test)]

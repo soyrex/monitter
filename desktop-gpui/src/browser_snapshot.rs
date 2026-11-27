@@ -34,11 +34,13 @@ unsafe impl Send for CapturedImage {}
 impl Drop for CapturedImage {
     fn drop(&mut self) { unsafe { native::CGImageRelease(self.0); } }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) struct CapturedImage(image::RgbaImage);
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) struct CapturedImage;
 
-pub(super) fn request(view: &wry::WebView) -> Request { request_region(view, false) }
-pub(super) fn request_top_edge(view: &wry::WebView) -> Request { request_region(view, true) }
+pub(super) fn request(view: &gpui_wry::NativeWebView) -> Request { request_region(view, false) }
+pub(super) fn request_top_edge(view: &gpui_wry::NativeWebView) -> Request { request_region(view, true) }
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -60,7 +62,7 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-fn request_region(view: &wry::WebView, top_edge: bool) -> Request {
+fn request_region(view: &gpui_wry::NativeWebView, top_edge: bool) -> Request {
     use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use wry::WebViewExtMacOS;
@@ -111,8 +113,28 @@ fn request_region(view: &wry::WebView, top_edge: bool) -> Request {
     Request { receiver: Some(receiver), cancellation }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn request_region(_: &wry::WebView, _: bool) -> Request {
+#[cfg(target_os = "linux")]
+fn request_region(view: &gpui_wry::NativeWebView, top_edge: bool) -> Request {
+    let cancellation = Cancellation::default();
+    let (sender, receiver) = oneshot::channel();
+    let capture = view.snapshot_rgba().and_then(|image| {
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 { return None; }
+        let image = if top_edge {
+            image::imageops::crop_imm(&image, 0, 0, width, height.min(3)).to_image()
+        } else { image };
+        let ratio = (1024. / image.width().max(image.height()) as f32).min(1.);
+        Some(CapturedImage(if ratio < 1. {
+            image::imageops::resize(&image, (image.width() as f32 * ratio).max(1.) as u32,
+                (image.height() as f32 * ratio).max(1.) as u32, image::imageops::FilterType::Triangle)
+        } else { image }))
+    });
+    let _ = sender.send(capture);
+    Request { receiver: Some(receiver), cancellation }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn request_region(_: &gpui_wry::NativeWebView, _: bool) -> Request {
     let cancellation = Cancellation::default();
     let (sender, receiver) = oneshot::channel();
     let _ = sender.send(None);
@@ -151,7 +173,9 @@ pub(super) fn decode(capture: CapturedImage) -> Option<image::RgbaImage> {
         image::RgbaImage::from_raw(width as u32, height as u32, pixels)
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) fn decode(capture: CapturedImage) -> Option<image::RgbaImage> { Some(capture.0) }
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn decode(_: CapturedImage) -> Option<image::RgbaImage> { None }
 
 /// Prefer the dominant opaque colour over text, shadows, or rounded corners.

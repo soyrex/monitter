@@ -63,6 +63,8 @@ pub(crate) struct FrameState {
     pub(crate) bind_groups: BindGroupCache,
     pub(crate) globals: UploadedGlobals,
     pub(crate) layers: TileCache,
+    #[cfg(target_os = "linux")]
+    backdrop: Option<crate::fast::backdrop_blur::BackdropBlur>,
     vertices: Vec<PathRasterizationVertex>,
     sprites: Vec<PathSprite>,
     path_batches: Vec<PathBatch>,
@@ -324,6 +326,16 @@ fn record_with(
         .and_then(|(uploads, paths)| {
             let target = host.target()?;
             state.layers.prepare(&target, &scene.layers, &planned);
+            #[cfg(target_os = "linux")]
+            {
+                let needs_blur = scenes.iter().any(|planned| planned.scene.quads.iter().any(|quad| quad.background.backdrop_blur_radius() > 0.));
+                if needs_blur {
+                    let size = frame_view.texture().size();
+                    if state.backdrop.as_ref().is_none_or(|blur| blur.frame.size() != size) {
+                        state.backdrop = Some(crate::fast::backdrop_blur::BackdropBlur::new(&target, size));
+                    }
+                }
+            }
             Ok(record(
                 &target, state, scene, frame_view, clear, &rasters, &raster_indices, &scenes, &uploads, &paths,
             ))
@@ -378,6 +390,8 @@ fn plan_paths(
                 st_position: v.st_position,
                 color: path.color,
                 bounds,
+                #[cfg(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
+                fast_content_mask: path.content_mask,
             }));
         }
 
@@ -617,6 +631,12 @@ fn record(
         );
     }
     let main = scenes.len() - 1;
+    #[cfg(target_os = "linux")]
+    let backdrop = if scenes.iter().any(|planned| planned.scene.quads.iter().any(|quad| quad.background.backdrop_blur_radius() > 0.)) { state.backdrop.as_ref() } else { None };
+    #[cfg(target_os = "linux")]
+    let scene_view = backdrop.map_or(frame_view, |blur| &blur.view);
+    #[cfg(not(target_os = "linux"))]
+    let scene_view = frame_view;
     draw_scene(
         target,
         state,
@@ -626,7 +646,9 @@ fn record(
             upload: &uploads[main],
             paths,
             path_batches: &scenes[main].path_batches,
-            view: frame_view,
+            view: scene_view,
+            #[cfg(target_os = "linux")]
+            backdrop,
             clear: Some(clear),
             label: "main_pass",
             globals: target.globals_bind_group,
@@ -638,6 +660,8 @@ fn record(
             graph: &graph,
         },
     );
+    #[cfg(target_os = "linux")]
+    if let Some(blur) = backdrop { blur.finish(target, &mut encoder, frame_view); }
     target.queue.submit(std::iter::once(encoder.finish()))
 }
 
@@ -648,6 +672,8 @@ pub(crate) struct SceneDraw<'a> {
     pub(crate) paths: &'a PathUpload,
     pub(crate) path_batches: &'a [PathBatch],
     pub(crate) view: &'a wgpu::TextureView,
+    #[cfg(target_os = "linux")]
+    pub(crate) backdrop: Option<&'a crate::fast::backdrop_blur::BackdropBlur>,
     pub(crate) clear: Option<wgpu::Color>,
     pub(crate) label: &'a str,
     /// The globals the scene's primitives are drawn with.
@@ -822,15 +848,26 @@ pub(crate) fn draw_scene(
         pass.set_bind_group(3, clip_binding, &[clip_offset]);
         let batch = step.batch;
         match batch {
-            PrimitiveBatch::Quads(range) => draw_batch(
-                &mut pass,
-                &mut bound,
-                draw.globals,
-                &pipelines.quads,
-                &upload.quads,
-                None,
-                range,
-            ),
+            PrimitiveBatch::Quads(range) => {
+                #[cfg(target_os = "linux")]
+                if let Some(blur) = draw.backdrop {
+                    let mut first = range.start;
+                    for index in range.clone() {
+                        if scene.quads[index].background.backdrop_blur_radius() <= 0. { continue; }
+                        draw_batch(&mut pass, &mut bound, draw.globals, &pipelines.quads, &upload.quads, None, first..index);
+                        drop(pass);
+                        blur.draw(target, encoder, &scene.quads[index], clip_binding, clip_offset);
+                        pass = begin_main_pass(encoder, draw.view, "main_pass_after_backdrop", None);
+                        bound.forget();
+                        pass.set_bind_group(3, clip_binding, &[clip_offset]);
+                        draw_batch(&mut pass, &mut bound, draw.globals, &pipelines.quads, &upload.quads, None, index..index + 1);
+                        first = index + 1;
+                    }
+                    draw_batch(&mut pass, &mut bound, draw.globals, &pipelines.quads, &upload.quads, None, first..range.end);
+                    continue;
+                }
+                draw_batch(&mut pass, &mut bound, draw.globals, &pipelines.quads, &upload.quads, None, range);
+            },
             PrimitiveBatch::Shadows(range) => draw_batch(
                 &mut pass,
                 &mut bound,

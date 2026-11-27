@@ -133,7 +133,7 @@ fn mona_acp_synthetic_router_trace_smoke() {
         |_task_id, _tool, _arguments| Ok(json!({})),
     ))
     .expect("start synthetic collaboration broker");
-    let collaboration_grant = collaboration.session("mona-synthetic");
+    let collaboration_grant = collaboration.session("mona-synthetic", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
     let mcp_servers = acp_collaboration::mcp_servers(Some(&collaboration_grant));
 
     let isolated_home = std::env::temp_dir().join(format!(

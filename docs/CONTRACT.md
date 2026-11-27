@@ -196,6 +196,16 @@ The optional `attachmentDrafts` map stores task-keyed unsent registered attachme
 
 The optional owner-only `browserMetadata` stores at most 64 tabs, each with a nonzero local numeric `id`, accepted `requestedUrl`, optional `actualUrl`, and bounded `title`, plus `selectedId`. HTTP(S) URLs must have a host and no embedded credentials; `about:blank` is the only other accepted URL. URLs are limited to 8192 bytes, titles to 512 bytes, and aggregate metadata to 256 KiB within the existing 512 KiB preference limit. No body, cookies, page history, credentials or agent browser-control authority is included. URLs may themselves contain private data, so this remains private workspace metadata. GUI restoration creates unloaded tabs; only explicit navigation loads a saved page. User edits during asynchronous preference loading block late browser restoration. Local metadata changes survive a conflicting preference reload and are acknowledged only against the saved projection. These private DTOs add no mobile/LAN command and do not change the existing Tauri browser command contract.
 
+On Linux, the GPUI browser uses a local offscreen Qt WebEngine helper with an
+isolated persistent profile at `<profile>/browser-qt/`. The GUI remains native
+Wayland and exchanges bounded private commands and rendered RGBA frames over
+child-process pipes. Page JavaScript receives no Monitter IPC. Host clipboard
+access is restricted to explicit native copy/cut/paste gestures. URL policy,
+unloaded metadata restoration and local ownership remain authoritative in the
+host. File chooser, downloads, permission prompts, HTTP authentication dialogs,
+JavaScript dialogs and popups are currently rejected by the helper. This adds no
+LAN/mobile/shared command and does not alter the retained Tauri browser API below.
+
 Native GPUI appearance preferences are private to the isolated profile and saved
 through the same revisioned `native-ui.json` store. Light and dark palette IDs,
 optional `#RRGGBB` accent, contrast (0–100), and surface tint (0–50; half
@@ -601,8 +611,27 @@ reconnection and a new authoritative snapshot.
 - `summarize_mail_thread { taskId: string, mailId: string }` -> `MailThreadSummary`.
   Native-owner only. Reads up to 50 messages in the selected Gmail thread, then returns a bounded
   source-excerpt digest from the latest eight; it does not persist full bodies.
-- `get_model_catalog { target: { taskId?: string, agentId?: string, projectId?: string | null, codexHome?: string | null, refresh?: boolean } }` -> ModelCatalog.
-  Agent targets work before the first turn. ACP catalogs are obtained from the saved launcher by
+- `get_model_catalog { target: { taskId?: string, agentId?: string, projectId?: string | null, codexHome?: string | null, refresh?: boolean, includeHidden?: boolean } }` -> ModelCatalog.
+  Per-agent model curation: `Agent.modelCuration?: { scope, modelId, enabled, note? }[]` stores model visibility and an optional
+  specialty note (max 120 chars). `scope` is `provider|hostId|account` (`codexHome`, or ACP command+args), so a provider, host,
+  account or launcher switch starts from a full catalog and earlier choices reappear when it is switched back. Absent entries are
+  enabled, so older profiles and newly discovered models show in full. `save_agent` preserves stored curation when the field is
+  omitted and replaces it (dropping default entries) when present. Agent- and task-backed targets return the catalog filtered to
+  enabled models plus `curation: { scope, entries[{modelId,enabled,note}], hiddenCount, allHidden, currentHidden }`; `entries` always
+  covers the whole discovered catalog. The active/default model is kept in the list even when hidden (native sessions and saved
+  selections are never changed); when every model is hidden only the active one remains and `warning` says so. `includeHidden: true`
+  (agent editors) returns every model. Task targets apply the owning agent's curation only while the chat's provider and account
+  match. Preferences for models missing from a refreshed catalog are kept and take effect if the model reappears. Provider
+  descriptions and credentials are unchanged; notes are shown beside the model name in draft, existing-chat, fork and paired pickers.
+  Agent targets work before the first turn. Native Claude catalogs come from the configured local
+  Claude Code executable's stream-JSON `initialize` response, preserving advertised aliases,
+  labels and ordering. Discovery sends no user prompt, disables customizations/MCP/tools and session
+  persistence, and bounds output and elapsed time. It requires a Claude Code version with `--safe-mode`.
+  No credentials/account metadata are returned. The selected task/agent settings remain authoritative;
+  Claude effort/Fast controls are not advertised because the native adapter forwards only `--model`.
+  The shared cache includes the Claude executable path, and explicit refresh reprobes it.
+  Native Claude discovery requires a local host, matching native Claude execution.
+  ACP catalogs are obtained from the saved launcher by
   initializing an isolated ACP connection and creating a model-free session; no user prompt or
   model request is sent. The advertised opaque model IDs are used exactly as returned. A bounded
   five-minute in-process cache distinguishes launcher, host and folder; `refresh` bypasses it. A harness that advertises
@@ -626,6 +655,7 @@ reconnection and a new authoritative snapshot.
 - `rename_task { id: string, title: string }` -> Snapshot
 - `autoname { target: { taskId?: string, channelId?: string, terminalId?: string, content?: string } }` -> Snapshot (routed through the resident Monitter Admin turn; see Internal agent)
   The experimental GPUI private IPC adapter returns only the updated task title for a `taskId` target and refreshes the snapshot separately; the Tauri command contract remains Snapshot.
+- `set_task_pinned { taskId: string, pinned: boolean }` -> Snapshot (persists sidebar pin state for running or idle tasks, independently of archive state; does not change task activity timestamps)
 - `set_task_archived { taskId: string, archived: boolean }` -> Snapshot (reject running; preserve all history;
   a managed Git worktree must be clean, is retired on archive, and is recreated from its retained branch on restore)
 - `get_task_goal { taskId: string }` -> Goal | null (read-only Codex app-server lookup; version-dependent)
@@ -683,6 +713,42 @@ reconnection and a new authoritative snapshot.
 - `save_settings { settings: Settings }` -> Snapshot
   `windowTransparency` accepts an integer from 0 to 100 inclusive; it controls background
   transparency for translucent/glass surfaces. Opaque surfaces remain fully opaque.
+- The built-in agent MCP exposes `interface_settings_get { domain?: "device" }` and
+  `interface_settings_update { domain: "settings" | "appearance" | "device", patch: object,
+  expected_revision?: string }`. These tools are injected into supported native Codex,
+  CLI and ACP harnesses, including when peer collaboration is disabled; in that case
+  the authenticated MCP session exposes only these two tools. Existing tool approval
+  preferences still apply. Only running, non-internal tasks can use them; read-only
+  tasks may inspect but cannot update. They cannot read or alter credentials, provider
+  settings, permissions, drafts, transcripts, or workspace layouts.
+  - Default `get` returns interface-only shared settings and native appearance values,
+    opaque revisions, and schemas with ranges, enums and defaults. `get` with
+    `domain: "device"` queries the running GUI for device-local values.
+  - `settings` patches cover typography, window surface/transparency, theme,
+    conversation presentation, tab styling, density and pane focus/outline controls.
+    `.SystemUIFont` explicitly selects the platform UI font; an empty font family
+    retains the application default. A transparency change requires `windowSurface`
+    to be `translucent` or `glass`; both can be set in one patch.
+  - `appearance` patches cover native palettes, custom accent, contrast, tint, divider
+    opacity and native interface scale. Native scale supersedes the shared legacy
+    `interfaceScale`. Custom accent can be masked by the selected wallpaper/Omarchy
+    accent source; use device controls to choose the intended source.
+  - Shared/native patches are validated completely before writing and merged with the
+    latest state under their existing store lock. Updates affect one storage domain
+    atomically; optional `expected_revision` rejects stale writes. Desktop appearance
+    changes are reconciled in the background without restoring workspace layouts or
+    overwriting unsaved input. Competing edits remain visible as conflicts.
+  - `device` patches set exactly one preference: workspace-tab accent, active-pane
+    border opacity, accent source/strength, Omarchy theme/mode, motion, composer button
+    visibility/auto-hide, transcript minimap, terminal palette, or one surface blend
+    area. They run through bounded owner-only native IPC, using the GUI's existing
+    setters and durable acknowledgments. They require a running compatible GUI and do
+    not accept `expected_revision`. Platform-specific controls can report unsupported.
+    A timeout before claim cancels the request; after claim the outcome can be unknown,
+    so callers must read back before retrying. A successful save reports stored values,
+    not proof of a rendered frame. Theme inheritance may mask a stored palette choice.
+  New server tools require a backend upgrade and refreshed harness MCP discovery;
+  device controls additionally require the matching GUI version. No restart is implicit.
 - `save_channel { channel: Channel }` -> Snapshot (empty id creates; preserve existing messages)
 - `set_channel_membership { channelId: string, agentId: string, member: boolean }` -> Snapshot
   validates both records and is idempotent. Removing an agent preserves channel and native history,
@@ -707,7 +773,7 @@ Mail account setup is owner-desktop-only. `mail_get_config {}` returns
 `MailConfig { revision, clientId, clientSecretConfigured, accounts }` with
 `MailAccount { id, provider, email, label, agentIds, connectedAt }` metadata.
 Credentials and account assignments live outside Snapshot in a separate macOS
-Keychain vault; OAuth tokens never reach the renderer, harness environment,
+Keychain or Linux Secret Service vault; OAuth tokens never reach the renderer, harness environment,
 managed MCP configuration, LAN, controller, visitor, or diagnostic output.
 
 - `mail_configure_gmail { revision, clientId, clientSecret? }` saves the installed
@@ -761,11 +827,11 @@ instead of overwriting newer edits; the UI retains the unsaved draft.
 
 ## Environment & Secrets
 
-Settings → Environment & Secrets is a native macOS-only vault. `list_environment_secrets {}`
+Settings → Environment & Secrets is a native macOS/Linux vault. `list_environment_secrets {}`
 returns only `{ revision, entries: [{ name, description, updatedAt }] }`.
 `set_environment_secret { revision, name, value, description }` and
 `delete_environment_secret { revision, name }` return the same redacted shape.
-Values are stored together in the macOS Keychain and are never returned after a
+Values are stored together in macOS Keychain or Linux Secret Service (for example GNOME Keyring) and are never returned after a
 write. These three commands are local Tauri commands only: they are absent from
 the LAN dispatcher, controller and visitor command surfaces, and from `Snapshot`
 and `Settings`.
@@ -963,7 +1029,11 @@ record as a user bubble in its chronological transcript with a `Steering` tag un
 acknowledges the matching turn, then atomically replaces it with the persisted user message. A
 temporarily-not-ready harness is retried only while that exact prompt remains active. An unavailable,
 stale, rejected, or unsteerable turn returns the record to FIFO; its transcript bubble changes to
-`Queued` and a visible fallback event is recorded, without duplicating it in the queue dock. Other CLI
+`Queued` and a visible fallback event is recorded, without duplicating it in the queue dock. Local native Claude uses `--replay-user-messages`: a matching replay acknowledges
+an injected stdin frame within the active turn. Replay records never create transcript or tool
+messages. If a result precedes the replay, Monitter adopts exactly one next run for the already
+written frame without resending it, and holds FIFO dispatch while injected frames remain pending.
+Unread frames return to FIFO on exit/cancel with a visible reason. Other CLI
 adapters safely queue. The next queued item starts only after its owned native run releases. A
 restart changes an uncertain `sending` item to `error` and never replays it automatically. Cancelling, kicking,
 archiving or deleting prevents queued follow-ups from launching; task deletion removes their records.
@@ -1114,6 +1184,18 @@ shows the optimistic user message there while task creation and harness startup 
 A failed send after task creation reuses that task on retry. A delayed send
 completion must not replace the conversation the user has navigated to.
 
+In the native GPUI desktop, the draft's message area is the core chat composer: the same composer
+surface, chat typography, send-with-Enter preference (Cmd/Ctrl-Enter always sends, Shift-Enter
+inserts a newline), attachment picker/paste/drop strip, and the same model/reasoning-effort/fast-mode
+and access-permission popups as a saved chat. Bound to a draft, those popups change only the draft's
+local selection (`modelSettings` and `sandbox` of the eventual `create_task` input) and never write
+to a task. Permission choices follow the agent's harness capabilities and the backend's accepted
+sandbox values. The first `send_message` carries the staged `attachmentIds`; on failure they stay
+staged and a retry sends them to the already-created task. The native draft-form store
+(`draft-forms.json`, schema version 2; version 1 files without attachment references still load)
+keeps only attachment IDs, display metadata and the captured host/folder, never paths or bytes, and
+restores them only into the identical destination.
+
 ## Projects and sidebar views
 
 Projects are independent of agents. `Project` stores `id`, `name`, `description` and optional
@@ -1197,6 +1279,8 @@ does not prevent state from opening. SSH tasks keep the remote host's account an
 cannot select a local Codex home. Session ownership distinguishes Codex homes. Each child process gets
 its own `CODEX_HOME`; Monitter never changes its process-global environment.
 
+New recorded ACP usage samples identify recognized launchers by harness in their existing `provider` field. Unknown launchers and older samples without launcher identity retain `acp`; non-ACP provider labels are unchanged.
+
 Subscription allowance sources carry optional `codexHome` and `accountLabel` fields.
 Each discovered/saved local Codex home has an independent quota source, including
 failures; caches and UI identities distinguish those homes. These are separate
@@ -1260,8 +1344,10 @@ from Pi's bridge. Authentication and tool approval settings remain owned by OMP;
 the UI does not promise read-only or full-access modes that OMP does not advertise.
 Model selection, session recovery and HTTP MCP use advertised ACP capabilities.
 Existing profiles and chats are not migrated to OMP.
-Existing OpenCode tasks remain on their prior adapter; OpenCode ACP is selected
-explicitly for new chats.
+New OpenCode selections in desktop and mobile/shared agent pickers use
+`provider: "acp"` with `{ command: "opencode", args: ["acp"] }`.
+Existing OpenCode profiles and tasks retain their prior adapter and native sessions;
+reselecting OpenCode on a profile changes its launcher only for newly created chats.
 Launcher paths/arguments remain owner-only and are omitted from shared-visitor
 agent and task projections.
 
@@ -1357,7 +1443,14 @@ session exactly. A changed, malformed, or conflicting identity fails before the 
 published as ready or receives a prompt. The saved ID and transcript remain unchanged. A load
 response that omits identity legitimately reuses the requested saved ID.
 
-Host.claudePath defaults to an empty string for older stored host snapshots. Task.archived defaults
+The GPUI sidebar chat context menu and row action button offer Pin/Unpin and Archive.
+Activity orders sections Running, Pinned, Recent, Older, omitting empty sections.
+Running pinned chats appear once in Running and return to Pinned when inactive;
+agent/project groups put pinned chats before their Recent and Older sections.
+Pinning does not change activity timestamps. Archive retains the pin for restoration,
+and running chats retain the existing archive restriction.
+
+Host.claudePath defaults to an empty string for older stored host snapshots. Task.pinned defaults to false for older snapshots. Task.archived defaults
 false; archiving preserves messages/events/native IDs and hides the chat from ordinary navigation.
 Cmd-K explicitly restores archived chats. Channel sends start a new task instead of reusing an
 archived one. Permanent deletion is available only after archiving. The confirmation preserves CLI history by default; an optional switch requests verified native session file cleanup as described below.
@@ -1690,7 +1783,7 @@ The Agent directory is available through the monitter menu and Cmd-P; profile ed
 detail expose capabilities, collaboration availability, linked chats, delivery state and results.
 
 `Snapshot.subagentSessions` defaults to an empty array and is the durable, compact user-facing
-projection for all delegated work. A session has stable `id`, `source` (`codex`, `acp`, or
+projection for all delegated work. A session has stable `id`, `source` (`codex`, `claude`, `acp`, or
 `collaboration`), `parentTaskId`, optional native `parentThreadId`, `agentThreadId` and `agentPath`,
 optional `collaborationId`, prompt/model/reasoning effort, status, result/error, and timestamps. Native
 Codex items `collabAgentToolCall` (`spawnAgent`, `sendInput`, `wait`, `closeAgent`) contribute their
@@ -1709,6 +1802,10 @@ SQLite, retained in compact LAN snapshots, and is therefore not lost when the ev
 limited, paged or restarted. Terminal native observations are sticky so late interaction notices cannot
 show a completed sub-agent as running again. Raw provider activity stays available in the normal
 diagnostic event store.
+
+Native Claude Task/Agent tool uses identify children by their tool-use ID. Nested stream records
+update that child, and a matching tool result supplies its terminal status and available text.
+TodoWrite updates are also projected as plan activity while retaining the raw tool event.
 
 Native Codex child completion and failure can arrive after the parent turn has
 finished. Notifications for recorded children invalidate pending observations
@@ -1791,7 +1888,10 @@ The same Rust catalogue supplies the native harness tool allowlists:
   coverage only, not completeness of the provider's private capabilities.
 - `delegate_task { to_agent_id, title, message, request_id, model?, reasoning_effort? }`: create a
   child chat, inherit its parent's project, apply the recipient's saved host/folder/permissions,
-  and durably queue the supplied brief. Retries retain the first selection; changed title, model,
+  and durably queue the supplied brief. The recipient may be the caller’s own profile: each
+  delegation creates a distinct child task/session, including when a profile recurs in the ancestry.
+  Task-depth and per-turn limits still apply; profile reuse is not a task cycle.
+  Retries retain the first selection; changed title, model,
   or effort under the same request ID reject. Older records without saved title retain legacy
   retry behavior. Omit `model` to retain the recipient's saved model default.
   Set `model: "auto"` to ask the configured Jev service to select from a bounded shortlist of
@@ -1927,6 +2027,12 @@ Untracked previews use a read-only no-index diff. Binary and oversized results a
 than expanded indefinitely. Git runs with optional locks disabled and external diff/textconv
 disabled. Local and SSH execution use argument-safe invocation; the backend never stages, writes,
 reverts, commits, fetches, changes authentication or runs a shell built from UI input.
+
+## Orchestrator cycle summaries
+
+New automated coordinator turns have a user-message `phase` of `orchestrator_cycle` and the fixed visible text `Orchestrator cycle ran`; the generated prompt is sent to the coordinator harness and retained in its native session. Manually submitted messages are unchanged. The GPUI timeline displays a compact cycle marker with an info control.
+
+The owner-local `summarize_orchestrator_cycle { taskId, messageId }` command selects assistant messages following the identified cycle and before the next user message. It reads at most 100 history pages, includes at most 20 messages of 1,500 characters each, and rejects an active latest cycle until it finishes. The existing resident Monitter Admin summarizes the bounded, untrusted source under its configured provider, sandbox, and approvals, with instructions to take no actions or use tools. The result is displayed locally and does not add a chat message. Errors are shown to the user. This command is not exposed to LAN or shared clients.
 
 ## Archived permanent deletion
 
@@ -2088,6 +2194,14 @@ a task or starting a harness. Channels store one copy per distinct recipient hos
 matching references to each recipient, and group copies by sourceId for display. Changing a draft's
 folder or channel recipients clears mismatched queued references with a visible explanation. Removing
 a queued attachment does not delete stored files. Files remain under `.monitter` after chat deletion.
+
+The native desktop registers picker, paste and drop files through owner-only private IPC, never LAN:
+`store_selected_attachment { taskId, expectedHostId, expectedCwd, file, previewDataUrl? }` for a saved
+chat and `store_selected_draft_attachment { agentId, projectId?, expectedHostId, expectedCwd, file,
+previewDataUrl? }` for an unsent draft. Both resolve the destination exactly as `store_attachment`
+does and reject the file if it no longer matches the captured host/folder. A draft with a custom
+working folder (no project) has no pre-creation destination, so native attaching is disabled for it
+with a visible explanation.
 
 Persisted chat/channel messages show a file type icon or bounded embedded image thumbnail. Queue state
 and unsent text survive navigation and tab movement within the window. Failed uploads/sends remain
@@ -2268,10 +2382,15 @@ See `docs/IOS_COMPANION.md` for build checks and physical-device acceptance.
 Codex receives original attachment paths in its text prompt, not inline image input or thumbnails;
 the agent must open the file. This does not guarantee provider-internal full-resolution processing.
 
+Codex app-server stdout accepts JSON-RPC lines up to 256 MiB, including encoded image tool
+results. Its reader queues at most one frame and applies pipe backpressure instead of accumulating
+large image responses. This transport budget is separate from assistant text and inline preview
+budgets; an image-bearing frame no longer hits the former 2 MiB line limit.
+
 Codex Computer Use MCP result images are distinct from user-uploaded `local_image` records.
 Supported PNG/JPEG/WebP result bytes can be retained inline on the following assistant reply,
 bounded to four pending images and 512 KiB per encoded data URL. Invalid or oversized images
-produce a visible error; finishing a run clears any unassociated pending images. No arbitrary
+produce a visible warning without terminating the provider turn; finishing a run clears any unassociated pending images. No arbitrary
 host filesystem reader is exposed to LAN clients. Persisted image attachments display at chat
 width, while removable composer attachments remain compact previews.
 
@@ -2293,7 +2412,7 @@ reject because those harnesses carry model/sandbox flags at process launch. Arch
 reject. Codex receives
 invocation-only model/effort/service-tier overrides; Fast uses the advertised `priority` tier, explicit
 off uses `default` only for models advertising that capability, and resetting clears overrides.
-Models without advertised Fast support send no service-tier override. User CLI configuration and authentication are
+Models without advertised Fast support send no service-tier override. Claude forwards supported effort selections at process launch. Its `harness-configured` permission mode retains Claude’s configured permissions and host prompts; `yolo` launches with `bypassPermissions`. When an idle resident Claude session has changed model, effort, or permission mode, the next turn safely retires the old process and resumes the same native session with the saved launch settings. User CLI configuration and authentication are
 never edited. The Resume icon appears on interrupted/error native sessions; the backend also rejects
 Resume while the previous owned process is still active. Ordinary completed chats continue on send.
 
@@ -2428,6 +2547,8 @@ display context only, not authentication, permission or shared-operator authorit
 Conversation display: `Settings.tintUserMessages` defaults to false for existing and new installs. When enabled, user bubbles in direct chats and channels use a subtle accent tint; message content and agent replies are unchanged.
 
 `Settings.activityAnimation` is an owner preference shared by desktop, LAN, and paired mobile views. It selects one effect at a time and defaults to `"sparkles"`; `"liquid"` selects a softly blurred accent wave along the bottom of the pane, `"grid"` selects a pulsating accent grid, and `"matrix"` selects a changing-letter stream. It only affects decorative indicators for running tasks. Existing or unknown settings values are rejected on save, while the motion preference and operating-system reduced-motion setting continue to limit animation.
+
+`Settings.activityAnimationExtent` is an owner preference shared by desktop, LAN, and paired mobile views. It is an integer percentage, from 20 to 90 inclusive, and defaults to `20`. It sets the vertical share of the chat pane that the working animation occupies: the effect is drawn inside the bottom `activityAnimationExtent` percent of the pane and fades away inside that area as before. The `"liquid"` wave body fills exactly that share of the pane, while `"sparkles"`, `"grid"` and `"matrix"` are confined to it. The value is stored in the same shared `Settings` snapshot as `activityAnimation`, so a change made on one client is observed by the others. Values outside 20 to 90 are rejected on save; a snapshot written by an older version without the key reads as `20`.
 
 
 `autoname { target: { taskId?: string, channelId?: string, terminalId?: string, content?: string } }` returns Snapshot. Exactly one target is required; terminal text comes from a bounded, control-sequence-scrubbed client buffer. Chat/channel context uses the last 12 messages, bounded to 12,000 characters. The naming request is a blocking resident turn on the resident Monitter Admin agent: `Service::send_admin_turn(prompt)` → `AdminTurnBroker` → the saved Codex app-server / Claude stream-json / ACP transport selected by the admin's configured provider. The admin's configured provider, model, host, cwd, and sandbox are used exactly as saved — there is no Spark/Luna/Mini mini-model selection, no provider fallback, and no automatic retry. Execution is bounded to 45 seconds after a pool slot is acquired; on expiry the owned resident control is terminated. Up to three admin requests run on separate hidden chats. Additional callers queue silently in FIFO order, with no capacity error and no execution timeout while waiting. Every completion, failure, or timeout releases its slot for the next caller. Shutdown wakes pending callers without replaying their requests. Internal prompts, replies, and request IDs are runtime-only and never enter `Snapshot.messages`, `RunEvent`s, `get_task_events` pages, compact LAN snapshots, or shared/visitor projections. The saved native session id on the internal task is persisted so a restart resumes the saved native session; an interrupted, timed-out, or failed request is never replayed. Titles are bounded to 60 characters. Terminal names update the existing session and are refreshed into the tab runtime. The final target mutation is reported through `monitter:changed` exactly as for ordinary renames. Use /rename in chat or find Auto-name current pane in the Controls palette (Cmd-P on macOS) for a terminal; the shell never receives the command.
@@ -2820,6 +2941,27 @@ LAN mutation, and unauthenticated surfaces:
   ignores recurring rules. It previews by default (`dry_run: true`); `dry_run: false` applies the
   explicit scoped archive. Read-only tasks may list rules and preview only.
 
+### Orchestrator wake and targeted archive
+
+Available only to the project orchestrator chat (authenticated collaboration MCP). Both tools target
+one existing task in the caller's own project; they refuse the caller's own chat, another orchestrator
+chat, internal tasks, other projects, and read-only callers. Both are idempotent per `request_id`: an
+exact retry returns the original outcome with `replayed: true`; the same `request_id` with different
+arguments is rejected.
+
+- `wake_task { task_id, message, request_id, restore_archived? }` resumes the original task and native
+  session with `message` (at most 2000 characters, delivered with a `[Project orchestrator wake]`
+  prefix) through the normal resume/send path, so work-plan ownership stays with that task. It
+  refuses running tasks and tasks without a native session. An archived task is refused unless
+  `restore_archived: true`, which restores it (including its managed worktree) and then wakes it.
+  Result: `{ status: "woken", taskId, restored, replayed }`. Unlike `send_message` it starts a turn;
+  unlike `delegate_task` it creates no new chat.
+- `archive_task { task_id, request_id, reason? }` reversibly archives one finished chat using the
+  existing archive semantics (history preserved, restorable). It refuses running tasks, tasks with an
+  active work plan, and anything the retention protections skip (queued/streaming messages, pending
+  approvals, live collaboration or subagents, resident runtimes, managed-worktree changes, ancestors
+  of protected tasks). Result: `{ status: "archived" | "already_archived", taskId, changed, replayed }`.
+
 Eligibility uses a strict cutoff from the latest task creation/update, message, collaboration,
 subagent, and work-plan activity. A day is exactly 24 hours. The scheduler and one-time operation
 skip already archived chats, internal Admin chats, running or runtime-resident work, queued or
@@ -2882,9 +3024,19 @@ remain errors and do not trigger fallback.
 The isolated GPUI host exposes typed private-IPC `DesktopService::read_lan_status`,
 `start_lan`, `stop_lan`, and `set_lan_access_code({code})` methods only to its native owner UI. They are not JSON
 commands and add no mobile, LAN, or relay authority. The backend starts the browser
-listener automatically on all IPv4 interfaces, including LAN and Tailscale, using
-ports 19436/19437. The host/peer and local certificate checks accept Tailscale
-IPv4 addresses in 100.64.0.0/10 alongside private LAN and loopback addresses.
+listener automatically on IPv4 and IPv6 interfaces, including LAN and Tailscale,
+using ports 19436/19437. IPv6 listeners are IPv6-only and are omitted when the
+kernel does not support IPv6. Status advertises only accepted local interface
+addresses and formats IPv6 authorities with brackets. The host/peer and local
+certificate checks accept Tailscale IPv4 addresses in 100.64.0.0/10 alongside
+private LAN, IPv6 ULA and loopback addresses. At listener startup, bounded local
+`tailscale status --json --peers=false` discovery may add this machine's exact
+MagicDNS FQDN to the HTTP Host allowlist, HTTPS URLs and local-CA leaf DNS SANs.
+The daemon must be Running/Online and its own Tailscale IPs must match actual UP
+local interfaces. Arbitrary `.ts.net` names and request-driven DNS resolution are
+not trusted. Same-origin and access-code requirements remain in force. Stopping
+LAN waits for the listening sockets to close; accepted bounded requests may
+finish. Stop/start the listener to refresh changed interface or tailnet identity.
 A startup failure is retained in LAN status and does not prevent
 local desktop startup. The owner can stop it until the next backend launch.
 Automatic and explicit starts always require the
@@ -2913,6 +3065,76 @@ native functionality, and starting LAN does not activate or claim them.
 ### Experimental GPUI owner settings
 
 The isolated native GUI advertises `get_extension_config`, `save_extension_config`, `list_environment_secrets`, `set_environment_secret` and `delete_environment_secret` only through authenticated private desktop IPC. They reuse the existing service authority and camelCase payloads. They are not added to LAN, mobile or shared-client command allowlists. Extension writes preserve revision checks; secret listings expose metadata only, never values. An older persistent server that does not advertise these commands must be displayed as unavailable rather than silently routed to another surface. GUI updates do not restart that server.
+
+### Native custom themes
+
+Owner-local custom themes are exposed to authorized running tasks through the
+collaboration MCP `interface_theme_*` tools. They are native desktop appearance
+state, stored in `NativeAppearance.customThemes`; they are not part of the shared
+workspace snapshot or LAN, mobile, and visitor command allowlists. The native
+backend validates every document and uses the native-preferences revision as a
+compare-and-swap token. Reads derive caller identity from the grant; mutations
+require the corresponding write authority and `expected_revision` from a recent
+read or successful write. An outdated revision rejects the entire mutation.
+
+`interface_theme_list {}` returns the revision, active draft name, and saved
+entries' IDs, names, and timestamps. `interface_theme_get { theme_id? }` returns
+the revision, active flag, source (`saved`, `active`, or `factoryTemplate`), a
+complete document, and its editable JSON schema. Omit the ID for the active
+draft, or the factory template when there is no active draft. The schema is the
+authority for field constraints. These responses do not expose drafts, layout,
+credentials, or other profile data.
+
+The version-one `ThemeDocument` has a name and complete `light` and `dark`
+variants. Each variant contains `ui` colors, activity fill/text/hairline/tint/glow,
+syntax categories, terminal foreground/background/cursor/selection and 16 ANSI
+colors, and control/card radii. Colors are `#RRGGBB`; radii are 0–40. Its
+`settings`, `appearance`, and `device` maps may be partial, and accept only
+visual overrides. Shared settings cover theme, typography, window surface,
+density, tabs, borders, dimming, message tint, sidebar view, and activity
+animation. Native appearance permits `borderOpacity` (0–100) and
+`interfaceScale` (80–200 in increments of five). Device fields are `motion`,
+`workspaceTabAccent`, `activePaneBorderOpacity`, and a nonempty `surfaceBlend`
+map for any of `workspace`, `sidebar`, `pane`, `bubbles`, `composer`, and
+`separators`; blend modes are `normal`, `screen`, and `multiply`. Values must
+also satisfy the existing settings validation. Unknown fields are rejected.
+Names are trimmed, nonempty, at most 80 Unicode characters, and contain no
+control characters. The library holds at most 32 saved themes, with unique
+case-insensitive names and UUID IDs. Timestamps are Unix milliseconds.
+
+- `interface_theme_capture { name, expected_revision }` captures the compatible
+  running native GUI into an active draft. It does not create a library entry.
+  Existing custom variants are copied; capturing built-in themes groups syntax
+  scopes into the supported categories, approximates inactive syntax colors, and
+  can approximate the inactive Omarchy palette. Inspect the returned warning.
+  If the GUI is presenting a newer persisted theme while local preferences are
+  still conflicted, capture rejects until those preferences are reconciled;
+  it never captures mismatched presentation and preference revisions.
+- `interface_theme_update { patch, expected_revision }` deep-merges a nonempty
+  object into the active draft or factory template, validates the resulting
+  complete document, and activates it. Arrays replace whole arrays. Null removes a recognized optional override
+  inside settings, appearance, or device (including a surfaceBlend area); required
+  document fields and color tokens cannot be null. The patch is limited to 64 KiB.
+- `interface_theme_save { name, theme_id?, expected_revision }` saves the active
+  draft as a new entry, or explicitly replaces the entry identified by `theme_id`.
+  The active draft receives the saved name. Save requires an active draft.
+- `interface_theme_apply { theme_id, expected_revision }` activates a saved
+  document. `interface_theme_rename` and `interface_theme_duplicate` each take
+  `theme_id`, `name`, and `expected_revision`; they affect the library entry and
+  do not activate it. `interface_theme_delete { theme_id, expected_revision }`
+  removes the entry without disabling an independent active draft.
+- `interface_theme_disable { expected_revision }` removes active overrides and
+  retains the library. `interface_theme_revert { expected_revision }` swaps the
+  active and previous states, including a previously disabled state.
+
+A custom theme is a reversible presentation overlay: explicit custom colors
+supersede automatic color sources, while shared and device base preferences
+remain intact. Disabling it reveals the latest base values. Compatible running
+GPUI windows reconcile persisted appearance changes without a restart, while
+preserving unsaved local edits; a stored receipt does not verify a rendered
+frame. The new MCP tools require an updated backend, and capture and live
+rendering require a compatible updated GUI. Updating the GUI does not itself
+restart a persistent backend.
 
 ### Experimental GPUI history copies
 
@@ -3269,6 +3491,50 @@ virtualized Events tab with timestamps, metadata disclosure, loading and retry.
 Its tab selection is saved with the pane preferences. This layer observes and
 displays events; it does not execute rules or actions.
 
+### Read-only agent tool chains
+
+Collaboration-enabled agents can call `run_tool_chain` to run one to eight
+local reads and return selected fields. Eligible tools are `list_agents`,
+`get_report_styles`, `project_roster_list`, `project_ideas_list`,
+`project_ideas_read` and `build_queue_list`. Each step uses the calling task's
+grant, normal argument validation and service permissions.
+
+For example, this request reads the project's first listed idea and returns its
+title and Markdown. It requires a task in a project with at least one idea.
+
+```json
+{
+  "steps": [
+    {"tool": "project_ideas_list", "arguments": {}},
+    {
+      "tool": "project_ideas_read",
+      "arguments": {},
+      "bindings": {"idea_id": {"step": 0, "pointer": "/ideas/0/id"}}
+    }
+  ],
+  "output": {
+    "title": {"step": 1, "pointer": "/idea/title"},
+    "markdown": {"step": 1, "pointer": "/idea/markdown"}
+  }
+}
+```
+
+Step indexes start at zero. Each binding supplies one top-level argument
+from an earlier step, and its key must be absent from the literal arguments.
+Pointers use JSON Pointer escaping. An empty pointer selects a whole result.
+The successful MCP text content contains the JSON object named by `output`.
+Intermediate values live only for this call. A failure returns an MCP tool
+error with a chain UUID, a fixed reason and a step index where applicable.
+
+The serialized plan, resolved arguments and each native result are limited
+to 128 KiB each, retained results to 256 KiB total, and the projected JSON
+to 16 KiB across up to 16 aliases. The HTTP request body also has a 128 KiB
+limit including its JSON-RPC envelope. The ten-second deadline, request
+cancellation and grant revocation stop further steps and suppress the result.
+The synchronous read already in progress may finish first. To cancel an
+in-flight chain, send `notifications/cancelled` with its JSON-RPC
+`requestId` using the same bearer grant.
+
 ### Active project roster (agent coordination)
 
 The grant-scoped collaboration MCP exposes `project_roster_list {resources?}` and
@@ -3385,3 +3651,53 @@ Authenticated PUT updates the invitation; authenticated DELETE revokes the PIN.
 Legacy five-minute single-use registrations retain their existing behavior.
 Persistent records count toward the registry capacity; local development relay
 registrations are in-memory and do not survive process restart.
+
+### Owner-local project orchestrator
+
+The native Projects editor assigns one coordinator to a project using a saved
+collaboration-enabled agent, an optional model override and an explicit user
+mandate. Configuration is private to the desktop profile, outside the shared
+Snapshot. Saving leaves the coordinator paused; it does not launch a model.
+
+Private desktop IPC exposes `get_project_orchestrator({projectId})`,
+`configure_project_orchestrator({input})` and
+`control_project_orchestrator({projectId,action})`. Actions are `start`, `runNow`
+and `pause`. Input fields are `projectId`, `agentId`, nullable `modelId`,
+`mandate`, `intervalSeconds` (60–86400) and `maxCycles` (1–100). Replies add
+`enabled`, nullable `taskId`, `cyclesUsed`, nullable `lastRunAt` (Unix ms),
+nullable `lastError` and `pending`. These are owner-local methods, not LAN or
+agent MCP mutations. Agents cannot assign themselves or expand their mandate.
+
+The existing backend scheduler dispatches normal harness turns to one retained
+coordinator conversation. Each cycle receives a bounded project overview of
+tasks, work plans, build requests, ideas and delegation outcomes. Active and
+recent work takes priority; omission counts and a truncation flag identify
+summary limits. Project data
+is explicitly untrusted context; idea titles or status never grant execution
+authority. Full idea documents remain accessible through existing scoped MCP
+tools. The coordinator receives instructions, delegates all implementation and
+execution to other agents, tracks their outcomes and reports back. It may inspect
+project state and maintain its work plan for coordination. The same role is sent
+with manual turns in the configured coordinator chat without adding it to the
+visible transcript. Model choice and delegation use the existing agent/harness
+facilities.
+
+Changed project state coalesces into a future cycle, subject to the interval
+and cycle cap. Unchanged state does not cause repeated model turns. Run now
+requests a cycle without enabling recurring operation. Pause cancels future
+dispatch, not a turn or delegated job already running. Model usage follows the
+selected agent's ordinary provider account and permissions. Configuration does
+not create a separate backlog: executable scope comes from the user's mandate.
+
+Coordinator state is atomically persisted before admitting a turn, so restart
+does not replay an uncertain dispatch. A crash during initial conversation
+creation pauses the coordinator; an explicit save may recover its uniquely
+identified conversation. Terminal turn failures pause further dispatch and
+appear in the project editor. Missing or incompatible assignments also stop
+dispatch until the owner saves a valid configuration.
+
+### Desktop chat provider changes
+
+The private GPUI desktop command `change_task_provider({taskId, agentId})` returns the existing `Task`. Here `agentId` selects a saved provider configuration on the same host; it does not replace the chat's logical agent identity. The chat ID, pane, folder/worktree, project, channels, collaboration links, plans and message history remain intact. The provider, model, ACP launcher and Codex account home are copied from that configuration. A replacement Codex session starts read-only; other providers use their harness-configured policy. Existing logical-agent instructions and extension assignments remain in force.
+
+Changing requires an idle chat with no pending approvals, queued messages or active native child sessions. A safely idle resident transport is retired before another provider can run. Its old native session ID is retained in the CLI's own storage but removed from the chat's active transport. A durable system boundary supplies a bounded recent visible-text handoff on the next turn; hidden session state, attachment capabilities and approvals are not transferred. No prompt is sent by the switch itself. Coordinator conversations retain their assignment when the chat's execution configuration changes. This command is not exposed over LAN or shared clients.

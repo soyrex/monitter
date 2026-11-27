@@ -834,7 +834,7 @@ where
             baseline.move_to(p(inset, height - inset));
             baseline.line_to(p(width - inset, height - inset));
             if let Ok(path) = baseline.build() {
-                window.paint_path(path, rgba(0x7f7f7f59));
+                window.paint_path(path, rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "muted").unwrap_or(0x7f7f7f)).opacity(0.35));
             }
             if values.len() < 2 {
                 return;
@@ -936,12 +936,12 @@ fn format_cpu(percent: Option<f64>, compact: bool) -> String {
     }
 }
 
-fn metric_level_color(level: &str) -> u32 {
+fn metric_level_color(level: &str, palette: crate::design::Palette) -> u32 {
     match level {
-        "low" => 0x45ad78,
-        "medium" => 0xd4ad2f,
-        "high" => 0xe48632,
-        "critical" => 0xdf5656,
+        "low" => palette.ok(),
+        "medium" => palette.warn(),
+        "high" => crate::design::mix_rgb(palette.warn(), palette.err(), 0.5),
+        "critical" => palette.err(),
         _ => DEFAULT_MUTED_TOKEN,
     }
 }
@@ -1535,7 +1535,7 @@ impl SidebarUsageWidget {
             root = root.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Allowance refresh failed: {error}")),
             );
         }
@@ -1543,7 +1543,7 @@ impl SidebarUsageWidget {
             root = root.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Metrics refresh failed: {error}")),
             );
         }
@@ -1840,7 +1840,7 @@ impl SidebarUsageWidget {
         let cpu_level = level_for_cpu(cpu);
         let memory_level = level_for_memory(memory_mib);
         let trace_color = |level| match level {
-            "medium" | "high" | "critical" => metric_level_color(level),
+            "medium" | "high" | "critical" => metric_level_color(level, palette),
             _ => palette.accent,
         };
         let cpu_spark = native_sparkline(
@@ -1900,6 +1900,7 @@ impl SidebarUsageWidget {
                     format_cpu(cpu, false),
                     format_cpu(cpu, true),
                     cpu_spark,
+                    palette,
                 ))
                 .child(self.render_metric_row(
                     "RAM",
@@ -1908,6 +1909,7 @@ impl SidebarUsageWidget {
                     memory_text,
                     compact_memory_text,
                     memory_spark,
+                    palette,
                 )),
         );
         Button::new("sidebar-resource-usage")
@@ -1974,8 +1976,9 @@ impl SidebarUsageWidget {
         full_text: String,
         compact_text: String,
         sparkline: AnyElement,
+        palette: crate::design::Palette,
     ) -> AnyElement {
-        let token = metric_level_color(level);
+        let token = metric_level_color(level, palette);
         // Local samples include the independent GUI and the backend tree.
         // Explain the capacity scale without adding clutter to compact labels.
         let (tooltip, accessibility_label) = match label {
@@ -2028,7 +2031,7 @@ impl SidebarUsageWidget {
             .child(
                 div()
                     .w(px(24.))
-                    .text_size(px(9.))
+                    .text_size(px(10.))
                     .text_color(rgb(DEFAULT_MUTED_TOKEN))
                     .font_family(crate::design::FONT_MONO)
                     .child(label),
@@ -2210,7 +2213,7 @@ fn provider_usage_menu_content(
         );
     }
     if active.is_none() && weekly.is_none() {
-        body = body.child("No allowance windows reported.");
+        body = body.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("No allowance windows reported."));
     }
     if let Some(message) = account
         .and_then(|account| account.message.as_ref())
@@ -2396,7 +2399,7 @@ fn metrics_dialog_content(
     let ram_graph = metric_chart(
         &ram_history,
         ram_history.iter().copied().fold(128.0, f64::max) * 1.08,
-        0x6e9f82,
+        crate::custom_theme_render::ui(palette.dark, "success").unwrap_or(0x6e9f82),
         640,
         112,
     );
@@ -2411,7 +2414,7 @@ fn metrics_dialog_content(
         .gap_3()
         .p_2();
     if let Some(error) = error {
-        content = content.child(div().text_color(rgb(0xdf5656)).child(error.to_owned()));
+        content = content.child(div().text_color(rgb(palette.err())).child(error.to_owned()));
     }
     if let Some(latest) = latest {
         let cpu_text = cpu
@@ -2495,7 +2498,7 @@ fn metric_summary_card(
         .bg(crate::design::surface_color(palette.soft))
         .child(
             div()
-                .text_size(px(9.))
+                .text_size(px(10.))
                 .text_color(rgb(palette.muted))
                 .child(title.to_owned()),
         )
@@ -2549,9 +2552,9 @@ fn metric_graph_card(
 
 fn metrics_memory_color(bytes: f64, palette: crate::design::Palette) -> u32 {
     if bytes > 500.0 * 1_048_576.0 {
-        if palette.dark { 0xff727b } else { 0xb82f3e }
+        palette.err()
     } else if bytes > 250.0 * 1_048_576.0 {
-        if palette.dark { 0xffb15c } else { 0xa95a0d }
+        palette.warn()
     } else {
         palette.ink
     }
@@ -2608,7 +2611,7 @@ fn render_process_breakdown(
     body = body.child(
         div().w_full().min_w_0().p_2()
             .bg(crate::design::surface_color(palette.soft))
-            .text_size(px(9.)).text_color(rgb(palette.muted))
+            .text_size(px(10.)).text_color(rgb(palette.muted))
             .child("PROCESSES · CPU / RAM / RECENT CPU"),
     );
     let mut visited = std::collections::HashSet::new();
@@ -2888,7 +2891,7 @@ fn process_metric_row(
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(9.))
+                            .text_size(px(10.))
                             .text_color(rgb(palette.muted))
                             .child(command),
                     ),

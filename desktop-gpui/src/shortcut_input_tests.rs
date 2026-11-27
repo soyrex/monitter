@@ -1,4 +1,5 @@
 //! Keyboard precedence regression for native workspace bindings around text input.
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     div, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Focusable as _, Render, Styled as _, TestAppContext, VisualTestContext, Window,
@@ -22,6 +23,10 @@ impl Render for InputShortcutHarness {
         let switch_dispatches = self.workspace_dispatches.clone();
         let select_dispatches = self.workspace_dispatches.clone();
         let select_input = self.input.clone();
+        #[cfg(target_os = "linux")]
+        let window_pane_input = self.input.clone();
+        #[cfg(target_os = "linux")]
+        let window_pane_dispatches = self.workspace_dispatches.clone();
         let switch_input = self.input.clone();
         let tab_input = self.input.clone();
         let pane_input = self.input.clone();
@@ -56,6 +61,19 @@ impl Render for InputShortcutHarness {
                     }
                 },
             )
+            .when(cfg!(target_os = "linux"), |element| {
+                #[cfg(target_os = "linux")]
+                let element = element.on_action(move |_: &crate::shortcut_desktop::FocusPaneOrWindow, window, cx| {
+                    let focused = window_pane_input.read(cx).focus_handle(cx).is_focused(window);
+                    let marked = focused && window_pane_input.update(cx, |state, cx| {
+                        EntityInputHandler::marked_text_range(state, window, cx).is_some()
+                    });
+                    if !crate::shortcut_desktop::focused_input_is_composing(focused, marked) {
+                        window_pane_dispatches.set(window_pane_dispatches.get() + 1);
+                    }
+                });
+                element
+            })
             .on_action(move |_: &crate::shortcut_desktop::SwitchNamedWorkspace, window, cx| {
                 let focused = switch_input.read(cx).focus_handle(cx).is_focused(window);
                 let marked = focused && switch_input.update(cx, |state, cx| {
@@ -234,6 +252,26 @@ fn numbered_workspace_shortcuts_select_matching_position_with_input_focused(cx: 
         input.read_with(cx, |state, _| {
             assert_eq!(state.value().as_ref(), "sample text");
             assert_eq!(state.selected_range(), 11..11);
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn super_arrows_navigate_panes_without_editing_focused_input(cx: &mut TestAppContext) {
+    let (cx, input, dispatches) = input_harness(cx);
+    for (index, direction) in ["left", "right", "up", "down"].into_iter().enumerate() {
+        cx.update(|window, app| {
+            input.update(app, |state, cx| {
+                state.set_selected_range(5..5, cx);
+                state.focus(window, cx);
+            });
+            window.press(&format!("cmd-{direction}"), app);
+        });
+        assert_eq!(dispatches.get(), index + 1, "Super+{direction}");
+        input.read_with(cx, |state, _| {
+            assert_eq!(state.selected_range(), 5..5);
+            assert_eq!(state.value().as_ref(), "sample text");
         });
     }
 }

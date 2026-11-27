@@ -75,7 +75,7 @@
   }
 
   async function remove(entry: EnvironmentSecretMetadata) {
-    if (!confirm(`Remove ${entry.name} from macOS Keychain? Local agents launched afterwards will no longer receive it.`)) return;
+    if (!confirm(`Remove ${entry.name} from the system secret store? Local agents launched afterwards will no longer receive it.`)) return;
     saving = true;
     error = '';
     try {
@@ -90,13 +90,13 @@
   <div class="section-stack">
     <section class="setting-card locked" aria-labelledby="desktop-secrets-heading">
       <KeyRound size={20}/>
-      <div><h2 id="desktop-secrets-heading">Manage secrets on the desktop</h2><p>Environment secrets stay on the Mac running Monitter. Browser, mobile, and shared visitors cannot list or change them.</p></div>
+      <div><h2 id="desktop-secrets-heading">Manage secrets on the desktop</h2><p>Environment secrets stay on the computer running Monitter. Browser, mobile, and shared visitors cannot list or change them.</p></div>
     </section>
   </div>
 {:else}
   <div class="section-stack" data-environment-secrets-settings>
     <section class="setting-card intro" aria-labelledby="environment-secrets-heading">
-      <div class="card-heading"><h2 id="environment-secrets-heading">Shared agent environment</h2><p>Store API keys and other sensitive environment variables in macOS Keychain. They are supplied to every current and future local user agent when its harness next launches.</p></div>
+      <div class="card-heading"><h2 id="environment-secrets-heading">Shared agent environment</h2><p>Store API keys and other sensitive environment variables in the system secret store. They are supplied to every current and future local user agent when its harness next launches.</p></div>
       <div class="scope-note"><KeyRound size={16}/><span>Values are never shown again after saving. Local agents and commands they start can read them. Existing sessions keep their current environment, and SSH agents do not receive these secrets.</span></div>
       <button type="button" class="primary add" disabled={loading || saving || !!editing} onclick={beginAdd}><Plus size={15}/> Add secret</button>
     </section>
@@ -118,7 +118,7 @@
 
     <section class="setting-card" aria-labelledby="saved-secrets-heading">
       <div class="card-heading"><h2 id="saved-secrets-heading">Saved secrets</h2><p>Only variable names and descriptions are visible here.</p></div>
-      {#if loading}<div class="empty"><LoaderCircle class="spin" size={18}/> Loading Keychain…</div>
+      {#if loading}<div class="empty"><LoaderCircle class="spin" size={18}/> Loading secret store…</div>
       {:else if config.entries.length === 0}<div class="empty"><KeyRound size={18}/><span>No environment secrets saved.</span></div>
       {:else}<div class="secret-list">
         {#each config.entries as entry (entry.name)}

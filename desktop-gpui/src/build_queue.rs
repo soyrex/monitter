@@ -95,8 +95,8 @@ struct StatusBadge {
 impl RenderOnce for StatusBadge {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (color, icon) = match self.status.as_str() {
-            "succeeded" => (rgb(if self.palette.dark {0x34d399} else {0x147d59}).into(), IconName::Check),
-            "failed" => (rgb(if self.palette.dark {0xff5c6c} else {0xb82c3e}).into(), IconName::X),
+            "succeeded" => (rgb(self.palette.ok()).into(), IconName::Check),
+            "failed" => (rgb(self.palette.err()).into(), IconName::X),
             "Needs attention" => (cx.theme().warning, IconName::TriangleAlert),
             "running" => (cx.theme().primary, IconName::LoaderCircle),
             "ready" => (cx.theme().primary, IconName::Check),
@@ -193,6 +193,7 @@ fn run_status(run: &Value, now: i64) -> &str {
 #[derive(IntoElement)]
 struct BuildDetails {
     id: String,
+    palette: Palette,
     body: Div,
 }
 impl RenderOnce for BuildDetails {
@@ -214,6 +215,7 @@ impl RenderOnce for BuildDetails {
             .child(
                 Button::new(SharedString::from(format!("build-details-{}", self.id)))
                     .ghost()
+                    .text_color(gpui_kit::rgb(self.palette.ink))
                     .compact()
                     .h(px(28.))
                     .label(if open { "Hide details" } else { "Details" })
@@ -333,7 +335,7 @@ fn details(record: &Value, id: String, palette: Palette, extra: Vec<String>) -> 
                     .child(code(format!("Exit {exit}"), palette)),
             )
         })
-        .child(BuildDetails { id, body })
+        .child(BuildDetails { id, body, palette })
 }
 fn task_metadata(snapshot: &Value, task: &str, count: usize, palette: Palette) -> Div {
     div().font_family(crate::design::FONT_MONO)

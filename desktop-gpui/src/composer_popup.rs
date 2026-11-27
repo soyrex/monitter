@@ -30,6 +30,24 @@ fn effort_slider_state(levels: &[Value], selected_index: usize) -> Option<Slider
     )
 }
 
+const MODEL_POPUP_NAME_WIDTH: f32 = 136.;
+const MODEL_POPUP_MIN_NAME_WIDTH: f32 = 96.;
+const MODEL_POPUP_CELL_WIDTH: f32 = 60.;
+const MODEL_POPUP_MIN_CELL_WIDTH: f32 = 30.;
+
+/// Name-column and effort-matrix widths (design px) for a model popup that
+/// must fit `available` design px. The rest of the popup (Fast rail, toolbar
+/// buttons, padding) is a fixed 250 - name width.
+fn fitted_model_popup_columns(column_count: usize, available: f32) -> (f32, f32) {
+    let cells = column_count.clamp(2, 5) as f32;
+    let fixed = 250. - MODEL_POPUP_NAME_WIDTH;
+    let mut deficit = (fixed + MODEL_POPUP_NAME_WIDTH + cells * MODEL_POPUP_CELL_WIDTH - available).max(0.);
+    let name_cut = deficit.min(MODEL_POPUP_NAME_WIDTH - MODEL_POPUP_MIN_NAME_WIDTH);
+    deficit -= name_cut;
+    let cell = (MODEL_POPUP_CELL_WIDTH - deficit / cells).max(MODEL_POPUP_MIN_CELL_WIDTH);
+    (MODEL_POPUP_NAME_WIDTH - name_cut, cells * cell)
+}
+
 fn model_note(
     text: impl Into<String>,
     font_ratio: f32,
@@ -57,6 +75,20 @@ fn permission_choice_icon(level: &str) -> &'static [u8] {
     }
 }
 
+/// Owner of an access-permission choice. A saved chat queues a task write;
+/// an unsent draft only updates its local form. The popup never writes itself.
+#[derive(Clone)]
+pub(crate) struct PermissionPopupHost {
+    apply: Rc<dyn Fn(String, String, &mut App)>,
+}
+impl PermissionPopupHost {
+    /// `apply(level, stored_sandbox, cx)` runs once when a changed choice is
+    /// committed by closing the popup.
+    pub(crate) fn new(apply: impl Fn(String, String, &mut App) + 'static) -> Self {
+        Self { apply: Rc::new(apply) }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct PermissionChoice {
     level: String,
@@ -81,7 +113,7 @@ struct PermissionPickerProps {
 struct PermissionPopupState {
     draft: Option<String>,
     props: PermissionPickerProps,
-    pane: Entity<ComposerFooterPane>,
+    host: PermissionPopupHost,
     hovered_level: Option<String>,
     focus: FocusHandle,
 }
@@ -89,14 +121,14 @@ struct PermissionPopupState {
 impl PermissionPopupState {
     fn new(
         props: PermissionPickerProps,
-        pane: Entity<ComposerFooterPane>,
+        host: PermissionPopupHost,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let state = Self {
             draft: None,
             props,
-            pane,
+            host,
             hovered_level: None,
             focus: cx.focus_handle(),
         };
@@ -104,7 +136,13 @@ impl PermissionPopupState {
         state
     }
 
-    fn set_props(&mut self, props: PermissionPickerProps, cx: &mut Context<Self>) {
+    fn set_props(
+        &mut self,
+        props: PermissionPickerProps,
+        host: PermissionPopupHost,
+        cx: &mut Context<Self>,
+    ) {
+        self.host = host;
         if self.props != props {
             self.props = props;
             self.hovered_level = None;
@@ -147,21 +185,14 @@ impl PermissionPopupState {
             self.props.selected = level;
             return;
         }
-        let task_id = self.props.task_id.clone();
-        let provider = self.props.provider.clone();
-        let acp = self.props.acp.clone();
-        self.pane.update(cx, |pane, cx| {
-            let Some(task) = pane.selected_task() else {
-                return;
-            };
-            if pane.task_id == task_id
-                && !pane.disabled()
-                && permission_supported(&provider, &acp, &choice.level)
-                && backend_accepts_sandbox(&provider, &choice.stored)
-            {
-                pane.save_sandbox(choice.stored, cx);
-            }
-        });
+        if !permission_supported(&self.props.provider, &self.props.acp, &choice.level)
+            || !backend_accepts_sandbox(&self.props.provider, &choice.stored)
+        {
+            return;
+        }
+        let apply = self.host.apply.clone();
+        let app: &mut App = cx;
+        apply(choice.level, choice.stored, app);
     }
 
     fn navigate(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
@@ -225,9 +256,9 @@ impl Render for PermissionPopupState {
         let font_ratio = props.font_ratio;
         let popup_state = cx.entity();
         let risk_color = |level: &str| match level {
-            "read-only" => 0x38d39f,
-            "auto-approve-edits" => 0xf4a340,
-            _ => 0xd85be8,
+            "read-only" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "success").or_else(|| crate::design::monarchy_colors().map(|theme| theme.green)).unwrap_or(0x38d39f),
+            "auto-approve-edits" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").or_else(|| crate::design::monarchy_colors().map(|theme| theme.yellow)).unwrap_or(0xf4a340),
+            _ => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "magenta").or_else(|| crate::design::monarchy_colors().map(|theme| theme.magenta)).unwrap_or(0xd85be8),
         };
         let compact = window.viewport_size().width < popup_px(430.);
         let panel_width = if compact { 280. } else { 360. };
@@ -468,7 +499,7 @@ impl Render for PermissionPopupState {
                                     .rounded_full()
                                     .when(active || ghost, |knob| knob.border_2())
                                     .border_color(if active || ghost { color.into() } else { secondary.opacity(0.38) })
-                                    .bg(if active { rgb(0xf3f7fa).into() } else if ghost { track.opacity(0.35) } else { secondary.opacity(0.46).into() })
+                                    .bg(if active { rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "ink").unwrap_or(0xf3f7fa)).into() } else if ghost { track.opacity(0.35) } else { secondary.opacity(0.46).into() })
                                     .when(!choice.supported, |dot| dot.bg(surface).rounded_none().text_color(secondary).child("–"))
                                     .into_any_element()
                             })),
@@ -493,15 +524,7 @@ impl Render for PermissionPopupState {
 #[cfg(feature = "visual-export")]
 pub(crate) fn permission_picker_preview(window: &mut Window, cx: &mut App) -> AnyView {
     let task_id = "permission-picker-preview".to_owned();
-    let pane = cx.new(|_| ComposerFooterPane {
-        service: DesktopService::disconnected_for_ui_fixture(),
-        snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"permission-picker-preview","provider":"codex","status":"idle","archived":false,"sandbox":"workspace-write"}],"agents":[]}).into(),
-        task_id: task_id.clone(), context_cleared_at: None, catalog: None, usage_overview: None,
-        catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-        catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
-        catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
-        observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
-    });
+    let pane = PermissionPopupHost::new(|_, _, _| {});
     cx.new(|cx| {
         PermissionPopupState::new(
             PermissionPickerProps {
@@ -529,6 +552,140 @@ pub(crate) fn permission_picker_preview(window: &mut Window, cx: &mut App) -> An
         )
     })
     .into()
+}
+
+fn permission_props(
+    key: String,
+    provider: String,
+    acp: Value,
+    sandbox: &str,
+    disabled: bool,
+    applies_next: bool,
+    subject: &str,
+    font_ratio: f32,
+) -> PermissionPickerProps {
+    let selected = normalized_permission(&provider, &acp, sandbox).to_owned();
+    let backend_limits_choices = ["read-only", "auto-approve-edits", "full-access"]
+        .into_iter()
+        .any(|level| {
+            permission_supported(&provider, &acp, level)
+                && !backend_accepts_sandbox(&provider, &stored_permission(&provider, level))
+        });
+    let hint = if backend_limits_choices {
+        format!("Some permission levels are not supported by this {subject}'s current harness.")
+    } else {
+        permission_hint(&provider, &acp).to_owned()
+    };
+    let choices = ["read-only", "auto-approve-edits", "full-access"]
+        .into_iter()
+        .map(|level| {
+            let stored = stored_permission(&provider, level);
+            PermissionChoice {
+                level: level.to_owned(),
+                supported: permission_supported(&provider, &acp, level)
+                    && backend_accepts_sandbox(&provider, &stored),
+                stored,
+            }
+        })
+        .collect::<Vec<_>>();
+    PermissionPickerProps {
+        task_id: key,
+        harness_label: if provider == "codex" {
+            "Codex".to_owned()
+        } else {
+            provider.clone()
+        },
+        provider,
+        acp,
+        selected,
+        choices,
+        disabled,
+        applies_next,
+        hint,
+        font_ratio,
+    }
+}
+
+fn permission_popover(
+    props: PermissionPickerProps,
+    host: PermissionPopupHost,
+    owner: EntityId,
+    is_open: Option<bool>,
+    on_open_change: impl Fn(bool, &mut App) + 'static,
+    trigger: Button,
+) -> AnyElement {
+    let state_key = format!("composer-permission-picker-{owner}-{}", props.task_id);
+    let panel_slot: Rc<RefCell<Option<Entity<PermissionPopupState>>>> =
+        Rc::new(RefCell::new(None));
+    Popover::new(SharedString::from(format!(
+        "composer-permission-picker-popover-{owner}"
+    )))
+    .appearance(false)
+    .trigger(trigger)
+    .anchor(Anchor::BottomLeft)
+    .when_some(is_open, |popover, open| popover.open(open))
+    .on_open_change({
+        let panel_slot = panel_slot.clone();
+        move |open, _, cx| {
+            if !*open {
+                if let Some(panel) = panel_slot.borrow().clone() {
+                    panel.update(cx, |state, cx| state.apply_draft(cx));
+                }
+            }
+            on_open_change(*open, cx);
+        }
+    })
+    .overlay_closable(true)
+    .content(move |_, window, cx| {
+        let props = props.clone();
+        let host = host.clone();
+        let factory_props = props.clone();
+        let factory_host = host.clone();
+        let panel = window.use_keyed_state(
+            SharedString::from(state_key.clone()),
+            cx,
+            move |window, panel_cx| {
+                PermissionPopupState::new(factory_props, factory_host, window, panel_cx)
+            },
+        );
+        *panel_slot.borrow_mut() = Some(panel.clone());
+        panel.update(cx, |state, panel_cx| state.set_props(props, host, panel_cx));
+        panel
+    })
+    .into_any_element()
+}
+
+/// The core access-permission popup for an unsent draft. Choices follow the
+/// selected agent's harness capabilities and the backend sandbox contract;
+/// `apply(stored_sandbox, cx)` only updates the draft's local form.
+pub(crate) fn draft_permissions_menu(
+    owner: EntityId,
+    provider: &str,
+    acp: &Value,
+    sandbox: &str,
+    disabled: bool,
+    font_ratio: f32,
+    apply: impl Fn(String, &mut App) + 'static,
+    trigger: Button,
+) -> AnyElement {
+    let props = permission_props(
+        format!("draft:{owner}"),
+        provider.to_owned(),
+        acp.clone(),
+        sandbox,
+        disabled,
+        false,
+        "agent",
+        font_ratio,
+    );
+    permission_popover(
+        props,
+        PermissionPopupHost::new(move |_, stored, cx| apply(stored, cx)),
+        owner,
+        None,
+        |_, _| {},
+        trigger,
+    )
 }
 
 pub(super) fn permissions_menu(
@@ -564,88 +721,46 @@ pub(super) fn permissions_menu(
         .get("sandbox")
         .and_then(Value::as_str)
         .unwrap_or("harness-configured");
-    let selected = normalized_permission(&provider, &acp, sandbox).to_owned();
     let disabled = pane.disabled();
     let applies_next =
         task.get("status").and_then(Value::as_str) == Some("running") && provider == "codex";
-    let backend_limits_choices = ["read-only", "auto-approve-edits", "full-access"]
-        .into_iter()
-        .any(|level| {
-            permission_supported(&provider, &acp, level)
-                && !backend_accepts_sandbox(&provider, &stored_permission(&provider, level))
-        });
-    let hint = if backend_limits_choices {
-        "Some permission levels are not supported by this task's current harness."
-    } else {
-        permission_hint(&provider, &acp)
-    };
-    let choices = ["read-only", "auto-approve-edits", "full-access"]
-        .into_iter()
-        .map(|level| {
-            let stored = stored_permission(&provider, level);
-            PermissionChoice {
-                level: level.to_owned(),
-                supported: permission_supported(&provider, &acp, level)
-                    && backend_accepts_sandbox(&provider, &stored),
-                stored,
-            }
-        })
-        .collect::<Vec<_>>();
-    let props = PermissionPickerProps {
-        task_id: pane.task_id.clone(),
-        provider: provider.clone(),
+    let props = permission_props(
+        pane.task_id.clone(),
+        provider,
         acp,
-        selected,
-        choices,
+        sandbox,
         disabled,
         applies_next,
-        hint: hint.to_owned(),
-        harness_label: if provider == "codex" {
-            "Codex".to_owned()
-        } else {
-            provider.clone()
-        },
+        "task",
         font_ratio,
-    };
+    );
     let entity = cx.entity();
-    let state_key = format!("composer-permission-picker-{}-{}", entity.entity_id(), props.task_id);
-    let panel_slot: Rc<RefCell<Option<Entity<PermissionPopupState>>>> =
-        Rc::new(RefCell::new(None));
-    Popover::new(SharedString::from(format!(
-        "composer-permission-picker-popover-{}",
-        entity.entity_id()
-    )))
-    .appearance(false)
-    .trigger(trigger)
-    .anchor(Anchor::BottomLeft)
-    .on_open_change({
-        let panel_slot = panel_slot.clone();
-        move |open, _, cx| {
-            if !*open {
-                if let Some(panel) = panel_slot.borrow().clone() {
-                    panel.update(cx, |state, cx| state.apply_draft(cx));
+    let host = {
+        let entity = entity.clone();
+        let task_id = pane.task_id.clone();
+        PermissionPopupHost::new(move |_level, stored, cx| {
+            entity.update(cx, |pane, cx| {
+                if pane.selected_task().is_some() && pane.task_id == task_id && !pane.disabled() {
+                    pane.save_sandbox(stored, cx);
                 }
-            }
-        }
-    })
-    .overlay_closable(true)
-    .content(move |_, window, cx| {
-        let props = props.clone();
-        let pane = entity.clone();
-        let factory_props = props.clone();
-        let factory_pane = pane.clone();
-        let panel = window.use_keyed_state(
-            SharedString::from(state_key.clone()),
-            cx,
-            move |window, panel_cx| {
-                PermissionPopupState::new(factory_props, factory_pane, window, panel_cx)
-            },
-        );
-        *panel_slot.borrow_mut() = Some(panel.clone());
-        panel.update(cx, |state, panel_cx| state.set_props(props, panel_cx));
-        panel
-    })
-    .into_any_element()
+            });
+        })
+    };
+    let task_id = pane.task_id.clone();
+    permission_popover(
+        props,
+        host,
+        entity.entity_id(),
+        Some(pane.permissions_menu_open),
+        move |open, cx| {
+            entity.update(cx, |pane, cx| {
+                if pane.task_id == task_id {
+                    pane.set_permissions_picker_open(open, cx);
+                }
+            });
+        },
+        trigger,
+    )
 }
 
 fn interface_font_ratio(snapshot: &Value) -> f32 {
@@ -656,9 +771,65 @@ fn interface_font_ratio(snapshot: &Value) -> f32 {
         / 14.
 }
 
+/// Owner of a model/effort/fast-mode choice. A saved chat queues a task model
+/// write; an unsent draft only updates its local selection.
+#[derive(Clone)]
+pub(crate) struct ModelPopupHost {
+    apply: Rc<dyn Fn(Value, &mut App)>,
+    close: Rc<dyn Fn(&mut App)>,
+    refresh: Rc<dyn Fn(&mut App)>,
+}
+impl ModelPopupHost {
+    /// `apply` receives settings already validated against the popup catalog
+    /// (`{"model","reasoningEffort","fastMode"}`); `close` marks the owner's
+    /// menu closed; `refresh` asks the owner to re-read its catalog.
+    pub(crate) fn new(
+        apply: impl Fn(Value, &mut App) + 'static,
+        close: impl Fn(&mut App) + 'static,
+        refresh: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        Self {
+            apply: Rc::new(apply),
+            close: Rc::new(close),
+            refresh: Rc::new(refresh),
+        }
+    }
+    /// Commit settings through this owner exactly as a closing popup does.
+    pub(crate) fn apply(&self, next: Value, cx: &mut App) {
+        (self.apply)(next, cx)
+    }
+}
+
+/// Validate a popup choice against the catalog the owner loaded. Empty model
+/// means harness defaults. Unsupported effort combinations are rejected and
+/// fast mode is cleared for models that cannot use it.
+pub(crate) fn validated_model_settings(mut next: Value, catalog: Option<&Value>) -> Option<Value> {
+    if next["model"].as_str() == Some("") {
+        return Some(next);
+    }
+    let model = catalog
+        .and_then(|catalog| catalog["models"].as_array())
+        .and_then(|models| models.iter().find(|model| model["id"] == next["model"]))?;
+    let levels = model["reasoningEfforts"].as_array();
+    let supported = if let Some(levels) = levels.filter(|levels| !levels.is_empty()) {
+        levels.iter().any(|level| level["id"] == next["reasoningEffort"])
+    } else {
+        next["reasoningEffort"].is_null()
+    };
+    if !supported {
+        return None;
+    }
+    if model["supportsFast"].as_bool() != Some(true) {
+        next["fastMode"] = Value::Null;
+    }
+    Some(next)
+}
+
 #[derive(Clone, PartialEq)]
 struct ModelPickerProps {
     task_id: String,
+    harness_label: String,
+    applies_label: String,
     open_generation: u64,
     font_ratio: f32,
     saving: bool,
@@ -673,7 +844,7 @@ struct ModelPickerProps {
 struct ModelPopupState {
     draft: Option<Value>,
     props: ModelPickerProps,
-    pane: Entity<ComposerFooterPane>,
+    host: ModelPopupHost,
     search: Entity<InputState>,
     search_observation: Option<gpui_kit::Subscription>,
     hovered_choice: Option<(String, String)>,
@@ -694,7 +865,7 @@ struct PickerDrag {
 impl ModelPopupState {
     fn new(
         props: ModelPickerProps,
-        pane: Entity<ComposerFooterPane>,
+        host: ModelPopupHost,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -702,7 +873,7 @@ impl ModelPopupState {
         let mut state = Self {
             draft: None,
             props,
-            pane,
+            host,
             search,
             search_observation: None,
             hovered_choice: None,
@@ -716,7 +887,14 @@ impl ModelPopupState {
         state
     }
 
-    fn set_props(&mut self, props: ModelPickerProps, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_props(
+        &mut self,
+        props: ModelPickerProps,
+        host: ModelPopupHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host = host;
         if self.props == props {
             return;
         }
@@ -812,30 +990,15 @@ impl ModelPopupState {
     }
 
     fn apply_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(mut next) = self.draft.take() else { return; };
+        let Some(next) = self.draft.take() else { return; };
         if self.props.disabled || next == self.props.settings { return; }
         if self.props.task_id == "model-picker-preview" {
             self.props.settings = next;
             return;
         }
-        let task_id = self.props.task_id.clone();
-        self.pane.update(cx, |pane, cx| {
-            if pane.task_id != task_id || pane.model_disabled() { return; }
-            let Some(task) = pane.selected_task() else { return; };
-            if next["model"].as_str() == Some("") {
-                if pane.selected_settings(&task) != next { pane.save_model(next, cx); }
-                return;
-            }
-            let Some(model) = pane.catalog.as_ref().and_then(|c| c["models"].as_array())
-                .and_then(|models| models.iter().find(|model| model["id"] == next["model"])) else { return; };
-            let levels = model["reasoningEfforts"].as_array();
-            let supported = if let Some(levels) = levels.filter(|levels| !levels.is_empty()) {
-                levels.iter().any(|level| level["id"] == next["reasoningEffort"])
-            } else { next["reasoningEffort"].is_null() };
-            if !supported { return; }
-            if model["supportsFast"].as_bool() != Some(true) { next["fastMode"] = Value::Null; }
-            if pane.selected_settings(&task) != next { pane.save_model(next, cx); }
-        });
+        let apply = self.host.apply.clone();
+        let app: &mut App = cx;
+        apply(next, app);
     }
 
     fn navigate(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
@@ -857,7 +1020,7 @@ impl ModelPopupState {
         let search_available = choices.len() > 10;
         let query = if search_available { self.search.read(cx).value().to_lowercase() } else { String::new() };
         let models: Vec<_> = self.models().into_iter().filter(|model| query.is_empty()
-            || ["id", "name", "description"].iter().any(|field| model[*field].as_str().unwrap_or_default().to_lowercase().contains(&query))).collect();
+            || ["id", "name", "description", "note"].iter().any(|field| model[*field].as_str().unwrap_or_default().to_lowercase().contains(&query))).collect();
         if models.is_empty() { return true; }
         let selected = self.hovered_choice.clone().unwrap_or_else(|| {
             let model = self.selected_model();
@@ -883,14 +1046,9 @@ impl ModelPopupState {
     fn close(&mut self, cx: &mut Context<Self>) {
         self.finish_drag(cx);
         self.apply_draft(cx);
-        let pane = self.pane.clone();
-        let task_id = self.props.task_id.clone();
-        pane.update(cx, |pane, cx| {
-            if pane.task_id == task_id {
-                pane.model_menu_open = false;
-                cx.notify();
-            }
-        });
+        let close = self.host.close.clone();
+        let app: &mut App = cx;
+        close(app);
     }
 
     fn move_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -942,6 +1100,24 @@ pub(super) fn model_choices(catalog: Option<&Value>) -> Vec<Value> {
             }
             result.push(model.clone());
         }
+        // Owner-written specialty notes ride along with the catalog response;
+        // they never replace the provider description.
+        let notes: Vec<(String, String)> = catalog
+            .and_then(|catalog| catalog["curation"]["entries"].as_array())
+            .map(|entries| entries.iter().filter_map(|entry| {
+                let note = entry["note"].as_str()?.trim();
+                (!note.is_empty()).then(|| (entry["modelId"].as_str().unwrap_or_default().to_owned(), note.to_owned()))
+            }).collect())
+            .unwrap_or_default();
+        if !notes.is_empty() {
+            for model in &mut result {
+                let id = model["id"].as_str().unwrap_or_default().to_owned();
+                let thinking = model["_thinkingModel"].as_str().unwrap_or_default().to_owned();
+                if let Some((_, note)) = notes.iter().find(|(note_id, _)| *note_id == id || (!thinking.is_empty() && *note_id == thinking)) {
+                    model["note"] = json!(note);
+                }
+            }
+        }
         result
     }
 
@@ -962,23 +1138,27 @@ impl Render for ModelPopupState {
         let caption_effort = caption_model.as_ref().and_then(|model| model["reasoningEfforts"].as_array()).and_then(|efforts| efforts.iter().find(|effort| effort["id"].as_str() == Some(caption_effort_id)));
         let search_available = self.models().len() > 10;
         let search_shown = search_available && self.search_visible;
-        let has_description = caption_model.as_ref().is_some_and(|model| model["description"].as_str().is_some_and(|text| !text.trim().is_empty()));
+        let has_description = caption_model.as_ref().is_some_and(|model| ["description", "note"].iter().any(|key| model[*key].as_str().is_some_and(|text| !text.trim().is_empty())));
         let query = if search_available { self.search.read(cx).value().to_lowercase() } else { String::new() };
         let models = self.models().into_iter().filter(|model| {
-            ["name", "id", "description"].into_iter().any(|key| model[key].as_str().unwrap_or_default().to_lowercase().contains(&query))
+            ["name", "id", "description", "note"].into_iter().any(|key| model[key].as_str().unwrap_or_default().to_lowercase().contains(&query))
         }).collect::<Vec<_>>();
         let surface = cx.theme().popover;
         let track = cx.theme().muted;
         let edge = cx.theme().border;
         let secondary = cx.theme().muted_foreground;
-        let fast_rail_height = (models.len().min(7) as f32 * 30. - 52.).max(48.);
+        // The popup is clamped to the window height below; shorten the
+        // absolutely placed Fast rail by the same amount so it never runs
+        // into the caption in short windows.
+        let popup_unit = popup_px(1.) / px(1.);
+        let popup_full_height = 110. + if has_description { 70. } else { 0. }
+            + models.len().clamp(2, 7) as f32 * 30. + if search_shown { 46. } else { 0. };
+        let popup_available_height = (window.viewport_size().height / px(1.) / popup_unit - 64.).max(1.);
+        let popup_height_deficit = (popup_full_height - popup_available_height).max(0.);
+        let fast_rail_height = (models.len().min(7) as f32 * 30. - 52. - popup_height_deficit).max(48.);
         let font_ratio = props.font_ratio;
         let popup_state = cx.entity();
-        let pane = self.pane.clone();
-        let harness_label = self.pane.read(cx).selected_task()
-            .and_then(|task| task["provider"].as_str().map(str::to_owned))
-            .map(|provider| format!("{} harness", if provider == "codex" { "Codex".to_owned() } else { provider }))
-            .unwrap_or_else(|| "Harness".to_owned());
+        let harness_label = props.harness_label.clone();
         let mut columns = self.models()
             .iter()
             .flat_map(|model| {
@@ -1000,9 +1180,19 @@ impl Render for ModelPopupState {
             _ => 5,
         }, id.clone()));
         columns.dedup();
-        let matrix_width = columns.len().clamp(2, 5) as f32 * 60.;
+        // Fit narrow windows: shrink the name column first, then the effort
+        // cells, before the popup can exceed the viewport width.
+        let popup_available_width = (window.viewport_size().width / px(1.) / popup_unit - 16.).max(1.);
+        let (name_width, matrix_width) = fitted_model_popup_columns(columns.len(), popup_available_width);
+        let name_shrink = MODEL_POPUP_NAME_WIDTH - name_width;
         let cell_width = matrix_width / columns.len().max(1) as f32;
-        let effort_color = |index: usize| [0x38d39f, 0xe3d147, 0xf4a340, 0xef5a68, 0xd85be8][match columns.get(index).map(String::as_str).unwrap_or("low") {
+        let effort_color = |index: usize| [
+            crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "success").unwrap_or(0x38d39f),
+            crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").unwrap_or(0xe3d147),
+            crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").unwrap_or(0xf4a340),
+            crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").unwrap_or(0xef5a68),
+            crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "magenta").unwrap_or(0xd85be8),
+        ][match columns.get(index).map(String::as_str).unwrap_or("low") {
             "normal" | "minimal" | "low" => 0, "medium" => 1, "thinking" | "high" => 2,
             "xhigh" | "extra-high" | "extra_high" => 3, "pro" | "max" | "ultra" => 4, _ => index.min(4),
         }];
@@ -1030,6 +1220,8 @@ impl Render for ModelPopupState {
                     )
                     .child(
                         div()
+                            .max_w_full()
+                            .truncate()
                             .text_size(popup_px(8. * font_ratio))
                             .text_color(if id == caption_effort_id { rgb(effort_color(index)).into() } else { secondary })
                             .child(label.to_owned()),
@@ -1045,7 +1237,7 @@ impl Render for ModelPopupState {
                 if state.navigate(&event.keystroke.key, cx) { cx.stop_propagation(); }
             }))
             .debug_selector(|| "composer-model-picker".into())
-            .w(popup_px(250. + matrix_width))
+            .w(popup_px(250. - name_shrink + matrix_width))
             .h(popup_px(110. + if has_description { 70. } else { 0. } + models.len().clamp(2, 7) as f32 * 30. + if search_shown { 46. } else { 0. })
                 .min((window.viewport_size().height - popup_px(64.)).max(popup_px(1.))))
             .flex_shrink_0()
@@ -1067,8 +1259,9 @@ impl Render for ModelPopupState {
                     .border_color(edge)
                     .child(
                         v_flex()
-                            .w(popup_px(114.))
+                            .w(popup_px(114. - name_shrink))
                             .flex_shrink_0()
+                            .min_w_0()
                             .gap_y(popup_px(3.))
                             .child(div().font_weight(FontWeight::SEMIBOLD)
                                 .text_size(popup_px(14. * font_ratio)).child("Model"))
@@ -1085,15 +1278,8 @@ impl Render for ModelPopupState {
                             .accessibility_label("Refresh models")
                             .disabled(props.loading || props.disabled)
                             .on_click({
-                                let pane = pane.clone();
-                                let task = props.task_id.clone();
-                                move |_, _, cx| {
-                                    pane.update(cx, |pane, cx| {
-                                        if pane.task_id == task {
-                                            pane.refresh_catalog(true, cx);
-                                        }
-                                    });
-                                }
+                                let refresh = self.host.refresh.clone();
+                                move |_, _, cx| refresh(cx)
                             }),
                     )
                     .child(
@@ -1184,6 +1370,12 @@ impl Render for ModelPopupState {
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_owned();
+            // The owner's specialty note sits beside the model name; the
+            // caption below always shows it in full.
+            let name = match model.get("note").and_then(Value::as_str).filter(|note| !note.trim().is_empty()) {
+                Some(note) => format!("{name} · {note}"),
+                None => name,
+            };
             let chosen = selected_id == id;
             let supported = model
                 .get("reasoningEfforts")
@@ -1226,7 +1418,7 @@ impl Render for ModelPopupState {
                     .w(popup_px(cell_width)).h(popup_px(28.)).role(Role::RadioButton).selected(false).disabled(props.disabled)
                     .accessibility_label(format!("{name}, {level_name}")).tooltip(format!("{name} · {level_name}"))
                     .child(div().w(popup_px(if ghost { 20. } else if default_ring { 8. } else { 5. })).h(popup_px(if ghost { 20. } else if default_ring { 8. } else { 5. })).rounded_full()
-                        .when(active || ghost || default_ring, |dot| dot.border_2()).border_color(if active || ghost { rgb(effort_color(column_index)).into() } else { secondary.opacity(0.5) }).bg(if active { rgb(0xf3f7fa).into() } else if ghost { cx.theme().muted.opacity(0.2) } else if default_ring { track } else { secondary.opacity(0.65).into() }))
+                        .when(active || ghost || default_ring, |dot| dot.border_2()).border_color(if active || ghost { rgb(effort_color(column_index)).into() } else { secondary.opacity(0.5) }).bg(if active { rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "ink").unwrap_or(0xf3f7fa)).into() } else if ghost { cx.theme().muted.opacity(0.2) } else if default_ring { track } else { secondary.opacity(0.65).into() }))
                     .on_mouse_down(MouseButton::Left, move |event, _, cx| popup_state.update(cx, |state, cx| {
                         if state.props.disabled { return; }
                         let value = (column_index as f32 + 0.5) * cell_width;
@@ -1256,7 +1448,7 @@ impl Render for ModelPopupState {
                             .rounded_full().border_1().border_dashed()
                             .border_color(rgb(effort_color(hover_column.unwrap_or(first_column))).opacity(0.6))))
                     .child(div().size_full().flex().children(dots))
-                    .when(chosen || dragging, |area| area.child(div().absolute().left(popup_px(thumb_x - 10.)).top(popup_px(4.)).size(popup_px(20.)).rounded_full().border_2().border_color(rgb(effort_color(selected_index))).bg(rgb(0xf3f7fa))))
+                    .when(chosen || dragging, |area| area.child(div().absolute().left(popup_px(thumb_x - 10.)).top(popup_px(4.)).size(popup_px(20.)).rounded_full().border_2().border_color(rgb(effort_color(selected_index))).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "ink").unwrap_or(0xf3f7fa)))))
                     .into_any_element()
             };
             h_flex()
@@ -1266,7 +1458,7 @@ impl Render for ModelPopupState {
                 .h(popup_px(30.))
                 .items_center()
                 .child(
-                    div().w(popup_px(136.)).pl(popup_px(22.))
+                    div().w(popup_px(name_width)).flex_shrink_0().pl(popup_px(22.))
                         .min_w_0()
                         .child(model_name),
                 )
@@ -1341,7 +1533,7 @@ impl Render for ModelPopupState {
                     }))
                     .child(div().absolute().top(popup_px(18.)).bottom(popup_px(18.)).left(popup_px(24.)).w(popup_px(1.)).bg(edge.opacity(0.3)))
                     .child(div().absolute().left(popup_px(7.)).top(popup_px(3. + thumb_y)).size(popup_px(34.))
-                        .rounded_full().border_2().border_color(edge).bg(if fast_on { rgb(0x32c8ff).into() } else { secondary })
+                        .rounded_full().border_2().border_color(edge).bg(if fast_on { rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).into() } else { secondary })
                         .flex().items_center().justify_center().text_color(track)
                         .child(Icon::default().data(icon_assets::Zap.1).with_size(popup_px(15.)))));
             content = content.child(h_flex().absolute().right(popup_px(20.)).top(popup_px(if search_shown { 110. } else { 64. })).mb(popup_px(16.)).child(fast_button));
@@ -1353,7 +1545,9 @@ impl Render for ModelPopupState {
                 .and_then(|level| level.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or(caption_effort_id);
+            let specialty = model.get("note").and_then(Value::as_str).filter(|note| !note.trim().is_empty()).map(|note| format!("Specialty: {note}."));
             let description = [
+                specialty.as_deref(),
                 model.get("description").and_then(Value::as_str),
                 caption_effort.and_then(|level| level.get("description")).and_then(Value::as_str),
             ].into_iter().flatten().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
@@ -1364,7 +1558,7 @@ impl Render for ModelPopupState {
                     .border_1()
                     .border_color(edge)
                     .gap_y(popup_px(2.))
-                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(rgb(columns.iter().position(|id| id == caption_effort_id).map(effort_color).unwrap_or(0x82919f))).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(0x32c8ff).opacity(0.15)).text_color(rgb(0x32c8ff)).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
+                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(rgb(columns.iter().position(|id| id == caption_effort_id).map(effort_color).unwrap_or(0x82919f))).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).opacity(0.15)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
                     .when(!description.is_empty(), |this| {
                         this.child(
                             div()
@@ -1410,7 +1604,7 @@ impl Render for ModelPopupState {
                         div()
                             .text_size(popup_px(11. * font_ratio))
                             .text_color(secondary)
-                            .child("Applies to the next turn"),
+                            .child(props.applies_label.clone()),
                     ),
             );
         }
@@ -1430,17 +1624,9 @@ pub(crate) fn model_picker_preview(window: &mut Window, cx: &mut App) -> AnyView
             {"id":"gpt-5.6-sol","name":"GPT 5.6 Sol","description":"Previous generation workhorse model.","supportsFast":false,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"medium","name":"Medium","description":"Balanced reasoning depth and speed."},{"id":"high","name":"High","description":"Greater reasoning depth for complex problems."},{"id":"xhigh","name":"Extra high","description":"Longer reasoning for demanding work."}]}
         ]
     });
-    let pane = cx.new(|_| ComposerFooterPane {
-        service: DesktopService::disconnected_for_ui_fixture(),
-        snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"model-picker-preview","provider":"codex","status":"idle","archived":false,"modelSettings":{"model":"gpt-6-sol","reasoningEffort":"high","fastMode":false}}],"agents":[]}).into(),
-        task_id: task_id.clone(), context_cleared_at: None, catalog: Some(catalog.clone()), usage_overview: None,
-        catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-        catalog_error: None, usage_error: None, save_error: None, model_menu_open: true, model_menu_open_generation: 0,
-        catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
-        observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
-    });
+    let pane = ModelPopupHost::new(|_, _| {}, |_| {}, |_| {});
     cx.new(|cx| ModelPopupState::new(ModelPickerProps {
-        task_id, open_generation: 0, font_ratio: 1., saving: false, save_error: None, catalog: Some(catalog),
+        task_id, harness_label: "Codex harness".to_owned(), applies_label: "Applies to the next turn".to_owned(), open_generation: 0, font_ratio: 1., saving: false, save_error: None, catalog: Some(catalog),
         settings: json!({"model":"gpt-6-sol","reasoningEffort":"high","fastMode":false}), loading: false, error: None, disabled: false,
     }, pane, window, cx)).into()
 }
@@ -1458,6 +1644,13 @@ pub(super) fn model_menu(
     let task_id = pane.task_id.clone();
     let props = ModelPickerProps {
         task_id: pane.task_id.clone(),
+        harness_label: task["provider"]
+            .as_str()
+            .map(|provider| {
+                format!("{} harness", if provider == "codex" { "Codex" } else { provider })
+            })
+            .unwrap_or_else(|| "Harness".to_owned()),
+        applies_label: "Applies to the next turn".to_owned(),
         open_generation: pane.model_menu_open_generation,
         font_ratio: interface_font_ratio(&pane.snapshot),
         saving: pane.model_save.desired.is_some(),
@@ -1474,23 +1667,69 @@ pub(super) fn model_menu(
     };
     let is_open = pane.model_menu_open;
     let entity = cx.entity();
-    let state_key = format!(
-        "composer-model-selection-panel-{}-{task_id}",
-        entity.entity_id()
-    );
+    let host = {
+        let apply_pane = entity.clone();
+        let apply_task = task_id.clone();
+        let close_pane = entity.clone();
+        let close_task = task_id.clone();
+        let refresh_pane = entity.clone();
+        let refresh_task = task_id.clone();
+        ModelPopupHost::new(
+            move |next, cx| {
+                apply_pane.update(cx, |pane, cx| {
+                    if pane.task_id != apply_task || pane.model_disabled() { return; }
+                    let Some(task) = pane.selected_task() else { return; };
+                    let Some(next) = validated_model_settings(next, pane.catalog.as_ref()) else { return; };
+                    if pane.selected_settings(&task) != next { pane.save_model(next, cx); }
+                });
+            },
+            move |cx| {
+                close_pane.update(cx, |pane, cx| {
+                    if pane.task_id == close_task {
+                        pane.model_menu_open = false;
+                        cx.notify();
+                    }
+                });
+            },
+            move |cx| {
+                refresh_pane.update(cx, |pane, cx| {
+                    if pane.task_id == refresh_task {
+                        pane.refresh_catalog(true, cx);
+                    }
+                });
+            },
+        )
+    };
+    let on_open_change = {
+        let entity = entity.clone();
+        move |open: bool, cx: &mut App| {
+            let _ = entity.update(cx, |pane, cx| {
+                if pane.task_id == task_id { pane.set_model_picker_open(open, cx); }
+            });
+        }
+    };
+    model_popover(props, host, entity.entity_id(), is_open, on_open_change, trigger)
+}
+
+fn model_popover(
+    props: ModelPickerProps,
+    host: ModelPopupHost,
+    owner: EntityId,
+    is_open: bool,
+    on_open_change: impl Fn(bool, &mut App) + 'static,
+    trigger: Button,
+) -> AnyElement {
+    let state_key = format!("composer-model-selection-panel-{owner}-{}", props.task_id);
     let panel_slot: Rc<RefCell<Option<Entity<ModelPopupState>>>> =
         Rc::new(RefCell::new(None));
     Popover::new(SharedString::from(format!(
-        "composer-model-selection-popover-{}",
-        entity.entity_id()
+        "composer-model-selection-popover-{owner}"
     )))
     .appearance(false)
     .trigger(trigger)
     .anchor(Anchor::BottomRight)
     .open(is_open)
     .on_open_change({
-        let entity = entity.clone();
-        let task_id = task_id.clone();
         let panel_slot = panel_slot.clone();
         move |open, _, cx| {
             if !*open {
@@ -1498,36 +1737,80 @@ pub(super) fn model_menu(
                     panel.update(cx, |state, cx| state.apply_draft(cx));
                 }
             }
-            let _ = entity.update(cx, |pane, cx| {
-                if pane.task_id == task_id { pane.set_model_picker_open(*open, cx); }
-            });
+            on_open_change(*open, cx);
         }
     })
     .overlay_closable(true)
     .content(move |_, window, cx| {
         let props = props.clone();
-        let pane = entity.clone();
+        let host = host.clone();
         let factory_props = props.clone();
-        let factory_pane = pane.clone();
+        let factory_host = host.clone();
         let panel = window.use_keyed_state(
             SharedString::from(state_key.clone()),
             cx,
             move |window, panel_cx| {
-                ModelPopupState::new(factory_props, factory_pane, window, panel_cx)
+                ModelPopupState::new(factory_props, factory_host, window, panel_cx)
             },
         );
         *panel_slot.borrow_mut() = Some(panel.clone());
         panel.update(cx, |state, panel_cx| {
-            state.set_props(props, window, panel_cx)
+            state.set_props(props, host, window, panel_cx)
         });
         panel
     })
     .into_any_element()
 }
 
+/// Inputs for the core model/effort/fast-mode popup on an unsent draft.
+pub(crate) struct DraftModelMenu {
+    pub owner: EntityId,
+    pub open: bool,
+    pub open_generation: u64,
+    pub font_ratio: f32,
+    pub catalog: Option<Value>,
+    /// `{"model","reasoningEffort","fastMode"}` of the draft's local selection.
+    pub settings: Value,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub disabled: bool,
+    pub provider: Option<String>,
+}
+
+/// The same retained popup as a chat composer, bound to a draft. The host's
+/// `apply` changes only the draft's local selection; no task is written.
+pub(crate) fn draft_model_menu(
+    menu: DraftModelMenu,
+    host: ModelPopupHost,
+    on_open_change: impl Fn(bool, &mut App) + 'static,
+    trigger: Button,
+) -> AnyElement {
+    let props = ModelPickerProps {
+        task_id: format!("draft:{}", menu.owner),
+        harness_label: menu
+            .provider
+            .as_deref()
+            .map(|provider| {
+                format!("{} harness", if provider == "codex" { "Codex" } else { provider })
+            })
+            .unwrap_or_else(|| "Harness".to_owned()),
+        applies_label: "Applies when you send".to_owned(),
+        open_generation: menu.open_generation,
+        font_ratio: menu.font_ratio,
+        saving: false,
+        save_error: None,
+        catalog: menu.catalog,
+        settings: model_save_queue::normalized(&menu.settings),
+        loading: menu.loading,
+        error: menu.error,
+        disabled: menu.disabled,
+    };
+    model_popover(props, host, menu.owner, menu.open, on_open_change, trigger)
+}
+
 #[cfg(test)]
 mod effort_slider_tests {
-    use super::{effort_slider_state, interface_font_ratio, permission_choice_icon};
+    use super::{effort_slider_state, fitted_model_popup_columns, interface_font_ratio, permission_choice_icon};
     use ::core::prelude::v1::test;
 
     #[test]
@@ -1561,6 +1844,20 @@ mod effort_slider_tests {
     }
     use gpui_kit::component::slider::SliderValue;
     use serde_json::json;
+
+    #[test]
+    fn model_popup_columns_fit_narrow_windows() {
+        // Wide windows keep the designed widths.
+        assert_eq!(fitted_model_popup_columns(5, 1000.), (136., 300.));
+        assert_eq!(fitted_model_popup_columns(1, 1000.), (136., 120.));
+        // A 480px window at 125% scale leaves 368 design px: the name column
+        // shrinks first, then the cells, and the popup fits exactly.
+        let (name, matrix) = fitted_model_popup_columns(5, 368.);
+        assert_eq!(name, 96.);
+        assert!((250. - (136. - name) + matrix - 368.).abs() < 0.01);
+        // Cells never collapse below the clickable minimum.
+        assert_eq!(fitted_model_popup_columns(5, 100.), (96., 150.));
+    }
 
     #[test]
     fn zero_or_one_effort_level_has_no_degenerate_slider() {
@@ -1640,7 +1937,7 @@ mod native_model_popup_tests {
                 task_id: "popup-task".into(), context_cleared_at: None,
                 catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"high","name":"High","description":"More reasoning for difficult tasks."}]})).collect::<Vec<_>>()})),
                 usage_overview: None, catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });
@@ -1849,7 +2146,7 @@ mod native_model_popup_tests {
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"permission-task","provider":"codex","status":"running","archived":false,"sandbox":"read-only"}],"agents":[]}).into(),
                 task_id: "permission-task".into(), context_cleared_at: None, catalog: None, usage_overview: None,
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });
@@ -1866,7 +2163,10 @@ mod native_model_popup_tests {
         let panel = visual
             .debug_bounds("composer-permission-picker")
             .expect("permission level track");
-        assert!(panel.size.width >= px(280.) && panel.size.width <= px(370.));
+        assert!(
+            (super::popup_px(280.)..=super::popup_px(370.)).contains(&panel.size.width),
+            "permission picker width at the active interface scale: {panel:?}",
+        );
         assert!(panel.top() >= px(0.) && panel.bottom() <= px(800.));
         visual.read(|cx| {
             let pane = retained.as_ref().unwrap().read(cx);
@@ -1876,5 +2176,24 @@ mod native_model_popup_tests {
                 "opening never sends permission writes"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod curation_note_tests {
+    use super::model_choices;
+    use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn notes_attach_to_matching_models_without_changing_descriptions() {
+        let catalog = json!({
+            "models":[{"id":"a","name":"A","description":"Provider text"},{"id":"b","name":"B","description":"Other"}],
+            "curation":{"scope":"s","entries":[{"modelId":"a","enabled":true,"note":"Design concepting"},{"modelId":"b","enabled":true,"note":null},{"modelId":"gone","enabled":true,"note":"stale"}]}
+        });
+        let choices = model_choices(Some(&catalog));
+        assert_eq!(choices[0]["note"], "Design concepting");
+        assert_eq!(choices[0]["description"], "Provider text");
+        assert!(choices[1].get("note").is_none() || choices[1]["note"].is_null());
+        assert_eq!(choices.len(), 2);
     }
 }

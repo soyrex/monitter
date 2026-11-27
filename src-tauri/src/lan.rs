@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{BufReader, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -17,6 +17,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[path = "lan_tailscale.rs"]
+mod lan_tailscale;
 
 pub const PORT: u16 = 19_436;
 pub const TLS_PORT: u16 = 19_437;
@@ -47,6 +50,7 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     info: Info,
     access_code: Arc<Mutex<String>>,
+    listeners: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl Server {
@@ -74,28 +78,30 @@ impl Server {
         tls_config_path: PathBuf,
         require_access_code: bool,
     ) -> Result<Self, String> {
-        let addresses = lan_addresses();
+        let mut addresses = lan_addresses();
         let custom_tls = TlsConfig::load(&tls_config_path)?;
         let custom = custom_tls.is_some();
-        let tls = match custom_tls {
-            Some(config) => config,
-            None => TlsConfig::local(&tls_config_path, &addresses)?,
-        };
         let tls_listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, TLS_PORT))
             .map_err(|e| format!("LAN HTTPS server could not bind port {TLS_PORT}: {e}"))?;
-        // Custom public certificates retain the original loopback-only HTTP
-        // bridge. The per-install CA adds HTTPS while preserving HTTP LAN users.
-        let http_bind = if custom {
-            Ipv4Addr::LOCALHOST
-        } else {
-            Ipv4Addr::UNSPECIFIED
-        };
+        let tls_listener_v6 = bind_ipv6_listener(Ipv6Addr::UNSPECIFIED, TLS_PORT)?;
+        // Custom public certificates retain the loopback-only HTTP bridge.
+        let http_bind = if custom { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
         let listener = TcpListener::bind((http_bind, PORT))
             .map_err(|e| format!("LAN server could not bind {http_bind}:{PORT}: {e}"))?;
+        let listener_v6 = bind_ipv6_listener(
+            if custom { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED }, PORT)?;
+        if tls_listener_v6.is_none() || listener_v6.is_none() {
+            addresses.retain(IpAddr::is_ipv4);
+        }
+        let identity = lan_tailscale::discover(&addresses);
+        let http_names: Vec<String> = if custom { Vec::new() }
+            else { identity.into_iter().filter(|identity| !identity.addresses.is_empty()).map(|identity| identity.dns_name).collect() };
+        let tls = match custom_tls {
+            Some(config) => config,
+            None => TlsConfig::local_with_names(&tls_config_path, &addresses, &http_names)?,
+        };
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        tls_listener
-            .set_nonblocking(true)
-            .map_err(|e| e.to_string())?;
+        tls_listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let token = match load_access_code(&tls_config_path.with_file_name("lan-access-code"))? {
             Some(code) => code,
             None => random_token()?,
@@ -104,10 +110,11 @@ impl Server {
         let mut urls: Vec<_> = tls
             .hosts
             .iter()
-            .map(|host| format!("https://{host}:{TLS_PORT}/"))
+            .map(|host| format!("https://{}/", host_authority(host, TLS_PORT)))
             .collect();
         if !custom {
-            urls.extend(addresses.iter().map(|ip| format!("http://{ip}:{PORT}/")));
+            urls.extend(addresses.iter().map(|ip| format!("http://{}/", host_authority(&ip.to_string(), PORT))));
+            urls.extend(http_names.iter().map(|host| format!("http://{}/", host_authority(host, PORT))));
         }
         let info = Info {
             urls,
@@ -134,6 +141,7 @@ impl Server {
             let active = Arc::clone(&active);
             let auth_limiter = Arc::clone(&auth_limiter);
             let ca_pem = thread_ca.clone();
+            let http_names = http_names.clone();
             thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
@@ -155,6 +163,7 @@ impl Server {
                                 let tls_config = tls_config.clone();
                                 let tls_hosts = tls_hosts.clone();
                                 let ca_pem = ca_pem.clone();
+                                let http_names = http_names.clone();
                                 thread::spawn(move || {
                                     let Ok(token) = token.lock().map(|code| code.clone()) else {
                                         active.fetch_sub(1, Ordering::AcqRel);
@@ -182,7 +191,7 @@ impl Server {
                                             );
                                         }
                                     } else {
-                                        handle(
+                                        handle_with_names(
                                             stream,
                                             peer,
                                             service,
@@ -192,6 +201,7 @@ impl Server {
                                             require_access_code,
                                             None,
                                             ca_pem.as_deref(),
+                                            &http_names,
                                         );
                                     }
                                     active.fetch_sub(1, Ordering::AcqRel);
@@ -206,17 +216,24 @@ impl Server {
                 })
                 .map_err(|e| format!("Could not start LAN server thread: {e}"))
         };
-        launch(listener, None, None, "monitter-lan")?;
-        if let Err(error) = launch(
-            tls_listener,
-            Some(thread_tls),
-            Some(thread_hosts),
-            "monitter-lan-https",
-        ) {
+        let mut listeners = Vec::new();
+        let launched = (|| {
+            listeners.push(launch(listener, None, None, "monitter-lan")?);
+            if let Some(listener) = listener_v6 {
+                listeners.push(launch(listener, None, None, "monitter-lan-v6")?);
+            }
+            listeners.push(launch(tls_listener, Some(thread_tls.clone()), Some(thread_hosts.clone()), "monitter-lan-https")?);
+            if let Some(listener) = tls_listener_v6 {
+                listeners.push(launch(listener, Some(thread_tls), Some(thread_hosts), "monitter-lan-https-v6")?);
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(error) = launched {
             stop.store(true, Ordering::Release);
+            for listener in listeners { let _ = listener.join(); }
             return Err(error);
         }
-        Ok(Self { stop, info, access_code })
+        Ok(Self { stop, info, access_code, listeners: Mutex::new(listeners) })
     }
     pub(crate) fn set_access_code(&mut self, path: &Path, code: &str) -> Result<(), String> {
         let mut current = self.access_code.lock().map_err(|_| "LAN access-code lock failed.")?;
@@ -230,6 +247,11 @@ impl Server {
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        // Do not report stopped until all four listening sockets are released.
+        // Accepted requests keep their own bounded worker lifetime.
+        if let Ok(mut listeners) = self.listeners.lock() {
+            for listener in listeners.drain(..) { let _ = listener.join(); }
+        }
     }
 }
 
@@ -261,7 +283,12 @@ fn pem_certificate(der: &[u8]) -> String {
 }
 
 impl TlsConfig {
+    #[cfg(test)]
     fn local(config_path: &Path, addresses: &[IpAddr]) -> Result<Self, String> {
+        Self::local_with_names(config_path, addresses, &[])
+    }
+
+    fn local_with_names(config_path: &Path, addresses: &[IpAddr], names: &[String]) -> Result<Self, String> {
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
             KeyPair, KeyUsagePurpose,
@@ -367,11 +394,14 @@ impl TlsConfig {
             .map(|byte| format!("{byte:02X}"))
             .collect::<Vec<_>>()
             .join(":");
-        let hosts: Vec<String> = addresses
+        let mut hosts: Vec<String> = addresses
             .iter()
             .filter(|ip| local_ip(**ip))
             .map(ToString::to_string)
             .collect();
+        hosts.extend(names.iter().cloned());
+        hosts.sort();
+        hosts.dedup();
         let leaf_key =
             KeyPair::generate().map_err(|e| format!("Could not generate LAN TLS key: {e}"))?;
         let mut params = CertificateParams::new(hosts.clone())
@@ -526,7 +556,7 @@ struct Invoke {
 }
 
 fn handle<S: Read + Write>(
-    mut stream: S,
+    stream: S,
     peer: SocketAddr,
     service: Arc<Service>,
     token: &str,
@@ -536,19 +566,34 @@ fn handle<S: Read + Write>(
     tls_hosts: Option<&[String]>,
     ca_pem: Option<&str>,
 ) {
+    handle_with_names(stream, peer, service, token, roots, auth_limiter, require_access_code, tls_hosts, ca_pem, &[]);
+}
+
+fn handle_with_names<S: Read + Write>(
+    mut stream: S,
+    peer: SocketAddr,
+    service: Arc<Service>,
+    token: &str,
+    roots: &[PathBuf],
+    auth_limiter: &Mutex<AuthRateLimiter>,
+    require_access_code: bool,
+    tls_hosts: Option<&[String]>,
+    ca_pem: Option<&str>,
+    http_names: &[String],
+) {
     let result = (|| -> Result<(), String> {
         let request = read_request(&mut stream)?;
         if !local_ip(peer.ip()) {
             return reply(&mut stream, 403, "text/plain", b"LAN clients only", None);
         }
-        // Host must be a literal local address. This avoids trusting a DNS name
-        // that could be rebound after the browser has received the owner token.
+        // Only local IP literals or the exact self identity reported by the
+        // local Tailscale daemon are trusted. Never resolve a request Host.
         let valid_host = if let Some(expected) = tls_hosts {
             expected
                 .iter()
                 .any(|host| valid_tls_request_host(request.headers.get("host"), host))
         } else {
-            valid_host(request.headers.get("host"))
+            valid_http_request_host(request.headers.get("host"), http_names)
         };
         if !valid_host {
             return reply(&mut stream, 421, "text/plain", b"Invalid Host", None);
@@ -697,11 +742,11 @@ fn handle<S: Read + Write>(
 }
 
 fn valid_tls_request_host(host: Option<&String>, expected: &str) -> bool {
-    host.is_some_and(|host| host == &format!("{expected}:{TLS_PORT}"))
+    host.is_some_and(|host| host.eq_ignore_ascii_case(&host_authority(expected, TLS_PORT)))
 }
 
 fn same_tls_origin(origin: Option<&String>, expected: &str) -> bool {
-    origin.is_some_and(|origin| origin == &format!("https://{expected}:{TLS_PORT}"))
+    origin.is_some_and(|origin| origin.eq_ignore_ascii_case(&format!("https://{}", host_authority(expected, TLS_PORT))))
 }
 
 enum AuthCheck {
@@ -859,10 +904,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     };
     a.iter().zip(b).fold(0u8, |d, (x, y)| d | (*x ^ *y)) == 0
 }
+fn host_authority(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]:{port}") }
+    else { format!("{host}:{port}") }
+}
+
+fn valid_http_request_host(host: Option<&String>, names: &[String]) -> bool {
+    valid_host(host) || host.is_some_and(|host| names.iter().any(|name|
+        host.eq_ignore_ascii_case(&host_authority(name, PORT))))
+}
+
 fn valid_host(host: Option<&String>) -> bool {
     let Some(host) = host else { return false };
     let host = host.strip_suffix(&format!(":{PORT}")).unwrap_or(host);
-    host.parse::<IpAddr>().map(local_ip).unwrap_or(false)
+    if let Some(ip) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        ip.parse::<Ipv6Addr>().map(|ip| local_ip(IpAddr::V6(ip))).unwrap_or(false)
+    } else {
+        host.parse::<Ipv4Addr>().map(|ip| local_ip(IpAddr::V4(ip))).unwrap_or(false)
+    }
 }
 fn local_ip(ip: IpAddr) -> bool {
     match ip {
@@ -872,7 +931,8 @@ fn local_ip(ip: IpAddr) -> bool {
             let octets = ip.octets();
             ip.is_private() || ip.is_loopback() || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || ip.is_loopback() || ip.is_unique_local(), |ip| local_ip(IpAddr::V4(ip))),
     }
 }
 fn same_origin(origin: Option<&String>, host: Option<&String>, required: bool) -> bool {
@@ -1012,7 +1072,33 @@ fn random_token() -> Result<String, String> {
     Ok(token)
 }
 fn lan_addresses() -> Vec<IpAddr> {
-    let mut result = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let mut result = vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+    #[cfg(target_os = "linux")]
+    {
+        let mut interfaces = std::ptr::null_mut();
+        // getifaddrs owns the linked list until freeifaddrs is called.
+        if unsafe { libc::getifaddrs(&mut interfaces) } == 0 {
+            let mut current = interfaces;
+            while !current.is_null() {
+                let interface = unsafe { &*current };
+                if !interface.ifa_addr.is_null() {
+                    let family = unsafe { (*interface.ifa_addr).sa_family as i32 };
+                    if family == libc::AF_INET {
+                        let address = unsafe { &*(interface.ifa_addr as *const libc::sockaddr_in) };
+                        let ip = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+                        add_linux_interface_address(&mut result, interface.ifa_flags, ip);
+                    } else if family == libc::AF_INET6 {
+                        let address = unsafe { &*(interface.ifa_addr as *const libc::sockaddr_in6) };
+                        add_interface_address(&mut result, interface.ifa_flags & libc::IFF_UP as libc::c_uint != 0,
+                            IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr)));
+                    }
+                }
+                current = interface.ifa_next;
+            }
+            unsafe { libc::freeifaddrs(interfaces) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     if let Ok(output) = std::process::Command::new("/sbin/ifconfig").output() {
         let text = String::from_utf8_lossy(&output.stdout);
         for line in text.lines() {
@@ -1026,13 +1112,64 @@ fn lan_addresses() -> Vec<IpAddr> {
             }
         }
     }
+    result.retain(|ip| local_ip(*ip));
     result
+}
+
+fn bind_ipv6_listener(ip: Ipv6Addr, port: u16) -> Result<Option<TcpListener>, String> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let bind = || -> std::io::Result<TcpListener> {
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_only_v6(true)?;
+        socket.bind(&SocketAddr::new(IpAddr::V6(ip), port).into())?;
+        socket.listen(128)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket.into())
+    };
+    match bind() {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable)
+            || error.raw_os_error() == Some(if cfg!(windows) { 10047 } else { libc::EAFNOSUPPORT }) => Ok(None),
+        Err(error) => Err(format!("LAN server could not bind [{ip}]:{port}: {error}")),
+    }
+}
+
+fn add_interface_address(result: &mut Vec<IpAddr>, up: bool, ip: IpAddr) {
+    if up && !ip.is_loopback() && !ip.is_unspecified() && local_ip(ip) && !result.contains(&ip) {
+        result.push(ip);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn add_linux_interface_address(result: &mut Vec<IpAddr>, flags: libc::c_uint, ip: Ipv4Addr) {
+    add_interface_address(result, flags & libc::IFF_UP as libc::c_uint != 0, IpAddr::V4(ip));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_interface_addresses_filter_down_loopback_unspecified_and_duplicates() {
+        let mut addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let up = libc::IFF_UP as libc::c_uint;
+        let lan = Ipv4Addr::new(192, 168, 1, 42);
+        add_linux_interface_address(&mut addresses, 0, Ipv4Addr::new(10, 0, 0, 1));
+        add_linux_interface_address(&mut addresses, up, Ipv4Addr::LOCALHOST);
+        add_linux_interface_address(&mut addresses, up, Ipv4Addr::UNSPECIFIED);
+        add_linux_interface_address(&mut addresses, up, lan);
+        add_linux_interface_address(&mut addresses, up, lan);
+        assert_eq!(addresses, vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(lan)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_interface_discovery_includes_loopback_once() {
+        let addresses = lan_addresses();
+        assert_eq!(addresses.iter().filter(|ip| **ip == IpAddr::V4(Ipv4Addr::LOCALHOST)).count(), 1);
+    }
 
     #[test]
     fn tailscale_addresses_are_allowed_without_allowing_public_neighbors() {
@@ -1606,3 +1743,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 }
+
+#[cfg(test)]
+#[path = "lan_network_tests.rs"]
+mod network_tests;

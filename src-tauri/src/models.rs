@@ -18,6 +18,10 @@ use std::{
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_PAGES: usize = 32;
 
+#[path = "claude_models.rs"]
+mod claude;
+pub(crate) use claude::read_claude_catalog;
+
 pub(crate) fn read_codex_catalog(
     host: &Host,
     cwd: &str,

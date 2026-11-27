@@ -362,10 +362,11 @@ impl Render for SchedulePane {
             self.draft = self.drafts.get("").cloned().unwrap_or_default();
             self.load_fields(window, cx);
         }
+        let palette = crate::design::palette(&self.snapshot["settings"], window.appearance());
+        let stacked = window.viewport_size().width < px(520.);
         let mut list = div()
             .id("schedule-list")
-            .w(px(230.))
-            .h_full()
+            .flex_shrink_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -403,7 +404,8 @@ impl Render for SchedulePane {
         let mut editor = div()
             .id("schedule-editor")
             .flex_1()
-            .h_full()
+            .min_w_0()
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -591,7 +593,7 @@ impl Render for SchedulePane {
         }
         if let Some(error) = &self.error {
             editor = editor.child(
-                div().flex().flex_col().text_color(rgb(0xd35e5e)).children(
+                div().flex().flex_col().text_color(rgb(palette.err())).children(
                     error
                         .lines()
                         .map(|line| div().min_h(px(18.)).child(line.to_owned())),
@@ -621,7 +623,13 @@ impl Render for SchedulePane {
         history.retain(|run| field(run, "scheduleId") == self.selected);
         history.sort_by_key(|run| std::cmp::Reverse(run["firedAtMs"].as_i64().unwrap_or(0)));
         if history.is_empty() {
-            editor = editor.child("No recorded runs for this schedule.");
+            editor = editor.child(
+                div()
+                    .p(px(crate::design::space::INSET))
+                    .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                    .text_color(rgb(palette.muted))
+                    .child("No recorded runs for this schedule."),
+            );
         }
         for run in history {
             let mut text = format!(
@@ -646,7 +654,13 @@ impl Render for SchedulePane {
                 ),
             );
         }
-        div().size_full().flex().gap_3().child(list).child(editor)
+        if stacked {
+            list = list.w_full().max_h(px(140.));
+            div().size_full().flex().flex_col().gap_3().child(list).child(editor)
+        } else {
+            list = list.w(px(230.)).max_w(relative(0.4)).h_full();
+            div().size_full().flex().gap_3().child(list).child(editor.h_full())
+        }
     }
 }
 

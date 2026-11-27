@@ -4,6 +4,9 @@ import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runCargo } from './gpui-toolchain.mjs';
+import { buildLinuxBrowser } from './build-linux-browser.mjs';
+import { buildLinuxTray } from './build-linux-tray.mjs';
+import { lanProfile, publishLanWeb } from './publish-lan-web.mjs';
 import { checkBuildSpace, defaultTarget, recordDisk } from './gpui-disk.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -64,15 +67,25 @@ try {
 } catch { /* Source archives can be built without Git metadata. */ }
 console.log(`Building experimental GPUI desktop (${profile}, ${jobs} jobs).`);
 console.log('This is separate from the Tauri build:mac artifact and will not install or launch either app.');
+if (process.platform === 'linux') {
+  buildLinuxBrowser(root, targetDir, profile, jobs);
+  buildLinuxTray(root, targetDir, profile, jobs);
+}
 const cargoStatus = runCargo(cargoArgs, { cwd: root });
 if (cargoStatus !== 0) throw new Error(`GPUI cargo build failed with exit status ${cargoStatus}; no app bundle was staged.`);
 
 if (!existsSync(binary)) throw new Error(`Cargo succeeded but the GPUI executable is missing: ${binary}`);
 if (!existsSync(serverBinary)) throw new Error(`Cargo succeeded but the GPUI server is missing: ${serverBinary}`);
 if (process.platform === 'linux') {
+  const webBuild = join(root, 'build');
+  if (existsSync(join(webBuild, 'index.html'))) {
+    publishLanWeb(webBuild, join(lanProfile(), 'lan-web'));
+  } else {
+    console.warn('LAN client assets are absent. Run npm run build before enabling LAN access.');
+  }
   const artifacts = join(root, 'artifacts', 'gpui', profile);
   mkdirSync(artifacts, { recursive: true });
-  writeFileSync(join(artifacts, 'latest.json'), `${JSON.stringify({ app: binary, serverApp: serverBinary, profile, platform: 'linux', visualExport, performanceProfiling, sourceCommit, sourceDirty, builtAt: new Date().toISOString() }, null, 2)}\n`);
+  writeFileSync(join(artifacts, 'latest.json'), `${JSON.stringify({ app: binary, serverApp: serverBinary, browserHelper: join(targetDir, profile, 'monitter-native-browser'), trayHelper: join(targetDir, profile, 'monitter-tray'), profile, platform: 'linux', visualExport, performanceProfiling, sourceCommit, sourceDirty, builtAt: new Date().toISOString() }, null, 2)}\n`);
   console.log(`Built Linux GUI: ${binary}`);
   console.log(`Built independent Linux backend: ${serverBinary}`);
   process.exit(0);

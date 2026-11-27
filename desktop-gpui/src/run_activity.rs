@@ -520,7 +520,7 @@ fn thinking_row(
                 .ml_auto()
                 .flex_shrink_0()
                 .font_family(crate::design::FONT_MONO)
-                .text_size(px(9.))
+                .text_size(px(10.))
                 .text_color(cx.theme().muted_foreground)
                 .child(time),
         );
@@ -595,7 +595,7 @@ fn context_compaction_row(
                 .ml_auto()
                 .flex_shrink_0()
                 .font_family(crate::design::FONT_MONO)
-                .text_size(px(9.))
+                .text_size(px(10.))
                 .child(time),
         );
     }
@@ -608,7 +608,7 @@ fn reasoning_time(event: &Value, cx: &Context<RunActivityRow>) -> Option<AnyElem
             .ml_auto()
             .flex_shrink_0()
             .font_family(crate::design::FONT_MONO)
-            .text_size(px(9.))
+            .text_size(px(10.))
             .text_color(cx.theme().muted_foreground)
             .child(time)
             .into_any_element()
@@ -1472,7 +1472,12 @@ impl RunActivityRow {
                 detail_panel = detail_panel.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(0xff9f9f))
+                        .text_color(rgb(crate::custom_theme_render::ui(
+                            crate::custom_theme_render::dark(),
+                            "error",
+                        )
+                        .or_else(|| crate::design::monarchy_colors().map(|theme| theme.red))
+                        .unwrap_or(0xff9f9f)))
                         .child(error),
                 );
             }
@@ -1726,7 +1731,7 @@ impl RunActivityRow {
                                                 .ml_auto()
                                                 .flex_shrink_0()
                                                 .text_color(cx.theme().muted_foreground)
-                                                .text_size(px(9.))
+                                                .text_size(px(10.))
                                                 .child(time),
                                         )
                                     })

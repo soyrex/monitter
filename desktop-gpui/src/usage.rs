@@ -82,6 +82,25 @@ fn label(value: &Value, key: &str, fallback: &str) -> String {
     }
 }
 
+fn provider_source_label(source: &Value) -> String {
+    let provider = label(source, "provider", "Provider");
+    match source.get("accountLabel").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) {
+        Some(name) => format!("{provider} · {name}"),
+        None => provider,
+    }
+}
+
+#[cfg(test)]
+mod usage_account_label_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn account_label_is_omitted_when_unknown() {
+        assert_eq!(provider_source_label(&json!({"provider": "claude"})), "claude");
+        assert_eq!(provider_source_label(&json!({"provider": "claude", "accountLabel": "  "})), "claude");
+        assert_eq!(provider_source_label(&json!({"provider": "codex", "accountLabel": "Work"})), "codex · Work");
+    }
+}
+
 fn start_usage_overview_worker(
     service: DesktopService,
     policy: &'static str,
@@ -191,7 +210,7 @@ impl UsagePane {
         cx.notify();
     }
 
-    fn render_context(&self) -> AnyElement {
+    fn render_context(&self, palette: crate::design::Palette) -> AnyElement {
         let tasks = rows(&self.snapshot, "tasks");
         let messages = rows(&self.snapshot, "messages");
         let runs = self
@@ -205,7 +224,7 @@ impl UsagePane {
             .gap_2()
             .child("Task context windows");
         if tasks.is_empty() {
-            section = section.child("No tasks are available.");
+            section = section.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("No tasks are available."));
         }
         for task in tasks.iter().rev().take(24) {
             let task_id = text(task, "id");
@@ -259,7 +278,7 @@ impl UsagePane {
                 div()
                     .p_2()
                     .rounded_md()
-                    .bg(crate::design::surface_color(0x192333))
+                    .bg(crate::design::surface_color(palette.soft))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -290,11 +309,7 @@ impl UsagePane {
                 div()
                     .flex()
                     .justify_between()
-                    .child(format!(
-                        "{} · {}",
-                        label(source, "provider", "Provider"),
-                        label(source, "accountLabel", "account")
-                    ))
+                    .child(provider_source_label(source))
                     .child(if stale {
                         "stale".to_owned()
                     } else {
@@ -318,10 +333,10 @@ impl UsagePane {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            card = card.child(div().text_color(rgb(0xf87171)).child(error.to_owned()));
+            card = card.child(div().text_color(rgb(palette.err())).child(error.to_owned()));
         }
         if rows(source, "windows").is_empty() && rows(source, "balances").is_empty() {
-            card = card.child("No allowance values reported.");
+            card = card.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("No allowance values reported."));
         }
         for window in rows(source, "windows") {
             let used = number(&window, "used");
@@ -390,7 +405,7 @@ impl UsagePane {
             processes.len()
         ));
         if processes.is_empty() {
-            section = section.child("No process rows were reported.");
+            section = section.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("No process rows were reported."));
         }
         for process in processes {
             section = section.child(
@@ -482,19 +497,27 @@ impl Render for UsagePane {
         if let Some(error) = &self.usage_error {
             content = content.child(
                 div()
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Allowance refresh failed: {error}")),
             );
         }
-        content = content.child(self.render_context());
-        content = content.child("Provider allowances");
+        content = content.child(self.render_context(palette));
+        content = content.child(div().flex().flex_col().gap_1()
+            .child("Provider allowances")
+            .child(div().text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted))
+                .child("Only harnesses that an agent in this workspace uses are probed.")));
         if let Some(overview) = &self.overview {
             content = content.child(format!(
                 "Run history captured since {} · updated {}",
                 date(overview, "capturedSince"),
                 date(overview, "generatedAt")
             ));
-            for source in rows(overview, "subscriptions") {
+            let subscriptions = rows(overview, "subscriptions");
+            if subscriptions.is_empty() {
+                content = content.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted))
+                    .child("No agent harness here reports a subscription allowance. Recorded token and cost totals follow."));
+            }
+            for source in subscriptions {
                 content = content.child(self.render_provider_source(&source, palette));
             }
             content = content.child("Recorded usage totals");
@@ -530,7 +553,7 @@ impl Render for UsagePane {
         if let Some(error) = &self.metrics_error {
             content = content.child(
                 div()
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Process metrics failed: {error}")),
             );
         }

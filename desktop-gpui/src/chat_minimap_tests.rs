@@ -112,7 +112,9 @@ fn draw(visual: &mut VisualTestContext) {
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
 }
-fn fixture(cx: &mut TestAppContext) -> (
+fn fixture(
+    cx: &mut TestAppContext,
+) -> (
     Entity<MinimapHarness>,
     &mut VisualTestContext,
     super::super::minimap_preference::FixtureSelection,

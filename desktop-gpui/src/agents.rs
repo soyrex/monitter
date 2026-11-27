@@ -2,12 +2,15 @@
 //! Field map: AppSurface Agent/Host forms, AccessPicker, AcpAgentPicker and
 //! AgentModelPicker. Native avatar selection uses bounded local reads; redacted managed-extension assignment uses typed owner-service methods.
 use crate::design::ui_scaled_px as px;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use crate::settings::settings_design as ui;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{
     component::{
+        Disableable, Selectable,
         button::*,
-        input::{Input, InputState, Textarea, TextareaState},
-        Disableable,
+        checkbox::Checkbox,
+        input::{InputState, TextareaState},
+        select::{Select, SelectEvent, SelectItem, SelectState},
     },
     prelude::*,
     *,
@@ -16,12 +19,8 @@ use monitter_lib::{
     experimental_desktop::{DesktopService, ExtensionAssignmentKind, ExtensionAssignments},
     model::{Agent, Host},
 };
-use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    io::Read,
-    sync::Arc,
-};
+use serde_json::{Value, json};
+use std::{collections::HashMap, io::Read, sync::Arc};
 fn text(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or_default().to_owned()
 }
@@ -44,6 +43,15 @@ fn literal_arguments(value: &str) -> Vec<String> {
             .map(|line| line.trim_end_matches('\r').to_owned())
             .collect()
     }
+}
+// Switching harnesses starts from their default, never carries bypass access over.
+fn select_agent_provider(agent: &mut Value, provider: &str) {
+    agent["provider"] = json!(provider);
+    agent["sandbox"] = json!(if provider == "codex" {
+        "read-only"
+    } else {
+        "harness-configured"
+    });
 }
 fn avatar_format(bytes: &[u8]) -> Result<(&'static str, ImageFormat), String> {
     if bytes.len() > 2 * 1024 * 1024 {
@@ -78,6 +86,26 @@ fn avatar_image(agent: &Value) -> Option<Arc<Image>> {
     let bytes = STANDARD.decode(encoded).ok()?;
     let (_, format) = avatar_format(&bytes).ok()?;
     Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+/// Saved visibility/note for one model under a catalog scope, read from the
+/// draft's `modelCuration` list; absent means enabled with no note.
+fn curation_lookup(agent: &Value, scope: &str, id: &str) -> Option<(bool, String)> {
+    agent["modelCuration"].as_array()?.iter().find(|entry| {
+        text(entry, "scope") == scope && text(entry, "modelId") == id
+    }).map(|entry| (entry["enabled"].as_bool().unwrap_or(true), text(entry, "note")))
+}
+/// Update one draft preference, retaining every other scope's entries.
+fn curation_update(agent: &mut Value, scope: &str, id: &str, enabled: Option<bool>, note: Option<String>) {
+    let mut entries = agent["modelCuration"].as_array().cloned().unwrap_or_default();
+    let position = entries.iter().position(|entry| text(entry, "scope") == scope && text(entry, "modelId") == id);
+    let mut entry = position.map(|index| entries[index].clone()).unwrap_or_else(|| json!({"scope":scope,"modelId":id,"enabled":true,"note":null}));
+    if let Some(enabled) = enabled { entry["enabled"] = json!(enabled); }
+    if let Some(note) = note {
+        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        entry["note"] = if note.is_empty() { Value::Null } else { json!(note) };
+    }
+    match position { Some(index) => entries[index] = entry, None => entries.push(entry) }
+    agent["modelCuration"] = Value::Array(entries);
 }
 const AGENT_FIELDS: &[(&str, &str)] = &[
     ("name", "Name"),
@@ -159,6 +187,16 @@ enum Mode {
     Agents,
     Hosts,
 }
+#[derive(Clone, PartialEq)]
+struct RecordChoice {
+    id: SharedString,
+    label: SharedString,
+}
+impl SelectItem for RecordChoice {
+    type Value = SharedString;
+    fn title(&self) -> SharedString { self.label.clone() }
+    fn value(&self) -> &SharedString { &self.id }
+}
 enum Response {
     AgentDeleted(String),
     AgentSaved(Option<Value>),
@@ -172,7 +210,12 @@ enum Response {
 pub struct AgentHostPane {
     service: DesktopService,
     snapshot: Value,
+    embedded: bool,
+    width_design: f32,
     mode: Mode,
+    record_select: Entity<SelectState<Vec<RecordChoice>>>,
+    record_choices: Vec<RecordChoice>,
+    record_selection: String,
     agent: Value,
     host: Value,
     agent_form: Form,
@@ -194,9 +237,16 @@ pub struct AgentHostPane {
     assignments: Option<(String, ExtensionAssignments)>,
     catalog: Option<Value>,
     catalog_key: Option<String>,
+    /// Specialty-note editors, one per discovered model of the loaded catalog.
+    note_inputs: HashMap<String, Entity<InputState>>,
+    note_scope: Option<String>,
     _changes: Vec<Subscription>,
 }
 impl AgentHostPane {
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
+    }
+
     pub fn new(
         service: DesktopService,
         snapshot: Value,
@@ -217,10 +267,23 @@ impl AgentHostPane {
             .find(|host| text(host, "kind") == "local");
         let agent = json!({"id":"","name":"","description":"","instructions":"","provider":"codex","model":"","hostId":local.as_ref().map(|host|text(host,"id")).unwrap_or_default(),"cwd":local.as_ref().map(|host|text(host,"defaultCwd")).unwrap_or_default(),"color":"#3f9d6a","avatar":null,"expertise":[],"responsibilities":[],"skills":[],"collaborationEnabled":true,"terminalExecutionEnabled":false,"sandbox":"read-only","codexHome":null,"acp":null,"jevRouting":"inherit","jevDecisionsEnabled":false,"decisionBackend":"inherit","jevModelTiers":{"fast":"","balanced":"","strong":"","frontier":""}});
         let host = json!({"id":"","name":"","kind":"ssh","address":"","user":"","port":22,"identityFile":"","defaultCwd":"","codexPath":"","claudePath":"","opencodePath":"","hermesPath":""});
+        let record_select = cx.new(|cx| SelectState::new(Vec::<RecordChoice>::new(), None, window, cx));
+        changes.push(cx.subscribe_in(&record_select, window, |pane, _, event: &SelectEvent<Vec<RecordChoice>>, window, cx| {
+            if pane.busy { return; }
+            if let SelectEvent::Confirm(Some(id)) = event {
+                if pane.mode == Mode::Agents { pane.select_agent(id.as_ref(), window, cx); }
+                else { pane.select_host(id.as_ref(), window, cx); }
+            }
+        }));
         let mut pane = Self {
             service,
             snapshot,
+            embedded: false,
+            width_design: 0.,
             mode: Mode::Agents,
+            record_select,
+            record_choices: vec![],
+            record_selection: String::new(),
             agent,
             host,
             agent_form,
@@ -242,6 +305,8 @@ impl AgentHostPane {
             assignments: None,
             catalog: None,
             catalog_key: None,
+            note_inputs: HashMap::new(),
+            note_scope: None,
             _changes: changes,
         };
         pane.bind_agent(window, cx);
@@ -259,31 +324,43 @@ impl AgentHostPane {
     /// edited request, or replace fields the user edited after submitting.
     fn reconcile_saved_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((id, submitted, baseline)) = self.pending_agent_save.clone() {
-            if let Some(saved) = items(&self.snapshot, "agents").into_iter().find(|row| text(row, "id") == id) {
+            if let Some(saved) = items(&self.snapshot, "agents")
+                .into_iter()
+                .find(|row| text(row, "id") == id)
+            {
                 if baseline.as_ref() != Some(&saved) || saved == submitted {
                     if self.agent_value(cx) == submitted {
                         self.agent = saved;
                         self.bind_agent(window, cx);
                     }
-                    if self.agent_drafts.get(&id) == Some(&submitted) { self.agent_drafts.remove(&id); }
+                    if self.agent_drafts.get(&id) == Some(&submitted) {
+                        self.agent_drafts.remove(&id);
+                    }
                     self.pending_agent_save = None;
                 }
             }
         }
         if let Some((id, submitted, baseline)) = self.pending_host_save.clone() {
-            if let Some(saved) = items(&self.snapshot, "hosts").into_iter().find(|row| text(row, "id") == id) {
+            if let Some(saved) = items(&self.snapshot, "hosts")
+                .into_iter()
+                .find(|row| text(row, "id") == id)
+            {
                 if baseline.as_ref() != Some(&saved) || saved == submitted {
                     if self.host_value(cx).ok().as_ref() == Some(&submitted) {
                         self.host = saved;
                         self.bind_host(window, cx);
                     }
-                    if self.host_drafts.get(&id) == Some(&submitted) { self.host_drafts.remove(&id); }
+                    if self.host_drafts.get(&id) == Some(&submitted) {
+                        self.host_drafts.remove(&id);
+                    }
                     self.pending_host_save = None;
                 }
             }
         }
     }
     fn bind_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_inputs.clear();
+        self.note_scope = None;
         self.avatar_epoch = self.avatar_epoch.wrapping_add(1);
         self.avatar_preview = avatar_image(&self.agent);
         for (key, _) in AGENT_FIELDS {
@@ -333,13 +410,14 @@ impl AgentHostPane {
         }
         value["instructions"] = json!(self.agent_form.read("instructions", cx));
         for key in ["expertise", "responsibilities", "skills"] {
-            value[key] = json!(self
-                .agent_form
-                .read(key, cx)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>());
+            value[key] = json!(
+                self.agent_form
+                    .read(key, cx)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+            );
         }
         let home = self.agent_form.read("codexHome", cx);
         value["codexHome"] = if home.trim().is_empty() {
@@ -354,6 +432,15 @@ impl AgentHostPane {
         } else {
             json!({"command":command.trim(),"args":literal_arguments(&args)})
         };
+        if let Some(scope) = &self.note_scope {
+            for (id, input) in &self.note_inputs {
+                let note = input.read(cx).value().to_string();
+                let saved = curation_lookup(&value, scope, id).map(|(_, note)| note).unwrap_or_default();
+                if note.split_whitespace().collect::<Vec<_>>().join(" ") != saved {
+                    curation_update(&mut value, scope, id, None, Some(note));
+                }
+            }
+        }
         value["jevModelTiers"] = json!({"fast":self.agent_form.read("tierFast",cx),"balanced":self.agent_form.read("tierBalanced",cx),"strong":self.agent_form.read("tierStrong",cx),"frontier":self.agent_form.read("tierFrontier",cx)});
         value
     }
@@ -362,12 +449,13 @@ impl AgentHostPane {
         for (key, _) in HOST_FIELDS {
             value[*key] = json!(self.host_form.read(key, cx));
         }
-        value["port"] = json!(self
-            .host_form
-            .read("port", cx)
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| "SSH port must be an integer from 0 to 65535.")?);
+        value["port"] = json!(
+            self.host_form
+                .read("port", cx)
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| "SSH port must be an integer from 0 to 65535.")?
+        );
         // Reuse the shared Rust model at the command boundary; the retained
         // native widgets own editing state rather than a generic JSON editor.
         serde_json::from_value::<Host>(value.clone())
@@ -378,6 +466,9 @@ impl AgentHostPane {
         self.mode = Mode::Agents;
         self.agent_drafts
             .insert(text(&self.agent, "id"), self.agent_value(cx));
+        // A catalog and its note editors belong to the agent they were read for.
+        self.catalog = None;
+        self.catalog_key = None;
         if let Some(agent) = self.agent_drafts.get(id).cloned().or_else(|| {
             items(&self.snapshot, "agents")
                 .into_iter()
@@ -570,6 +661,25 @@ impl AgentHostPane {
         .detach();
         cx.notify();
     }
+    /// Lazily create one note editor per discovered model of the loaded
+    /// catalog. A new scope (provider/host/account switch) starts fresh editors.
+    fn ensure_note_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = self.catalog.as_ref().map(|c| text(&c["curation"], "scope")).filter(|s| !s.is_empty());
+        if scope != self.note_scope {
+            self.note_inputs.clear();
+            self.note_scope = scope.clone();
+        }
+        let (Some(scope), Some(catalog)) = (scope, self.catalog.clone()) else { return };
+        for entry in items(&catalog["curation"], "entries") {
+            let id = text(&entry, "modelId");
+            if self.note_inputs.contains_key(&id) { continue; }
+            let note = curation_lookup(&self.agent, &scope, &id).map(|(_, n)| n).unwrap_or_else(|| text(&entry, "note"));
+            let input = cx.new(|cx| InputState::new(window, cx));
+            input.update(cx, |input, cx| input.set_value(note, window, cx));
+            self._changes.push(cx.observe(&input, |_, _, cx| cx.notify()));
+            self.note_inputs.insert(id, input);
+        }
+    }
     fn launch_key(value: &Value) -> String {
         json!({"provider":value["provider"],"hostId":value["hostId"],"cwd":value["cwd"],"codexHome":value["codexHome"],"acp":value["acp"]}).to_string()
     }
@@ -608,7 +718,11 @@ impl AgentHostPane {
         self.invoke(
             "save_agent",
             json!({"agent":value}),
-            Response::AgentSaved(items(&self.snapshot, "agents").into_iter().find(|row| text(row, "id") == text(&self.agent, "id"))),
+            Response::AgentSaved(
+                items(&self.snapshot, "agents")
+                    .into_iter()
+                    .find(|row| text(row, "id") == text(&self.agent, "id")),
+            ),
             cx,
         );
     }
@@ -619,7 +733,11 @@ impl AgentHostPane {
                 self.invoke(
                     "save_host",
                     json!({"host":host}),
-                    Response::HostSaved(items(&self.snapshot, "hosts").into_iter().find(|row| text(row, "id") == text(&self.host, "id"))),
+                    Response::HostSaved(
+                        items(&self.snapshot, "hosts")
+                            .into_iter()
+                            .find(|row| text(row, "id") == text(&self.host, "id")),
+                    ),
                     cx,
                 );
             }
@@ -633,24 +751,42 @@ impl AgentHostPane {
 impl Render for AgentHostPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reconcile_saved_editors(window, cx);
+        self.ensure_note_inputs(window, cx);
+        let palette = crate::design::palette(&self.snapshot["settings"], window.appearance());
+        let stacked = ui::master_detail_compact(self.width_design);
+        let measurement_owner = cx.weak_entity();
+        let measurement = canvas(
+            move |bounds, window, cx| {
+                let width = bounds.size.width / px(1.);
+                let owner = measurement_owner.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = owner.update(cx, |pane, cx| {
+                        if (pane.width_design - width).abs() > 1. {
+                            pane.width_design = width;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+            |_, _, _, _| (),
+        ).absolute().size_full();
         let mut nav = div()
             .id("agent-host-index")
-            .w(px(210.))
-            .flex_shrink_0()
-            .h_full()
+            .debug_selector(|| "agent-host-index".into())
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
-            .overflow_y_scroll()
+            .when(!self.embedded, |nav| nav.overflow_y_scroll())
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new("agents-mode")
+                        ui::button("agents-mode")
                             .compact()
                             .label("Agents")
+                            .selected(self.mode == Mode::Agents)
                             .disabled(self.busy)
                             .on_click(cx.listener(|pane, _, _, cx| {
                                 pane.mode = Mode::Agents;
@@ -658,9 +794,10 @@ impl Render for AgentHostPane {
                             })),
                     )
                     .child(
-                        Button::new("hosts-mode")
+                        ui::button("hosts-mode")
                             .compact()
                             .label("Hosts")
+                            .selected(self.mode == Mode::Hosts)
                             .disabled(self.busy)
                             .on_click(cx.listener(|pane, _, _, cx| {
                                 pane.mode = Mode::Hosts;
@@ -676,32 +813,54 @@ impl Render for AgentHostPane {
                 "hosts"
             },
         );
-        for record in records {
-            let id = text(&record, "id");
-            let mode = self.mode;
-            nav = nav.child(
-                Button::new(SharedString::from(format!("record-{id}")))
-                    .compact()
-                    .label(format!(
-                        "{}{}",
-                        text(&record, "name"),
-                        if record["internal"] == true {
-                            " · internal"
-                        } else {
-                            ""
-                        }
-                    ))
+        let choices: Vec<RecordChoice> = records.iter().map(|record| RecordChoice {
+            id: text(record, "id").into(),
+            label: format!("{}{}", text(record, "name"), if record["internal"] == true { " · internal" } else { "" }).into(),
+        }).collect();
+        let selected = if self.mode == Mode::Agents { text(&self.agent, "id") } else { text(&self.host, "id") };
+        // Refresh the retained native menu only when its data or identity changes.
+        if self.record_choices != choices || self.record_selection != selected {
+            self.record_choices = choices.clone();
+            self.record_selection = selected.clone();
+            self.record_select.update(cx, |state, cx| {
+                state.set_items(choices.clone(), window, cx);
+                state.set_selected_value(&SharedString::from(selected.clone()), window, cx);
+            });
+        }
+        if stacked {
+            nav = nav.child(div().debug_selector(|| "agent-host-record-select".into()).child(ui::field(
+                if self.mode == Mode::Agents { "Agent" } else { "Host" }, "",
+                Select::new(&self.record_select).w_full()
+                    .h(ui::control_height(ui::FIELD_HEIGHT, 13.))
+                    .line_height(relative(1.25)).px(px(12.)).py(px(8.))
+                    .rounded(ui::control_radius(palette))
+                    .bg(crate::design::surface_color(palette.fill(1)))
+                    .border_color(rgb(palette.hairline(1))).text_size(ui::font(13.))
+                    .placeholder(if self.mode == Mode::Agents { "New agent" } else { "New SSH host" })
+                    .disabled(self.busy), palette)));
+        } else {
+            for record in records {
+                let id = text(&record, "id");
+                let mode = self.mode;
+                let is_selected = id == selected;
+                nav = nav.child(ui::button(SharedString::from(format!("record-{id}")))
+                    .compact().w_full().justify_start().selected(is_selected)
+                    .child(div().min_w_0().whitespace_normal().text_left().child(format!("{}{}", text(&record, "name"),
+                        if record["internal"] == true { " · internal" } else { "" })))
                     .disabled(self.busy)
                     .on_click(cx.listener(move |pane, _, window, cx| {
-                        if mode == Mode::Agents {
-                            pane.select_agent(&id, window, cx);
-                        } else {
-                            pane.select_host(&id, window, cx);
-                        }
-                    })),
-            );
+                        if mode == Mode::Agents { pane.select_agent(&id, window, cx); }
+                        else { pane.select_host(&id, window, cx); }
+                    })));
+            }
         }
-        nav=nav.child(Button::new("new-record").label(if self.mode==Mode::Agents{"New agent"}else{"New SSH host"}).disabled(self.busy)
+        nav = if stacked {
+            nav.w_full().flex_shrink_0()
+        } else {
+            nav.w(ui::master_detail_index_width(self.width_design)).min_w_0().flex_shrink_0()
+                .when(!self.embedded, |nav| nav.h_full())
+        };
+        nav=nav.child(ui::button("new-record").label(if self.mode==Mode::Agents{"New agent"}else{"New SSH host"}).disabled(self.busy)
             .on_click(cx.listener(|pane,_,window,cx| {
                 if pane.mode==Mode::Agents {
                     pane.agent_drafts.insert(text(&pane.agent,"id"),pane.agent_value(cx));
@@ -713,39 +872,59 @@ impl Render for AgentHostPane {
                     pane.host=json!({"id":"","name":"","kind":"ssh","address":"","user":"","port":22,"identityFile":"","defaultCwd":"","codexPath":"","claudePath":"","opencodePath":"","hermesPath":""});pane.probe=None;pane.bind_host(window,cx);
                 };pane.error=None;cx.notify();
             })));
-        let mut form = div()
-            .id("agent-host-form")
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5();
+        let mut form = ui::card(
+            if self.mode == Mode::Agents {
+                "Agent configuration"
+            } else {
+                "Host configuration"
+            },
+            "",
+            palette,
+        )
+        .id("agent-host-form")
+        .debug_selector(|| "agent-host-form".into())
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .when(!self.embedded, |form| form.overflow_y_scroll())
+        .gap(px(ui::FIELD_GAP));
         if let Some(error) = &self.error {
-            form = form.child(format!("Error: {error}"));
+            form = form.child(ui::error(error.clone(), palette));
         }
         if let Some(notice) = &self.notice {
-            form = form.child(notice.clone());
+            form = form.child(ui::hint(notice.clone(), palette));
         }
         if self.mode == Mode::Agents {
             if self.agent.is_null() {
-                return div()
-                    .size_full()
-                    .flex()
-                    .child(nav)
-                    .child(form.child("Choose another agent or create a new agent."));
+                let palette =
+                    crate::design::palette(&self.snapshot["settings"], window.appearance());
+                let root = if self.embedded && stacked {
+                    div().w_full().min_w_0().flex().flex_col().gap(px(16.))
+                } else if self.embedded {
+                    div().w_full().min_w_0().flex().gap(px(16.))
+                } else if stacked {
+                    div().size_full().flex().flex_col()
+                } else {
+                    div().size_full().flex()
+                };
+                return root.relative().child(measurement).child(nav).child(
+                    form.child(
+                        div()
+                            .p(px(crate::design::space::INSET))
+                            .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                            .text_color(rgb(palette.muted))
+                            .child("Choose another agent or create a new agent."),
+                    ),
+                );
             }
             let draft = self.agent_value(cx);
             let internal = draft["internal"] == true;
-            form=form.child(div().text_xl().child("Agent configuration"))
-                .child("These settings apply to newly created chats. Existing CLI authentication and native sessions are preserved.")
+            form=form.child(ui::hint("These settings apply to newly created chats. Existing CLI authentication and native sessions are preserved.", palette))
                 ;
             for (key, provider, label, command, args) in [
                 ("codex", "codex", "Codex", None, None),
                 ("claude", "claude", "Claude Code", None, None),
-                ("opencode", "opencode", "OpenCode", None, None),
+                ("opencode", "acp", "OpenCode", Some("opencode"), Some("acp")),
                 ("hermes", "acp", "Hermes Agent", Some("hermes"), Some("acp")),
                 ("omp", "acp", "OMP (Oh My Pi)", Some("omp"), Some("acp")),
                 ("mona", "acp", "Mona", Some("mona-acp"), Some("")),
@@ -766,12 +945,12 @@ impl Render for AgentHostPane {
                 ),
             ] {
                 form = form.child(
-                    Button::new(key)
+                    ui::button(key)
                         .compact()
                         .label(label)
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, window, cx| {
-                            pane.agent["provider"] = json!(provider);
+                            select_agent_provider(&mut pane.agent, provider);
                             pane.catalog = None;
                             pane.verification = None;
                             pane.candidates.clear();
@@ -787,9 +966,6 @@ impl Render for AgentHostPane {
                                 window,
                                 cx,
                             );
-                            if provider == "acp" {
-                                pane.agent["sandbox"] = json!("harness-configured");
-                            }
                             cx.notify();
                         })),
                 );
@@ -804,16 +980,20 @@ impl Render for AgentHostPane {
                 if key.starts_with("tier") && text(&draft, "jevRouting") == "off" {
                     continue;
                 }
-                form = form.child(*label).child(
-                    Input::new(self.agent_form.inputs.get(key).unwrap())
+                form = form.child(ui::field(
+                    *label,
+                    "",
+                    ui::input(self.agent_form.inputs.get(key).unwrap(), palette)
+                        .aria_label(*label)
                         .disabled(self.busy || (internal && *key == "name")),
-                );
+                    palette,
+                ));
             }
-            form = form.child("Saved target host");
+            form = form.child(ui::label("Saved target host", palette));
             for host in items(&self.snapshot, "hosts") {
                 let id = text(&host, "id");
                 form = form.child(
-                    Button::new(SharedString::from(format!("agent-host-{id}")))
+                    ui::button(SharedString::from(format!("agent-host-{id}")))
                         .compact()
                         .label(format!(
                             "{} · {}{}",
@@ -855,18 +1035,26 @@ impl Render for AgentHostPane {
                     }
                 }
             };
+            let choices = crate::composer_footer::permission_choices(&provider, &draft["acp"]);
             for (level, label) in [
                 ("read-only", "Read only"),
-                ("auto-approve-edits", "Auto-approve edits"),
+                (
+                    "auto-approve-edits",
+                    if provider == "codex" {
+                        "Auto-approve edits"
+                    } else {
+                        "Harness configured"
+                    },
+                ),
                 ("full-access", "Full access"),
             ] {
                 let supported = match level {
-                    "read-only" => !hermes && !gemini && !omp,
-                    "full-access" => !hermes && !omp,
-                    _ => true,
+                    "read-only" => choices.0,
+                    "full-access" => choices.2,
+                    _ => choices.1,
                 };
                 form = form.child(
-                    Button::new(level)
+                    ui::button(level)
                         .compact()
                         .label(format!(
                             "{}{}{}",
@@ -877,19 +1065,15 @@ impl Render for AgentHostPane {
                         .disabled(self.busy || !supported)
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             let provider = text(&pane.agent, "provider");
-                            pane.agent["sandbox"] = json!(match level {
-                                "read-only" => "read-only",
-                                "full-access" => "yolo",
-                                _ =>
-                                    if provider == "codex" {
-                                        "workspace-write"
-                                    } else {
-                                        "harness-configured"
-                                    },
-                            });
+                            pane.agent["sandbox"] = json!(
+                                crate::composer_footer::stored_permission_for(&provider, level)
+                            );
                             cx.notify();
                         })),
                 );
+            }
+            if provider == "opencode" {
+                form = form.child("OpenCode uses its configured permission policy; read-only and full-access modes are unavailable.");
             }
             if hermes {
                 form=form.child("Hermes uses its configured permission policy; read-only and full-access modes are unavailable.");
@@ -910,7 +1094,7 @@ impl Render for AgentHostPane {
             ] {
                 let enabled = draft[key] == true;
                 form = form.child(
-                    Button::new(key)
+                    ui::button(key)
                         .compact()
                         .label(format!("{}: {}", label, if enabled { "on" } else { "off" }))
                         .disabled(self.busy || (internal && key == "collaborationEnabled"))
@@ -921,14 +1105,17 @@ impl Render for AgentHostPane {
                 );
             }
             form = form.child("System One backend applies to routing and advisory decisions. Inherit uses the global setting. Monitter starts the configured local Laya service on demand when its model is available. If it requires authentication, save LAYA_API_KEY in Environment & Secrets.");
-            for (backend, label) in [("inherit", "Use global setting"), ("type_safe", "TypeSafe"), ("laya", "Laya local")] {
+            for (backend, label) in [
+                ("inherit", "Use global setting"),
+                ("type_safe", "TypeSafe"),
+                ("laya", "Laya local"),
+            ] {
                 form = form.child(
-                    Button::new(format!("decision-backend-{backend}"))
+                    ui::button(format!("decision-backend-{backend}"))
                         .compact()
                         .label(format!(
                             "System One backend: {label}{}",
-                            if (text(&draft, "decisionBackend").is_empty()
-                                && backend == "inherit")
+                            if (text(&draft, "decisionBackend").is_empty() && backend == "inherit")
                                 || text(&draft, "decisionBackend") == backend
                             {
                                 " ✓"
@@ -943,14 +1130,21 @@ impl Render for AgentHostPane {
                         })),
                 );
             }
-            for (mode, label) in [("inherit", "Use global setting"), ("off", "Off"), ("recommend", "Recommend only"), ("safe_auto", "Safe auto-route")] {
+            for (mode, label) in [
+                ("inherit", "Use global setting"),
+                ("off", "Off"),
+                ("recommend", "Recommend only"),
+                ("safe_auto", "Safe auto-route"),
+            ] {
                 form = form.child(
-                    Button::new(mode)
+                    ui::button(mode)
                         .compact()
                         .label(format!(
                             "System One routing: {}{}",
                             label,
-                            if text(&draft, "jevRouting") == mode || (text(&draft, "jevRouting").is_empty() && mode == "inherit") {
+                            if text(&draft, "jevRouting") == mode
+                                || (text(&draft, "jevRouting").is_empty() && mode == "inherit")
+                            {
                                 " ✓"
                             } else {
                                 ""
@@ -967,14 +1161,18 @@ impl Render for AgentHostPane {
                 if *key == "acpArgs" && text(&draft, "provider") != "acp" {
                     continue;
                 }
-                form = form.child(*label).child(
-                    Textarea::new(self.agent_form.areas.get(key).unwrap())
+                form = form.child(ui::field(
+                    *label,
+                    "",
+                    ui::textarea(self.agent_form.areas.get(key).unwrap(), palette)
+                        .aria_label(*label)
                         .h(px(if *key == "instructions" { 140. } else { 80. }))
                         .disabled(self.busy),
-                );
+                    palette,
+                ));
             }
             form = form.child(
-                Button::new("choose-avatar")
+                ui::button("choose-avatar")
                     .label("Choose avatar…")
                     .disabled(self.busy)
                     .on_click(cx.listener(|pane, _, _, cx| pane.choose_avatar(cx))),
@@ -984,7 +1182,7 @@ impl Render for AgentHostPane {
             }
             if !draft["avatar"].is_null() {
                 form = form.child("Avatar is saved with this profile.").child(
-                    Button::new("remove-avatar")
+                    ui::button("remove-avatar")
                         .compact()
                         .label("Remove avatar")
                         .disabled(self.busy)
@@ -998,7 +1196,7 @@ impl Render for AgentHostPane {
             }
             if text(&draft, "provider") == "codex" {
                 form = form.child(
-                    Button::new("codex-accounts")
+                    ui::button("codex-accounts")
                         .label("List existing local Codex homes")
                         .disabled(self.busy)
                         .on_click(cx.listener(|pane, _, _, cx| {
@@ -1008,7 +1206,7 @@ impl Render for AgentHostPane {
                 for account in &self.accounts {
                     let home = text(account, "home");
                     form = form.child(
-                        Button::new(SharedString::from(format!("account-{home}")))
+                        ui::button(SharedString::from(format!("account-{home}")))
                             .compact()
                             .label(format!("{} · {}", text(account, "label"), home))
                             .disabled(self.busy)
@@ -1022,12 +1220,12 @@ impl Render for AgentHostPane {
             }
             if text(&draft, "provider") == "acp" {
                 form=form.child("Arguments are literal argv rows, without shell quoting. Use existing sign-in/environment; do not put secrets in arguments.")
-                    .child(Button::new("discover-acp").label("Discover installed compatible launchers").disabled(self.busy||text(&draft,"hostId").is_empty())
+                    .child(ui::button("discover-acp").label("Discover installed compatible launchers").disabled(self.busy||text(&draft,"hostId").is_empty())
                         .on_click(cx.listener(|pane,_,_,cx|pane.invoke("discover_acp_agents",json!({"hostId":pane.agent["hostId"]}),Response::Discovery,cx))));
                 for (index, candidate) in self.candidates.iter().enumerate() {
                     let launch = candidate["launch"].clone();
                     form = form.child(
-                        Button::new(SharedString::from(format!("candidate-{index}")))
+                        ui::button(SharedString::from(format!("candidate-{index}")))
                             .label(format!(
                                 "{} · {} · detected {}",
                                 text(candidate, "name"),
@@ -1050,7 +1248,7 @@ impl Render for AgentHostPane {
                             })),
                     );
                 }
-                form=form.child(Button::new("verify-acp").label("Verify initialize handshake (no model turn)").disabled(self.busy||draft["acp"].is_null())
+                form=form.child(ui::button("verify-acp").label("Verify initialize handshake (no model turn)").disabled(self.busy||draft["acp"].is_null())
                     .on_click(cx.listener(|pane,_,_,cx|{let draft=pane.agent_value(cx);pane.invoke("verify_acp_agent",json!({"hostId":draft["hostId"],"launch":draft["acp"]}),Response::Verification,cx);})))
                     .child("Detection/handshake does not prove authentication or a working model turn.");
                 if let Some(verified) = &self.verification {
@@ -1066,7 +1264,7 @@ impl Render for AgentHostPane {
             }
             let persisted = self.persisted_runtime(cx);
             form = form.child(
-                Button::new("agent-models")
+                ui::button("agent-models")
                     .label("Read saved harness model catalog")
                     .disabled(self.busy || !persisted)
                     .on_click(cx.listener(|pane, _, _, cx| {
@@ -1074,7 +1272,7 @@ impl Render for AgentHostPane {
                         let key = Self::launch_key(&draft);
                         pane.invoke(
                             "get_model_catalog",
-                            json!({"target":{"agentId":draft["id"],"refresh":true}}),
+                            json!({"target":{"agentId":draft["id"],"refresh":true,"includeHidden":true}}),
                             Response::Models(key),
                             cx,
                         );
@@ -1092,13 +1290,56 @@ impl Render for AgentHostPane {
                         text(catalog, "source"),
                         text(catalog, "warning")
                     ));
+                    let scope = text(&catalog["curation"], "scope");
+                    let entries = items(&catalog["curation"], "entries");
+                    if !scope.is_empty() {
+                        let enabled_count = entries.iter().filter(|entry| {
+                            curation_lookup(&draft, &scope, &text(entry, "modelId")).map(|(enabled, _)| enabled).unwrap_or(entry["enabled"] != false)
+                        }).count();
+                        form = form.child(format!(
+                            "Pickers for this agent show the {enabled_count} of {} discovered models that are checked. Chats keep their active model even if it is hidden.",
+                            entries.len()
+                        ));
+                        if enabled_count == 0 && !entries.is_empty() {
+                            form = form.child("No model is checked: pickers will show only each chat's active model until you check one.");
+                        }
+                    }
                     for model in items(catalog, "models") {
                         let id = text(&model, "id");
-                        form = form.child(
-                            Button::new(SharedString::from(format!("agent-model-{id}")))
+                        let saved = entries.iter().find(|entry| text(entry, "modelId") == id);
+                        let enabled = curation_lookup(&draft, &scope, &id).map(|(enabled, _)| enabled)
+                            .unwrap_or_else(|| saved.map(|entry| entry["enabled"] != false).unwrap_or(true));
+                        let is_default = text(&draft, "model") == id;
+                        let mut row = div().flex().flex_col().gap(px(4.));
+                        if !scope.is_empty() {
+                            let (toggle_scope, toggle_id) = (scope.clone(), id.clone());
+                            row = row.child(
+                                Checkbox::new(SharedString::from(format!("agent-model-enabled-{id}")))
+                                    .label(format!("Show {}", text(&model, "name")))
+                                    .checked(enabled)
+                                    .disabled(self.busy)
+                                    .on_change(cx.listener(move |pane, value: &bool, _, cx| {
+                                        curation_update(&mut pane.agent, &toggle_scope, &toggle_id, Some(*value), None);
+                                        cx.notify();
+                                    })),
+                            );
+                            if let Some(input) = self.note_inputs.get(&id) {
+                                row = row.child(ui::field(
+                                    "Specialty note (optional)",
+                                    "",
+                                    ui::input(input, palette).aria_label(format!("Specialty note for {}", text(&model, "name"))).disabled(self.busy),
+                                    palette,
+                                ));
+                            }
+                            if is_default && !enabled {
+                                row = row.child("This is the agent's default model and is hidden; new chats still start on it.");
+                            }
+                        }
+                        form = form.child(row.child(
+                            ui::button(SharedString::from(format!("agent-model-{id}")))
                                 .compact()
                                 .label(format!(
-                                    "{} · {}",
+                                    "Use as default · {} · {}",
                                     text(&model, "name"),
                                     text(&model, "description")
                                 ))
@@ -1107,27 +1348,14 @@ impl Render for AgentHostPane {
                                     pane.agent_form.set("model", id.clone(), window, cx);
                                     cx.notify();
                                 })),
-                        );
+                        ));
                     }
                 }
             }
-            form = form
-                .child(
-                    Button::new("save-agent")
-                        .primary()
-                        .label(if self.busy {
-                            "Working…"
-                        } else {
-                            "Save agent"
-                        })
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|pane, _, _, cx| pane.save_agent(cx))),
-                )
-                .child("Extension configuration and secrets editors remain separate native work.");
             let saved_id = text(&self.agent, "id");
             if !saved_id.is_empty() && !internal {
                 form = form.child(
-                    Button::new("refresh-assignments")
+                    ui::button("refresh-assignments")
                         .label("Refresh extension assignments")
                         .disabled(self.busy)
                         .on_click(
@@ -1148,7 +1376,7 @@ impl Render for AgentHostPane {
                             let revision = assignments.revision.clone();
                             form =
                                 form.child(
-                                    Button::new(SharedString::from(format!(
+                                    ui::button(SharedString::from(format!(
                                         "extension-{:?}-{id}",
                                         kind
                                     )))
@@ -1191,9 +1419,15 @@ impl Render for AgentHostPane {
                 }
             }
             let id = text(&self.agent, "id");
+            let mut footer = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.));
             if !id.is_empty() && !internal {
-                form = form.child(
-                    Button::new("request-agent-removal")
+                footer = footer.child(
+                    ui::button("request-agent-removal")
                         .label("Remove agent…")
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, _, cx| {
@@ -1201,7 +1435,21 @@ impl Render for AgentHostPane {
                             cx.notify();
                         })),
                 );
+            } else {
+                footer = footer.child(div());
             }
+            footer = footer.child(
+                ui::button("save-agent")
+                    .primary()
+                    .label(if self.busy {
+                        "Working…"
+                    } else {
+                        "Save agent"
+                    })
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|pane, _, _, cx| pane.save_agent(cx))),
+            );
+            form = form.child(ui::divider(palette)).child(footer);
             if let Some(id) = self.removal.clone() {
                 let count = items(&self.snapshot, "tasks")
                     .iter()
@@ -1215,7 +1463,7 @@ impl Render for AgentHostPane {
                 ] {
                     let target = id.clone();
                     removal = removal.child(
-                        Button::new(handling)
+                        ui::button(handling)
                             .label(label)
                             .disabled(self.busy)
                             .on_click(cx.listener(move |pane, _, _, cx| {
@@ -1229,7 +1477,7 @@ impl Render for AgentHostPane {
                     );
                 }
                 removal = removal.child(
-                    Button::new("cancel-agent-removal")
+                    ui::button("cancel-agent-removal")
                         .label("Cancel")
                         .disabled(self.busy)
                         .on_click(cx.listener(|pane, _, _, cx| {
@@ -1240,11 +1488,10 @@ impl Render for AgentHostPane {
                 form = form.child(removal);
             }
         } else {
-            form=form.child(div().text_xl().child("Host configuration"))
-                .child("SSH uses saved/system authentication and normal host-key checks. Only key paths are edited; no credential contents are loaded.");
+            form=form.child(ui::hint("SSH uses saved/system authentication and normal host-key checks. Only key paths are edited; no credential contents are loaded.", palette));
             for kind in ["local", "ssh"] {
                 form = form.child(
-                    Button::new(kind)
+                    ui::button(kind)
                         .compact()
                         .label(format!(
                             "{}{}",
@@ -1269,12 +1516,15 @@ impl Render for AgentHostPane {
                 {
                     continue;
                 }
-                form = form
-                    .child(*label)
-                    .child(Input::new(self.host_form.inputs.get(key).unwrap()).disabled(self.busy));
+                form = form.child(ui::field(
+                    *label,
+                    "",
+                    ui::input(self.host_form.inputs.get(key).unwrap(), palette).aria_label(*label).disabled(self.busy),
+                    palette,
+                ));
             }
             form = form.child(
-                Button::new("probe-host")
+                ui::button("probe-host")
                     .label("Probe configured host / executable versions")
                     .disabled(self.busy)
                     .on_click(cx.listener(|pane, _, _, cx| match pane.host_value(cx) {
@@ -1303,16 +1553,98 @@ impl Render for AgentHostPane {
                     }
                 }
             }
-            form=form.child(Button::new("save-host").primary().label("Save host").disabled(self.busy).on_click(cx.listener(|pane,_,_,cx|pane.save_host(cx))))
+            form=form.child(div().flex().justify_end().child(ui::button("save-host").primary().label("Save host").disabled(self.busy).on_click(cx.listener(|pane,_,_,cx|pane.save_host(cx)))))
                 .child("A probe/version reports what the host actually returns; it does not prove model authentication. Default local/referenced host deletion is not offered here.");
         }
-        div().size_full().flex().child(nav).child(form)
+        let root = if self.embedded && stacked {
+            div().w_full().min_w_0().flex().flex_col().gap(px(16.))
+        } else if self.embedded {
+            div().w_full().min_w_0().flex().gap(px(16.))
+        } else if stacked {
+            div().size_full().flex().flex_col()
+        } else {
+            div().size_full().flex()
+        };
+        root.relative().child(measurement).child(nav)
+            .child(if stacked || self.embedded { form } else { form.h_full() })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::literal_arguments;
+    use super::{curation_lookup, curation_update, literal_arguments, select_agent_provider};
+    use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn curation_edits_are_scoped_and_keep_other_scopes() {
+        let mut agent = json!({"id":"a"});
+        assert!(curation_lookup(&agent, "s1", "m").is_none());
+        curation_update(&mut agent, "s1", "m", Some(false), None);
+        curation_update(&mut agent, "s1", "m", None, Some("  Design   work ".into()));
+        curation_update(&mut agent, "s2", "m", None, Some("Review".into()));
+        assert_eq!(curation_lookup(&agent, "s1", "m"), Some((false, "Design work".into())));
+        assert_eq!(curation_lookup(&agent, "s2", "m"), Some((true, "Review".into())));
+        curation_update(&mut agent, "s1", "m", Some(true), Some(String::new()));
+        assert_eq!(curation_lookup(&agent, "s1", "m"), Some((true, String::new())));
+        assert_eq!(agent["modelCuration"].as_array().unwrap().len(), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn provider_selection_resets_to_valid_default_without_carrying_bypass() {
+        for previous in ["read-only", "workspace-write", "harness-configured", "yolo"] {
+            for provider in ["codex", "claude", "opencode", "hermes", "acp"] {
+                let mut agent = json!({"provider":"codex", "sandbox":previous});
+                select_agent_provider(&mut agent, provider);
+                let sandbox = agent["sandbox"].as_str().unwrap();
+                assert!(monitter_lib::model::valid_sandbox_for_provider(
+                    provider, sandbox
+                ));
+                assert_ne!(sandbox, "yolo");
+                assert_eq!(agent["provider"], provider);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_access_choices_match_backend_for_opencode_and_acp_launchers() {
+        for (provider, command) in [
+            ("codex", ""),
+            ("claude", ""),
+            ("opencode", ""),
+            ("hermes", ""),
+            ("acp", "mcode"),
+            ("acp", "hermes"),
+            ("acp", "omp"),
+            ("acp", "monitter-agy-acp"),
+            ("acp", "custom"),
+        ] {
+            let choices =
+                crate::composer_footer::permission_choices(provider, &json!({"command":command}));
+            for (level, supported) in [
+                ("read-only", choices.0),
+                ("auto-approve-edits", choices.1),
+                ("full-access", choices.2),
+            ] {
+                if supported {
+                    let stored = crate::composer_footer::stored_permission_for(provider, level);
+                    assert!(
+                        monitter_lib::model::valid_sandbox_for_provider(provider, &stored),
+                        "{provider}/{command}/{level}"
+                    );
+                }
+            }
+            if provider == "opencode" {
+                assert_eq!(choices, (false, true, false));
+            }
+            if command == "mcode" {
+                assert_eq!(choices, (false, true, true));
+            }
+            if provider != "codex" {
+                assert!(!choices.0);
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn launcher_arguments_are_literal_rows_not_shell_words() {
         assert_eq!(
@@ -1332,5 +1664,74 @@ mod tests {
             literal_arguments("one\n\nlast\r\n"),
             ["one", "", "last", ""]
         );
+    }
+}
+
+#[cfg(all(test, feature = "visual-export"))]
+mod master_detail_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use gpui_kit::{TestAppContext, VisualTestContext, size};
+
+    fn draw(visual: &mut VisualTestContext) {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui_kit::test]
+    fn master_detail_measures_pane_and_preserves_identity_and_drafts(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let snapshot = json!({"settings":{"theme":"dark"},
+            "agents":[{"id":"a","name":"Same","provider":"codex","sandbox":"read-only"},
+                      {"id":"b","name":"Same","provider":"codex","sandbox":"read-only"}],
+            "hosts":[{"id":"h","name":"Host","kind":"local"}]});
+        let mut pane = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                let mut pane = AgentHostPane::new(DesktopService::disconnected_for_ui_fixture(), snapshot, window, cx);
+                pane.set_embedded(true);
+                pane
+            });
+            pane = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let pane = pane.unwrap();
+        visual.simulate_resize(size(gpui_kit::px(1000.), gpui_kit::px(700.)));
+        draw(visual);
+        let index = visual.debug_bounds("agent-host-index").expect("wide index");
+        let form = visual.debug_bounds("agent-host-form").expect("wide form");
+        assert!(index.right() <= form.left());
+        assert!(visual.debug_bounds("agent-host-record-select").is_none());
+        visual.update(|window, cx| pane.update(cx, |pane, cx| {
+            pane.select_agent("a", window, cx);
+            pane.agent_form.set("description", "Draft A".into(), window, cx);
+        }));
+        visual.simulate_resize(size(gpui_kit::px(400.), gpui_kit::px(700.)));
+        draw(visual);
+        let index = visual.debug_bounds("agent-host-index").expect("compact index");
+        let form = visual.debug_bounds("agent-host-form").expect("compact form");
+        assert!(index.bottom() <= form.top());
+        assert!(visual.debug_bounds("agent-host-record-select").is_some());
+        visual.update(|_, cx| {
+            let select = pane.read(cx).record_select.clone();
+            select.update(cx, |_, cx| cx.emit(SelectEvent::Confirm(Some(SharedString::from("b")))));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| pane.update(cx, |pane, cx| {
+            assert_eq!(text(&pane.agent, "id"), "b");
+            pane.select_agent("a", window, cx);
+            assert_eq!(pane.agent_form.read("description", cx), "Draft A");
+            pane.mode = Mode::Hosts;
+            pane.select_host("h", window, cx);
+            cx.notify();
+        }));
+        draw(visual);
+        pane.read_with(visual, |pane, cx| {
+            assert_eq!(pane.record_select.read(cx).selected_value().map(|id| id.as_ref()), Some("h"));
+            assert_eq!(pane.agent_form.read("description", cx), "Draft A");
+        });
     }
 }

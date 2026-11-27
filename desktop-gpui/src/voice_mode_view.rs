@@ -55,7 +55,9 @@ impl Render for VoiceStage {
 pub(crate) fn render_voice_stage(props: VoiceStageProps, palette: Palette, _window: &mut Window, cx: &mut App) -> AnyElement {
     let motion = !cx.reduce_motion() && crate::native_motion::motion_allowed() && props.state != VoiceStageState::Paused;
     let state = props.state;
-    let color = match state { VoiceStageState::Listening => 0x26bdf2, VoiceStageState::Thinking => 0x527b9b, VoiceStageState::Speaking => props.accent, VoiceStageState::Paused => palette.muted };
+    let color = match state { VoiceStageState::Listening => crate::custom_theme_render::ui(palette.dark, "cyan").unwrap_or(0x26bdf2), VoiceStageState::Thinking => crate::custom_theme_render::ui(palette.dark, "info").unwrap_or(0x527b9b), VoiceStageState::Speaking => props.accent, VoiceStageState::Paused => palette.muted };
+    let orb_shadow = crate::custom_theme_render::ui(palette.dark, "code").unwrap_or(0x071526);
+    let orb_highlight = crate::custom_theme_render::ui(palette.dark, "ink").unwrap_or(0xffffff);
     let label_color = palette.ink;
     let level = match state { VoiceStageState::Listening => props.input_level, VoiceStageState::Speaking => props.output_level, _ => 0. }.clamp(0., 1.);
     let orb = canvas(|bounds, _, _| bounds, move |_, bounds, window, cx| {
@@ -75,10 +77,10 @@ pub(crate) fn render_voice_stage(props: VoiceStageProps, palette: Palette, _wind
             circle(window, x, y, r * scale * (1. + if motion { level * 0.045 } else { 0. }), color, alpha, false);
         }
         // Nested translucent discs approximate a radial gradient without an image asset.
-        circle(window, x, y, r, mix(color, 0x071526, 0.56), 255, true);
+        circle(window, x, y, r, mix(color, orb_shadow, 0.56), 255, true);
         for i in (0..25).rev() {
             let t = i as f32 / 25.;
-            circle(window, x + r * highlight_x * (1. - t), y + r * highlight_y * (1. - t), r * (0.12 + 0.86 * t), mix(color, 0xffffff, 0.12 + 0.80 * (1. - t)), 22, true);
+            circle(window, x + r * highlight_x * (1. - t), y + r * highlight_y * (1. - t), r * (0.12 + 0.86 * t), mix(color, orb_highlight, 0.12 + 0.80 * (1. - t)), 22, true);
         }
         if state == VoiceStageState::Thinking {
             let angle = phase * 1.4;

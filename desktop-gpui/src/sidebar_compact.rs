@@ -255,12 +255,17 @@ pub(super) fn render(
             .p(px(design::tern_spacing(&desktop.snapshot["settings"])
                 .gutter
                 / 2.))
+            .when((crate::omarchy_mode::enabled() && !window.is_fullscreen()), |sidebar| sidebar.pl_0().pt_0().pb_0())
             .gap(px(
                 design::tern_spacing(&desktop.snapshot["settings"]).gutter
             ))
             .child(
                 div()
                     .id("compact-navigation")
+                    .relative()
+                    .child(canvas(|_, _, _| (), |bounds, _, window, _| {
+                        crate::pane_blur_regions::observe("sidebar:compact:navigation", bounds, window);
+                    }).absolute().inset_0())
                     .w_full()
                     .flex_1()
                     .min_h_0()
@@ -269,8 +274,8 @@ pub(super) fn render(
                     .items_center()
                     .gap(px(7.))
                     .pb(px(7.))
-                    // Preserve native traffic-light access above the controls.
-                    .pt(gpui_kit::px(38.))
+                    // Only macOS needs space above the controls for traffic lights.
+                    .pt(if cfg!(target_os = "macos") { gpui_kit::px(38.) } else { px(7.) })
                     .child(icon_button(
                         "compact-sidebar-hide",
                         "Hide sidebar",
@@ -294,6 +299,10 @@ pub(super) fn render(
             .child(
                 div()
                     .id("compact-usage-footer")
+                    .relative()
+                    .child(canvas(|_, _, _| (), |bounds, _, window, _| {
+                        crate::pane_blur_regions::observe("sidebar:compact:footer", bounds, window);
+                    }).absolute().inset_0())
                     .w_full()
                     .flex_shrink_0()
                     .flex()
@@ -306,6 +315,10 @@ pub(super) fn render(
     let _ = window;
     div()
         .id("sidebar-compact-rail")
+        .relative()
+        .child(canvas(|_, _, _| (), |bounds, _, window, _| {
+            crate::pane_blur_regions::observe("sidebar:compact:whole", bounds, window);
+        }).absolute().inset_0())
         .w(width)
         .h_full()
         .flex_shrink_0()
@@ -314,8 +327,8 @@ pub(super) fn render(
         .items_center()
         .gap(px(7.))
         .pb(px(7.))
-        // Native traffic lights occupy the top 44 physical pixels.
-        .pt(gpui_kit::px(44.))
+        // Native macOS traffic lights occupy the top 44 physical pixels.
+        .pt(if cfg!(target_os = "macos") { gpui_kit::px(44.) } else { px(7.) })
         .border_color(rgb(palette.line))
         .bg(crate::surface_blend::background(
             crate::surface_blend::Area::Sidebar,

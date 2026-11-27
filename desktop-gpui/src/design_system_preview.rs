@@ -100,11 +100,14 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
         crate::surface_preview::open(cx);
         return true;
     }
-    let mode = if matches!(mode.as_str(), "overview" | "light" | "plans" | "plans-light" | "model" | "model-light" | "permissions" | "permissions-light") { mode } else { "overview".into() };
+    let mode = if matches!(mode.as_str(), "overview" | "light" | "plans" | "plans-light" | "model" | "model-light" | "permissions" | "permissions-light" | "monarchy" | "monarchy-light") { mode } else { "overview".into() };
+    #[cfg(target_os = "linux")]
+    if mode.starts_with("monarchy") { crate::omarchy_theme::refresh(); }
     let _ = monitter_gpui_desktop::fonts::register(cx);
     Theme::change(if mode.ends_with("light") { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     let palette = design::palette(&json!({"theme":if mode.ends_with("light") {"light"} else {"dark"}}),
         if mode.ends_with("light") {WindowAppearance::Light} else {WindowAppearance::Dark});
+    Theme::change(if palette.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |theme| {
         theme.radius = design::ui_scaled_px(design::radius::CONTROL);
         theme.radius_lg = design::ui_scaled_px(design::radius::CARD);
@@ -115,7 +118,9 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
         theme.colors.foreground = rgb(palette.ink).into();
         theme.colors.muted_foreground = rgb(palette.muted).into();
         theme.colors.input = rgb(palette.line).into();
+        if let Some(c) = design::monarchy_colors() { crate::omarchy_widgets::apply(theme, c); }
     });
+    let monarchy_preview = mode.starts_with("monarchy");
     let (window, _) = gpui_kit::open_window(WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(820.)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("Monitter · Synthetic design preview".into()), ..Default::default() }),
@@ -131,6 +136,32 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
         });
         preview
     }).expect("synthetic design preview window");
+    #[cfg(target_os = "linux")]
+    if monarchy_preview {
+        cx.spawn(async move |cx| {
+            let mut previous = None;
+            loop {
+                let snapshot = cx.background_executor().spawn(async { crate::omarchy_theme::refresh() }).await;
+                if Some(snapshot) != previous {
+                    previous = Some(snapshot);
+                    cx.update(|cx| {
+                        let p = design::palette(&json!({"theme":"dark"}), WindowAppearance::Dark);
+                        Theme::change(if p.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+                        Theme::update(cx, |theme| {
+                            theme.colors.background = rgb(p.paper).into();
+                            theme.colors.foreground = rgb(p.ink).into();
+                            theme.colors.muted_foreground = rgb(p.muted).into();
+                            theme.colors.primary = rgb(p.accent).into();
+                            if let Some(c) = design::monarchy_colors() { crate::omarchy_widgets::apply(theme, c); }
+                        });
+                        eprintln!("MONARCHY_PREVIEW dark={} background=#{:06x} foreground=#{:06x} accent=#{:06x} fallback={}", p.dark, p.paper, p.ink, p.accent, snapshot.colors.is_none());
+                        cx.refresh_windows();
+                    });
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            }
+        }).detach();
+    }
     crate::visual_export::install(cx);
     crate::visual_export::schedule(window, cx);
     cx.activate(true);

@@ -66,6 +66,7 @@ pub(super) fn metadata(record: &Value) -> Value {
         "lastActivityAt",
         "completedAt",
         "archived",
+        "pinned",
         "internal",
         "color",
         "icon",
@@ -153,16 +154,16 @@ fn tasks(
     now: i64,
 ) {
     records.sort_by_key(|task| std::cmp::Reverse(task_activity_ms(task)));
-    for older in [false, true] {
+    for label in ["Pinned", "Recent", "Older"] {
         let group: Vec<_> = records
             .iter()
             .copied()
-            .filter(|task| task_is_older(task, now) == older)
+            .filter(|task| task_section(task, now) == label)
             .collect();
         if group.is_empty() {
             continue;
         }
-        section(rows, scope, if older { "Older" } else { "Recent" });
+        section(rows, scope, label);
         for task in group {
             rows.push(FlatRow {
                 key: format!("{prefix}:{}", field(task, "id")),
@@ -173,6 +174,40 @@ fn tasks(
                 },
             });
         }
+    }
+}
+
+fn task_section(task: &Value, now: i64) -> &'static str {
+    if task["pinned"] == true { "Pinned" }
+    else if task_is_older(task, now) { "Older" }
+    else { "Recent" }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::{metadata, task_section, tasks, Row};
+    use crate::field;
+    use serde_json::json;
+
+    #[test]
+    fn sidebar_pins_precede_recent_and_older_without_duplicates() {
+        let now = 100_000_000;
+        let records = vec![
+            json!({"id":"recent", "updatedAt":now}),
+            json!({"id":"old-pin", "updatedAt":1, "pinned":true}),
+            json!({"id":"old", "updatedAt":1}),
+            json!({"id":"new-pin", "updatedAt":now, "pinned":true}),
+        ];
+        let mut output = Vec::new();
+        tasks(&mut output, records.iter().collect(), false, "test", "test", &json!({}), now);
+        let labels: Vec<_> = output.iter().map(|row| match &row.row {
+            Row::Section(label) => label.clone(),
+            Row::Task { record, .. } => field(record, "id"),
+            _ => unreachable!(),
+        }).collect();
+        assert_eq!(labels, ["Pinned", "new-pin", "old-pin", "Recent", "recent", "Older", "old"]);
+        assert_eq!(metadata(&records[1])["pinned"], true);
+        assert_eq!(task_section(&json!({"updatedAt":now, "pinned":false}), now), "Recent");
     }
 }
 

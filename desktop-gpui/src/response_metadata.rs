@@ -146,7 +146,7 @@ pub fn render(
         details = details.child(
             div()
                 .mt_1()
-                .text_color(rgb(0xd66b6b))
+                .text_color(rgb(palette.err()))
                 .child(error.to_owned()),
         );
     }

@@ -129,14 +129,32 @@ fn hidden_metadata_keeps_retained_viewport_prepared(cx: &mut TestAppContext) {
 
     let mut metadata = initial.clone();
     metadata["tasks"][0]["updatedAt"] = json!(3);
-    publish(&pane, visual, &metadata, "metadata-only", true, false, false, None);
+    publish(
+        &pane,
+        visual,
+        &metadata,
+        "metadata-only",
+        true,
+        false,
+        false,
+        None,
+    );
     assert!(
         visual.update(|window, cx| pane.read(cx).transcript_viewport_ready(window, cx)),
         "an unchanged hidden transcript should stay prepared while controls await reveal"
     );
     assert!(pane.read_with(visual, |pane, _| pane.deferred_publication.is_some()));
 
-    publish(&pane, visual, &metadata, "history-dirty", true, true, false, None);
+    publish(
+        &pane,
+        visual,
+        &metadata,
+        "history-dirty",
+        true,
+        true,
+        false,
+        None,
+    );
     assert!(
         !visual.update(|window, cx| pane.read(cx).transcript_viewport_ready(window, cx)),
         "pending history must still block the prepared path"

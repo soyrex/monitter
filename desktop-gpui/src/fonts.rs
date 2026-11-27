@@ -95,6 +95,9 @@ pub fn refresh(cx: &mut App) -> Arc<Vec<String>> {
 /// A successfully registered bundled face is known locally, so default startup
 /// does not need to enumerate every installed system font just to find it.
 pub fn resolve_family(requested: &str, bundled: &str, cx: &App) -> SharedString {
+    // GPUI resolves this virtual family through the platform. It need not be
+    // present in the installed family catalogue; do not replace it with Plex.
+    if requested == ".SystemUIFont" { return ".SystemUIFont".into(); }
     let known_bundled = matches!(bundled, "IBM Plex Sans" | "IBM Plex Mono")
         && cx.try_global::<InstalledFonts>().is_some_and(|catalog| catalog.bundled_registered.get());
     if known_bundled && (requested.is_empty() || requested == bundled) { return bundled.to_owned().into(); }

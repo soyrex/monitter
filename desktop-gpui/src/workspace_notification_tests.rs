@@ -95,6 +95,9 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
             }
         }
         let pill = visual.debug_bounds("workspace-notifications-other").expect("inactive workspace pill");
+        let tab = visual.debug_bounds("workspace-tab-other").unwrap();
+        assert!(pill.origin.y < tab.origin.y && pill.bottom() > tab.origin.y,
+            "notification badge overlaps the top border: badge={pill:?}, tab={tab:?}");
         assert_eq!(pill.size.width, pill.size.height, "notification badge stays circular");
         assert_eq!(pill.size.height, crate::design::ui_scaled_px(16.), "small badge does not grow with plan/interface text size");
         assert!(visual.debug_bounds("workspace-notifications-current").is_some(),

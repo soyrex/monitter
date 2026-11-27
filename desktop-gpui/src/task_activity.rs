@@ -1,8 +1,8 @@
 //! Native goal and observed computer-use HUD. No synthetic lifecycle state.
-#[path = "working_bubble.rs"]
-pub(crate) mod working_bubble;
 #[path = "watch_goal.rs"]
 mod watch_goal;
+#[path = "working_bubble.rs"]
+pub(crate) mod working_bubble;
 use crate::design::{self, ui_scaled_px as px};
 use gpui_kit::{
     assets::__private as icon_assets,
@@ -23,8 +23,8 @@ pub struct TaskActivityPane {
     task_id: String,
     eligible: bool,
     running: bool,
-    // One retained maintenance timer. Watch also discovers newly created goals;
-    // context changes cancel an obsolete session's pending retry.
+    // One retained discovery/maintenance timer. Context changes cancel an
+    // obsolete session's pending retry.
     goal_poll: Option<Task<()>>,
     generation: u64,
     read_failures: u32,
@@ -128,8 +128,8 @@ fn snapshot_active_tools(task: &Value, task_id: &str, snapshot: &Value) -> Vec<S
         active_tools(task, messages, events)
     }
 }
-/// Absent goals need no maintenance. Read failures back off quietly; only
-/// known non-complete goals in a running task refresh once per minute.
+/// Running tasks can create or replace a goal after the first read. Keep
+/// discovery alive even when that read found no goal or a completed goal.
 fn next_goal_read(goal: Option<&Value>, running: bool, failures: u32) -> Option<Duration> {
     // A visible goal already has a known identity. Keep its live accounting
     // current after a transient read failure rather than hiding stale values
@@ -142,8 +142,7 @@ fn next_goal_read(goal: Option<&Value>, running: bool, failures: u32) -> Option<
             (60_u64 * 2_u64.pow((failures - 1).min(4))).min(900),
         ));
     }
-    (running && goal.is_some_and(|goal| goal["status"] != "complete"))
-        .then_some(Duration::from_secs(60))
+    running.then_some(Duration::from_secs(60))
 }
 
 impl TaskActivityPane {
@@ -193,8 +192,14 @@ impl TaskActivityPane {
             cx.notify();
         }
     }
-    pub(crate) fn watch_goal(&self) -> Option<&Value> { self.goal.as_ref() }
-    pub(crate) fn render_watch_goal_pill(&self, palette: design::Palette, ratio: f32) -> AnyElement {
+    pub(crate) fn watch_goal(&self) -> Option<&Value> {
+        self.goal.as_ref()
+    }
+    pub(crate) fn render_watch_goal_pill(
+        &self,
+        palette: design::Palette,
+        ratio: f32,
+    ) -> AnyElement {
         watch_goal::render(self, palette, ratio)
     }
     #[cfg(test)]
@@ -272,13 +277,9 @@ impl TaskActivityPane {
         self.running = running;
         if self.key == key {
             if running_changed {
-                if self.goal.is_some() {
-                    // Read the final counters/status as a turn stops, and
-                    // refresh immediately when its next continuation starts.
-                    self.refresh(cx);
-                } else {
-                    self.schedule_goal_read(cx);
-                }
+                // A short turn may create a goal between discovery polls.
+                // Read on both start and stop, including an absent prior goal.
+                self.refresh(cx);
             }
             if projection_changed {
                 cx.notify();
@@ -309,9 +310,11 @@ impl TaskActivityPane {
         // Watch must also discover goals created by the running harness after
         // the initial read, and observe paused/completed goals while idle.
         let Some(delay) = watch_goal::read_delay(
-            self.watch_mode, self.goal.as_ref(), self.running, self.read_failures,
-        )
-        else {
+            self.watch_mode,
+            self.goal.as_ref(),
+            self.running,
+            self.read_failures,
+        ) else {
             return;
         };
         let generation = self.generation;
@@ -769,7 +772,7 @@ impl Render for TaskActivityPane {
         // Goal reads are background maintenance; retain the current card and
         // leave an absent goal quiet while its initial read is pending.
         if let Some(error) = &self.error {
-            cards = cards.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            cards = cards.child(div().text_color(rgb(palette.err())).child(error.clone()));
         }
         div()
             .w_full()
@@ -783,11 +786,11 @@ impl Render for TaskActivityPane {
 mod tests {
     use super::*;
     #[::core::prelude::v1::test]
-    fn absent_and_complete_goals_do_not_poll_but_known_running_goals_do() {
-        assert_eq!(next_goal_read(None, true, 0), None);
+    fn running_tasks_discover_new_or_replacement_goals_while_idle_tasks_stop() {
+        assert_eq!(next_goal_read(None, true, 0), Some(Duration::from_secs(60)));
         assert_eq!(
             next_goal_read(Some(&json!({"status":"complete"})), true, 0),
-            None
+            Some(Duration::from_secs(60))
         );
         assert_eq!(
             next_goal_read(Some(&json!({"status":"active"})), false, 0),
@@ -812,7 +815,7 @@ mod tests {
             next_goal_read(None, true, u32::MAX),
             Some(Duration::from_secs(900))
         );
-        assert_eq!(next_goal_read(None, true, 0), None);
+        assert_eq!(next_goal_read(None, false, 0), None);
         assert_eq!(
             next_goal_read(Some(&json!({"status":"active"})), true, u32::MAX),
             Some(Duration::from_secs(60))

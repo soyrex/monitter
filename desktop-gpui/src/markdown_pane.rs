@@ -1,4 +1,5 @@
 //! Bounded, read-only native Markdown documents for the workspace dock.
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{component::{button::{Button, ButtonVariants as _}, text::TextView}, prelude::*, *};
 use std::{
     fs::File,
@@ -179,7 +180,9 @@ impl Render for MarkdownPane {
         });
         let body = match &self.markdown {
             None => div()
-                .text_color(rgb(0x9BA7B5))
+                .p(crate::design::ui_scaled_px(crate::design::space::INSET))
+                .text_size(crate::design::ui_scaled_px(crate::design::SECONDARY_TEXT_SIZE))
+                .text_color(cx.theme().muted_foreground)
                 .child("Loading Markdown…")
                 .into_any_element(),
             Some(Ok(source)) => TextView::markdown(
@@ -193,7 +196,7 @@ impl Render for MarkdownPane {
             .max_w_full()
             .into_any_element(),
             Some(Err(error)) => div()
-                .text_color(rgb(0xD97878))
+                .text_color(cx.theme().danger)
                 .child(error.clone())
                 .into_any_element(),
         };
@@ -212,9 +215,9 @@ impl Render for MarkdownPane {
                     .px_4()
                     .py_2()
                     .border_b_1()
-                    .border_color(rgb(0x343A43))
+                    .border_color(cx.theme().border)
                     .text_size(px(12.))
-                    .text_color(rgb(0x9BA7B5))
+                    .text_color(cx.theme().muted_foreground)
                     .child(div().min_w_0().truncate().child(self.title.clone()))
                     .when(cfg!(target_os = "macos"), |header| {
                         header.child(

@@ -6,14 +6,17 @@ pub enum Mode {
     Manual,
     Highlight,
     Mood,
+    Omarchy,
 }
 impl Mode {
-    pub const ALL: [Self; 3] = [Self::Manual, Self::Highlight, Self::Mood];
+    pub const ALL: [Self; 4] = [Self::Manual, Self::Highlight, Self::Mood, Self::Omarchy];
+    pub fn uses_wallpaper(self) -> bool { matches!(self, Self::Highlight | Self::Mood) }
     pub fn id(self) -> &'static str {
         match self {
             Self::Manual => "manual",
             Self::Highlight => "highlight",
             Self::Mood => "mood",
+            Self::Omarchy => "omarchy",
         }
     }
     pub fn label(self) -> &'static str {
@@ -21,6 +24,7 @@ impl Mode {
             Self::Manual => "Manual",
             Self::Highlight => "Wallpaper highlight",
             Self::Mood => "Wallpaper mood",
+            Self::Omarchy => "Omarchy",
         }
     }
 }
@@ -47,6 +51,7 @@ pub fn mode() -> Mode {
     {
         Some("highlight") => Mode::Highlight,
         Some("mood") => Mode::Mood,
+        Some("omarchy") => Mode::Omarchy,
         _ => Mode::Manual,
     }
 }

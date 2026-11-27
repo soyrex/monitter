@@ -37,6 +37,7 @@ fn task(service: &Service, id: &str, project_id: Option<&str>) -> Task {
         native_session_id: None,
         status: "idle".into(),
         archived: false,
+        pinned: false,
         created_at: NOW - 10 * DAY,
         updated_at: NOW - 10 * DAY,
         parent_task_id: None,

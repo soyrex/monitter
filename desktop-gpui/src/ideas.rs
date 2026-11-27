@@ -919,7 +919,7 @@ impl Render for IdeasPane {
                         "Send idea to agent"
                     });
                     if tasks.is_empty() {
-                        picker = picker.child("No agent panes in this project.");
+                        picker = picker.child(div().p(px(design::space::INSET)).text_size(px(design::SECONDARY_TEXT_SIZE)).text_color(rgb(p.muted)).child("No agent panes in this project."));
                     }
                     for task in tasks {
                         let task_id = text(&task, "id");
@@ -1115,7 +1115,7 @@ impl Render for IdeasPane {
                         div()
                             .px_3()
                             .py_2()
-                            .text_size(gpui_kit::px(9. * font_scale))
+                            .text_size(gpui_kit::px(10. * font_scale))
                             .text_color(rgb(p.muted))
                             .child(section.to_uppercase()),
                     );

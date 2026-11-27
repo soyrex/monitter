@@ -3879,12 +3879,15 @@ name = "gpui-wry"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui-pre",
+ "image",
  "log",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
+ "serde_json",
  "wry",
 ]
 
@@ -5841,6 +5844,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
@@ -5868,10 +5872,12 @@ dependencies = [
  "gpui-pre-apple",
  "gpui-pre-macos",
  "gpui-wry",
+ "gpui_wgpu",
  "im",
  "image",
  "libc",
  "monitter",
+ "naga",
  "nsh-base",
  "nsh-bundler",
  "nsh-core",

@@ -22,27 +22,16 @@ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
 /// Shader variant for backends with storage buffer support: the shared shader
 /// logic plus the storage-buffer instance transport.
-const STORAGE_BUFFER_SHADERS: &str = concat!(
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-);
+const STORAGE_BUFFER_SHADERS: &str = crate::fast::alpha_fade::STORAGE_BUFFER_SHADERS;
 
 /// Shader variant for WebGL2, which has no storage buffers: the shared shader
 /// logic plus the texture-based instance transport.
-const WEBGL_SHADERS: &str = concat!(
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_webgl.wgsl"),
-);
+const WEBGL_SHADERS: &str = crate::fast::alpha_fade::WEBGL_SHADERS;
 
 /// Subpixel text rendering requires dual-source blending, which WebGL2 lacks, so
 /// this variant only ever runs with the storage-buffer transport. The `enable`
 /// directive must precede all declarations.
-const SUBPIXEL_SHADERS: &str = concat!(
-    "enable dual_source_blending;\n",
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-    include_str!("shaders_subpixel.wgsl"),
-);
+const SUBPIXEL_SHADERS: &str = crate::fast::alpha_fade::SUBPIXEL_SHADERS;
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
@@ -83,6 +72,9 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SurfaceParams {
     bounds: PodBounds,
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
+    content_mask: crate::fast::alpha_fade::PodContentMask,
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32")))]
     content_mask: PodBounds,
 }
 
@@ -109,6 +101,8 @@ pub(crate) struct PathRasterizationVertex {
     pub(crate) st_position: Point<f32>,
     pub(crate) color: Background,
     pub(crate) bounds: Bounds<ScaledPixels>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
+    pub(crate) fast_content_mask: gpui::ContentMask<ScaledPixels>,
 }
 
 pub struct WgpuSurfaceConfig {
@@ -1220,7 +1214,7 @@ impl WgpuRenderer {
 }
 
 impl WgpuRendererCore {
-    fn new(
+    pub(crate) fn new(
         context: &WgpuContext,
         atlas: Arc<WgpuAtlas>,
         target_format: wgpu::TextureFormat,
@@ -1849,6 +1843,8 @@ impl WgpuRendererCore {
                 st_position: v.st_position,
                 color: path.color,
                 bounds,
+                #[cfg(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
+                fast_content_mask: path.content_mask,
             }));
         }
 
@@ -2310,7 +2306,8 @@ impl HeadlessRenderTarget {
     any(test, feature = "bench-support", feature = "test-support")
 ))]
 pub struct WgpuHeadlessRenderer {
-    context: WgpuContext,
+    pub(crate) context: WgpuContext,
+    pub(crate) fast_transparent: bool,
     pub(crate) core: WgpuRendererCore,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
@@ -2338,8 +2335,14 @@ impl WgpuHeadlessRenderer {
             context,
             core,
             render_target: None,
+            fast_transparent: false,
             observed_error_generation,
         })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_transparent() -> anyhow::Result<Self> {
+        crate::fast::alpha_fade::new_transparent()
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -2409,7 +2412,7 @@ impl WgpuHeadlessRenderer {
             .view
             .clone();
         self.core
-            .render_frame(scene, &view, size, false, wgpu::Color::BLACK)?;
+            .render_frame(scene, &view, size, self.fast_transparent, crate::fast::alpha_fade::headless_clear(self.fast_transparent))?;
         Ok(())
     }
 
@@ -2802,19 +2805,11 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
-        assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PathRasterizationVertex>(), 26 * 4);
-        assert_eq!(std::mem::size_of::<PathSprite>(), 4 * 4);
-        assert_eq!(std::mem::size_of::<Underline>(), 16 * 4);
-        assert_eq!(std::mem::size_of::<MonochromeSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<SubpixelSprite>(), 28 * 4);
-        assert_eq!(std::mem::size_of::<PolychromeSprite>(), 34 * 4);
-        assert_eq!(std::mem::offset_of!(PolychromeSprite, transformation), 96);
-        assert_eq!(std::mem::offset_of!(PolychromeSprite, transformed_bounds), 120);
+        crate::fast::alpha_fade::check_record_sizes();
     }
 
     #[test]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32")))]
     fn webgl_quad_layout_matches_fixed_decoder() {
         let quad = Quad {
             order: 41,

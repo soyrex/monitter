@@ -1,5 +1,6 @@
 //! Appearance, interface density, pane styling and typography preferences.
 use super::*;
+use super::settings_design as ui;
 
 use gpui_kit::component::{color_picker::ColorPicker, select::SelectItem, switch::Switch};
 
@@ -17,20 +18,20 @@ impl FontChoice {
             .child(
                 div()
                     .font_family(self.label.clone())
-                    .text_size(crate::settings::settings_text_size(1.))
+                    .text_size(ui::font(13.))
                     .child("Aa"),
             )
             .child(
                 div()
-                    .text_size(crate::settings::settings_text_size(0.86))
-                    .child(self.label.clone()),
+                    .text_size(ui::font(12.))
+                    .child(self.title()),
             )
     }
 }
 impl SelectItem for FontChoice {
     type Value = SharedString;
     fn title(&self) -> SharedString {
-        self.label.clone()
+        if self.label.as_ref() == ".SystemUIFont" { "System font".into() } else { self.label.clone() }
     }
     fn value(&self) -> &SharedString {
         &self.label
@@ -43,7 +44,7 @@ impl SelectItem for FontChoice {
     }
 }
 pub(super) fn font_choices(families: Vec<SharedString>) -> Vec<FontChoice> {
-    families
+    std::iter::once(SharedString::from(".SystemUIFont")).chain(families.into_iter().filter(|name| name.as_ref() != ".SystemUIFont"))
         .into_iter()
         .map(|label| FontChoice { label })
         .collect()
@@ -105,6 +106,13 @@ pub(super) fn palette_choices(dark: bool) -> Vec<PaletteChoice> {
         })
         .collect()
 }
+fn slider_heading(label: &str, value: String, mono: SharedString, palette: Palette) -> Div {
+    div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(design::ui_scaled_px(12.))
+        .child(ui::label(label.to_owned(), palette).flex_1())
+        .child(div().flex_shrink_0().font_family(mono).text_size(ui::font(12.))
+            .text_color(rgb(palette.muted)).child(value))
+}
+
 fn range_footer(left: &str, right: &str, palette: Palette) -> Div {
     div()
         .flex()
@@ -118,16 +126,13 @@ fn slider_reset(
     id: &'static str,
     state: &Entity<SliderState>,
     value: f32,
-    left: &str,
-    right: &str,
-    palette: Palette,
     cx: &mut Context<Desktop>,
-) -> Div {
+) -> Button {
     let state = state.clone();
-    range_footer(left, right, palette).child(
-        Button::new(id)
+    ui::button(id)
             .compact()
-            .label(format!("Reset to default · {value}"))
+            .label("Reset")
+            .accessibility_label(format!("Reset to default: {value}"))
             .on_click(cx.listener(move |view, _, window, cx| {
                 state.update(cx, |state, cx| state.set_value(value, window, cx));
                 if id == "reset-window-transparency" {
@@ -135,8 +140,7 @@ fn slider_reset(
                 } else {
                     view.save_native_appearance(cx);
                 }
-            })),
-    )
+            }))
 }
 
 pub(super) fn render(
@@ -152,6 +156,7 @@ pub(super) fn render(
     let presentation = SearchCardPresentation::new(desktop);
     let card = |title: &str, description: &str, palette: Palette| presentation.card(title, description, palette);
     let settings = desktop.snapshot["settings"].clone();
+    let mono = cx.theme().mono_font_family.clone();
     let mut content = div()
         .w_full()
         .max_w(px(760.))
@@ -165,21 +170,22 @@ pub(super) fn render(
     let theme_card =
         card(
             "Appearance mode",
-            "Use the system appearance or choose light or dark.",
+            if crate::omarchy_theme::enabled() { "Monarchy follows Omarchy’s light or dark mode. Your manual choice is restored when Monarchy is off." } else { "Use the system appearance or choose light or dark." },
             palette,
         )
         .flex_row().flex_wrap().items_center().justify_between()
-        .child(div().flex_shrink_0().flex().gap(px(2.)).p(px(3.))
+        .child(div().flex_shrink_0().max_w_full().flex().flex_wrap().gap(px(2.)).p(px(3.))
             .rounded(px(design::radius::CONTROL)).bg(design::surface_color(palette.code)).children(
             ["system", "light", "dark"].map(|mode| {
-                Button::new(SharedString::from(format!("theme-{mode}")))
-                    .compact().selected(theme == mode)
-                    .label(if theme == mode {
-                        format!("✓ {}", mode)
+                ui::button(SharedString::from(format!("theme-{mode}")))
+                    .compact().h_auto().min_h(ui::control_height(28., 13.)).max_w_full().text_size(ui::font(13.)).selected(theme == mode)
+                    .accessibility_label(match mode { "system" => "System", "light" => "Light", _ => "Dark" })
+                    .child(div().min_w_0().max_w_full().whitespace_normal().text_size(ui::font(13.)).child(if theme == mode {
+                        format!("✓ {}", match mode { "system" => "System", "light" => "Light", _ => "Dark" })
                     } else {
-                        mode.to_owned()
-                    })
-                    .disabled(desktop.busy)
+                        match mode { "system" => "System", "light" => "Light", _ => "Dark" }.to_owned()
+                    }))
+                    .disabled(desktop.busy || crate::omarchy_theme::enabled())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.patch_settings(json!({"theme":mode}), cx)
                     }))
@@ -187,19 +193,20 @@ pub(super) fn render(
         ));
     let appearance_mode = theme_card;
     let mut theme_card = card("Primary window surface", "Set the window material and background transparency.", palette)
-        .child("Window surface")
+        .child(ui::label("Window surface", palette))
         .child(
-            div().flex().flex_wrap().gap(px(2.)).p(px(3.))
+            div().max_w_full().flex().flex_wrap().gap(px(2.)).p(px(3.))
                 .rounded(px(design::radius::CONTROL)).bg(design::surface_color(palette.code)).children(
                 ["opaque", "translucent", "glass"].map(|value| {
                     let selected = surface == value || (surface.is_empty() && value == "opaque");
-                    Button::new(SharedString::from(format!("surface-{value}")))
-                        .compact().selected(selected)
-                        .label(if selected {
-                            format!("✓ {}", value)
+                    ui::button(SharedString::from(format!("surface-{value}")))
+                        .compact().h_auto().min_h(ui::control_height(28., 13.)).max_w_full().text_size(ui::font(13.)).selected(selected)
+                        .accessibility_label(match value { "opaque" => "Opaque", "translucent" => "Translucent", _ => "Glass" })
+                        .child(div().min_w_0().max_w_full().whitespace_normal().text_size(ui::font(13.)).child(if selected {
+                            format!("✓ {}", match value { "opaque" => "Opaque", "translucent" => "Translucent", _ => "Glass" })
                         } else {
-                            value.to_owned()
-                        })
+                            match value { "opaque" => "Opaque", "translucent" => "Translucent", _ => "Glass" }.to_owned()
+                        }))
                         .disabled(desktop.busy)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             view.patch_settings(json!({"windowSurface":value}), cx)
@@ -207,24 +214,62 @@ pub(super) fn render(
                 }),
             ),
         )
-        .child(div().text_size(crate::settings::settings_text_size(0.8)).text_color(rgb(palette.muted)).child(
-            "Glass uses the platform blur material where supported; it does not enable Apple's newer Liquid Glass effect.",
-        ));
+        .child(ui::hint("Glass uses the platform blur material where supported; it does not enable Apple's newer Liquid Glass effect.", palette));
     let transparency = state.window_transparency.read(cx).value().end().round() as u16;
     theme_card = theme_card
-        .child(format!("Window transparency: {transparency}%"))
+        .child(ui::divider(palette))
+        .child(slider_heading("Window transparency", format!("{transparency}%"), mono.clone(), palette)
+            .child(slider_reset("reset-window-transparency", &state.window_transparency, 18., cx)))
         .child(
             Slider::new(&state.window_transparency).disabled(desktop.busy || surface == "opaque"),
         )
-        .child(slider_reset(
-            "reset-window-transparency",
-            &state.window_transparency,
-            18.,
-            "Opaque",
-            "100%",
-            palette,
-            cx,
-        ));
+        .child(range_footer("Opaque", "100%", palette));
+    if crate::omarchy_window_border::available() {
+        theme_card = theme_card.child(settings_toggle(
+            "Omarchy mode",
+            "Transparent pane gaps and workspace bar background, with no outer window padding.",
+            crate::omarchy_mode::enabled(), palette,
+        ).child(Switch::new("omarchy-mode")
+            .checked(crate::omarchy_mode::enabled())
+            .accessibility_label("Omarchy mode")
+            .on_change(cx.listener(|view, enabled, window, cx| {
+                if let Err(error) = crate::omarchy_mode::set_enabled(*enabled) {
+                    view.window.error = Some(error);
+                } else {
+                    view.note_settings_saved_current(cx);
+                    view.window.applied_window_surface = None;
+                    view.invalidate_surface_blends(cx);
+                    window.refresh();
+                }
+                cx.notify();
+            }))));
+        theme_card = theme_card.child(settings_toggle(
+            "Show outer window border",
+            if crate::omarchy_mode::enabled() { "Omarchy's border is hidden in Omarchy mode; a thin divider outline remains." } else { "Let Omarchy draw a border around Monitter. When off, a thin divider outline remains. Saved on this device." },
+            crate::omarchy_window_border::show() && !crate::omarchy_mode::enabled(), palette,
+        ).child(Switch::new("omarchy-outer-window-border")
+            .checked(crate::omarchy_window_border::show() && !crate::omarchy_mode::enabled())
+            .disabled(crate::omarchy_window_border::pending() || crate::omarchy_mode::enabled())
+            .accessibility_label("Show outer window border")
+            .on_change(cx.listener(|_, enabled, window, cx| {
+                if !crate::omarchy_window_border::begin_change() { return; }
+                let enabled = *enabled;
+                cx.notify();
+                cx.spawn_in(window, async move |view, cx| {
+                    let result = cx.background_executor().spawn(async move {
+                        crate::omarchy_window_border::set_show(enabled)
+                    }).await;
+                    crate::omarchy_window_border::end_change();
+                    let _ = view.update_in(cx, |view, _, cx| {
+                        if let Err(error) = result { view.window.error = Some(error); }
+                        cx.refresh_windows();
+                        cx.notify();
+                    });
+                }).detach();
+            }))));
+    }
+    theme_card = theme_card.child(ui::divider(palette)).child(ui::label("Workspace bar position", palette))
+        .child(crate::workspace_bar_position::render_control(cx));
     let advanced_open = state.appearance_advanced;
     let mut advanced = div()
         .flex()
@@ -233,21 +278,24 @@ pub(super) fn render(
     if category == "appearance" {
         content = content.child(appearance_mode).child(theme_card);
     }
-    if category == "appearance" && advanced_open {
+    if category == "appearance" {
         let mode = crate::wallpaper_theme::mode();
-        let wallpaper = card("Advanced · Wallpaper accent", "Highlight uses a wallpaper colour; Mood follows its tones. Manual uses your chosen accent. Saved on this device.", palette)
-            .child(div().flex().flex_wrap().gap(px(crate::design::space::TIGHT)).children(crate::wallpaper_theme::Mode::ALL.map(|choice| {
-                Button::new(SharedString::from(format!("wallpaper-accent-{}", choice.id())))
+        let wallpaper = card("Accent source", "Choose the highlight colour for active panes and controls. Monarchy overrides these choices while enabled. Saved on this device.", palette)
+            .child(div().flex().flex_wrap().gap(px(crate::design::space::TIGHT)).children(crate::wallpaper_theme::Mode::ALL.into_iter().filter(|choice| cfg!(target_os = "linux") || *choice != crate::wallpaper_theme::Mode::Omarchy).map(|choice| {
+                ui::button(SharedString::from(format!("wallpaper-accent-{}", choice.id())))
+                    .disabled(crate::omarchy_theme::enabled())
                     .label(if mode == choice { format!("✓ {}", choice.label()) } else { choice.label().to_owned() })
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Err(error) = crate::wallpaper_theme::set_mode(choice) { view.error = Some(error); }
+                        else { view.note_settings_saved_current(cx); }
                         view.refresh_wallpaper(window, cx);
                         view.applied_style = None;
                         view.invalidate_surface_blends(cx);
                     }))
             })))
-            .child(format!("Strength · {}%", state.wallpaper_strength.read(cx).value().end().round() as u16))
-            .child(Slider::new(&state.wallpaper_strength).disabled(mode == crate::wallpaper_theme::Mode::Manual));
+            .when(mode.uses_wallpaper(), |card| card
+                .child(format!("Wallpaper strength · {}%", state.wallpaper_strength.read(cx).value().end().round() as u16))
+                .child(Slider::new(&state.wallpaper_strength)));
         let wallpaper = wallpaper.child(
             div()
                 .flex()
@@ -256,7 +304,27 @@ pub(super) fn render(
                 .child(div().size(px(14.)).rounded_full().bg(rgb(palette.accent)))
                 .child(format!("Current accent · #{:06X}", palette.accent)),
         );
-        advanced = advanced.child(wallpaper);
+        let wallpaper = if mode == crate::wallpaper_theme::Mode::Omarchy && crate::omarchy_theme::active_border().is_none() {
+            wallpaper.child("Omarchy theme colour is unavailable. Using your configured accent until it returns.")
+        } else { wallpaper };
+        let wallpaper = wallpaper.child(settings_toggle(
+            "Use accent colour for workspace tabs",
+            "Override individual tab colours with the current accent. Turn off to restore their saved colours. Saved on this device.",
+            crate::workspace_tab_theme::enabled(), palette,
+        ).child(Switch::new("workspace-tab-accent")
+            .checked(crate::workspace_tab_theme::enabled())
+            .accessibility_label("Use accent colour for workspace tabs")
+            .on_change(cx.listener(|view, enabled, window, cx| {
+                if let Err(error) = crate::workspace_tab_theme::set_enabled(*enabled) {
+                    view.window.error = Some(error);
+                } else {
+                    view.note_settings_saved_current(cx);
+                    window.refresh();
+                    cx.refresh_windows();
+                }
+                cx.notify();
+            }))));
+        content = content.child(wallpaper);
     }
 
     let native = state.appearance.as_ref();
@@ -265,6 +333,29 @@ pub(super) fn render(
         "Choose a palette for light and dark mode. Changes save automatically.",
         palette,
     );
+    #[cfg(target_os = "linux")]
+    {
+        let enabled = crate::omarchy_theme::enabled();
+        app_theme = app_theme.child(settings_toggle(
+            "Monarchy", "Inherit Omarchy's full desktop palette, including terminal colours. Updates automatically; Monitter is the fallback.", enabled, palette,
+        ).child(Switch::new("monarchy-theme").checked(enabled).accessibility_label("Monarchy")
+            .on_change(cx.listener(|view, enabled, window, cx| {
+                if let Err(error) = crate::omarchy_theme::set_enabled(*enabled) {
+                    view.window.error = Some(error);
+                } else {
+                    view.note_settings_saved_current(cx);
+                    view.window.applied_style = None;
+                    view.apply_native_theme(window, cx);
+                    view.invalidate_surface_blends(cx);
+                    window.refresh();
+                    cx.refresh_windows();
+                }
+                cx.notify();
+            }))));
+        if enabled && crate::omarchy_theme::current().is_none() {
+            app_theme = app_theme.child("Omarchy palette unavailable — using the Monitter theme.");
+        }
+    }
     if let Some(native) = native {
         let tile_theme = desktop
             .preferences
@@ -273,17 +364,17 @@ pub(super) fn render(
             .unwrap_or_default();
         let tile_layout = card(
             "Tile layout",
-            "Use the original workspace or rounded Tern tiles. Saved on this device.",
+            "Choose the Tabbed workspace or Default rounded tiles. Saved on this device.",
             palette,
         )
         .child(
             div().flex().gap(px(crate::design::space::TIGHT)).children(
                 [
-                    (NativeTileTheme::Monitter, "Monitter"),
-                    (NativeTileTheme::Tern, "Tern"),
+                    (NativeTileTheme::Monitter, "Tabbed"),
+                    (NativeTileTheme::Tern, "Default"),
                 ]
                 .map(|(choice, label)| {
-                    Button::new(SharedString::from(format!("tile-theme-{label}")))
+                    ui::button(SharedString::from(format!("tile-theme-{label}")))
                         .label(if tile_theme == choice {
                             format!("✓ {label}")
                         } else {
@@ -305,31 +396,35 @@ pub(super) fn render(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(220.))
+                        .min_w(px(160.))
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(settings_hint("Light palette", palette))
+                        .child(ui::label("Light palette", palette))
                         .child(
                             Select::new(&native.light)
-                                .text_size(crate::settings::settings_text_size(0.86))
+                                .h(ui::control_height(ui::FIELD_HEIGHT, 13.)).line_height(relative(1.25)).px(px(12.)).py(px(8.)).rounded(ui::control_radius(palette))
+                                .bg(design::surface_color(palette.fill(1))).border_color(rgb(palette.hairline(1)))
+                                .text_size(ui::font(13.))
                                 .accessibility_label("Light palette")
-                                .disabled(desktop.preferences_busy),
+                                .disabled(desktop.preferences_busy || crate::omarchy_theme::enabled()),
                         ),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(220.))
+                        .min_w(px(160.))
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(settings_hint("Dark palette", palette))
+                        .child(ui::label("Dark palette", palette))
                         .child(
                             Select::new(&native.dark)
-                                .text_size(crate::settings::settings_text_size(0.86))
+                                .h(ui::control_height(ui::FIELD_HEIGHT, 13.)).line_height(relative(1.25)).px(px(12.)).py(px(8.)).rounded(ui::control_radius(palette))
+                                .bg(design::surface_color(palette.fill(1))).border_color(rgb(palette.hairline(1)))
+                                .text_size(ui::font(13.))
                                 .accessibility_label("Dark palette")
-                                .disabled(desktop.preferences_busy),
+                                .disabled(desktop.preferences_busy || crate::omarchy_theme::enabled()),
                         ),
                 ),
         );
@@ -338,18 +433,17 @@ pub(super) fn render(
             "Set the accent shared with connected workspace clients.",
             palette,
         )
-        .child("Workspace accent (#RRGGBB)")
+        .child(ui::label("Workspace accent (#RRGGBB)", palette))
         .child(
             div().w_full().max_w(px(280.)).child(
-                Input::new(&state.accent)
-                    .text_size(crate::settings::settings_text_size(0.86))
+                ui::input(&state.accent, palette)
                     .aria_label("Workspace accent")
                     .disabled(desktop.busy),
             ),
         )
         .child(
             div().w_full().flex().justify_end().pt(px(8.)).child(
-                Button::new("save-workspace-accent")
+                ui::button("save-workspace-accent")
                     .label("Save workspace accent")
                     .disabled(desktop.busy)
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -397,32 +491,21 @@ pub(super) fn render(
             }),
         ))
         .child(ColorPicker::new(&native.accent_picker).label("Custom accent colour"))
-        .child("Custom accent (#RRGGBB; blank uses each palette accent)")
+        .child(ui::label("Custom accent (#RRGGBB; blank uses each palette accent)", palette))
         .child(
             div().w_full().max_w(px(280.)).child(
-                Input::new(&native.accent)
-                    .text_size(crate::settings::settings_text_size(0.86))
+                ui::input(&native.accent, palette)
                     .aria_label("Custom palette accent")
                     .disabled(desktop.preferences_busy),
             ),
         )
-        .child(format!(
-            "Surface tint: {}%",
-            native.tint.read(cx).value().end().round() as u16
-        ))
+        .child(slider_heading("Surface tint", format!("{}%", native.tint.read(cx).value().end().round() as u16), mono.clone(), palette)
+            .child(slider_reset("reset-tint", &native.tint, 5., cx)))
         .child(Slider::new(&native.tint).disabled(desktop.preferences_busy))
-        .child(slider_reset(
-            "reset-tint",
-            &native.tint,
-            5.,
-            "0%",
-            "50%",
-            palette,
-            cx,
-        ))
+        .child(range_footer("0%", "50%", palette))
         .child(
             div().w_full().flex().justify_end().pt(px(8.)).child(
-                Button::new("save-native-appearance")
+                ui::button("save-native-appearance")
                     .primary()
                     .label(if desktop.preferences_busy {
                         "Saving…"
@@ -439,63 +522,31 @@ pub(super) fn render(
             "Adjust structural lines in both themes.",
             palette,
         )
-        .child(format!(
-            "Border and divider opacity: {}%",
-            native.border_opacity.read(cx).value().end().round() as u16
-        ))
+        .child(slider_heading("Border and divider opacity", format!("{}%", native.border_opacity.read(cx).value().end().round() as u16), mono.clone(), palette)
+            .child(slider_reset("reset-borders", &native.border_opacity, 100., cx)))
         .child(Slider::new(&native.border_opacity).disabled(desktop.preferences_busy))
-        .child(slider_reset(
-            "reset-borders",
-            &native.border_opacity,
-            100.,
-            "0%",
-            "100%",
-            palette,
-            cx,
-        ));
+        .child(range_footer("0%", "100%", palette));
         let contrast_card = card(
             "Contrast",
             "Increase the contrast between surfaces and text.",
             palette,
         )
-        .child(format!(
-            "Theme contrast: {}%",
-            native.contrast.read(cx).value().end().round() as u16
-        ))
+        .child(slider_heading("Theme contrast", format!("{}%", native.contrast.read(cx).value().end().round() as u16), mono.clone(), palette)
+            .child(slider_reset("reset-contrast", &native.contrast, 0., cx)))
         .child(Slider::new(&native.contrast).disabled(desktop.preferences_busy))
-        .child(slider_reset(
-            "reset-contrast",
-            &native.contrast,
-            0.,
-            "Preset",
-            "Maximum",
-            palette,
-            cx,
-        ));
+        .child(range_footer("Preset", "Maximum", palette));
         let scale_card = card(
             "Interface scale",
             "Resize text and controls for this native desktop.",
             palette,
         )
-        .child(format!(
-            "Interface scale: {}%",
-            native.interface_scale.read(cx).value().end().round() as u16
-        ))
+        .child(slider_heading("Interface scale", format!("{}%", native.interface_scale.read(cx).value().end().round() as u16), mono.clone(), palette)
+            .child(slider_reset("reset-scale", &native.interface_scale, 125., cx)))
         .child(Slider::new(&native.interface_scale).disabled(desktop.preferences_busy))
-        .child(slider_reset(
-            "reset-scale",
-            &native.interface_scale,
-            125.,
-            "80%",
-            "200%",
-            palette,
-            cx,
-        ));
+        .child(range_footer("80%", "200%", palette));
         if category == "appearance" {
-            content = content
-                .child(app_theme)
-                .child(contrast_card)
-                .child(accent_card)
+            content = content.child(app_theme)
+                .when(!crate::omarchy_theme::enabled(), |content| content.child(contrast_card).child(accent_card))
                 .child(borders_card);
         }
         if category == "interface" {
@@ -505,7 +556,13 @@ pub(super) fn render(
             advanced = advanced.child(workspace_accent);
         }
     } else {
-        app_theme = app_theme.child("Loading private native appearance preferences…");
+        app_theme = app_theme.child(
+            div()
+                .p(px(design::space::INSET))
+                .text_size(px(design::SECONDARY_TEXT_SIZE))
+                .text_color(rgb(palette.muted))
+                .child("Loading private native appearance preferences…"),
+        );
         if category == "appearance" {
             content = content.child(app_theme);
         }
@@ -522,7 +579,7 @@ pub(super) fn render(
                 ("reference", "Warm reference paper"),
             ]
             .map(|(id, label)| {
-                Button::new(SharedString::from(format!("palette-source-{id}")))
+                ui::button(SharedString::from(format!("palette-source-{id}")))
                     .label(if desktop.native_theme_preset == id {
                         format!("✓ {label}")
                     } else {
@@ -548,7 +605,7 @@ pub(super) fn render(
             blends = blends.child(area.label()).child(
                 div().flex().gap(px(crate::design::space::TIGHT)).children(
                     crate::surface_blend::Mode::ALL.map(|mode| {
-                        Button::new(SharedString::from(format!(
+                        ui::button(SharedString::from(format!(
                             "surface-blend-{}-{}",
                             area.id(),
                             mode.id()
@@ -561,6 +618,8 @@ pub(super) fn render(
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Err(error) = crate::surface_blend::set(area, mode) {
                                 view.error = Some(error);
+                            } else {
+                                view.note_settings_saved_current(cx);
                             }
                             view.invalidate_surface_blends(cx);
                         }))
@@ -574,7 +633,7 @@ pub(super) fn render(
         let selected_motion = crate::native_motion::current();
         let motion = card("Motion", "System and Subtle respect Reduce Motion. On overrides it; Off disables native animations. Saved on this device.", palette)
             .child(div().flex().flex_wrap().gap(px(crate::design::space::TIGHT)).children(crate::native_motion::MotionPreference::ALL.map(|mode| {
-                Button::new(SharedString::from(format!("native-motion-{}", mode.id())))
+                ui::button(SharedString::from(format!("native-motion-{}", mode.id())))
                     .label(if selected_motion == mode { format!("✓ {}", mode.label()) } else { mode.label().to_owned() })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         crate::native_motion::set_preference(mode, cx);
@@ -585,6 +644,10 @@ pub(super) fn render(
         let selected_animation = crate::native_motion::ActivityAnimation::from_snapshot(
             settings["activityAnimation"].as_str(),
         );
+        let extent_value = crate::native_motion::ActivityExtent::new(Some(
+            state.activity_animation_extent.read(cx).value().end().round() as i64,
+        ))
+        .percent();
         let activity_animation = card(
             "Working animation",
             "Choose one accent effect for active chat panes. Motion controls whether it moves.",
@@ -593,7 +656,7 @@ pub(super) fn render(
         .child(
             div().flex().flex_wrap().gap(px(crate::design::space::TIGHT)).children(
                 crate::native_motion::ActivityAnimation::ALL.map(|mode| {
-                    Button::new(SharedString::from(format!("activity-animation-{}", mode.id())))
+                    ui::button(SharedString::from(format!("activity-animation-{}", mode.id())))
                         .label(if selected_animation == mode {
                             format!("✓ {}", mode.label())
                         } else {
@@ -605,6 +668,18 @@ pub(super) fn render(
                         }))
                 }),
             ),
+        )
+        .child(ui::divider(palette))
+        .child(slider_heading("Animation height", format!("{extent_value}% of the pane"), mono.clone(), palette))
+        .child(Slider::new(&state.activity_animation_extent).disabled(desktop.busy))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_size(crate::settings::settings_text_size(0.8))
+                .text_color(rgb(palette.muted))
+                .child("20%")
+                .child("90%"),
         );
         content = content.child(activity_animation);
         let auto_size_panes = desktop.dock.read(cx).auto_size_panes();
@@ -641,7 +716,7 @@ pub(super) fn render(
         "Adjust the height and spacing of tabs, sidebars and pane controls.",
         palette,
     )
-    .child(format!("Interface density: {density}"))
+    .child(slider_heading("Interface density", density.to_owned(), mono.clone(), palette))
     .child(Slider::new(&state.interface_density).disabled(desktop.busy))
     .child(
         div()
@@ -662,11 +737,11 @@ pub(super) fn render(
             "Choose a classic rounded strip or a modern full-height straight-edge strip.",
             palette,
         )
-        .child("Tab style")
+        .child(ui::label("Tab style", palette))
         .child(div().flex().gap(px(crate::design::space::TIGHT)).children(
             ["classic", "modern"].map(|value| {
                 let selected = field(&settings, "tabStyle");
-                Button::new(SharedString::from(format!("tab-style-{value}")))
+                ui::button(SharedString::from(format!("tab-style-{value}")))
                     .label(
                         if selected == value || (selected.is_empty() && value == "classic") {
                             format!("✓ {value}")
@@ -719,26 +794,26 @@ pub(super) fn render(
     let border_width = state.active_pane_border_width.read(cx).value().end().round() as u8;
     interface = interface
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(format!("Active pane outline: {border_width}px")),
+            slider_heading("Active pane outline", format!("{border_width}px"), mono.clone(), palette),
         )
         .child(
             Slider::new(&state.active_pane_border_width)
                 .disabled(desktop.busy || !show_active_border),
         )
         .child(range_footer("1px", "8px", palette));
+    let border_opacity = state.active_pane_border_opacity.read(cx).value().end().round() as u16;
+    interface = interface
+        .child(ui::divider(palette))
+        .child(slider_heading("Active pane border opacity", format!("{border_opacity}%"), mono.clone(), palette))
+        .child(Slider::new(&state.active_pane_border_opacity).disabled(!show_active_border))
+        .child(range_footer("0% · Hidden", "100% · Solid", palette))
+        .child(div().text_size(crate::settings::settings_text_size(0.8)).text_color(rgb(palette.muted))
+            .child("Adjusts the highlight border only. Saved automatically on this device."));
     let dim_inactive = settings["dimInactivePanes"].as_bool().unwrap_or(true);
     let opacity_percent = state.inactive_pane_opacity.read(cx).value().end().round() as u16;
     interface = interface
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(format!("Inactive pane opacity: {opacity_percent}%")),
+            slider_heading("Inactive pane opacity", format!("{opacity_percent}%"), mono.clone(), palette),
         )
         .child(Slider::new(&state.inactive_pane_opacity).disabled(desktop.busy || !dim_inactive))
         .child(range_footer("10%", "90%", palette));
@@ -748,7 +823,7 @@ pub(super) fn render(
 
     if category == "appearance" {
         content = content.child(
-            Button::new("appearance-advanced")
+            ui::button("appearance-advanced")
                 .label(if advanced_open {
                     "▾ Advanced native controls"
                 } else {
@@ -800,14 +875,16 @@ pub(super) fn render(
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.))
+                                .min_w(px(160.))
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.))
-                                .child(settings_hint(format!("{label} font"), palette))
+                                .child(ui::label(format!("{label} font"), palette))
                                 .child(
                                     Select::new(&row.family)
-                                        .text_size(crate::settings::settings_text_size(0.86))
+                                .h(ui::control_height(ui::FIELD_HEIGHT, 13.)).line_height(relative(1.25)).px(px(12.)).py(px(8.)).rounded(ui::control_radius(palette))
+                                .bg(design::surface_color(palette.fill(1))).border_color(rgb(palette.hairline(1)))
+                                        .text_size(ui::font(13.))
                                         .cleanable(true)
                                         .placeholder("Default font")
                                         .accessibility_label(format!("{label} font family"))
@@ -821,19 +898,16 @@ pub(super) fn render(
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.))
-                                .child(settings_hint("Size (px)", palette))
+                                .child(ui::label("Size (px)", palette))
                                 .child(
-                                    Input::new(&row.size)
-                                        .text_size(crate::settings::settings_text_size(0.86))
+                                    ui::input(&row.size, palette)
                                         .aria_label(format!("{label} font size"))
                                         .disabled(desktop.busy),
                                 ),
                         ),
                 )
-                .child(format!(
-                    "{label} font weight: {}",
-                    row.weight.read(cx).value().end().round() as u16
-                ))
+                .child(slider_heading(&format!("{label} font weight"),
+                    format!("{}", row.weight.read(cx).value().end().round() as u16), mono.clone(), palette))
                 .child(Slider::new(&row.weight).disabled(desktop.busy))
                 .child(settings_hint(
                     "Light · Regular · Medium · Semibold · Bold",
@@ -842,10 +916,11 @@ pub(super) fn render(
         );
     }
     let line_heights = card("Line height", "Control the vertical space in chat messages and terminal output.", palette)
-        .child(format!("Chat line height: {:.2}×",state.chat_line_height.read(cx).value().end()))
+        .child(slider_heading("Chat line height", format!("{:.2}×",state.chat_line_height.read(cx).value().end()), mono.clone(), palette))
         .child(Slider::new(&state.chat_line_height).disabled(desktop.busy))
         .child(range_footer("Compact · 1×", "Airy · 2.5×", palette))
-        .child(format!("Terminal line height: {:.2}×",state.terminal_line_height.read(cx).value().end()))
+        .child(ui::divider(palette))
+        .child(slider_heading("Terminal line height", format!("{:.2}×",state.terminal_line_height.read(cx).value().end()), mono.clone(), palette))
         .child(Slider::new(&state.terminal_line_height).disabled(desktop.busy))
         .child(range_footer("Compact · 1×", "Airy · 2.5×", palette))
         .child(settings_hint("These values are relative to each surface’s chosen font size. Terminal changes refit open terminal tabs immediately.", palette));
@@ -855,7 +930,7 @@ pub(super) fn render(
         content = content.child(typography).child(
             card(
                 "Terminal colour theme",
-                "Applies immediately to every native terminal in this workspace.",
+                if crate::omarchy_theme::enabled() { "Monarchy controls terminal colours. Turn it off in Appearance to restore your saved terminal theme." } else { "Applies immediately to every native terminal in this workspace." },
                 palette,
             )
             .child(
@@ -866,7 +941,8 @@ pub(super) fn render(
                     .children(crate::terminal_theme::THEMES.iter().map(|theme| {
                         let id = theme.id;
                         let selected = crate::terminal_theme::current().id == id;
-                        Button::new(SharedString::from(format!("terminal-theme-{id}")))
+                        ui::button(SharedString::from(format!("terminal-theme-{id}")))
+                            .disabled(crate::omarchy_theme::enabled())
                             .compact()
                             .label(if selected {
                                 format!("✓ {}", theme.label)
@@ -887,10 +963,10 @@ pub(super) fn render(
     }
 
     if let Some(error) = &desktop.preferences_error {
-        content = content.child(div().text_color(rgb(0xbd655b)).child(error.clone()));
+        content = content.child(div().text_color(rgb(palette.err())).child(error.clone()));
     }
     if let Some(error) = &desktop.error {
-        content = content.child(div().text_color(rgb(0xbd655b)).child(error.clone()));
+        content = content.child(div().text_color(rgb(palette.err())).child(error.clone()));
     }
     let _ = window;
     content.into_any_element()

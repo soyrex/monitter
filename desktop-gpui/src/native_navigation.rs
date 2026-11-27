@@ -31,6 +31,11 @@ pub struct OpenHorizontalSplit;
 #[action(namespace = monitter_desktop)]
 pub struct CloseActiveTab;
 
+#[cfg(target_os = "linux")]
+#[derive(gpui_kit::Action, Clone, PartialEq, Default, Debug)]
+#[action(namespace = monitter_desktop)]
+pub struct CloseFocusedPane;
+
 #[derive(gpui_kit::Action, Clone, PartialEq, Eq, Debug)]
 #[action(namespace = monitter_desktop, no_json)]
 pub struct SelectTab {
@@ -160,6 +165,15 @@ pub fn install(window_handle: AnyWindowHandle, navigation: NativeNavigation, cx:
             });
         }
     });
+    #[cfg(target_os = "linux")]
+    cx.on_action({
+        let navigation = navigation.clone();
+        move |_: &CloseFocusedPane, cx| {
+            navigation.dispatch(&window_handle, cx, |desktop, window, cx| {
+                desktop.close_focused_pane(window, cx)
+            });
+        }
+    });
     cx.on_action({
         let navigation = navigation.clone();
         move |action: &SelectTab, cx| {
@@ -171,20 +185,24 @@ pub fn install(window_handle: AnyWindowHandle, navigation: NativeNavigation, cx:
     });
 
     cx.bind_keys([
-        crate::platform_keys::new("secondary-d", OpenVerticalSplit, None),
-        crate::platform_keys::new("secondary-shift-d", OpenHorizontalSplit, None),
-        crate::platform_keys::new("cmd-t", OpenNewTab, None),
-        crate::platform_keys::new("cmd-w", CloseActiveTab, None),
-        crate::platform_keys::new("cmd-1", SelectTab { index: 1 }, None),
-        crate::platform_keys::new("cmd-2", SelectTab { index: 2 }, None),
-        crate::platform_keys::new("cmd-3", SelectTab { index: 3 }, None),
-        crate::platform_keys::new("cmd-4", SelectTab { index: 4 }, None),
-        crate::platform_keys::new("cmd-5", SelectTab { index: 5 }, None),
-        crate::platform_keys::new("cmd-6", SelectTab { index: 6 }, None),
-        crate::platform_keys::new("cmd-7", SelectTab { index: 7 }, None),
-        crate::platform_keys::new("cmd-8", SelectTab { index: 8 }, None),
-        crate::platform_keys::new("cmd-9", SelectTab { index: 9 }, None),
-    ]);
+        crate::platform_keys::with_super("secondary-d", OpenVerticalSplit, None),
+        crate::platform_keys::with_super("secondary-shift-d", OpenHorizontalSplit, None),
+        crate::platform_keys::with_super("cmd-t", OpenNewTab, None),
+        crate::platform_keys::with_super("cmd-w", CloseActiveTab, None),
+        crate::platform_keys::with_super("cmd-1", SelectTab { index: 1 }, None),
+        crate::platform_keys::with_super("cmd-2", SelectTab { index: 2 }, None),
+        crate::platform_keys::with_super("cmd-3", SelectTab { index: 3 }, None),
+        crate::platform_keys::with_super("cmd-4", SelectTab { index: 4 }, None),
+        crate::platform_keys::with_super("cmd-5", SelectTab { index: 5 }, None),
+        crate::platform_keys::with_super("cmd-6", SelectTab { index: 6 }, None),
+        crate::platform_keys::with_super("cmd-7", SelectTab { index: 7 }, None),
+        crate::platform_keys::with_super("cmd-8", SelectTab { index: 8 }, None),
+        crate::platform_keys::with_super("cmd-9", SelectTab { index: 9 }, None),
+    ].into_iter().flatten());
+    // Keep Super+W distinct from the platform-translated Ctrl+W shortcut so
+    // it also closes a focused terminal pane instead of sending Ctrl+W to it.
+    #[cfg(target_os = "linux")]
+    cx.bind_keys([KeyBinding::new("cmd-w", CloseFocusedPane, None)]);
 }
 
 impl DockWorkspace {
@@ -313,5 +331,59 @@ mod tests {
         assert_eq!(tab_at_index(&panels, 4), None);
         assert_eq!(active_tab(&panels, 1), Some("second"));
         assert_eq!(active_tab(&panels, 3), None);
+    }
+}
+
+#[cfg(all(test, feature = "visual-export", target_os = "linux"))]
+mod linux_shortcut_tests {
+    use ::core::prelude::v1::test;
+    use super::*;
+    use gpui_kit::component::{Root, dock::DockPlacement};
+
+    struct Content;
+    impl Render for Content {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn super_w_closes_focused_pane_including_terminal_and_keeps_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut retained = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let desktop = cx.new(|cx| {
+                let mut desktop = crate::Desktop::new(window, cx);
+                desktop.startup_pending = false;
+                desktop.preferences_busy = true;
+                desktop.preferences = Some(crate::NativePreferences::default());
+                desktop.workspace_window_restore_pending = false;
+                desktop
+            });
+            let dock = desktop.read(cx).window.dock.clone();
+            let handle = window.window_handle();
+            install(handle, NativeNavigation::new(desktop.downgrade()), cx);
+            retained = Some((desktop, dock.clone(), handle));
+            Root::new(dock, window, cx)
+        });
+        let (_desktop, dock, handle) = retained.unwrap();
+        for id in ["fixture:one", "terminal:fixture"] {
+            visual.update(|window, cx| {
+                let content = cx.new(|_| Content);
+                let focus = cx.focus_handle();
+                dock.update(cx, |dock, cx| {
+                    dock.add(crate::docking::PaneSpec {
+                        id: id.into(), title: "Fixture".into(), content: content.into(),
+                        focus, lifecycle: None, closable: true,
+                    }, DockPlacement::Center, None, window, cx).unwrap();
+                    assert!(dock.focus(id, window, cx));
+                });
+                window.draw(cx).clear(cx);
+            });
+            visual.simulate_keystrokes("cmd-w");
+            visual.run_until_parked();
+            visual.update(|_, cx| assert!(!dock.read(cx).contains(id), "{id} remains open"));
+            assert!(handle.update(visual, |_, _, _| ()).is_ok(), "closing the last pane closed the window");
+        }
     }
 }

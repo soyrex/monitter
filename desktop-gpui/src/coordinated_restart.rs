@@ -35,11 +35,49 @@ pub enum Phase {
 
 pub struct RestartHandle {
     pub receipt: PathBuf,
+    #[cfg(target_os = "linux")]
+    child: Child,
 }
 
 impl RestartHandle {
     pub fn phase(&self) -> Result<Phase, String> {
         read_phase(&self.receipt)
+    }
+
+    /// An error is retryable only after the exact helper has exited or been
+    /// reaped. An outstanding helper could still be waiting to replace us.
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_handoff(mut self) -> Result<(), (String, bool)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = loop {
+            match self.phase() {
+                Ok(Phase::ReadyToReplace) => return Ok(()),
+                Ok(Phase::Failed(error)) => break error,
+                Ok(Phase::ClosingGui) => {}
+                Ok(phase) => break format!("Unexpected restart phase: {phase:?}"),
+                Err(error) => break error,
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    // The helper may have published failure after our first read.
+                    let error = match self.phase() {
+                        Ok(Phase::Failed(error)) => error,
+                        _ => format!("Restart coordinator exited before handoff: {status}"),
+                    };
+                    return Err((error, true));
+                }
+                Ok(None) => {}
+                Err(error) => break format!("Could not check restart coordinator: {error}"),
+            }
+            if Instant::now() >= deadline {
+                break "Restart coordinator timed out before handoff.".into();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let stopped = matches!(self.child.try_wait(), Ok(Some(_)))
+            || (self.child.kill().is_ok() && self.child.wait().is_ok())
+            || matches!(self.child.try_wait(), Ok(Some(_)));
+        Err((error, stopped))
     }
 }
 
@@ -201,6 +239,7 @@ pub fn launch(mut plan: RestartPlan) -> Result<RestartHandle, String> {
         let _ = publish(&plan.receipt, &Phase::Failed(message.clone()));
         message
     })?;
+    #[cfg(not(target_os = "linux"))]
     let _ = std::thread::Builder::new()
         .name("restart-helper-reaper".into())
         .spawn(move || {
@@ -209,6 +248,8 @@ pub fn launch(mut plan: RestartPlan) -> Result<RestartHandle, String> {
         });
     Ok(RestartHandle {
         receipt: plan.receipt,
+        #[cfg(target_os = "linux")]
+        child,
     })
 }
 
@@ -241,10 +282,35 @@ fn coordinate(
 }
 
 fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) {
+        // A process can have released its profile and sockets before its parent
+        // reaps it. kill(pid, 0) still succeeds for that zombie.
+        if let Some(end_of_name) = stat.iter().rposition(|byte| *byte == b')') {
+            if matches!(stat.get(end_of_name + 2), Some(b'Z' | b'X')) {
+                return false;
+            }
+        }
+    }
     unsafe {
         libc::kill(pid as libc::pid_t, 0) == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
+}
+
+// Observe exit before reading the acknowledgment: the GUI can write its ack
+// and exit between two observations, but it cannot write an ack after exit.
+fn gui_close_complete(
+    pid: u32,
+    is_alive: impl FnOnce(u32) -> bool,
+    acknowledged: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let running = is_alive(pid);
+    let acknowledged = acknowledged()?;
+    if !running && !acknowledged {
+        return Err(format!("GUI process {pid} exited without durable close acknowledgment; the backend remains running."));
+    }
+    Ok(acknowledged && !running)
 }
 
 fn wait_until(
@@ -411,14 +477,9 @@ fn close_exact_gui(plan: &RestartPlan) -> Result<(), String> {
         || {
             let mut complete = true;
             for request in &requests {
-                let acknowledged = crate::restart_close::acknowledged(&plan.profile, request)?;
-                if !alive(request.pid) && !acknowledged {
-                    return Err(format!(
-                        "GUI process {} exited without acknowledging durable state capture; the backend remains running.",
-                        request.pid
-                    ));
-                }
-                complete &= acknowledged && !alive(request.pid);
+                complete &= gui_close_complete(request.pid, alive, || {
+                    crate::restart_close::acknowledged(&plan.profile, request)
+                })?;
             }
             Ok(complete)
         },
@@ -430,9 +491,75 @@ fn close_exact_gui(plan: &RestartPlan) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn close_exact_gui(_: &RestartPlan) -> Result<(), String> {
-    Err("Coordinated GUI restart is only supported on macOS.".into())
+#[cfg(target_os = "linux")]
+fn linux_executable_matches(link: &Path, target: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = link.as_os_str().as_bytes();
+    let original = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+    original == target.as_os_str().as_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_profile(env: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let fields: Vec<&[u8]> = env.split(|b| *b == 0).collect();
+    let get = |key: &[u8]| fields.iter().find_map(|field| field.strip_prefix(key));
+    if let Some(value) = get(b"MONITTER_GPUI_PROFILE_DIR=") {
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(value));
+        return path.is_absolute().then_some(path);
+    }
+    let base = get(b"XDG_DATA_HOME=").map(|v| PathBuf::from(std::ffi::OsStr::from_bytes(v)))
+        .filter(|p| p.is_absolute())
+        .or_else(|| get(b"HOME=").map(|v| PathBuf::from(std::ffi::OsStr::from_bytes(v)).join(".local/share")))?;
+    base.is_absolute().then(|| base.join("com.monitter.gpui.experimental"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn matching_gui_pids(plan: &RestartPlan) -> Result<Vec<u32>, String> {
+    let target = fs::canonicalize(gui_executable(&plan.gui_app)?).map_err(|e| e.to_string())?;
+    let mut pids = Vec::new();
+    for entry in fs::read_dir("/proc").map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if pid <= 1 || pid == std::process::id() || pid == plan.old_pid { continue; }
+        let Ok(link) = fs::read_link(entry.path().join("exe")) else { continue };
+        if !linux_executable_matches(&link, &target) { continue; }
+        let env = fs::read(entry.path().join("environ"))
+            .map_err(|e| format!("Cannot verify GUI process {pid} profile: {e}"))?;
+        let profile = linux_process_profile(&env).ok_or_else(|| format!("Cannot verify GUI process {pid} profile"))?;
+        if profile == plan.profile { pids.push(pid); }
+    }
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+pub fn close_exact_gui(plan: &RestartPlan) -> Result<(), String> {
+    let pids = matching_gui_pids(plan)?;
+    let requests = pids.iter().map(|pid| crate::restart_close::request_close(&plan.profile, *pid)).collect::<Result<Vec<_>, _>>()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut saving = Vec::new();
+        let mut exiting = Vec::new();
+        for request in &requests {
+            let running = alive(request.pid);
+            let saved = crate::restart_close::acknowledged(&plan.profile, request)?;
+            if !gui_close_complete(request.pid, |_| running, || Ok(saved))? {
+                let pending = if saved { &mut exiting } else { &mut saving };
+                pending.push(request.pid);
+            }
+        }
+        if saving.is_empty() && exiting.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "GUI close timed out. Waiting for save acknowledgment: {saving:?}; saved but still running: {exiting:?}."
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !matching_gui_pids(plan)?.is_empty() { return Err("A target GUI appeared during shutdown; backend remains running.".into()); }
+    Ok(())
 }
 
 fn backend_command(plan: &RestartPlan) -> Command {
@@ -448,6 +575,7 @@ fn backend_command(plan: &RestartPlan) -> Command {
     command
 }
 
+#[cfg(target_os = "macos")]
 fn gui_command(plan: &RestartPlan) -> Command {
     let mut command = Command::new("/usr/bin/open");
     command
@@ -462,6 +590,15 @@ fn gui_command(plan: &RestartPlan) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn gui_command(plan: &RestartPlan) -> Command {
+    let mut command = Command::new(&plan.gui_app);
+    command.env("MONITTER_GPUI_PROFILE_DIR", &plan.profile)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
+    detached(&mut command);
     command
 }
 
@@ -534,6 +671,7 @@ impl RestartOperations for NativeOperations<'_> {
         let mut child = gui_command(self.plan)
             .spawn()
             .map_err(|e| format!("Cannot reopen GUI: {e}"))?;
+        #[cfg(target_os = "macos")]
         let result = wait_until(
             Duration::from_secs(15),
             || match child.try_wait().map_err(|e| e.to_string())? {
@@ -543,11 +681,34 @@ impl RestartOperations for NativeOperations<'_> {
             },
             "macOS to open the exact GUI bundle",
         );
+        #[cfg(target_os = "macos")]
         if result.is_err() {
             // This is only our /usr/bin/open subprocess, never a GUI/backend.
             let _ = child.kill();
         }
+        #[cfg(target_os = "macos")]
         result?;
+        #[cfg(target_os = "linux")]
+        {
+            // A successful spawn only proves exec succeeded. Detect a GUI that
+            // immediately fails before publishing completion of the restart.
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!("Replacement GUI exited immediately: {status}"));
+            }
+            wait_until(Duration::from_secs(3), || {
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    return Err(format!("Replacement GUI exited before appearing: {status}"));
+                }
+                if let Some(backend) = self.replacement.as_mut() {
+                    if let Some(status) = backend.try_wait().map_err(|e| e.to_string())? {
+                        return Err(format!("Replacement backend exited before GUI appeared: {status}"));
+                    }
+                }
+                Ok(matching_gui_pids(self.plan)?.contains(&child.id()))
+            }, "the exact replacement GUI process to appear")?;
+            let _ = std::thread::spawn(move || { let _ = child.wait(); });
+        }
         #[cfg(target_os = "macos")]
         wait_until(
             Duration::from_secs(15),
@@ -709,6 +870,35 @@ pub fn failure_alert(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_exit_is_observed_before_reading_acknowledgment() {
+        let exited = std::cell::Cell::new(false);
+        let complete = gui_close_complete(42, |_| {
+            exited.set(true); // GUI writes its acknowledgment and exits here.
+            false
+        }, || Ok(exited.get())).unwrap();
+        assert!(complete);
+        assert!(gui_close_complete(42, |_| false, || Ok(false)).is_err());
+        assert!(!gui_close_complete(42, |_| true, || Ok(true)).unwrap());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_matches_exact_executable_including_replaced_image() {
+        let target = Path::new("/opt/monitter/monitter-gpui-desktop");
+        assert!(linux_executable_matches(target, target));
+        assert!(linux_executable_matches(Path::new("/opt/monitter/monitter-gpui-desktop (deleted)"), target));
+        assert!(!linux_executable_matches(Path::new("/tmp/monitter-gpui-desktop"), target));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_gui_profiles_follow_backend_resolution_and_fail_closed() {
+        assert_eq!(linux_process_profile(b"HOME=/home/a\0"), Some(PathBuf::from("/home/a/.local/share/com.monitter.gpui.experimental")));
+        assert_eq!(linux_process_profile(b"HOME=/home/a\0XDG_DATA_HOME=/data\0"), Some(PathBuf::from("/data/com.monitter.gpui.experimental")));
+        assert_eq!(linux_process_profile(b"HOME=/home/a\0MONITTER_GPUI_PROFILE_DIR=/tmp/private\0"), Some(PathBuf::from("/tmp/private")));
+        assert_eq!(linux_process_profile(b"MONITTER_GPUI_PROFILE_DIR=relative\0"), None);
+        assert_eq!(linux_process_profile(b""), None);
+    }
     struct Fake {
         fail: Option<&'static str>,
         calls: Vec<&'static str>,
@@ -821,6 +1011,7 @@ mod tests {
         assert!(exact_gui_target(Some(app), None, app, &executable));
         assert!(exact_gui_target(None, Some(&executable), app, &executable));
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn backend_launch_preserves_spaces_and_profile_as_single_arguments() {
         let plan = RestartPlan {

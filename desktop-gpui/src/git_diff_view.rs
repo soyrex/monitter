@@ -17,10 +17,9 @@ pub(super) struct DiffColors {
 }
 impl DiffColors {
     pub fn new(p: Palette) -> Self {
-        let light = ((p.paper >> 16) & 255) + ((p.paper >> 8) & 255) + (p.paper & 255) > 384;
         Self {
-            add: if light { 0x087f5b } else { 0x34d399 },
-            del: if light { 0xc73545 } else { 0xff5c6c },
+            add: p.ok(),
+            del: p.err(),
             signal: p.accent,
             ink: p.ink,
             muted: p.muted,

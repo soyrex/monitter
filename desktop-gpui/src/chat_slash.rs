@@ -36,7 +36,8 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        !self.approval_popup_open
+        !(self.user_questions_in_watch() && self.watcher.composer_hidden)
+            && !self.approval_popup_open
             && !crate::preferences_modal::workspace_blocked(cx)
             && self.composer.read(cx).focus_handle(cx).is_focused(window)
             && !self.composer.update(cx, |input, cx| {

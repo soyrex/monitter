@@ -193,7 +193,7 @@ impl AdminActivity {
         if !self.expanded.remove(id) { self.expanded.insert(id.to_owned()); }
         cx.notify();
     }
-    fn content(&mut self, max_height: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&mut self, max_height: Pixels, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let font = theme.font_size * (12. / 14.);
         let mut list = div().id("admin-activity-list").debug_selector(|| "admin-activity-list".into())
@@ -261,7 +261,7 @@ impl AdminActivity {
                 list = list.child(line);
             }
         }
-        div().debug_selector(|| "admin-activity-surface".into()).w(px(400.)).popover_style(cx).overflow_hidden()
+        div().debug_selector(|| "admin-activity-surface".into()).w(width).popover_style(cx).overflow_hidden()
             .font_family(theme.font_family.clone()).text_size(font).child(list).into_any_element()
     }
 }
@@ -271,11 +271,12 @@ impl Render for AdminActivity {
         let owner = cx.entity();
         let content_owner = owner.clone();
         let max_height = window.bounds().size.height * 0.8;
+        let width = px(400.).min((window.viewport_size().width - px(16.)).max(px(1.)));
         Popover::new("admin-activity-popover").appearance(false).anchor(Anchor::TopRight)
             .open(self.open).overlay_closable(true)
             .trigger(ActivityTrigger { open: self.open })
             .on_open_change(move |open,_,cx| owner.update(cx,|view,cx|view.set_open(*open,cx)))
-            .content(move |_,_,cx| content_owner.update(cx,|view,cx|view.content(max_height,cx)))
+            .content(move |_,_,cx| content_owner.update(cx,|view,cx|view.content(max_height,width,cx)))
     }
 }
 
@@ -313,7 +314,7 @@ pub fn open_preview_if_requested(cx: &mut App) -> bool {
                 .flex().flex_col().gap(px(12.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Admin activity · Preview synthetic"))
                 .child(div().text_color(cx.theme().muted_foreground).child("Synthetic examples · no live session or backend"))
-                .child(self.activity.update(cx,|view,cx|view.content(window.bounds().size.height * 0.8,cx)))
+                .child(self.activity.update(cx,|view,cx|view.content(window.bounds().size.height * 0.8,px(400.).min((window.viewport_size().width - px(16.)).max(px(1.))),cx)))
         }
     }
     let expanded = mode == "expanded";
@@ -357,7 +358,7 @@ mod tests {
     impl Render for Fixture {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.activity.update(cx, |activity, cx| {
-                activity.content(window.bounds().size.height * 0.8, cx)
+                activity.content(window.bounds().size.height * 0.8, gpui_kit::px(400.), cx)
             })
         }
     }

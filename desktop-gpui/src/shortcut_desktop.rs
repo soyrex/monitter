@@ -87,6 +87,43 @@ pub struct TerminalOpenCommands;
 pub struct FocusAdjacentPane {
     pub direction: String,
 }
+#[cfg(target_os = "linux")]
+#[derive(gpui_kit::Action, Clone, PartialEq, Eq, Debug)]
+#[action(namespace = monitter_desktop, no_json)]
+pub struct FocusPaneOrWindow {
+    pub direction: String,
+}
+
+#[cfg(target_os = "linux")]
+fn should_handoff_focus(has_pane: bool, moved: bool, blocked: bool) -> bool {
+    has_pane && !moved && !blocked
+}
+
+#[cfg(target_os = "linux")]
+fn handoff_focus(direction: &str) -> Result<(), String> {
+    // Only these fixed dispatcher expressions are accepted. The PID is generated
+    // locally and the guard runs in Hyprland alongside the focus operation.
+    let dispatch = match direction {
+        "left" => "hl.dispatch(hl.dsp.focus({direction='l'}))",
+        "right" => "hl.dispatch(hl.dsp.focus({direction='r'}))",
+        "up" => "hl.dispatch(hl.dsp.focus({direction='u'}))",
+        "down" => "hl.dispatch(hl.dsp.focus({direction='d'}))",
+        _ => return Err("Invalid window focus direction".into()),
+    };
+    let expression = format!(
+        "local w=hl.get_active_window(); if w and w.pid == {} then {} end",
+        std::process::id(), dispatch,
+    );
+    let output = std::process::Command::new("hyprctl")
+        .args(["eval", &expression])
+        .output()
+        .map_err(|error| format!("Could not run hyprctl: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("hyprctl failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(())
+}
+
 #[derive(gpui_kit::Action, Clone, PartialEq, Eq, Debug)]
 #[action(namespace = monitter_desktop, no_json)]
 pub struct MoveFocusedTab {
@@ -108,7 +145,7 @@ pub struct SelectNamedWorkspace {
 pub(super) fn pane_and_workspace_bindings() -> Vec<KeyBinding> {
     let mut bindings = Vec::new();
     for direction in ["left", "right", "up", "down"] {
-        bindings.push(crate::platform_keys::new(
+        bindings.extend(crate::platform_keys::with_super(
             &format!("cmd-ctrl-{direction}"),
             MoveFocusedTab {
                 direction: direction.into(),
@@ -124,23 +161,33 @@ pub(super) fn pane_and_workspace_bindings() -> Vec<KeyBinding> {
         ("cmd-shift-down", 1),
         ("cmd-]", 1),
     ] {
-        bindings.push(crate::platform_keys::new(
+        bindings.extend(crate::platform_keys::with_super(
             key,
             SwitchNamedWorkspace { direction },
             None,
         ));
     }
     for index in 1..=9 {
-        bindings.push(crate::platform_keys::new(
+        bindings.extend(crate::platform_keys::with_super(
             &format!("cmd-{index}"),
             SelectNamedWorkspace { index },
             None,
         ));
     }
     bindings.extend([
-        crate::platform_keys::new("cmd-ctrl-f", crate::native_menu::Fullscreen, None),
-        crate::platform_keys::new("cmd-enter", crate::native_menu::Fullscreen, None),
-    ]);
+        crate::platform_keys::with_super("cmd-ctrl-f", crate::native_menu::Fullscreen, None),
+        crate::platform_keys::with_super("cmd-enter", crate::native_menu::Fullscreen, None),
+    ].into_iter().flatten());
+    // On Omarchy, plain Super+arrows mirror compositor focus navigation inside
+    // the workspace. Ctrl+Up/Down retain Linux zoom/restore; macOS is unchanged.
+    #[cfg(target_os = "linux")]
+    for direction in ["left", "right", "up", "down"] {
+        bindings.push(KeyBinding::new(
+            &format!("cmd-{direction}"),
+            FocusPaneOrWindow { direction: direction.into() },
+            None,
+        ));
+    }
     bindings
 }
 
@@ -369,6 +416,34 @@ pub fn install(window_handle: AnyWindowHandle, shortcuts: DesktopShortcuts, cx: 
             });
         }
     });
+    #[cfg(target_os = "linux")]
+    cx.on_action({
+        let shortcuts = shortcuts.clone();
+        move |action: &FocusPaneOrWindow, cx| {
+            let direction = action.direction.clone();
+            shortcuts.dispatch(&window_handle, cx, move |desktop, window, cx| {
+                let (has_pane, moved) = desktop.dock.update(cx, |dock, cx| {
+                    let has_pane = dock.focused_pane_id(window, cx).is_some();
+                    let moved = has_pane && dock.focus_adjacent_pane(&direction, window, cx);
+                    (has_pane, moved)
+                });
+                // dispatch() has already rejected dialogs, modals, and IME composition.
+                if should_handoff_focus(has_pane, moved, false)
+                    && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+                {
+                    let worker = cx.background_executor().spawn(async move { handoff_focus(&direction) });
+                    cx.spawn(async move |view, cx| {
+                        if let Err(error) = worker.await {
+                            let _ = view.update(cx, |desktop, cx| {
+                                desktop.error = Some(format!("Could not focus adjacent window: {error}"));
+                                cx.notify();
+                            });
+                        }
+                    }).detach();
+                }
+            });
+        }
+    });
     cx.on_action({
         let shortcuts = shortcuts.clone();
         move |action: &MoveFocusedTab, cx| {
@@ -538,254 +613,254 @@ pub fn install(window_handle: AnyWindowHandle, shortcuts: DesktopShortcuts, cx: 
 
     cx.bind_keys(pane_and_workspace_bindings());
     cx.bind_keys([
-        crate::platform_keys::new("cmd-shift-c", OpenTaskDraft, None),
-        crate::platform_keys::new("cmd-shift-t", OpenFocusedTerminal, None),
-        crate::platform_keys::new("cmd-shift-b", ToggleFocusedDetail, None),
-        crate::platform_keys::new("cmd-b", ToggleWorkspaceSidebar, None),
-        crate::platform_keys::new("cmd-up", ZoomFocusedPane, None),
-        crate::platform_keys::new("cmd-down", RestorePaneLayout, None),
-        crate::platform_keys::new("cmd-,", OpenPreferences, None),
-        crate::platform_keys::new("cmd-k", OpenSwitcher, None),
-        crate::platform_keys::new("cmd-p", OpenCommands, None),
-        crate::platform_keys::new("ctrl-shift-k", TerminalOpenSwitcher, None),
-        crate::platform_keys::new("ctrl-shift-p", TerminalOpenCommands, None),
-        crate::platform_keys::new("cmd-alt-left", FocusRelativeTab { direction: -1 }, None),
-        crate::platform_keys::new("cmd-alt-right", FocusRelativeTab { direction: 1 }, None),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super("cmd-shift-c", OpenTaskDraft, None),
+        crate::platform_keys::with_super("cmd-shift-t", OpenFocusedTerminal, None),
+        crate::platform_keys::with_super("cmd-shift-b", ToggleFocusedDetail, None),
+        crate::platform_keys::with_super("cmd-b", ToggleWorkspaceSidebar, None),
+        vec![crate::platform_keys::new("cmd-up", ZoomFocusedPane, None)],
+        vec![crate::platform_keys::new("cmd-down", RestorePaneLayout, None)],
+        crate::platform_keys::with_super("cmd-,", OpenPreferences, None),
+        crate::platform_keys::with_super("cmd-k", OpenSwitcher, None),
+        crate::platform_keys::with_super("cmd-p", OpenCommands, None),
+        crate::platform_keys::with_super("ctrl-shift-k", TerminalOpenSwitcher, None),
+        crate::platform_keys::with_super("ctrl-shift-p", TerminalOpenCommands, None),
+        crate::platform_keys::with_super("cmd-alt-left", FocusRelativeTab { direction: -1 }, None),
+        crate::platform_keys::with_super("cmd-alt-right", FocusRelativeTab { direction: 1 }, None),
+        crate::platform_keys::with_super(
             "cmd-alt-up",
             FocusAdjacentPane {
                 direction: "up".into(),
             },
             None,
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "cmd-alt-down",
             FocusAdjacentPane {
                 direction: "down".into(),
             },
             None,
         ),
-        crate::platform_keys::new("cmd-alt-=", EqualizeWorkspace, None),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super("cmd-alt-=", EqualizeWorkspace, None),
+        crate::platform_keys::with_super(
             "ctrl-w t",
             VimWorkspaceShortcut {
                 operation: "first".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w b",
             VimWorkspaceShortcut {
                 operation: "last".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w w",
             VimWorkspaceShortcut {
                 operation: "next".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w W",
             VimWorkspaceShortcut {
                 operation: "previous".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w H",
             VimWorkspaceShortcut {
                 operation: "left".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w J",
             VimWorkspaceShortcut {
                 operation: "down".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w K",
             VimWorkspaceShortcut {
                 operation: "up".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w L",
             VimWorkspaceShortcut {
                 operation: "right".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w s",
             VimWorkspaceShortcut {
                 operation: "split-down".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w v",
             VimWorkspaceShortcut {
                 operation: "split-right".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w c",
             VimWorkspaceShortcut {
                 operation: "close".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w o",
             VimWorkspaceShortcut {
                 operation: "only".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w r",
             VimWorkspaceShortcut {
                 operation: "rotate".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w R",
             VimWorkspaceShortcut {
                 operation: "rotate-reverse".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w x",
             VimWorkspaceShortcut {
                 operation: "exchange".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w =",
             VimWorkspaceShortcut {
                 operation: "equalize".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w _",
             VimWorkspaceShortcut {
                 operation: "resize-max-vertical".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w |",
             VimWorkspaceShortcut {
                 operation: "resize-max-horizontal".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w +",
             VimWorkspaceShortcut {
                 operation: "resize-horizontal-plus".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w -",
             VimWorkspaceShortcut {
                 operation: "resize-horizontal-minus".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w >",
             VimWorkspaceShortcut {
                 operation: "resize-vertical-plus".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w <",
             VimWorkspaceShortcut {
                 operation: "resize-vertical-minus".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new("cmd-0", ScaleReset, None),
-        crate::platform_keys::new("cmd-=", ScaleUp, None),
-        crate::platform_keys::new("cmd-shift-=", ScaleUp, None),
-        crate::platform_keys::new("cmd--", ScaleDown, None),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super("cmd-0", ScaleReset, None),
+        crate::platform_keys::with_super("cmd-=", ScaleUp, None),
+        crate::platform_keys::with_super("cmd-shift-=", ScaleUp, None),
+        crate::platform_keys::with_super("cmd--", ScaleDown, None),
+        crate::platform_keys::with_super(
             "ctrl-w",
             NoAction {},
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w h",
             VimFocusDirection {
                 direction: "left".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w j",
             VimFocusDirection {
                 direction: "down".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w k",
             VimFocusDirection {
                 direction: "up".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w l",
             VimFocusDirection {
                 direction: "right".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w left",
             VimFocusDirection {
                 direction: "left".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w down",
             VimFocusDirection {
                 direction: "down".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w up",
             VimFocusDirection {
                 direction: "up".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-        crate::platform_keys::new(
+        crate::platform_keys::with_super(
             "ctrl-w right",
             VimFocusDirection {
                 direction: "right".into(),
             },
             Some(monitter_gpui_desktop::neovim_keys::PANE_ALTERNATES),
         ),
-    ]);
+    ].into_iter().flatten());
 }
 
 impl crate::Desktop {
@@ -907,3 +982,21 @@ fn update_scale(desktop: &mut crate::Desktop, delta: i16, cx: &mut Context<crate
 #[cfg(test)]
 #[path = "shortcut_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod window_focus_tests {
+    use super::{handoff_focus, should_handoff_focus};
+
+    #[test]
+    fn handoff_only_at_a_focused_unblocked_pane_edge() {
+        assert!(should_handoff_focus(true, false, false));
+        assert!(!should_handoff_focus(true, true, false));
+        assert!(!should_handoff_focus(false, false, false));
+        assert!(!should_handoff_focus(true, false, true));
+    }
+
+    #[test]
+    fn invalid_direction_never_invokes_compositor() {
+        assert!(handoff_focus("left'); dangerous()").is_err());
+    }
+}

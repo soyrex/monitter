@@ -883,6 +883,80 @@ fn satellite_position(
             h: CARD_H,
         })
 }
+/// Clear space kept between a subagent card and every other card.
+const BRANCH_GAP: f32 = 34.;
+/// Shortest distance from a parent's centre to its child's centre.
+const BRANCH_MIN_REACH: f32 = 170.;
+/// Half-width of the fan of directions a parent's children may grow into.
+const BRANCH_FAN: f32 = 1.35;
+
+/// The preferred direction of the `sibling`-th child: alternately either side
+/// of `outward`, widening by an even step, so siblings fan out like branches.
+fn branch_angle(outward: f32, sibling: usize) -> f32 {
+    if sibling == 0 {
+        return outward;
+    }
+    let step = 0.62;
+    let rank = ((sibling + 1) / 2) as f32;
+    let side = if sibling % 2 == 1 { 1. } else { -1. };
+    outward + side * (rank * step).min(BRANCH_FAN)
+}
+
+/// Place a subagent card on a branch growing out of its parent card.
+///
+/// Children grow away from the parent's own anchor (`origin`), are spread
+/// evenly across a fan, and keep `BRANCH_GAP` clear of every card, so nested
+/// agents read as a tree or web instead of a tight cluster around the parent.
+fn branch_position(
+    parent: MapRect,
+    origin: (f32, f32),
+    occupied: &[MapRect],
+    sibling: usize,
+) -> MapRect {
+    let center = (parent.x + parent.w / 2., parent.y + parent.h / 2.);
+    let (ox, oy) = (center.0 - origin.0, center.1 - origin.1);
+    let outward = if ox.hypot(oy) < 1. { std::f32::consts::FRAC_PI_2 } else { oy.atan2(ox) };
+    let preferred = branch_angle(outward, sibling);
+    let mut best: Option<(f32, MapRect)> = None;
+    for step in 0..96 {
+        let angle = preferred + (step as f32 - 48.) * std::f32::consts::TAU / 96.;
+        let deviation = {
+            let d = (angle - preferred).rem_euclid(std::f32::consts::TAU);
+            d.min(std::f32::consts::TAU - d)
+        };
+        let (dx, dy) = (angle.cos() * 1.35, angle.sin());
+        let mut reach = BRANCH_MIN_REACH;
+        while reach < BRANCH_MIN_REACH * 6. {
+            let rect = MapRect {
+                x: center.0 + dx * reach - CARD_W / 2.,
+                y: center.1 + dy * reach - CARD_H / 2.,
+                w: CARD_W,
+                h: CARD_H,
+            };
+            if rect.x >= 12.
+                && rect.y >= 12.
+                && occupied.iter().all(|other| !rect.overlaps(*other, BRANCH_GAP))
+            {
+                // Favour the even fan direction first, then the shortest branch.
+                // Leaving the fan (growing back toward the origin) is a last resort.
+                let spread = {
+                    let d = (angle - outward).rem_euclid(std::f32::consts::TAU);
+                    d.min(std::f32::consts::TAU - d)
+                };
+                let outside = (spread - BRANCH_FAN).max(0.);
+                let score = reach * (1. + deviation * 0.9 + outside * 6.);
+                if best.map_or(true, |(s, _)| score < s) {
+                    best = Some((score, rect));
+                }
+                break;
+            }
+            reach += 12.;
+        }
+    }
+    best.map(|(_, rect)| rect)
+        .unwrap_or_else(|| satellite_position(parent, occupied, sibling, true))
+}
+
 fn normalized_layout(mut rects: Vec<MapRect>) -> (Vec<MapRect>, f32, f32) {
     let left = rects.iter().map(|r| r.x).fold(0., f32::min) - 12.;
     let top = rects.iter().map(|r| r.y).fold(0., f32::min) - 12.;
@@ -1103,13 +1177,23 @@ impl RetainedLayout {
                     let before = pending.len();
                     pending.retain(|card| {
                         if project.cards.contains_key(&card.task_id) { return false; }
-                        let anchor = match project.parents.get(&card.task_id) {
-                            Some(parent) => match project.cards.get(parent) { Some(rect) => *rect, None => return true },
-                            None => hub,
-                        };
                         let mut occupied: Vec<_> = project.cards.values().copied().collect();
                         occupied.push(hub);
-                        let rect = satellite_position(anchor, &occupied, project.cards.len(), true);
+                        let rect = match project.parents.get(&card.task_id) {
+                            Some(parent) => {
+                                let Some(parent_rect) = project.cards.get(parent).copied() else { return true };
+                                // Grow away from the grandparent, or the project hub for top-level agents.
+                                let origin_rect = project.parents.get(parent)
+                                    .and_then(|grand| project.cards.get(grand).copied())
+                                    .unwrap_or(hub);
+                                let origin = (origin_rect.x + origin_rect.w / 2., origin_rect.y + origin_rect.h / 2.);
+                                let sibling = project.parents.iter()
+                                    .filter(|(child, p)| *p == parent && project.cards.contains_key(*child))
+                                    .count();
+                                branch_position(parent_rect, origin, &occupied, sibling)
+                            }
+                            None => satellite_position(hub, &occupied, project.cards.len(), true),
+                        };
                         project.cards.insert(card.task_id.clone(), rect);
                         false
                     });
@@ -2107,7 +2191,7 @@ impl Render for ActivityOverview {
                     div().size(px(6.)).rounded_full().bg(rgb(color))))
                 .child(div().text_size(px(12.)).child(filter.label()))
                 .child(div().font_family(design::FONT_MONO).text_size(px(11.))
-                    .text_color(rgb(p.text(3))).child(count.to_string()))
+                    .text_color(rgb(p.text(2))).child(count.to_string()))
                 .on_click(cx.listener(move |overview, _, _, cx| {
                     overview.filter = filter;
                     cx.notify();
@@ -2683,7 +2767,7 @@ mod tests {
         NativeActivityGrouping, OverviewModel, Placement, RetainedLayout, State,
         child_inputs_changed, clamped_zoom, cluster_layout, grouped, interface_font_ratio,
         distributed_positions, organic_positions, panned_placement, px, relevant_changed,
-        updated_label,
+        updated_label, branch_angle, branch_position, BRANCH_GAP, BRANCH_MIN_REACH,
     };
     use serde_json::json;
     use std::collections::HashSet;
@@ -3530,6 +3614,35 @@ mod tests {
         let clamped = panned_placement(moved, Placement { x: 500., y: -500. }, 180., 160.);
         assert_eq!((clamped.x, clamped.y), (180., -160.));
     }
+    #[test]
+    fn subagents_branch_outward_from_their_parent_with_even_spacing() {
+        let hub = MapRect { x: 600., y: 600., w: HUB_W, h: HUB_H };
+        let parent = MapRect { x: 900., y: 590., w: CARD_W, h: CARD_H };
+        let origin = (hub.x + hub.w / 2., hub.y + hub.h / 2.);
+        let parent_center = (parent.x + parent.w / 2., parent.y + parent.h / 2.);
+        let mut occupied = vec![hub, parent];
+        let mut angles = Vec::new();
+        for sibling in 0..5 {
+            let child = branch_position(parent, origin, &occupied, sibling);
+            let center = (child.x + child.w / 2., child.y + child.h / 2.);
+            let (dx, dy) = (center.0 - parent_center.0, center.1 - parent_center.1);
+            assert!(dx.hypot(dy) >= BRANCH_MIN_REACH - 0.5, "child {sibling} hugs its parent");
+            assert!(
+                occupied.iter().all(|other| !child.overlaps(*other, BRANCH_GAP - 0.5)),
+                "child {sibling} crowds another card"
+            );
+            // The hub is to the left, so every branch grows rightward, away from it.
+            assert!(dx > 0., "child {sibling} grew back toward the hub");
+            angles.push(dy.atan2(dx));
+            occupied.push(child);
+        }
+        // Siblings fan out on both sides of the outward direction.
+        assert!(angles.iter().any(|a| *a > 0.2) && angles.iter().any(|a| *a < -0.2), "{angles:?}");
+        assert_eq!(branch_angle(0., 0), 0.);
+        assert!(branch_angle(0., 1) > 0. && branch_angle(0., 2) < 0.);
+        assert!(branch_angle(0., 3) > branch_angle(0., 1));
+    }
+
     #[test]
     fn radial_satellites_surround_the_hub_with_high_density() {
         let (rects, width, height) = cluster_layout(8);

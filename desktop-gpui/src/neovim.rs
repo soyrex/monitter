@@ -1098,10 +1098,10 @@ impl Render for NeovimPane {
                             .px(px(8.))
                             .py(px(5.))
                             .rounded(px(6.))
-                            .bg(rgba((0x000000 << 8) | 0xB8))
+                            .bg(rgb(crate::custom_theme_render::ui(palette.dark, "panel").unwrap_or(0x000000)).opacity(0.72))
                             .text_size(px(11. * interface_font_ratio))
                             .line_height(relative(1.25))
-                            .text_color(rgb(0xeeeeee))
+                            .text_color(rgb(crate::custom_theme_render::ui(palette.dark, "ink").unwrap_or(0xeeeeee)))
                             .child(text),
                     );
                 }
@@ -1122,7 +1122,7 @@ impl Render for NeovimPane {
                                 .w_full()
                                 .px(px(6.))
                                 .bg(rgb(palette.accent))
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(crate::custom_theme_render::ui(palette.dark, "ink").unwrap_or(0x0a0a0a)))
                                 .child(item.word.clone())
                         } else {
                             div()
@@ -1141,8 +1141,8 @@ impl Render for NeovimPane {
                         .left(px(10.))
                         .top(px(10.))
                         .min_w(px(180.))
-                        .bg(rgba((0x111111 << 8) | 0xD8))
-                        .text_color(rgb(0xeeeeee))
+                        .bg(rgb(crate::custom_theme_render::ui(palette.dark, "panel").unwrap_or(0x111111)).opacity(0.847))
+                        .text_color(rgb(crate::custom_theme_render::ui(palette.dark, "ink").unwrap_or(0xeeeeee)))
                         .border_1()
                         .border_color(rgb(palette.line))
                         .rounded(px(6.))
@@ -1171,7 +1171,7 @@ impl Render for NeovimPane {
                 div()
                     .px(px(8.))
                     .py(px(4.))
-                    .text_color(rgb(0xff8888))
+                    .text_color(rgb(crate::custom_theme_render::ui(palette.dark, "error").unwrap_or(0xff8888)))
                     .child(error)
             }))
             .children(

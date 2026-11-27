@@ -79,9 +79,23 @@ impl Element for TranscriptEdgeFade {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
-            self.child.prepaint(window, cx)
-        });
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_arch = "wasm32"
+        ))]
+        let mask = ContentMask::vertical_fade_edges(
+            bounds.intersect(&window.content_mask().bounds),
+            self.top_height,
+            self.bottom_height,
+        );
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_arch = "wasm32"
+        )))]
+        let mask = ContentMask::new(bounds);
+        window.with_content_mask(Some(mask), |window| self.child.prepaint(window, cx));
     }
     fn paint(
         &mut self,
@@ -93,7 +107,12 @@ impl Element for TranscriptEdgeFade {
         window: &mut Window,
         cx: &mut App,
     ) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_arch = "wasm32"
+        ))]
         let (top_height, bottom_height) = if let Some(list) = &self.list {
             let maximum = list.max_offset_for_scrollbar().y.max(Pixels::ZERO);
             let traveled = (-list.scroll_px_offset_for_scrollbar().y)
@@ -132,9 +151,19 @@ impl Element for TranscriptEdgeFade {
         // A composer can slide below a small pane while the transcript keeps
         // larger layout bounds. Nested clipping preserves fade endpoints, so
         // anchor this ramp to the visible paint region before nesting masks.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_arch = "wasm32"
+        ))]
         let visible_bounds = bounds.intersect(&window.content_mask().bounds);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_arch = "wasm32"
+        ))]
         window.with_content_mask(
             Some(ContentMask::vertical_fade_edges(
                 visible_bounds,
@@ -143,12 +172,17 @@ impl Element for TranscriptEdgeFade {
             )),
             |window| self.child.paint(window, cx),
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_arch = "wasm32"
+        )))]
         self.child.paint(window, cx);
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::TranscriptEdgeFade;
     use ::gpui::{
@@ -262,7 +296,6 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    #[cfg(target_os = "macos")]
     fn content_mask_fade_disabled_and_height_limits() {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(40.), px(100.)));
         let mask = ContentMask::new(bounds);

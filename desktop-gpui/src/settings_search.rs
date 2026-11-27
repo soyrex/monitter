@@ -16,18 +16,23 @@ entries![
     ("system-one", "System One routing", "Default task routing with per-agent overrides.", "SYS-1 routing recommend auto inherit"),
     ("profile", "Your name", "How agents address you in new chats.", "profile username"),
     ("appearance", "Appearance mode", "System, light or dark appearance.", "theme"),
-    ("appearance", "Window transparency", "Primary window surface and background transparency.", "opaque glass blur material opacity"),
-    ("appearance", "App theme", "Choose light and dark palettes.", "colours colors"),
+    ("appearance", "Window transparency", "Primary window surface and background transparency.", "opaque glass blur material opacity trnsp"),
+    ("appearance", "App theme", "Choose light and dark palettes or Monarchy to inherit the full Omarchy theme.", "colours colors monarchy omarchy linux desktop inherit custom themes theme editor"),
     ("appearance", "Workspace accent", "Accent shared with connected workspace clients.", "colour color"),
     ("appearance", "Accent colour", "Custom palette accent and surface tint.", "color tint"),
     ("appearance", "Borders & dividers", "Adjust structural line opacity.", "border divider"),
     ("appearance", "Contrast", "Contrast between surfaces and text.", "readability"),
-    ("appearance", "Wallpaper accent", "Advanced wallpaper highlight, mood and strength.", "background"),
+    ("appearance", "Use accent colour for workspace tabs", "Override individual workspace tab colours with the current accent.", "workspace tabs color colour override accent"),
+    ("appearance", "Accent source", "Follow Omarchy, wallpaper highlight or wallpaper mood.", "background hyprland linux theme highlight color colour"),
     ("appearance", "Native palette source", "Choose the native rendering palette source.", "reference warm paper"),
     ("appearance", "Surface blending", "Advanced blending of window areas.", "background transparency"),
-    ("interface", "Tile layout", "Original workspace or rounded Tern tiles.", "layout style"),
+    ("interface", "Tile layout", "Tabbed workspace or Default rounded tiles.", "layout style tabbed default"),
     ("interface", "Interface scale", "Resize text and controls for this desktop.", "zoom sizing"),
     ("interface", "Reduce motion", "Motion: System, Subtle, On or Off animations.", "animation accessibility"),
+    // The search index normalizes only the first 160 characters of an entry's
+    // label, description, keywords and category label, so this entry stays
+    // inside that budget: every keyword below has to remain searchable.
+    ("interface", "Working animation", "Effect and height in active panes.", "activity animation sparkles liquid wave grid matrix height percent pane size extent patterns"),
     ("interface", "Interface density", "Height and spacing of tabs, sidebars and panes.", "tight normal spacious"),
     ("interface", "Auto Size Panes", "Keep split panes evenly sized when adding, moving, closing, or reordering panes; divider resizing turns this off.", "automatic balance rebalance split resize dividers sizing"),
     ("interface", "Tabs", "Tab style, close buttons and auto hide tabs.", "tab strip"),
@@ -44,10 +49,12 @@ entries![
     ("conversation", "Streaming replies", "How replies appear as they arrive.", "stream animation typing speed cursor slow fast"),
     ("conversation", "Transcript minimap", "Show message notches and previews beside the transcript.", "scroll overview navigation notches markers scrollbar"),
     ("conversation", "Auto-hide composer", "Hide empty composers in inactive panes. Scroll hiding stays enabled.", "input message auto hide autohide inactive draft watch"),
+    ("conversation", "Disable composer buttons", "Hide Send and Attach in chat and new-chat composers.", "composer send attach attachment paperclip buttons enter drag drop keyboard"),
     ("conversation", "Show tool activity", "Collapsible harness activity blocks.", "tools"),
     ("conversation", "Compress tool calls", "Combine calls of the same kind.", "thinking activity"),
     ("conversation", "Tint my messages", "Accent colour for your message bubbles.", "color"),
     ("conversation", "Show reasoning summaries", "Summaries supplied by the harness.", "thinking"),
+    ("projects", "Project settings", "Edit projects, host folders and coordination guidance.", "project name description directory workspace build worktree coordinator board ideas"),
     ("agents", "Agents & hosts", "Configure agents, remote hosts and permission modes.", "ssh harness working directory"),
     ("providers", "Providers & models", "Configured providers and available models.", "llm catalog reasoning"),
     ("accounts", "Harness accounts", "Local harness accounts available to agents.", "authentication login codex"),
@@ -66,20 +73,20 @@ entries![
     ("approvals", "Approval rules", "Review and revoke saved always-approve rules.", "permissions security"),
     ("secrets", "Environment & secrets", "Shared environment variables for local agents.", "env credentials keys"),
     ("pairing", "Pair a phone", "Pair an iPhone or secure browser using a fixed PIN and device approval.", "qr pin iphone mobile relay remote control remembered device"),
-    ("lan", "LAN access", "Connect from a browser on your network.", "wifi mobile pairing token"),
+    ("lan", "LAN access", "Connect from a browser on your LAN or Tailscale network.", "wifi mobile pairing token tailscale tailnet vpn magicdns"),
 ];
 pub(super) fn card_title(label: &'static str) -> &'static str {
     match label {
         "Retention & storage" => "Work History collection",
         "Window transparency" => "Primary window surface",
-        "Wallpaper accent" => "Advanced · Wallpaper accent",
+        "Wallpaper accent" => "Accent source",
         "Surface blending" => "Advanced · Surface blending",
         "Reduce motion" => "Motion",
         "Font size" | "Font family & weight" => "Fonts",
         "Focus follows mouse" => "Workspace focus",
         "Enter to send" => "Messages",
         "Default to steering busy agents" => "Busy agents",
-        "Show tool activity" | "Compress tool calls" | "Tint my messages" | "Show reasoning summaries" | "Transcript minimap" | "Auto-hide composer" => "Conversation activity",
+        "Show tool activity" | "Compress tool calls" | "Tint my messages" | "Show reasoning summaries" | "Transcript minimap" | "Auto-hide composer" | "Disable composer buttons" => "Conversation activity",
         "Enable project boards" | "Default agent guidance" => "Project boards",
         "Automatically approve Monitter tools" => "Monitter MCP approvals",
         other => other,
@@ -101,11 +108,19 @@ fn distance(a: &str, b: &str) -> usize {
     }
     row[b.len()]
 }
-fn subsequence(needle: &str, haystack: &str) -> bool {
+fn subsequence_cost(needle: &str, haystack: &str) -> Option<usize> {
     let mut chars = needle.chars();
     let mut next = chars.next();
-    for ch in haystack.chars() { if next == Some(ch) { next = chars.next(); } }
-    next.is_none()
+    let mut skipped = 0;
+    for ch in haystack.chars() {
+        if next == Some(ch) {
+            next = chars.next();
+            if next.is_none() { return Some(skipped); }
+        } else {
+            skipped += 1;
+        }
+    }
+    next.is_none().then_some(skipped)
 }
 pub(super) fn search(query: &str) -> Vec<&'static Entry> {
     let query = normalize(query);
@@ -121,7 +136,7 @@ pub(super) fn search(query: &str) -> Vec<&'static Entry> {
                     if *word == token { Some(0) }
                     else if word.starts_with(token) { Some(2) }
                     else if token.len() >= 4 && token.chars().count().abs_diff(word.chars().count()) <= 2 && distance(token, word) <= if token.len() >= 8 { 2 } else { 1 } { Some(7) }
-                    else if token.len() >= 3 && subsequence(token, word) { Some(12 + word.len().saturating_sub(token.len())) }
+                    else if token.len() >= 3 { subsequence_cost(token, word).map(|gaps| 12 + gaps) }
                     else { None }
                 }).min();
                 best.map(|best| score + best)
@@ -135,6 +150,11 @@ pub(super) fn search(query: &str) -> Vec<&'static Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn projects_settings_are_searchable() {
+        for query in ["project settings", "project directory", "project worktree"] {
+            assert_eq!(search(query)[0].category, "projects", "{query}");
+        }
+    }
     #[test] fn finds_controls_and_typos() {
         for (query, label) in [("font size", "Font size"), ("reduce motion", "Reduce motion"), ("transparncy", "Window transparency"), ("guidance", "Default agent guidance"), ("trnsp", "Window transparency")] {
             assert_eq!(search(query)[0].label, label, "{query}");
@@ -155,9 +175,20 @@ mod tests {
         }
         assert_eq!(card_title("Retention & storage"), "Work History collection");
     }
+    #[test] fn animation_extent_and_custom_themes_are_searchable() {
+        assert_eq!(search("activity extent")[0].label, "Working animation");
+        assert_eq!(search("custom themes")[0].label, "App theme");
+        assert_eq!(card_title("Working animation"), "Working animation");
+    }
     #[test] fn index_covers_every_category() {
         for category in super::super::settings_navigation::CATEGORIES {
             assert!(ENTRIES.iter().any(|entry| entry.category == category.id), "{}", category.id);
+        }
+    }
+    #[test] fn the_working_animation_height_is_searchable() {
+        for query in ["working animation", "animation height", "animation extent", "liquid wave"] {
+            let hits: Vec<&str> = search(query).iter().map(|entry| entry.label).collect();
+            assert!(hits.contains(&"Working animation"), "{query} -> {hits:?}");
         }
     }
 }

@@ -1,6 +1,7 @@
-//! Profiling-only native Desktop preview. All drafts and window ownership are
+//! Isolated native Desktop previews. All drafts and window ownership are
 //! retained in memory; the optional presentation profile is restricted to /tmp.
 use super::*;
+#[cfg(feature = "performance-profiling")]
 use monitter_lib::experimental_desktop::{NativeWorkspace, NativeWorkspaceSet};
 use std::{path::PathBuf, sync::OnceLock};
 
@@ -9,6 +10,50 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         std::env::var("MONITTER_GPUI_WORKSPACE_WINDOW_PREVIEW").is_ok_and(|value| value == "1")
     })
+}
+
+// These options are read only after the isolated preview has been selected.
+struct PreferencesPreview {
+    category: String,
+    theme: &'static str,
+    width: f32,
+    font_size: u16,
+    interface_scale: u16,
+}
+
+fn preferences_preview() -> Result<Option<PreferencesPreview>, String> {
+    let Some(category) = std::env::var_os("MONITTER_GPUI_PREVIEW_PREFERENCES") else {
+        return Ok(None);
+    };
+    let category = category.into_string().map_err(|_| "Preview category must be UTF-8.")?;
+    // Keep this allowlist aligned with settings_navigation::CATEGORIES. Reject
+    // unknown IDs instead of silently falling back to a different page.
+    if !matches!(category.as_str(), "profile" | "projects" | "appearance" | "interface" | "typography" | "behaviour" | "conversation" | "agents" | "system-one" | "providers" | "accounts" | "collaboration" | "extensions" | "mail" | "work-history" | "security" | "approvals" | "secrets" | "pairing" | "lan") {
+        return Err(format!("Unknown preferences preview category: {category}"));
+    }
+    let theme = match std::env::var("MONITTER_GPUI_PREVIEW_THEME").as_deref() {
+        Ok("light") => "light",
+        Ok("dark") | Err(std::env::VarError::NotPresent) => "dark",
+        _ => return Err("Preview theme must be light or dark.".into()),
+    };
+    let width = match std::env::var("MONITTER_GPUI_PREVIEW_WIDTH").as_deref() {
+        Ok("narrow") => 760.,
+        Ok("wide") | Err(std::env::VarError::NotPresent) => 1200.,
+        _ => return Err("Preview width must be wide or narrow.".into()),
+    };
+    let number = |key: &str, fallback: u16, minimum: u16, maximum: u16| -> Result<u16, String> {
+        let value = match std::env::var(key) {
+            Ok(value) => value.parse::<u16>().map_err(|_| format!("{key} must be an integer."))?,
+            Err(std::env::VarError::NotPresent) => fallback,
+            Err(_) => return Err(format!("{key} must be UTF-8.")),
+        };
+        if !(minimum..=maximum).contains(&value) { return Err(format!("{key} must be {minimum}–{maximum}.")); }
+        Ok(value)
+    };
+    let font_size = number("MONITTER_GPUI_PREVIEW_FONT_SIZE", 14, 8, 32)?;
+    let interface_scale = number("MONITTER_GPUI_PREVIEW_INTERFACE_SCALE", monitter_lib::experimental_desktop::NativeAppearance::default().interface_scale, 80, 200)?;
+    if interface_scale % 5 != 0 { return Err("Preview interface scale must be a multiple of 5.".into()); }
+    Ok(Some(PreferencesPreview { category, theme, width, font_size, interface_scale }))
 }
 
 fn isolated_profile() -> Result<PathBuf, String> {
@@ -57,6 +102,7 @@ fn isolated_profile() -> Result<PathBuf, String> {
 }
 
 impl Desktop {
+    #[cfg(feature = "performance-profiling")]
     fn seed_workspace_window_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preferences = Some(NativePreferences::default());
         self.preferences_busy = false;
@@ -191,6 +237,37 @@ impl Desktop {
             .update(cx, |dock, cx| dock.set_shown(true, window, cx));
         self.service = None;
     }
+
+    fn seed_preferences_preview(&mut self, preview: &PreferencesPreview, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences = Some(NativePreferences::default());
+        self.preferences.as_mut().unwrap().data.appearance.interface_scale = preview.interface_scale;
+        self.preferences_busy = false;
+        self.preferences_blocked = false;
+        self.preferences_dirty = true;
+        self.startup_pending = false;
+        self.startup_first_frame = false;
+        self.startup_live_frame_pending = false;
+        self.workspace_window_restore_pending = false;
+        self.browser_requests_pending = false;
+        self.snapshot = Rc::new(json!({
+            "settings":{"theme":preview.theme,"windowSurface":"opaque","interfaceFontSize":preview.font_size},
+            "agents":[],"tasks":[],"projects":[],"hosts":[],"messages":[],"channels":[],"approvalRequests":[]
+        }));
+        self.revision = Some("offline-preferences-preview:1".into());
+        self.window.native_settings = Some(settings::NativeSettings::new(
+            &self.snapshot["settings"], window, cx,
+        ));
+        if let Some(settings) = &mut self.window.native_settings {
+            settings.select_category(&preview.category);
+        }
+        // The fixture rejects IPC before opening a socket. Render once to retain
+        // real empty pane entities, then remove the controller's service.
+        self.service = Some(DesktopService::disconnected_for_ui_fixture());
+        let _ = self.render_preferences_content(window, cx);
+        self.service = None;
+        self.show_preferences(window, cx);
+    }
+
 }
 
 pub(super) fn open_if_requested(cx: &mut App) -> bool {
@@ -205,13 +282,32 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
             return true;
         }
     };
+    let preview = match preferences_preview() {
+        Ok(preview) => preview,
+        Err(error) => {
+            eprintln!("[workspace-preview] {error}");
+            cx.quit();
+            return true;
+        }
+    };
+    #[cfg(not(feature = "performance-profiling"))]
+    if preview.is_none() {
+        eprintln!("[workspace-preview] MONITTER_GPUI_PREVIEW_PREFERENCES is required without performance-profiling.");
+        cx.quit();
+        return true;
+    }
     crate::surface_blend::initialize_for_ui_fixture();
     crate::native_motion::initialize_for_ui_fixture(cx);
     cx.set_global(streaming_display::Selection {
         options: Default::default(),
         error: None,
     });
-    gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    let theme_mode = if preview.as_ref().is_some_and(|preview| preview.theme == "light") {
+        gpui_kit::component::ThemeMode::Light
+    } else {
+        gpui_kit::component::ThemeMode::Dark
+    };
+    gpui_kit::component::Theme::change(theme_mode, None, cx);
     native_menu::install(cx);
     if let Err(error) = monitter_gpui_desktop::fonts::register(cx) {
         eprintln!("{error}");
@@ -222,7 +318,7 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(gpui_kit::px(1200.), gpui_kit::px(820.)),
+                size(gpui_kit::px(preview.as_ref().map_or(1200., |preview| preview.width)), gpui_kit::px(820.)),
                 cx,
             ))),
             app_owns_titlebar_drag: true,
@@ -249,7 +345,14 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
     // erased update avoids holding the root lease while those inputs use it.
     let native: AnyWindowHandle = handle.into();
     native.update(cx, |_, window, cx| {
-        desktop.update(cx, |desktop, cx| desktop.seed_workspace_window_preview(window, cx));
+        desktop.update(cx, |desktop, cx| {
+            if let Some(preview) = &preview {
+                desktop.seed_preferences_preview(preview, window, cx);
+            } else {
+                #[cfg(feature = "performance-profiling")]
+                desktop.seed_workspace_window_preview(window, cx);
+            }
+        });
     }).expect("seed disconnected workspace preview after component root");
     let _ = handle.update(cx, |_, window, cx| dialog_backdrop::install(window, cx));
     native_navigation::install(
@@ -262,6 +365,11 @@ pub(super) fn open_if_requested(cx: &mut App) -> bool {
         shortcut_desktop::DesktopShortcuts::new(desktop.downgrade()),
         cx,
     );
+    #[cfg(feature = "visual-export")]
+    {
+        crate::visual_export::install(cx);
+        crate::visual_export::schedule(native, cx);
+    }
     eprintln!(
         "[workspace-preview] ready profile={} backend=none preferences=in-memory window-state=in-memory",
         profile.display()

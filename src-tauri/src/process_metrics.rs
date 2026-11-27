@@ -97,7 +97,7 @@ fn retirement_live_identity(pid: libc::pid_t) -> Result<Option<i64>, String> {
         .saturating_add(info.pbi_start_tvusec / 1_000).min(i64::MAX as u64) as i64))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn retirement_process_identity_alive(
     _pid: libc::pid_t,
     _started_at: i64,
@@ -105,7 +105,7 @@ pub(crate) fn retirement_process_identity_alive(
     Err("Idle runtime process ownership inspection is unavailable on this platform.".into())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn retirement_process_tree(
     _root: libc::pid_t,
 ) -> Result<Vec<(libc::pid_t, i64)>, String> {
@@ -366,7 +366,7 @@ pub(crate) fn retirement_runtime_path(pid: libc::pid_t, started_at: i64) -> Opti
     Some(path)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn retirement_runtime_path(_pid: libc::pid_t, _started_at: i64) -> Option<Vec<String>> { None }
 
 #[cfg(target_os = "macos")]
@@ -397,7 +397,7 @@ pub(crate) fn retirement_launch(pid: libc::pid_t, started_at: i64) -> Option<Ret
     Some(RetirementLaunch { parent_pid, executable, arguments })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn retirement_launch(_pid: libc::pid_t, _started_at: i64) -> Option<RetirementLaunch> {
     None
 }
@@ -406,6 +406,13 @@ pub(crate) fn retirement_launch(_pid: libc::pid_t, _started_at: i64) -> Option<R
 pub fn sample() -> Result<ProcessMetricsSample, String> {
     Err("Monitter process metrics are currently available on macOS and Linux only.".into())
 }
+
+#[cfg(target_os = "linux")]
+#[path = "linux_retirement.rs"]
+mod linux_retirement;
+#[cfg(target_os = "linux")]
+pub(crate) use linux_retirement::{retirement_launch, retirement_process_identity_alive,
+    retirement_process_tree, retirement_runtime_path};
 
 #[cfg(target_os = "linux")]
 #[path = "linux_process.rs"]

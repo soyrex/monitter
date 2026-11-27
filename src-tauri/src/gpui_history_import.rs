@@ -597,7 +597,8 @@ fn validate_bundle_records(input: &GpuiHistoryImport) -> Result<(), String> {
             validate_uuid(id, "message collaboration")?;
         }
         if let Some(phase) = message.phase.as_deref() {
-            if !matches!(phase, "commentary" | "final_answer") {
+            if !matches!(phase, "commentary" | "final_answer")
+                && !(phase == "orchestrator_cycle" && message.role == "user" && message.text == "Orchestrator cycle ran") {
                 return Err("History import has an unsupported assistant phase.".into());
             }
         }
@@ -1103,6 +1104,7 @@ mod tests {
             native_session_id: Some("saved-native-session".into()),
             status: "completed".into(),
             archived: false,
+            pinned: false,
             created_at: 1,
             updated_at: 2,
             parent_task_id: None,

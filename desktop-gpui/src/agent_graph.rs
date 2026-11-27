@@ -629,8 +629,8 @@ impl Render for AgentGraph {
             }))
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(8.))
+                    .px(px(crate::design::space::GROUP))
+                    .py(px(crate::design::space::INSET))
                     .text_size(px(10.))
                     .text_color(rgb(p.muted))
                     .child(if model.nodes.len() == 1 {

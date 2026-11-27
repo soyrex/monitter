@@ -400,6 +400,7 @@ impl Palette {
 
     /// Activity pane surface levels derived from the selected theme.
     pub fn fill(&self, level: usize) -> u32 {
+        if let Some(color) = crate::custom_theme_render::color(self.dark, "activity", "fill", Some(level.min(3))) { return color; }
         const DARK: [f32; 4] = [0.035, 0.07, 0.10, 0.15];
         const LIGHT: [f32; 4] = [0.03, 0.06, 0.09, 0.13];
         let alphas = if self.dark { DARK } else { LIGHT };
@@ -407,10 +408,12 @@ impl Palette {
     }
 
     pub fn tint(&self) -> u32 {
+        if let Some(color) = crate::custom_theme_render::color(self.dark, "activity", "tint", None) { return color; }
         mix_rgb(self.ink, self.accent, 0.35)
     }
 
     pub fn hairline(&self, level: usize) -> u32 {
+        if let Some(color) = crate::custom_theme_render::color(self.dark, "activity", "hairline", Some(level.min(1))) { return color; }
         const DARK: [f32; 2] = [0.10, 0.18];
         const LIGHT: [f32; 2] = [0.14, 0.24];
         let alphas = if self.dark { DARK } else { LIGHT };
@@ -418,6 +421,7 @@ impl Palette {
     }
 
     pub fn glow(&self) -> u32 {
+        if let Some(color) = crate::custom_theme_render::color(self.dark, "activity", "glow", None) { return color; }
         mix_rgb(self.paper, self.accent, if self.dark { 0.38 } else { 0.45 })
     }
 
@@ -427,14 +431,20 @@ impl Palette {
     }
 
     pub fn ok(&self) -> u32 {
+        if let Some(color) = crate::custom_theme_render::ui(self.dark, "success") { return color; }
+        if let Some(c) = monarchy_colors() { return c.green; }
         self.status_hue(0x4f8f63)
     }
 
     pub fn warn(&self) -> u32 {
+        if let Some(color) = crate::custom_theme_render::ui(self.dark, "warning") { return color; }
+        if let Some(c) = monarchy_colors() { return c.yellow; }
         self.status_hue(0xb38b45)
     }
 
     pub fn err(&self) -> u32 {
+        if let Some(color) = crate::custom_theme_render::ui(self.dark, "error") { return color; }
+        if let Some(c) = monarchy_colors() { return c.red; }
         self.status_hue(0xbd655b)
     }
 
@@ -443,6 +453,7 @@ impl Palette {
     }
 
     pub fn text(&self, level: usize) -> u32 {
+        if let Some(color) = crate::custom_theme_render::color(self.dark, "activity", "text", Some(level.min(3))) { return color; }
         const DARK: [f32; 4] = [0.92, 0.66, 0.46, 0.30];
         const LIGHT: [f32; 4] = [0.92, 0.74, 0.60, 0.36];
         let alphas = if self.dark { DARK } else { LIGHT };
@@ -465,12 +476,73 @@ pub fn mix_rgb(under: u32, over: u32, t: f32) -> u32 {
 /// wallpaper accents. Keep the text's own foreground visible through the fill.
 /// This opacity is independent of window surface transparency.
 pub fn text_selection_color(palette: Palette) -> Rgba {
-    gpui_kit::rgb(palette.accent).opacity(if palette.dark { 0.24 } else { 0.20 })
+    // Keep the background tint translucent, including theme-supplied colors.
+    // TextView paints glyphs above this fill at their full foreground opacity.
+    let alpha = if palette.dark { 0.24 } else { 0.20 };
+    if let Some(color) = crate::custom_theme_render::ui(palette.dark, "selection") { return themed_text_selection_color(color, palette.dark); }
+    if let Some(c) = monarchy_colors() { return themed_text_selection_color(c.selection, palette.dark); }
+    gpui_kit::rgb(palette.accent).opacity(alpha)
+}
+
+/// Shared by the palette resolver and the final component-theme mapping.
+pub(crate) fn themed_text_selection_color(color: u32, dark: bool) -> Rgba {
+    gpui_kit::rgb(color).opacity(if dark { 0.42 } else { 0.36 })
 }
 
 #[cfg(test)]
 mod text_selection_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selection_tint_is_painted_below_bright_text() {
+        // The default test text system emits no glyph sprites. Use real font
+        // shaping/rasterization so this asserts actual scene paint order.
+        let mut cx = gpui::TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0), None,
+            std::sync::Arc::new(gpui_wgpu::CosmicTextSystem::new("DejaVu Sans")),
+        );
+        use gpui::{AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window};
+        use gpui_kit::component::{Theme, text::{TextView, TextViewState}};
+        struct Fixture(Entity<TextViewState>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().bg(gpui::black()).child(TextView::new(&self.0))
+            }
+        }
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+            Theme::update(cx, |theme| {
+                theme.colors.foreground = gpui::white().into();
+                theme.colors.selection = gpui::rgba(0x4080ff66).into();
+            });
+        });
+        let (fixture, visual) = cx.add_window_view(|window, cx| {
+            let fixture = cx.new(|cx| Fixture(cx.new(|cx| TextViewState::markdown("Bright selected text", cx))));
+            gpui_kit::component::Root::new(fixture, window, cx)
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let text = fixture.read_with(visual, |root, cx| {
+            root.view().clone().downcast::<Fixture>().unwrap().read(cx).0.clone()
+        });
+        visual.update(|_, cx| text.update(cx, |state, cx| state.select_all(cx)));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scene = window.painted_scene();
+            let tint: gpui::Background = Theme::global(cx).colors.selection.into();
+            let fills: Vec<_> = scene.quads.iter().filter(|q| q.background == tint).collect();
+            assert!(!fills.is_empty(), "selection must paint its tinted background: selected={:?}, quads={:?}", text.read(cx).selected_text(), scene.quads);
+            let glyph_orders: Vec<_> = scene.monochrome_sprites.iter().map(|g| g.order)
+                .chain(scene.subpixel_sprites.iter().map(|g| g.order)).collect();
+            assert!(!glyph_orders.is_empty(), "selected glyphs must paint");
+            for fill in fills {
+                assert!(glyph_orders.iter().all(|order| *order > fill.order),
+                    "selection tint must stay behind every glyph");
+            }
+        });
+    }
     fn luminance(color: Rgba) -> f32 {
         fn linear(channel: f32) -> f32 {
             if channel <= 0.04045 { channel / 12.92 }
@@ -733,6 +805,10 @@ pub fn palette_for(settings: &Value, appearance: WindowAppearance, preset: &str)
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ),
     };
+    if let Some(mut p) = crate::custom_theme_render::palette(is_dark) {
+        p.line = crate::settings::blend_line(p.paper, p.line, border_opacity());
+        return p;
+    }
     let mut p = if preset == "reference" {
         reference_palette(is_dark)
     } else {
@@ -747,7 +823,13 @@ pub fn palette_for(settings: &Value, appearance: WindowAppearance, preset: &str)
         resolved.dark = is_dark;
         resolved
     };
+    if crate::omarchy_theme::enabled() {
+        return crate::settings::native_appearance::monarchy_palette(is_dark, crate::omarchy_theme::current());
+    }
     p.accent = color(settings, "accent", p.accent);
+    if crate::wallpaper_theme::mode() == crate::wallpaper_theme::Mode::Omarchy {
+        p.accent = crate::omarchy_theme::active_border().unwrap_or(p.accent);
+    }
     p.card = p.panel;
     p
 }
@@ -764,9 +846,14 @@ pub fn parse_color(value: &str, fallback: u32) -> u32 {
 pub fn status_color(status: &str, p: Palette) -> u32 {
     match status {
         "running" => p.accent,
-        "error" => 0xbd655b,
-        "completed" => 0x4f8f63,
-        "interrupted" => 0xb38b45,
+        "error" => p.err(),
+        "completed" => p.ok(),
+        "interrupted" => p.warn(),
         _ => p.muted,
     }
+}
+
+/// Semantic theme colors are active only for the full Monarchy theme.
+pub fn monarchy_colors() -> Option<crate::omarchy_theme::ThemeColors> {
+    (!crate::custom_theme_render::active() && crate::omarchy_theme::enabled()).then(crate::omarchy_theme::current).flatten()
 }

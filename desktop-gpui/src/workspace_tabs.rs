@@ -53,73 +53,87 @@ impl Render for ActivityWatchModal {
     }
 }
 
-// Kept mounted at zero opacity so releasing Command can finish its fade. Frame
-// requests belong to this small retained view, never Desktop/backend publication.
-const NUMBER_HINT_FADE: std::time::Duration = std::time::Duration::from_millis(140);
 const WORKSPACE_TAB_DRAG_START_DELAY: std::time::Duration =
     std::time::Duration::from_millis(500);
-struct WorkspaceNumberHint {
-    number: usize,
-    from: f32,
-    target: f32,
-    ink: Rgba,
-    background: Rgba,
-    clock: crate::chat::feedback::Clock,
+/// Control density for a workspace bar of `bar_width` design pixels. Lower
+/// tiers drop the lowest-priority controls so the groups never overlap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BarDensity {
+    /// Sidebar toggle, command menu, admin activity and notifications.
+    Minimal,
+    /// Adds the activity overview toggle.
+    Compact,
+    /// Adds the clock and usage rings.
+    Reduced,
+    /// Adds split buttons and the Auto Size Panes toggle.
+    Full,
 }
-impl WorkspaceNumberHint {
-    fn opacity(&mut self, reduced: bool) -> f32 {
-        let progress = self.clock.borrow_mut().progress(reduced);
-        self.from + (self.target - self.from) * progress
-    }
-    fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let target = if visible { 1. } else { 0. };
-        if self.target == target { return; }
-        let reduced = cx.reduce_motion() || !self.clock.borrow().painted;
-        self.from = self.opacity(reduced);
-        self.target = target;
-        if reduced { self.clock.borrow_mut().finish(); }
-        else { self.clock.borrow_mut().start(NUMBER_HINT_FADE); }
-        cx.notify();
-    }
-}
-impl Render for WorkspaceNumberHint {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let opacity = self.opacity(cx.reduce_motion());
-        crate::chat::feedback::painted(
-            div().absolute().inset_0().size_full().child(
-                div().absolute().top(px(-4.)).right(px(-6.))
-                    .min_w(px(13.)).h(px(13.)).px(px(3.))
-                    .flex().items_center().justify_center().rounded_full()
-                    .border_1().border_color(self.ink.opacity(0.28))
-                    .bg(self.background).text_color(self.ink)
-                    .text_size(px(9.)).font_weight(FontWeight::SEMIBOLD)
-                    .opacity(opacity).child(self.number.to_string()),
-            ), self.clock.clone(),
-        )
+
+// A 900-point window at 150% (600 design px) still fits every control.
+pub(super) const BAR_FULL_WIDTH: f32 = 600.;
+pub(super) const BAR_REDUCED_WIDTH: f32 = 480.;
+pub(super) const BAR_COMPACT_WIDTH: f32 = 400.;
+
+pub(super) fn workspace_bar_density(bar_width: f32) -> BarDensity {
+    if !bar_width.is_finite() || bar_width >= BAR_FULL_WIDTH {
+        BarDensity::Full
+    } else if bar_width >= BAR_REDUCED_WIDTH {
+        BarDensity::Reduced
+    } else if bar_width >= BAR_COMPACT_WIDTH {
+        BarDensity::Compact
+    } else {
+        BarDensity::Minimal
     }
 }
-fn workspace_number_hint(
-    id: &str, number: usize, visible: bool, palette: design::Palette,
-    window: &mut Window, cx: &mut App,
-) -> Entity<WorkspaceNumberHint> {
-    let ink = rgb(palette.ink);
-    let background = rgb(palette.panel);
-    let holder = window.use_keyed_state(
-        SharedString::from(format!("workspace-number-hint-{id}")), cx,
-        |_, cx| cx.new(|_| WorkspaceNumberHint {
-            number, from: 0., target: 0., ink, background,
-            clock: crate::chat::feedback::FeedbackClock::new(),
-        }),
-    );
-    let entity = holder.read(cx).clone();
-    entity.update(cx, |hint, cx| {
-        hint.set_visible(visible, cx);
-        if hint.number != number || hint.ink != ink || hint.background != background {
-            hint.number = number; hint.ink = ink; hint.background = background;
-            cx.notify();
-        }
-    });
-    entity
+
+/// Labels need a comfortable width per workspace; this reserve for both
+/// control groups matches the established full-width behaviour.
+const LABELLED_TAB_RESERVE: f32 = 780.;
+const LABELLED_TAB_WIDTH: f32 = 132.;
+const ICON_TAB_WIDTH: f32 = 64.;
+const ADD_WORKSPACE_WIDTH: f32 = 40.;
+
+/// How the workspace strip presents its pills. Layout never depends on these
+/// estimates for safety: the strip shrinks and scrolls between the groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabStripPlan {
+    /// Show icons and notification pills without names.
+    pub(super) icon_only: bool,
+    /// Show only the active workspace (others stay on ⌘1–9 and the palette).
+    pub(super) active_only: bool,
+}
+
+/// Estimated width of both control groups together at each density, in
+/// design pixels, excluding the macOS traffic-light inset.
+fn bar_controls_estimate(density: BarDensity) -> f32 {
+    match density {
+        BarDensity::Full => 400.,
+        BarDensity::Reduced => 300.,
+        BarDensity::Compact => 200.,
+        BarDensity::Minimal => 140.,
+    }
+}
+
+pub(super) fn workspace_tab_strip_plan(
+    bar_width: f32, density: BarDensity, left_inset: f32, count: usize,
+) -> TabStripPlan {
+    let bar_width = if bar_width.is_finite() { bar_width.max(0.) } else { 0. };
+    let labelled = count as f32 * LABELLED_TAB_WIDTH + ADD_WORKSPACE_WIDTH;
+    let label_budget = (bar_width - LABELLED_TAB_RESERVE).max(120.);
+    let strip_space = (bar_width - 20. - left_inset - bar_controls_estimate(density)).max(0.);
+    // Prefer a scrolling strip; keep only the active pill when the strip
+    // could not even show one icon beside the + button.
+    TabStripPlan {
+        icon_only: labelled > label_budget,
+        active_only: count > 1 && strip_space < ICON_TAB_WIDTH + ADD_WORKSPACE_WIDTH,
+    }
+}
+
+/// The icon picker opens below the editor's trigger row. Leave room for the
+/// title bar, editor fields, the picker header, search field and count so the
+/// grid scrolls inside short windows instead of extending past their bottom.
+fn icon_grid_max_height(viewport_height: gpui_kit::Pixels) -> gpui_kit::Pixels {
+    px(320.).min((viewport_height - px(260.)).max(px(96.)))
 }
 
 #[derive(Clone)]
@@ -538,13 +552,6 @@ impl Desktop {
             self.window.pending_notification_read = None;
             self.notification_model.mark_task_read(task_id);
             self.sync_notification_bell(cx);
-        }
-    }
-
-    pub(super) fn set_workspace_number_hints(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.window.workspace_number_hints != visible {
-            self.window.workspace_number_hints = visible;
-            cx.notify();
         }
     }
 
@@ -1360,14 +1367,50 @@ impl Desktop {
         }
         cx.notify();
     }
+    pub(super) fn render_anchored_sidebar_toggle(
+        &self, palette: design::Palette, window: &Window, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let metrics = design::workspace_tab_metrics(cx.theme().font_size);
+        let native_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() { 72. } else { 0. };
+        div().absolute().top_0().left(px(10. + native_inset))
+            .h(metrics.row_height).flex().items_center().occlude()
+            .child(self.render_main_sidebar_toggle(palette, cx)).into_any_element()
+    }
+
+    pub(super) fn render_main_sidebar_toggle(
+        &self,
+        palette: design::Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = if self.sidebar_is_hidden() { "Show sidebar" } else { "Hide sidebar" };
+        let metrics = design::workspace_tab_metrics(cx.theme().font_size);
+        Button::new("cycle-main-sidebar")
+            .debug_selector(|| "cycle-main-sidebar".into())
+            .track_focus(&self.window.sidebar_toggle_focus)
+            .ghost().compact().flex_shrink_0().toggled(!self.sidebar_is_hidden())
+            .w(metrics.height).h(metrics.height).p_0()
+            .child(Icon::new(IconName::PanelLeft).with_size(metrics.icon_size)
+                .text_color(rgb(if self.sidebar_is_hidden() { palette.ink } else { palette.accent }).opacity(0.5)))
+            .accessibility_label(label).tooltip(format!("{label} · Workspace navigation · ⌘B"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.workspace_listener(|view, _, window, cx| view.toggle_sidebar(window, cx)))
+            .into_any_element()
+    }
+
     pub(super) fn render_workspace_tabs(
         &mut self,
         palette: design::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let usage_width = if self.window.sidebar_collapsed {
+        // The window can present the rail without changing the saved mode.
+        let presentation = self.sidebar_presentation(cx);
+        let usage_width = if self.window.sidebar_collapsed
+            || presentation == crate::SidebarPresentation::Rail
+        {
             design::compact_sidebar_width_design(design::interface_scale())
+        } else if let crate::SidebarPresentation::Saved { max_width } = presentation {
+            self.current_sidebar_width(cx).min(max_width)
         } else { self.current_sidebar_width(cx) };
         if let Some(usage) = &self.window.sidebar_usage {
             usage.update(cx, |usage, cx| usage.set_composed_palette(palette, usage_width, cx));
@@ -1383,32 +1426,53 @@ impl Desktop {
         let ready = self.workspace_ready();
         let controls_available = self.workspace_controls_available();
         let tab_metrics = design::workspace_tab_metrics(cx.theme().font_size);
-        let labeled_controls = window.viewport_size().width >= px(1600.);
-        let available_tabs_width = (window.viewport_size().width - px(if labeled_controls { 920. } else { 780. })).max(px(120.));
         let workspace_count = self.window_named_workspaces().map_or(0, |set| set.items.len());
-        // Keep labels while the centered strip can comfortably fit a useful
-        // width per workspace. Once it cannot, retain each workspace icon and
-        // its notification pill instead of letting labels crowd the controls.
-        let icon_only_tabs = workspace_count > 0
-            && px(workspace_count as f32 * 132. + 40.) > available_tabs_width;
         let tern =
             design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern;
+        // The bar spans the window, or in Tern the column beside the sidebar.
+        // Derive its design width in this frame (no measurement lag).
+        // A window too narrow for any sidebar hides it without changing the
+        // preference; the bar then reaches the window edge like a hidden one.
+        let sidebar_hidden = self.sidebar_effectively_hidden(cx);
+        let bar_width = (window.viewport_size().width / px(1.) - if tern {
+            f32::from(design::ui_px(self.displayed_sidebar_width(cx), self.window.sidebar_scale)) / f32::from(px(1.))
+        } else { 0. }).max(0.);
+        let density = workspace_bar_density(bar_width);
+        let bar_at_bottom = crate::workspace_bar_position::position() == crate::workspace_bar_position::Position::Bottom;
+        let left_inset = if !cfg!(target_os = "macos") || window.is_fullscreen() || bar_at_bottom
+            || (tern && !sidebar_hidden && !self.window.activity_overview_open)
+        { 0. } else { 72. };
+        let strip = workspace_tab_strip_plan(bar_width, density, left_inset, workspace_count);
+        // Keep labels while the strip can comfortably fit a useful width per
+        // workspace. Once it cannot, retain each workspace icon and its
+        // notification pill instead of letting labels crowd the controls.
+        let icon_only_tabs = workspace_count > 0 && strip.icon_only;
+        let active_only_tabs = strip.active_only;
         let mut tabs = div()
             .id("named-workspace-tabs")
+            // Keep border badges inside the scroll viewport without widening tabs.
+            .py(px(4.))
             .debug_selector(|| "named-workspace-tabs".into())
+            .occlude()
             .flex()
-            .flex_none()
             .items_center()
-            .justify_center()
             .gap(px(5.))
+            // Shrink below the content and scroll rather than cover controls.
+            // Content starts at the leading edge so every pill stays scrollable;
+            // the surrounding slots centre the strip when it fits.
+            .flex_initial()
             .min_w_0()
-            .max_w(available_tabs_width)
+            .max_w_full()
+            .justify_start()
             .overflow_x_scroll()
             .on_drop(cx.workspace_listener(|desktop,drag:&WorkspaceTabDrag,_,cx| {
                 desktop.queue_workspace_tab_drop(drag.id.clone(),None,cx);cx.stop_propagation();
             }));
         if let Some(set) = self.window_named_workspaces() {
-            for (index, item) in set.items.iter().enumerate() {
+            for item in &set.items {
+                // A bar too narrow for every icon keeps only the current
+                // workspace; ⌘1–9 and the command menu reach the others.
+                if active_only_tabs && item.id != set.active_id { continue; }
                 let active = !self.window.activity_overview_open && item.id == set.active_id;
                 let switch_pending = self.pending_workspace_activation.get(&self.current_workspace_window) == Some(&item.id);
                 let active_agent = crate::workspace_notification_scope::task_ids_for_layout(
@@ -1435,7 +1499,11 @@ impl Desktop {
                     .clone();
                 let click_focus = focus.clone();
                 let key_focus = focus.clone();
-                let color = rgb(design::parse_color(&item.color, palette.accent));
+                let color = rgb(if crate::workspace_tab_theme::enabled() {
+                    palette.accent
+                } else {
+                    design::parse_color(&item.color, palette.accent)
+                });
                 let selection_chrome = crate::chrome_motion::selection_chrome(
                     SharedString::from(format!("workspace-selection-motion-{id}")), active,
                     color, px(4.), window, cx,
@@ -1449,10 +1517,7 @@ impl Desktop {
                 let icon_debug_id = id.clone();
                 let workspace_icon = div().relative().size(tab_metrics.icon_size)
                     .debug_selector(move || format!("workspace-edit-icon-{icon_debug_id}"))
-                    .child(workspace_favicon(&id, item.url.as_deref(), icon(&item.icon), color, active_agent || switch_pending, window, cx))
-                    .when(index < 9, |icon| icon.child(workspace_number_hint(
-                        &id, index + 1, self.window.workspace_number_hints, palette, window, cx,
-                    )));
+                    .child(workspace_favicon(&id, item.url.as_deref(), icon(&item.icon), color, active_agent || switch_pending, window, cx));
                 let editor_focus = self.window.workspace_editor
                     .as_ref()
                     .filter(|editor| editor.id == id)
@@ -1543,8 +1608,7 @@ impl Desktop {
                         .max_w(px(300.))
                         // Match the editor button's vertical inset inside the
                         // tab, accounting for its two 1px borders.
-                        .pl(px(4.))
-                        .pr(px(12.))
+                        .px(px(4.))
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -1580,9 +1644,11 @@ impl Desktop {
                             .debug_selector({let id=id.clone();move ||format!("workspace-label-{id}")})
                             .text_size(tab_metrics.text_size)
                             .child(item.name.clone())))
-                        .child(div().flex_shrink_0()
-                            .size(crate::design::ui_scaled_px(16.))
-                            .children(notification_pills.get(&id).cloned()))
+                        // Badges overlap the upper border, outside the flex flow:
+                        // tabs never reserve space or change width for notifications.
+                        .children(notification_pills.get(&id).cloned().map(|pill|
+                            div().absolute().top(px(-4.)).right_0()
+                                .size(px(16.)).child(pill)))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             click_focus.focus(window, cx);
                             cx.stop_propagation();
@@ -1629,7 +1695,7 @@ impl Desktop {
                 );
             }
         }
-        tabs = tabs.child(
+        if !active_only_tabs { tabs = tabs.child(
             Button::new("add-workspace")
                 .debug_selector(|| "add-workspace".into())
                 .ghost()
@@ -1646,26 +1712,37 @@ impl Desktop {
                             .is_none_or(|set| set.items.len() >= 24),
                 )
                 .on_click(cx.workspace_listener(|view, _, window, cx| view.add_named_workspace(window, cx))),
-        );
-        let left_inset = if window.is_fullscreen()
-            || (tern && !self.sidebar_is_hidden() && !self.window.activity_overview_open)
-        { 0. } else { 72. };
+        ); }
+        // Lowest-priority controls leave a narrow bar first. Each hidden action
+        // stays reachable: splits through ⌘D/⌘⇧D, Auto Size Panes and the
+        // activity overview through the command menu, usage through its route.
+        let show_splits = density >= BarDensity::Full;
+        let show_auto_size = density >= BarDensity::Full;
+        let show_clock = density >= BarDensity::Reduced;
+        let show_usage_rings = density >= BarDensity::Reduced;
+        let show_activity = density >= BarDensity::Compact;
+        let divider = || div().flex_shrink_0().w(px(1.)).h(px(18.)).mx(px(5.)).bg(rgb(palette.ink).opacity(0.24));
+        // Control groups mask the titlebar's hitbox, including padding, gaps
+        // and disabled controls. A child mouse-down stop alone leaves those
+        // areas able to start a compositor window move on Wayland.
         let left_controls = div()
             .id("workspace-bar-left-controls")
             .debug_selector(|| "workspace-bar-left-controls".into())
+            .occlude()
+            .flex_shrink_0()
             .pl(px(left_inset)).flex().items_center().gap(px(5.))
             .map(|controls| {
-                let label = if self.sidebar_is_hidden() { "Show sidebar" } else { "Hide sidebar" };
-                controls.child(Button::new("cycle-main-sidebar")
-                    .debug_selector(|| "cycle-main-sidebar".into())
-                    .track_focus(&self.window.sidebar_toggle_focus)
-                    .ghost().compact().flex_shrink_0().toggled(!self.sidebar_is_hidden())
-                    .icon(Icon::new(IconName::PanelLeft)
-                        .text_color(rgb(if self.sidebar_is_hidden() { palette.ink } else { palette.accent }).opacity(0.5)))
-                    .accessibility_label(label).tooltip(format!("{label} · Workspace navigation · ⌘B"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.workspace_listener(|view, _, window, cx| view.toggle_sidebar(window, cx))))
+                if tern {
+                    // The toggle lives at the window edge in Tern. Reserve its
+                    // slot only when this toolbar also reaches the window edge.
+                    if sidebar_hidden {
+                        controls.child(div().flex_shrink_0().w(tab_metrics.height).h(tab_metrics.height))
+                    } else { controls }
+                } else {
+                    controls.child(self.render_main_sidebar_toggle(palette, cx))
+                }
             })
+            .when(show_activity, |controls| controls
             .child(div().id("activity-overview-toggle-hit").debug_selector(|| "activity-overview-toggle".into()).flex().flex_shrink_0()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Button::new("toggle-activity-overview")
@@ -1673,14 +1750,12 @@ impl Desktop {
                 .icon(Icon::new(IconName::Activity).text_color(rgb(if self.window.activity_overview_open { palette.accent } else { palette.ink })))
                 .accessibility_label("Activity overview").tooltip("Activity overview · All agent tasks")
                 .disabled(!controls_available)
-                .on_click(cx.workspace_listener(|view, _, window, cx| view.toggle_activity_overview(window, cx)))))
-            .child(div().flex_shrink_0().w(px(1.)).h(px(18.)).mx(px(5.)).bg(rgb(palette.ink).opacity(0.24)))
-            .children(self.window.workspace_clock.clone())
-            .when(!self.window.activity_overview_open, |controls| controls
-            .child(div().flex_shrink_0().w(px(1.)).h(px(18.)).mx(px(5.)).bg(rgb(palette.ink).opacity(0.24)))
-            .when(labeled_controls, |controls| controls.child(div()
-                .debug_selector(|| "workspace-pane-controls-label".into())
-                .text_size(px(design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("Panes")))
+                .on_click(cx.workspace_listener(|view, _, window, cx| view.toggle_activity_overview(window, cx))))))
+            .when(show_clock, |controls| controls
+                .child(divider())
+                .children(self.window.workspace_clock.clone()))
+            .when(show_splits && !self.window.activity_overview_open, |controls| controls
+            .child(divider())
             .child(Button::new("split-workspace-vertical")
                     .debug_selector(|| "split-workspace-vertical".into())
                     .ghost().compact().flex_shrink_0()
@@ -1727,15 +1802,17 @@ impl Desktop {
         let right_controls = div()
             .id("workspace-bar-right-controls")
             .debug_selector(|| "workspace-bar-right-controls".into())
+            .occlude()
+            .flex_shrink_0()
             .ml_auto().flex().items_center().justify_end().gap(px(5.))
-            .when(labeled_controls, |controls| controls.child(div()
-                .debug_selector(|| "workspace-usage-controls-label".into())
-                .text_size(px(design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("Usage")))
-            .children(self.window.workspace_usage_rings.clone())
-            .map(|controls| {
+            .when(show_usage_rings, |controls| controls.children(self.window.workspace_usage_rings.clone()))
+            // Without the Auto Size toggle, one divider still separates the
+            // rings or tab strip from the command controls.
+            .when(!show_auto_size, |controls| controls.child(divider()))
+            .when(show_auto_size, |controls| {
                 let enabled = self.window.dock.read(cx).auto_size_panes();
                 let label = if enabled { "Turn Auto Size Panes off" } else { "Turn Auto Size Panes on" };
-                controls.child(div().flex_shrink_0().w(px(1.)).h(px(18.)).mx(px(5.)).bg(rgb(palette.ink).opacity(0.24)))
+                controls.child(divider())
                     .child(Button::new("toggle-auto-size-panes")
                         .ghost().compact().flex_shrink_0().toggled(enabled)
                         .icon(Icon::new(IconName::PanelsTopLeft)
@@ -1746,13 +1823,12 @@ impl Desktop {
                             let enabled = !view.window.dock.read(cx).auto_size_panes();
                             view.window.dock.update(cx, |dock, cx| dock.set_auto_size_panes(enabled, window, cx));
                         })))
-                    .child(div().flex_shrink_0().w(px(1.)).h(px(18.)).mx(px(5.)).bg(rgb(palette.ink).opacity(0.24)))
+                    .child(divider())
             })
             .child(Button::new("workspace-command-menu")
                 .debug_selector(|| "workspace-command-menu".into())
                 .ghost().compact().flex_shrink_0()
                 .icon(Icon::new(IconName::Search).with_size(px(16.)))
-                .when(labeled_controls, |button| button.label("Commands"))
                 .accessibility_label("Open command menu")
                 .tooltip("Find commands and settings · ⌘P")
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1780,37 +1856,43 @@ impl Desktop {
                     window.start_window_move();
                 }
             })
-            .child(left_controls)
-            .child(right_controls)
-            // The control groups are intentionally asymmetric. Anchor a
-            // zero-width flex container at the bar's midpoint so the tab strip
-            // is centred on the full title bar while only the tabs themselves
-            // participate in hit testing. A full-width absolute wrapper would
-            // sit above otherwise unrelated split controls.
+            // Two equal flexible slots around a shrinkable strip centre the
+            // tabs on the full title bar whenever both groups fit beside them.
+            // A slot never shrinks below its group (automatic minimum size),
+            // so a wider group pushes the strip aside, and a short bar shrinks
+            // the scrolling strip instead of letting it cover any control.
+            // Only the groups and tabs occlude; empty slot space drags.
+            .child(div().flex_1().h_full().flex().items_center().justify_start()
+                .child(left_controls))
             .child(div().id("workspace-bar-centered-tabs")
                 .debug_selector(|| "workspace-bar-centered-tabs".into())
-                .absolute().left_1_2().top_0().bottom_0().w_0()
+                .flex_initial().min_w_0().h_full()
                 .flex().items_center().justify_center()
-                .child(tabs));
+                .child(tabs))
+            .child(div().flex_1().h_full().flex().items_center().justify_end()
+                .child(right_controls));
 
         div()
             .flex_shrink_0()
             .w_full()
             .flex()
             .flex_col()
-            // Reclaim the row's empty lower half without moving its controls.
-            // The dock's two half-insets then supply exactly the density gutter.
-            .when(tern, |row| row.mb((tab_metrics.height - tab_metrics.row_height) / 2.))
+            // Reclaim the empty half next to the dock, whichever edge holds
+            // the bar. The dock's half-insets provide the density gutter.
+            .when(tern && !bar_at_bottom, |row| row.mb((tab_metrics.height - tab_metrics.row_height) / 2.))
+            .when(tern && bar_at_bottom, |row| row.mt((tab_metrics.height - tab_metrics.row_height) / 2.))
             .font_family(cx.theme().font_family.clone())
             .text_size(cx.theme().font_size)
             .text_color(rgb(palette.ink))
             .child(bar)
     }
-    fn render_workspace_icon_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_workspace_icon_picker(
+        &mut self, palette: design::Palette, viewport_height: gpui_kit::Pixels, cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(editor) = &self.window.workspace_editor else { return div().into_any_element(); };
         let query = editor.icon_query.read(cx).value().trim().to_ascii_lowercase();
         let mut grid = div().id("workspace-icon-grid").flex().flex_wrap().gap(px(4.))
-            .max_h(px(320.)).overflow_y_scroll();
+            .max_h(icon_grid_max_height(viewport_height)).overflow_y_scroll();
         let mut count = 0;
         let selected_icon = icon(&editor.icon);
         for choice in IconName::ALL.iter().copied() {
@@ -1836,8 +1918,11 @@ impl Desktop {
         div().w(px(360.)).max_w_full().flex().flex_col().gap(px(8.))
             .on_key_down(|event, _, cx| { if event.keystroke.key == "enter" { cx.stop_propagation(); } })
             .child(Input::new(&editor.icon_query).aria_label("Search workspace icons"))
-            .child(format!("{count} icons"))
-            .when(count == 0, |picker| picker.child("No matching icons"))
+            .child(div().text_size(px(design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted))
+                .child(format!("{count} icons")))
+            .when(count == 0, |picker| picker.child(div()
+                .text_size(px(design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted))
+                .child("No matching icons")))
             .child(grid).into_any_element()
     }
     fn render_saved_workspace_layouts(
@@ -2073,7 +2158,10 @@ impl Desktop {
                     .label("Choose").accessibility_label("Choose workspace icon"))
                 .header("Workspace icon", "Search the complete bundled icon collection.")
                 .anchor(Anchor::TopLeft)
-                .content(move |_, window, cx| owner.update(cx, |view, cx| view.with_workspace_window(window, cx, |view, _, cx| view.render_workspace_icon_picker(cx))));
+                .content(move |_, window, cx| owner.update(cx, |view, cx| view.with_workspace_window(window, cx, |view, window, cx| {
+                    let viewport_height = window.viewport_size().height;
+                    view.render_workspace_icon_picker(palette, viewport_height, cx)
+                })));
             let colors = div().debug_selector(|| "workspace-colour-picker-trigger".into())
                 .child(ColorPicker::new(&editor.color_picker).accessibility_label("Choose workspace colour"));
             div()
@@ -2138,7 +2226,7 @@ impl Desktop {
                 )
                 .children(
                     editor.error.as_ref().map(|error|
-                        div().text_color(rgb(0xd35e5e)).child(error.clone())),
+                        div().text_color(rgb(palette.err())).child(error.clone())),
                 )
                 .child(div().debug_selector(|| "workspace-editor-footer".into())
                     .w_full().flex_shrink_0().pt(px(14.)).mt(px(2.)).border_t_1().border_color(rgb(palette.line))
@@ -2206,54 +2294,6 @@ mod tests {
             row
         }
     }
-    #[cfg(feature = "performance-profiling")]
-    #[gpui::test]
-    fn workspace_number_hint_fades_out_and_reverses_without_unmounting(cx: &mut TestAppContext) {
-        cx.update(|cx| crate::native_motion::initialize_for_ui_fixture(cx));
-        struct HintHost(gpui_kit::Entity<super::WorkspaceNumberHint>);
-        impl Render for HintHost {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div().relative().size(gpui_kit::px(100.)).child(self.0.clone())
-            }
-        }
-        let (host, visual) = cx.add_window_view(|_, cx| HintHost(cx.new(|_| super::WorkspaceNumberHint {
-            number: 1, from: 0., target: 0., ink: rgb(0xffffff), background: rgb(0x111111),
-            clock: crate::chat::feedback::FeedbackClock::new(),
-        })));
-        let hint = visual.update(|_, cx| host.read(cx).0.clone());
-        visual.update(|window, cx| { window.draw(cx).clear(cx); });
-        let identity = hint.entity_id();
-        // Settle the pressed state, then release with motion enabled.
-        visual.update(|_, cx| {
-            cx.set_reduce_motion(true);
-            hint.update(cx, |hint, cx| hint.set_visible(true, cx));
-        });
-        visual.update(|window, cx| { window.draw(cx).clear(cx); });
-        visual.update(|_, cx| {
-            cx.set_reduce_motion(false);
-            hint.update(cx, |hint, cx| {
-                hint.set_visible(false, cx);
-                assert_eq!(hint.target, 0.);
-                assert!(hint.opacity(false) > 0.9, "release must retain the visible badge for fade-out");
-                let displayed = hint.opacity(false);
-                hint.set_visible(true, cx);
-                assert!((hint.from - displayed).abs() < 0.05, "reversal starts at displayed opacity");
-            });
-        });
-        visual.update(|window, cx| { window.draw(cx).clear(cx); });
-        assert_eq!(hint.entity_id(), identity);
-        visual.update(|_, cx| {
-            cx.set_reduce_motion(true);
-            hint.update(cx, |hint, cx| {
-                hint.set_visible(false, cx);
-                assert_eq!(hint.opacity(true), 0.);
-            });
-        });
-        visual.update(|window, cx| { window.draw(cx).clear(cx); window.simulate_next_frame(cx); });
-        visual.update(|window, cx| { window.draw(cx).clear(cx); });
-        assert_eq!(visual.update(|window, cx| window.simulate_next_frame(cx)), 0);
-    }
-
     #[test]
     fn window_tabs_and_shortcuts_use_only_owned_assignment_order() {
         let template = loaded_workspaces(&NativePreferenceData::default())
@@ -2459,6 +2499,57 @@ mod workspace_editor_click_tests {
             })
         }
     }
+    struct FixedToggleHarness(Entity<Desktop>);
+    impl Render for FixedToggleHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |view, cx| {
+                let palette = design::palette(&view.snapshot["settings"], window.appearance());
+                div().size_full().relative()
+                    .child(view.render_workspace_tabs(palette, window, cx))
+                    .child(view.render_anchored_sidebar_toggle(palette, window, cx))
+            })
+        }
+    }
+    #[gpui_kit::test]
+    fn sidebar_toggle_stays_under_pointer_during_visibility_animation(cx: &mut TestAppContext) {
+        cx.update(|cx| { gpui_kit::init(cx); crate::native_motion::initialize_for_ui_fixture(cx); });
+        design::set_tile_theme(monitter_lib::experimental_desktop::NativeTileTheme::Tern);
+        let mut retained = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let desktop = cx.new(|cx| {
+                let mut view = Desktop::new(window, cx);
+                view.preferences = Some(NativePreferences::default());
+                view.preferences_busy = true;
+                view.startup_pending = false;
+                view.window.sidebar_hidden = true;
+                view
+            });
+            retained = Some(desktop.clone());
+            component::Root::new(cx.new(|_| FixedToggleHarness(desktop)), window, cx)
+        });
+        let desktop = retained.unwrap();
+        for font in [14., 32.] {
+            visual.update(|window, cx| {
+                component::Theme::global_mut(cx).font_size = gpui_kit::px(font);
+                desktop.update(cx, |_, cx| cx.notify());
+                window.draw(cx).clear(cx);
+            });
+            let anchor = visual.debug_bounds("cycle-main-sidebar").unwrap();
+            for _ in 0..4 {
+                let was_hidden = desktop.read_with(visual, |view, _| view.window.sidebar_hidden);
+                visual.simulate_click(anchor.center(), Default::default());
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                desktop.read_with(visual, |view, _| assert_ne!(view.window.sidebar_hidden, was_hidden));
+                for _ in 0..8 {
+                    visual.executor().advance_clock(std::time::Duration::from_millis(50));
+                    visual.update(|window, cx| { window.simulate_next_frame(cx); window.draw(cx).clear(cx); });
+                    assert_eq!(visual.debug_bounds("cycle-main-sidebar").unwrap(), anchor,
+                        "same click target at interface font size {font}");
+                }
+            }
+        }
+        design::set_tile_theme(monitter_lib::experimental_desktop::NativeTileTheme::Monitter);
+    }
     struct KeyboardPopoverHarness(FocusHandle);
     #[gpui_kit::test]
     fn ux_sweep_toolbar_groups_leave_workspace_tabs_clear_and_open_commands(cx: &mut TestAppContext) {
@@ -2482,6 +2573,7 @@ mod workspace_editor_click_tests {
             component::Root::new(cx.new(|_| Harness(desktop)), window, cx)
         });
         let desktop = retained.unwrap();
+        let mut visible_tab_gaps_checked = 0;
         for scale in [100, 125, 150] {
         design::set_interface_scale(scale);
         for width in [900., 1600., 2400.] {
@@ -2493,9 +2585,35 @@ mod workspace_editor_click_tests {
             let tabs = visual.debug_bounds("named-workspace-tabs").unwrap();
             assert!(left.right() <= tabs.left() && tabs.right() <= right.left(),
                 "toolbar groups obscure workspace tabs at {width}, {scale}%: {left:?}, {tabs:?}, {right:?}");
-            assert_eq!(visual.debug_bounds("workspace-pane-controls-label").is_some(), px(width) >= design::ui_scaled_px(1600.));
+            assert!(visual.debug_bounds("workspace-pane-controls-label").is_none());
+            assert!(visual.debug_bounds("workspace-usage-controls-label").is_none());
+            // These points are control-group padding/gaps, not button hitboxes.
+            // TestWindow::start_window_move panics, so an accidental titlebar
+            // move fails this test even if the button itself stops propagation.
+            let sidebar = visual.debug_bounds("cycle-main-sidebar").unwrap();
+            let activity = visual.debug_bounds("activity-overview-toggle").unwrap();
+            let first_tab = visual.debug_bounds("workspace-tab-one").unwrap();
+            let second_tab = visual.debug_bounds("workspace-tab-two").unwrap();
+            let mut positions = vec![
+                ("left controls", point((sidebar.right() + activity.left()) / 2., left.center().y)),
+                ("right controls", point(right.left() + px(1.), right.center().y)),
+            ];
+            let tab_gap = point((first_tab.right() + second_tab.left()) / 2., tabs.center().y);
+            // At narrow widths the second tab can be clipped out of this
+            // scroll container. Its offscreen gap is not a control hit area.
+            if tabs.contains(&tab_gap) {
+                visible_tab_gaps_checked += 1;
+                positions.push(("workspace tabs", tab_gap));
+            }
+            for (label, position) in positions {
+                eprintln!("toolbar input: {label}, width={width}, scale={scale}, point={position:?}, tabs={tabs:?}");
+                visual.simulate_click(position, Default::default());
+                visual.run_until_parked();
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+            }
         }
         }
+        assert!(visible_tab_gaps_checked > 0, "exercise a visible tab gap");
         let command = visual.debug_bounds("workspace-command-menu").unwrap();
         visual.simulate_click(command.center(), Default::default());
         visual.run_until_parked();
@@ -3307,5 +3425,119 @@ mod workspace_icon_catalogue_tests {
             assert_eq!(icon(&key), choice);
         }
         assert_eq!(icon("sparkles"), IconName::Star);
+    }
+}
+
+#[cfg(test)]
+mod workspace_bar_responsive_tests {
+    use ::core::prelude::v1::test;
+    use super::{
+        BarDensity, TabStripPlan, icon_grid_max_height, workspace_bar_density, workspace_tab_strip_plan,
+    };
+
+    #[test]
+    fn bar_density_drops_controls_by_design_width() {
+        assert_eq!(workspace_bar_density(f32::NAN), BarDensity::Full);
+        assert_eq!(workspace_bar_density(1600.), BarDensity::Full);
+        assert_eq!(workspace_bar_density(600.), BarDensity::Full);
+        assert_eq!(workspace_bar_density(599.), BarDensity::Reduced);
+        assert_eq!(workspace_bar_density(480.), BarDensity::Reduced);
+        assert_eq!(workspace_bar_density(479.), BarDensity::Compact);
+        assert_eq!(workspace_bar_density(400.), BarDensity::Compact);
+        assert_eq!(workspace_bar_density(399.), BarDensity::Minimal);
+        assert_eq!(workspace_bar_density(0.), BarDensity::Minimal);
+        assert_eq!(workspace_bar_density(-10.), BarDensity::Minimal);
+    }
+
+    #[test]
+    fn tab_strip_plan_keeps_labels_icons_then_only_the_active_workspace() {
+        let plan = |width, count| workspace_tab_strip_plan(width, workspace_bar_density(width), 0., count);
+        assert_eq!(plan(1600., 3), TabStripPlan { icon_only: false, active_only: false });
+        assert_eq!(plan(1000., 3), TabStripPlan { icon_only: true, active_only: false });
+        assert_eq!(plan(600., 3), TabStripPlan { icon_only: true, active_only: false });
+        assert_eq!(plan(280., 3), TabStripPlan { icon_only: true, active_only: false });
+        assert_eq!(plan(240., 3), TabStripPlan { icon_only: true, active_only: true });
+        // A single workspace is always shown; degenerate widths never panic.
+        assert!(!plan(100., 1).active_only);
+        assert!(plan(f32::NAN, 2).active_only);
+        assert!(!plan(0., 0).active_only);
+        // The macOS traffic-light inset reduces the strip's space.
+        let roomy = workspace_tab_strip_plan(380., BarDensity::Compact, 0., 3);
+        let inset = workspace_tab_strip_plan(380., BarDensity::Compact, 72., 3);
+        assert!(!roomy.active_only && inset.active_only);
+    }
+
+    #[test]
+    fn icon_grid_scrolls_inside_short_windows() {
+        use super::px;
+        assert_eq!(icon_grid_max_height(px(1000.)), px(320.));
+        assert_eq!(icon_grid_max_height(px(480.)), px(220.));
+        assert_eq!(icon_grid_max_height(px(320.)), px(96.));
+        assert_eq!(icon_grid_max_height(px(0.)), px(96.));
+    }
+}
+
+#[cfg(test)]
+mod workspace_bar_layout_tests {
+    use ::core::prelude::v1::test;
+    use crate::{Desktop, design};
+    use gpui_kit::{prelude::*, *};
+    use monitter_lib::experimental_desktop::{NativePreferences, NativeWorkspace, NativeWorkspaceSet};
+    struct Harness(Entity<Desktop>);
+    impl Render for Harness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |view, cx| {
+                let palette = design::palette(&view.snapshot["settings"], window.appearance());
+                view.render_workspace_tabs(palette, window, cx)
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn narrow_workspace_bars_drop_low_priority_controls_without_overlap(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let desktop = cx.new(|cx| {
+                let mut view = Desktop::new(window, cx);
+                view.preferences = Some(NativePreferences::default());
+                // Offline fixture: never persist layout or preferences.
+                view.preferences_busy = true;
+                view.named_workspaces = Some(NativeWorkspaceSet {
+                    active_id: "one".into(),
+                    items: ["one", "two", "three"].into_iter().map(|id| NativeWorkspace {
+                        id: id.into(), name: format!("Workspace {id}"), icon: "folder".into(),
+                        color: "#38BFD2".into(), url: None, layout: Some(super::empty_layout()),
+                    }).collect(),
+                });
+                view
+            });
+            component::Root::new(cx.new(|_| Harness(desktop)), window, cx)
+        });
+        for scale in [100_u16, 150] {
+            design::set_interface_scale(scale);
+            for width in [420_f32, 480., 560., 720., 1000.] {
+                visual.simulate_resize(size(px(width), px(400.)));
+                visual.run_until_parked();
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                let left = visual.debug_bounds("workspace-bar-left-controls").unwrap();
+                let right = visual.debug_bounds("workspace-bar-right-controls").unwrap();
+                let tabs = visual.debug_bounds("named-workspace-tabs").unwrap();
+                let context = format!("{width}px at {scale}%: {left:?} {tabs:?} {right:?}");
+                assert!(left.left() >= px(0.) && right.right() <= px(width) + px(0.5), "inside the window, {context}");
+                assert!(left.right() <= right.left(), "groups never overlap, {context}");
+                assert!(left.right() <= tabs.left() + px(0.5) && tabs.right() <= right.left() + px(0.5),
+                    "tabs never cover a control group, {context}");
+                assert!(visual.debug_bounds("workspace-tab-one").is_some(), "active workspace stays visible, {context}");
+                for always in ["cycle-main-sidebar", "workspace-command-menu"] {
+                    assert!(visual.debug_bounds(always).is_some(), "{always} stays reachable, {context}");
+                }
+                let density = super::workspace_bar_density(width / (f32::from(scale) / 100.));
+                assert_eq!(visual.debug_bounds("split-workspace-vertical").is_some(),
+                    density >= super::BarDensity::Full, "split buttons, {context}");
+                assert_eq!(visual.debug_bounds("activity-overview-toggle").is_some(),
+                    density >= super::BarDensity::Compact, "activity toggle, {context}");
+            }
+        }
+        design::set_interface_scale(design::INTERFACE_SCALE_DEFAULT);
     }
 }

@@ -115,7 +115,7 @@ impl Service {
         let grant = broker
             .as_ref()
             .ok_or("Mail broker is unavailable.")?
-            .session(task_id);
+            .session(task_id, vec!["mail_accounts".into(), "mail_search".into(), "mail_read".into(), "mail_thread".into()]);
         grants.insert(task_id.to_owned(), grant.clone());
         Ok(Some(grant))
     }

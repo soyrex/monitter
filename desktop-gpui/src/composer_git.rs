@@ -239,8 +239,8 @@ fn grouped_count(value: u64) -> String {
 }
 fn change_bar(status: &Value, palette: crate::design::Palette, ratio: f32, reveal: f32) -> Div {
     let totals = line_totals(status);
-    let add = if palette.dark { 0x34d399 } else { 0x087f5b };
-    let del = if palette.dark { 0xff5c6c } else { 0xc73545 };
+    let add = palette.ok();
+    let del = palette.err();
     let rail_group: SharedString = "composer-git-change-bar".into();
     let add_idle = mix_rgb(
         palette.panel,
@@ -291,7 +291,7 @@ fn change_bar(status: &Value, palette: crate::design::Palette, ratio: f32, revea
                         .flex_1()
                         .truncate()
                         .font_family(crate::design::FONT_MONO)
-                        .text_size(px(8.5 * ratio))
+                        .text_size(px(10. * ratio))
                         .text_color(rgb(palette.muted))
                         .child(branch.to_owned()),
                 )
@@ -316,7 +316,7 @@ fn change_bar(status: &Value, palette: crate::design::Palette, ratio: f32, revea
                 .items_center()
                 .gap(px(6.))
                 .font_family(crate::design::FONT_MONO)
-                .text_size(px(8.5 * ratio))
+                .text_size(px(10. * ratio))
                 .whitespace_nowrap()
                 .child(div().text_color(rgb(palette.muted)).child(count))
                 .child(div().text_color(rgb(palette.muted)).child("·"))
@@ -558,7 +558,7 @@ impl ComposerGitStrip {
                                 .gap(px(4.))
                                 .child(
                                     div()
-                                        .text_size(px(9. * ratio))
+                                        .text_size(px(10. * ratio))
                                         .font_family(crate::design::FONT_MONO)
                                         .text_color(rgb(palette.muted))
                                         .child("GIT BRANCH"),
@@ -802,7 +802,7 @@ impl Render for ComposerGitStrip {
                     .py(px(6.))
                     .text_size(px(10.))
                     .font_family(crate::design::FONT_MONO)
-                    .text_color(rgb(0xdc2626))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Git status unavailable: {error}"));
             }
             return div().w_full();
@@ -930,7 +930,7 @@ impl Render for ComposerGitStrip {
                     .px_2()
                     .pt_1()
                     .text_size(px(10.))
-                    .text_color(rgb(0xdc2626))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Git status refresh failed: {error}")),
             );
         }

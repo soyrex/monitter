@@ -23,5 +23,5 @@ mod text;
 mod text_shaping;
 mod wheel_notifies;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
 mod scroll_edge_fade;

@@ -1113,6 +1113,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(service.runtime_dir.clone());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn claude_model_catalog_uses_launcher_and_invalidates_cache_on_path_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = dir("claude-catalog");
+        std::fs::create_dir_all(&root).unwrap();
+        let fixture = |name: &str, model: &str| {
+            let path = root.join(name);
+            let response = json!({"type":"control_response","response":{
+                "subtype":"success","request_id":"monitter-models-1",
+                "response":{"models":[{"value":model,"displayName":model,"description":"fixture"}]}
+            }});
+            let script = format!(
+                "#!/bin/sh\nread -r request || exit 1\nprintf 'run\\n' >> \"$0.count\"\nprintf '%s\\n' '{}'\n",
+                response
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let first = fixture("first", "sonnet");
+        let second = fixture("second", "opus");
+        let service = Service::open(None, root.join("state")).unwrap();
+        let mut host = service.snapshot().unwrap().hosts[0].clone();
+        host.claude_path = first.to_string_lossy().into_owned();
+        let cwd = root.to_str().unwrap();
+        let catalog = service.model_catalog(&host, "claude", cwd, None, false).unwrap();
+        assert_eq!(catalog.models[0].id, "sonnet");
+        assert_eq!(catalog.models[0].reasoning_efforts.iter().map(|effort| effort.id.as_str()).collect::<Vec<_>>(), vec!["low", "medium", "high", "xhigh", "max"]);
+        assert!(!catalog.models[0].supports_fast);
+        service.model_catalog(&host, "claude", cwd, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("first.count")).unwrap().lines().count(), 1);
+        service.model_catalog(&host, "claude", cwd, None, true).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("first.count")).unwrap().lines().count(), 2);
+        host.claude_path = second.to_string_lossy().into_owned();
+        let catalog = service.model_catalog(&host, "claude", cwd, None, false).unwrap();
+        assert_eq!(catalog.models[0].id, "opus");
+        assert_eq!(std::fs::read_to_string(root.join("second.count")).unwrap().lines().count(), 1);
+        drop(service);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn model_catalog_cache_drops_entries_on_clear() {
         let service = Service::open(None, dir("clear-catalog")).unwrap();

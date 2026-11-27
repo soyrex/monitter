@@ -44,6 +44,7 @@ mod tests {
         let grant = SessionGrant {
             endpoint: "http://127.0.0.1:4444/mcp".into(),
             token: "private-token".into(),
+            enabled_tools: vec![],
         };
         assert_eq!(mcp_servers(None), json!([]));
         let servers = mcp_servers(Some(&grant));
@@ -69,10 +70,12 @@ mod tests {
         let collaboration = SessionGrant {
             endpoint: "http://127.0.0.1:4444/mcp".into(),
             token: "collaboration-token".into(),
+            enabled_tools: vec![],
         };
         let jev = SessionGrant {
             endpoint: "http://127.0.0.1:4555/mcp".into(),
             token: "jev-token".into(),
+            enabled_tools: vec![],
         };
         let servers = mcp_servers_with_jev(Some(&collaboration), Some(&jev));
         assert_eq!(servers[0]["name"], "monitter");

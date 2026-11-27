@@ -148,9 +148,9 @@ fn visible_work_plan_count(total: usize, limit: usize, expanded: bool) -> usize 
 
 fn work_plan_segment_color(status: &str, palette: Palette) -> u32 {
     match status {
-        "completed" => 0x3eaa7a,
+        "completed" => palette.ok(),
         "in_progress" => palette.accent,
-        "blocked" => 0xc96058,
+        "blocked" => palette.err(),
         "skipped" => mix_rgb(palette.panel, palette.muted, 0.55),
         _ => mix_rgb(palette.panel, palette.muted, 0.19),
     }
@@ -720,7 +720,7 @@ impl PaneDetails {
                 .child(
                     div()
                         .text_size(font_px(&self.snapshot, 9.))
-                        .text_color(rgb(0xb54a55))
+                        .text_color(rgb(palette.err()))
                         .child(format!("Could not refresh terminals: {error}")),
                 )
                 .child(
@@ -1636,7 +1636,7 @@ impl PaneDetails {
             root = root.child(
                 div()
                     .w_full()
-                    .text_color(rgb(0xb54a55))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Could not load full activity: {error}"))
                     .child(
                         Button::new("timeline-retry")

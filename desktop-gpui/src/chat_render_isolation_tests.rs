@@ -1287,6 +1287,22 @@ fn working_clearance_moves_native_tail_without_replacing_history(cx: &mut TestAp
 
 #[cfg(feature = "performance-profiling")]
 #[gpui::test]
+fn orchestrator_cycle_renders_without_requesting_summary(cx: &mut TestAppContext) {
+    let mut snapshot = retention_snapshot(0);
+    snapshot["messages"][0] = json!({"id":"cycle-marker", "taskId":"quiet-task", "role":"user", "phase":"orchestrator_cycle", "text":"Orchestrator cycle ran", "createdAt":1});
+    let (pane, visual) = mount_retention_pane(cx, Rc::new(snapshot));
+    draw(visual);
+    let bounds = visual.debug_bounds("orchestrator-cycle-cycle-marker").expect("cycle marker renders in the transcript");
+    assert!(bounds.size.height < gpui_kit::px(80.), "cycle marker stays compact before expansion");
+    assert!(visual.debug_bounds("orchestrator-cycle-info-cycle-marker").is_some(), "cycle has an info control");
+    pane.read_with(visual, |pane, _| {
+        assert!(pane.cycle_summaries.is_empty());
+        assert_eq!(pane.cycle_summary_requests, 0, "rendering does not request an Admin summary");
+    });
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
 fn response_disclosure_reuses_transcript_preparation_and_renderer(cx: &mut TestAppContext) {
     let mut snapshot = retention_snapshot(0);
     snapshot["messages"][0]["responseMetadata"] =
@@ -1486,4 +1502,53 @@ fn hidden_indexed_patch_supersedes_earlier_materialized_history(cx: &mut TestApp
             "compact snapshots do not need a global history fallback"
         );
     });
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
+fn custom_theme_settings_refresh_retained_chat_and_restore_base(cx: &mut TestAppContext) {
+    let mut base = retention_snapshot(0);
+    base["settings"]["chatFontSize"] = json!(13);
+    base["settings"]["activityAnimation"] = json!("sparkles");
+    let (pane, visual) = mount_retention_pane(cx, Rc::new(base.clone()));
+    draw(visual);
+    let before = pane.read_with(visual, |pane, _| pane.activity_context_refreshes);
+    let mut themed = base.clone();
+    themed["settings"]["chatFontSize"] = json!(21);
+    themed["settings"]["activityAnimation"] = json!("matrix");
+    for (offset, next, size, animation) in [(1, themed, 21., "matrix"), (2, base, 13., "sparkles")]
+    {
+        // Raw preparation reports the task and transcript unchanged. Effective
+        // presentation settings must still trigger a substantive publication.
+        let (sync, unchanged, body_only, history_dirty) =
+            crate::chat_publication_policy(true, false, true, true, false);
+        assert!(sync && !unchanged && !body_only && history_dirty);
+        pane.update(visual, |pane, cx| {
+            pane.publish_indexed(
+                Rc::new(next),
+                Some(format!("theme-{offset}")),
+                std::sync::Arc::new(vec![]),
+                std::sync::Arc::new(std::collections::HashMap::new()),
+                unchanged,
+                None,
+                false,
+                None,
+                None,
+                None,
+                history_dirty,
+                cx,
+            );
+        });
+        draw(visual);
+        pane.update(visual, |pane, cx| {
+            assert_eq!(pane.apply_chat_typography(cx).1, size);
+            assert_eq!(pane.snapshot["settings"]["activityAnimation"], animation);
+            assert_eq!(pane.activity_context_refreshes, before + offset);
+            assert_eq!(pane.transcripts["quiet-task"].messages.len(), 1);
+        });
+    }
+    assert_eq!(
+        crate::chat_publication_policy(false, false, true, false, false),
+        (false, true, false, false)
+    );
 }

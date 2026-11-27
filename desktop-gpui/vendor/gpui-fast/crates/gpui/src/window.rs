@@ -1255,6 +1255,7 @@ pub struct Window {
     pub(crate) viewport_size: Size<Pixels>,
     pub(crate) layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) fast_layout: crate::fast::layout_key::WindowLayout,
+    pub(crate) fast_scroll_input: crate::fast::scroll_momentum::WindowInput,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) global_ids: crate::fast::global_id::GlobalIdCache,
@@ -2171,6 +2172,7 @@ impl Window {
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             fast_layout: crate::fast::layout_key::WindowLayout::default(),
+            fast_scroll_input: crate::fast::scroll_momentum::WindowInput::default(),
             root: None,
             element_id_stack: ElementIdStack::default(),
             global_ids: crate::fast::global_id::GlobalIdCache::default(),
@@ -2266,7 +2268,7 @@ pub struct DispatchEventResult {
 }
 
 /// Indicates which region of the window is visible. Content outside the rectangular
-/// bounds is clipped. On macOS, a mask can also fade alpha at its vertical edges.
+/// bounds is clipped. A mask can also fade alpha at its edges.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
@@ -2279,24 +2281,24 @@ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     #[cfg(target_os = "macos")]
     pub rounded_radius: P,
     /// Original viewport top, independent of nested hard clipping bounds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_top: P,
     /// Original viewport bottom, independent of nested hard clipping bounds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_bottom: P,
     /// Top fade distance. Zero disables the top ramp.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_height: P,
     /// Bottom fade distance. Zero disables the bottom ramp.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_bottom_height: P,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_left: P,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_right: P,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_left_height: P,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fade_right_height: P,
 }
 
@@ -2333,13 +2335,13 @@ impl ContentMask<Pixels> {
     /// Create a vertical alpha fade anchored to these viewport bounds.
     /// Invalid or nonpositive heights disable the fade. Tall fades are limited
     /// to half the viewport height so their ramps never overlap.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fn vertical_fade(bounds: Bounds<Pixels>, fade_height: Pixels) -> Self {
         Self::vertical_fade_edges(bounds, fade_height, fade_height)
     }
 
     /// Independent top and bottom ramps, each bounded to half the viewport.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fn vertical_fade_edges(bounds: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Self {
         let bounded = |height: Pixels| {
             if height.0.is_finite() && height > Pixels::ZERO {
@@ -2349,9 +2351,13 @@ impl ContentMask<Pixels> {
             }
         };
         Self {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_top: bounds.top(),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_bottom: bounds.bottom(),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_height: bounded(top),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_bottom_height: bounded(bottom),
             bounds,
             ..Self::default()
@@ -2359,7 +2365,7 @@ impl ContentMask<Pixels> {
     }
 
     /// Independent horizontal alpha ramps anchored to the scrolling viewport.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fn horizontal_fade_edges(bounds: Bounds<Pixels>, left: Pixels, right: Pixels) -> Self {
         let bounded = |height: Pixels| {
             if height.0.is_finite() && height > Pixels::ZERO {
@@ -2369,9 +2375,13 @@ impl ContentMask<Pixels> {
             }
         };
         Self {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_left: bounds.left(),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_right: bounds.right(),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_left_height: bounded(left),
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_right_height: bounded(right),
             bounds,
             ..Self::default()
@@ -2386,21 +2396,21 @@ impl ContentMask<Pixels> {
             rounded_bounds: self.rounded_bounds.scale(factor),
             #[cfg(target_os = "macos")]
             rounded_radius: ScaledPixels(self.rounded_radius.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_top: ScaledPixels(self.fade_top.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_bottom: ScaledPixels(self.fade_bottom.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_height: ScaledPixels(self.fade_height.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_bottom_height: ScaledPixels(self.fade_bottom_height.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_left: ScaledPixels(self.fade_left.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_right: ScaledPixels(self.fade_right.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_left_height: ScaledPixels(self.fade_left_height.0 * factor),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
             fade_right_height: ScaledPixels(self.fade_right_height.0 * factor),
         }
     }
@@ -2409,32 +2419,7 @@ impl ContentMask<Pixels> {
     /// Nested row clips must not move its ramps to the row's edges. If two fading
     /// masks are nested, the enclosing (`other`) viewport owns the fade.
     pub fn intersect(&self, other: &Self) -> Self {
-        let bounds = self.bounds.intersect(&other.bounds);
-        #[cfg(target_os = "macos")]
-        {
-            let fade = if other.fade_height > Pixels::ZERO
-                || other.fade_bottom_height > Pixels::ZERO
-                || other.fade_left_height > Pixels::ZERO
-                || other.fade_right_height > Pixels::ZERO
-            {
-                other
-            } else {
-                self
-            };
-            let rounded = if other.rounded_radius > Pixels::ZERO {
-                other
-            } else {
-                self
-            };
-            Self {
-                bounds,
-                rounded_bounds: rounded.rounded_bounds,
-                rounded_radius: rounded.rounded_radius,
-                ..*fade
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        Self::new(bounds)
+        crate::fast::monitter::intersect_mask(self, other)
     }
 }
 
@@ -2706,6 +2691,13 @@ impl Window {
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
         self.platform_window.set_input_region(region);
+    }
+
+    /// Set the compositor blur region in window coordinates, where supported.
+    /// `Some(&[])` requests an empty region; `None` releases the explicit effect.
+    /// Compositor policy may differ, and unsupported platforms ignore this request.
+    pub fn set_background_blur_region(&self, region: Option<&[Bounds<Pixels>]>) -> bool {
+        self.platform_window.set_background_blur_region(region)
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -4451,7 +4443,7 @@ impl Window {
     /// Paint descendants with alpha fading to zero at the viewport's vertical edges.
     /// This is a native per-fragment mask and paints no background or overlay.
     /// Hit testing still uses the ordinary rectangular clipping bounds.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     pub fn with_vertical_fade<R>(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -5938,6 +5930,7 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        crate::fast::scroll_momentum::note_input(&mut self.fast_scroll_input, &event);
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -8487,7 +8480,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     fn content_mask_fade_survives_scale_and_nested_clips() {
         let viewport = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(200.)));
         let fade = ContentMask::vertical_fade(viewport, px(24.));
@@ -8541,7 +8534,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     fn content_mask_fade_disabled_and_height_limits() {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(40.), px(100.)));
         let mask = ContentMask::new(bounds);

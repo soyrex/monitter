@@ -43,6 +43,10 @@ use std::{
 mod composer_popup;
 #[cfg(feature = "visual-export")]
 pub(crate) use composer_popup::{model_picker_preview, permission_picker_preview};
+pub(crate) use composer_popup::{
+    DraftModelMenu, ModelPopupHost, draft_model_menu, draft_permissions_menu,
+    validated_model_settings,
+};
 #[path = "model_save_queue.rs"]
 mod model_save_queue;
 use model_save_queue::{ModelSaveQueue, SaveOutcome};
@@ -109,6 +113,7 @@ pub struct ComposerFooterPane {
     usage_error: Option<String>,
     save_error: Option<String>,
     model_menu_open: bool,
+    permissions_menu_open: bool,
     model_menu_open_generation: u64,
     catalog_generation: u64,
     usage_refresh: UsageRefresh,
@@ -147,6 +152,7 @@ impl ComposerFooterPane {
             usage_error: None,
             save_error: None,
             model_menu_open: false,
+            permissions_menu_open: false,
             model_menu_open_generation: 0,
             catalog_generation: 0,
             usage_refresh: UsageRefresh::default(),
@@ -196,6 +202,7 @@ impl ComposerFooterPane {
         self.snapshot = snapshot;
         if changed_task {
             self.model_menu_open = false;
+            self.permissions_menu_open = false;
             let next_queue = self.model_save_queues.remove(&task_id).unwrap_or_default();
             let previous_queue = std::mem::replace(&mut self.model_save, next_queue);
             if previous_queue.sandbox.is_some()
@@ -325,6 +332,17 @@ impl ComposerFooterPane {
             cx,
         );
         self.set_model_picker_open(true, cx);
+    }
+
+    pub(crate) fn open_permissions_picker(&mut self, cx: &mut Context<Self>) {
+        self.set_permissions_picker_open(true, cx);
+    }
+
+    fn set_permissions_picker_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.permissions_menu_open != open {
+            self.permissions_menu_open = open;
+            cx.notify();
+        }
     }
 
     /// Refresh once per opening while retaining the current choices and draft.
@@ -695,7 +713,7 @@ impl ComposerFooterPane {
         cx.notify();
     }
 
-    fn disabled(&self) -> bool {
+    pub(crate) fn disabled(&self) -> bool {
         self.model_disabled()
     }
 
@@ -974,41 +992,10 @@ impl ComposerFooterPane {
         } else {
             permission_hint(provider, acp)
         };
-        let model_label = catalog
-            .as_ref()
-            .and_then(|c| c.get("models"))
-            .and_then(Value::as_array)
-            .and_then(|models| {
-                models.iter().find(|model| {
-                    model.get("id").and_then(Value::as_str)
-                        == settings.get("model").and_then(Value::as_str)
-                })
-            })
-            .and_then(|model| model.get("name"))
-            .and_then(Value::as_str)
-            .or_else(|| settings.get("model").and_then(Value::as_str))
-            .filter(|value| !value.is_empty())
-            .unwrap_or("Harness default");
-        let measure = |text: &str| {
-            window
-                .text_system()
-                .shape_line(
-                    text.to_owned().into(),
-                    px(11. * interface_font_ratio),
-                    &[TextRun {
-                        len: text.len(),
-                        font: font(cx.theme().font_family.clone()),
-                        color: rgb(palette.muted).into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    None,
-                )
-                .x_for_index(text.len())
-        };
-        let permission_width =
-            measure(permission_label(selected)) + px(14. + design::space::TIGHT + 36.);
+        let model_label = model_trigger_state(catalog.as_ref(), &settings).label;
+        let model_label = model_label.as_str();
+        let measure = |text: &str| control_label_width(text, interface_font_ratio, window, cx);
+        let permission_width = permission_trigger_width(selected, interface_font_ratio, window, cx);
         let model_reserve = if compact_footer {
             (measure(model_label) + px(64.)).min(px(220.))
         } else {
@@ -1039,79 +1026,15 @@ impl ComposerFooterPane {
             .font_family(cx.theme().font_family.clone())
             .text_size(design::ui_scaled_px(10.0 * interface_font_ratio))
             .text_color(rgb(palette.muted));
-        let access_content = div()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(design::space::TIGHT))
-            .when(permission_compact, |content| content.justify_center())
-            .child(
-                Icon::default()
-                    .data(if self.model_save.sandbox.is_some() {
-                        icon_assets::LoaderCircle.1
-                    } else {
-                        match selected { "read-only" => icon_assets::Eye.1, "auto-approve-edits" => icon_assets::Pencil.1, _ => icon_assets::ShieldCheck.1 }
-                    })
-                    .with_size(px(14.)).text_color(rgb(match selected { "read-only" => 0x38d39f, "auto-approve-edits" => 0xf4a340, _ => 0xd85be8 })),
-            )
-            .when(!permission_compact, |content| {
-                content.child(
-                    div()
-                        .flex_shrink_0()
-                        .debug_selector(|| "composer-permission-state-label".into())
-                        .font_family(cx.theme().font_family.clone())
-                        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
-                        .whitespace_nowrap()
-                        .child(permission_label(selected)),
-                )
-            })
-            .child(div().flex().items_center().gap(px(2.)).children(
-                ["read-only", "auto-approve-edits", "full-access"].into_iter().enumerate().map(|(index, level)| {
-                    let supported = permission_supported(provider, acp, level)
-                        && backend_accepts_sandbox(provider, &stored_permission(provider, level));
-                    div().w(px(3.)).h(px(3.)).rounded_full().bg(rgb(if supported && level == selected {
-                        [0x38d39f, 0xf4a340, 0xd85be8][index]
-                    } else { palette.line }))
-                })
-            ));
-        let access = Button::new("composer-permissions")
-            .with_size(Size::Small)
-            .compact()
-            .h_auto()
-            .min_h(px(0.))
-            .px(px(7.))
-            .py(px(5.))
-            .flex_shrink_0()
-            .when(!permission_compact, |button| {
-                button.w(permission_width).min_w(permission_width)
-            })
-            .when(permission_compact, |button| {
-                button
-                    .w(px(48.))
-                    .h(px(28.))
-                    .min_w(px(48.))
-                    .max_w(px(48.))
-                    .min_h(px(28.))
-                    .px(px(0.))
-                    .py(px(0.))
-                    .justify_center()
-            })
-            .rounded(px(design::radius::CONTROL))
-            .font_family(cx.theme().font_family.clone())
-            .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(rgba(0x00000000).into())
-                    .foreground(rgb(palette.muted).into())
-                    .hover(crate::design::surface_color(palette.soft).into())
-                    .active(crate::design::surface_color(palette.soft).into()),
-            )
-            .accessibility_label(format!(
-                "Access Permissions: {}",
-                permission_label(selected)
-            ))
-            .child(access_content)
-            .tooltip(if disabled {
+        let access = permission_trigger(
+            selected,
+            provider,
+            acp,
+            self.model_save.sandbox.is_some(),
+            (!permission_compact).then_some(permission_width),
+            interface_font_ratio,
+            palette,
+            if disabled {
                 "Available after this run finishes."
             } else if applies_next_turn {
                 "Applies to the next turn."
@@ -1119,8 +1042,10 @@ impl ComposerFooterPane {
                 "Some permission levels are not supported by this task's current harness."
             } else {
                 "Permissions for this chat."
-            })
-            .disabled(disabled);
+            },
+            disabled,
+            cx,
+        );
         let access = composer_popup::permissions_menu(self, access, palette, window, cx);
         let mut left = div()
             .flex()
@@ -1128,7 +1053,7 @@ impl ComposerFooterPane {
             .gap(px(design::space::TIGHT))
             .child(access);
         if let Some(error) = save_error {
-            left = left.child(div().text_color(rgb(0xc44c79)).child(error));
+            left = left.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
         }
         if let Some(status) = self.model_pending_status() {
             left = left.child(
@@ -1142,125 +1067,451 @@ impl ComposerFooterPane {
             );
         }
         let jev_enabled = jev_mode != "off";
-        let model_choices = composer_popup::model_choices(catalog.as_ref());
-        let selected_model = model_choices.iter().find(|model| {
-            model["id"] == settings["model"] || model["_thinkingModel"].as_str().is_some_and(|id| Some(id) == settings["model"].as_str())
-        });
-        let levels = selected_model.and_then(|model| model["reasoningEfforts"].as_array());
-        let effort = if let Some(model) = selected_model.filter(|model| model["_thinkingModel"].is_string()) {
-            Some(if model["_thinkingModel"] == settings["model"] { "thinking" } else { "normal" })
-        } else {
-            settings["reasoningEffort"].as_str()
-                .or_else(|| selected_model.and_then(|model| model["defaultEffort"].as_str()))
-                .or_else(|| levels.and_then(|levels| levels.first()).and_then(|level| level["id"].as_str()))
-        };
-        let effort_step_count = levels.map_or(0, Vec::len);
-        let effort_bar_count = levels.and_then(|levels| levels.iter().position(|level| level["id"].as_str() == effort)).map_or(0, |index| index + 1);
-        let fast = selected_model
-            .is_some_and(|model| model.get("supportsFast").and_then(Value::as_bool) == Some(true))
-            && settings.get("fastMode").and_then(Value::as_bool) == Some(true);
-        let model_button = Button::new("composer-model-selection")
-            .with_size(Size::Small)
-            .compact()
-            .h_auto()
-            .min_h(px(0.))
-            .px(px(7.))
-            .py(px(5.))
-            .max_w(px(220.))
-            .min_w_0()
-            .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).px(px(7.)).py(px(0.)))
-            .rounded(px(design::radius::CONTROL))
-            .font_family(cx.theme().font_family.clone())
-            .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(rgba(0x00000000).into())
-                    .foreground(rgb(palette.muted).into())
-                    .hover(crate::design::surface_color(palette.soft).into())
-                    .active(crate::design::surface_color(palette.soft).into()),
-            )
-            .accessibility_label(format!(
-                "{}Model: {}",
-                if jev_enabled {
-                    "System One routing enabled for new chats. "
-                } else {
-                    ""
-                },
-                model_label
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(design::space::TIGHT))
-                    .when(jev_enabled, |this| {
-                        this.child(
-                            div()
-                                .px(px(5.))
-                                .py(px(2.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgb(mix_rgb(palette.accent, palette.line, 0.55)))
-                                .text_color(rgb(palette.accent))
-                                .font_family(cx.theme().font_family.clone())
-                                .text_size(design::ui_scaled_px(8. * interface_font_ratio))
-                                .child("SYS-1"),
-                        )
-                    })
-                    .when(catalog_loading || self.model_save.desired.is_some(), |this| {
-                        this.child(
-                            Icon::default()
-                                .data(if catalog_loading || self.model_save.desired.is_some() {
-                                    icon_assets::LoaderCircle.1
-                                } else {
-                                    icon_assets::Brain.1
-                                })
-                                .with_size(px(14.)),
-                        )
-                    })
-                    .when(true, |this| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(cx.theme().font_family.clone())
-                                .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
-                                .truncate()
-                                .child(model_label.to_owned()),
-                        )
-                    })
-                    .child({
-                        div().flex().items_end().gap_x(px(2.)).children(
-                            (0..effort_step_count).map(|index| {
-                                    let colors = [0x38d39f, 0xe3d147, 0xf4a340, 0xef5a68, 0xd85be8];
-                                    let color = colors[index.min(colors.len() - 1)];
-                                    div().w(px(3.)).h(px(4. + index as f32 * 2.))
-                                        .rounded_full()
-                                        .bg(rgb(if index < effort_bar_count { color } else { palette.line }))
-                                }),
-                        )
-                    })
-                    .when(fast && !compact_footer, |this| {
-                        this.child(Icon::default().data(icon_assets::Zap.1)
-                            .with_size(px(11.)).text_color(rgb(0x32c8ff)))
-                    }),
-            )
-            .tooltip(if disabled {
+        let trigger_state = model_trigger_state(catalog.as_ref(), &settings);
+        let model_button = model_trigger(
+            &trigger_state,
+            jev_enabled,
+            catalog_loading || self.model_save.desired.is_some(),
+            compact_footer,
+            interface_font_ratio,
+            palette,
+            if disabled {
                 "Model can be changed when this run finishes."
             } else if applies_next_turn {
                 "Applies to the next turn."
             } else {
                 "Choose a model and reasoning effort."
-            })
-            .disabled(self.model_disabled());
+            },
+            self.model_disabled(),
+            cx,
+        );
         let model_button = composer_popup::model_menu(self, model_button, palette, window, cx);
         let mut right = div().flex().items_center().gap(px(design::space::TIGHT));
         if let Some(error) = catalog_error {
-            right = right.child(div().text_color(rgb(0xc44c79)).child(error));
+            right = right.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
         }
         right = right.child(model_button);
         footer.child(left).child(right).into_any_element()
+    }
+}
+
+/// Width of an 11px interface label in the composer controls.
+pub(crate) fn control_label_width(text: &str, font_ratio: f32, window: &Window, cx: &App) -> Pixels {
+    window
+        .text_system()
+        .shape_line(
+            text.to_owned().into(),
+            px(11. * font_ratio),
+            &[TextRun {
+                len: text.len(),
+                font: font(cx.theme().font_family.clone()),
+                color: rgb(0xffffff).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        )
+        .x_for_index(text.len())
+}
+
+/// Full-label width of the access-permission trigger for `selected`.
+pub(crate) fn permission_trigger_width(
+    selected: &str,
+    font_ratio: f32,
+    window: &Window,
+    cx: &App,
+) -> Pixels {
+    control_label_width(permission_label(selected), font_ratio, window, cx)
+        + px(14. + design::space::TIGHT + 36.)
+}
+
+/// Normalised permission level shown for a provider's stored sandbox.
+pub(crate) fn permission_level(provider: &str, acp: &Value, sandbox: &str) -> &'static str {
+    normalized_permission(provider, acp, sandbox)
+}
+
+/// `(read_only, auto_approve_edits, full_access)` for a harness, combining
+/// UI capabilities with the backend's accepted sandbox values.
+pub(crate) fn permission_choices(provider: &str, acp: &Value) -> (bool, bool, bool) {
+    let accepts = |level: &str| {
+        permission_supported(provider, acp, level)
+            && backend_accepts_sandbox(provider, &stored_permission(provider, level))
+    };
+    (accepts("read-only"), accepts("auto-approve-edits"), accepts("full-access"))
+}
+
+/// Stored sandbox value for a normalised permission level.
+pub(crate) fn stored_permission_for(provider: &str, level: &str) -> String {
+    stored_permission(provider, level)
+}
+
+/// The composer's access-permission trigger. `full_width` is `None` when the
+/// label must collapse to an icon-only control.
+pub(crate) fn permission_trigger(
+    selected: &'static str,
+    provider: &str,
+    acp: &Value,
+    pending: bool,
+    full_width: Option<Pixels>,
+    interface_font_ratio: f32,
+    palette: crate::design::Palette,
+    tooltip: &'static str,
+    disabled: bool,
+    cx: &App,
+) -> Button {
+    let permission_compact = full_width.is_none();
+    let access_content = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(design::space::TIGHT))
+        .when(permission_compact, |content| content.justify_center())
+        .child(
+            Icon::default()
+                .data(if pending {
+                    icon_assets::LoaderCircle.1
+                } else {
+                    match selected { "read-only" => icon_assets::Eye.1, "auto-approve-edits" => icon_assets::Pencil.1, _ => icon_assets::ShieldCheck.1 }
+                })
+                .with_size(px(14.)).text_color(rgb(match selected { "read-only" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "success").or_else(|| crate::design::monarchy_colors().map(|theme| theme.green)).unwrap_or(0x38d39f), "auto-approve-edits" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").or_else(|| crate::design::monarchy_colors().map(|theme| theme.yellow)).unwrap_or(0xf4a340), _ => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "magenta").or_else(|| crate::design::monarchy_colors().map(|theme| theme.magenta)).unwrap_or(0xd85be8) })),
+        )
+        .when(!permission_compact, |content| {
+            content.child(
+                div()
+                    .flex_shrink_0()
+                    .debug_selector(|| "composer-permission-state-label".into())
+                    .font_family(cx.theme().font_family.clone())
+                    .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
+                    .whitespace_nowrap()
+                    .child(permission_label(selected)),
+            )
+        })
+        .child(div().flex().items_center().gap(px(2.)).children(
+            ["read-only", "auto-approve-edits", "full-access"].into_iter().enumerate().map(|(index, level)| {
+                let supported = permission_supported(provider, acp, level)
+                    && backend_accepts_sandbox(provider, &stored_permission(provider, level));
+                div().w(px(3.)).h(px(3.)).rounded_full().bg(rgb(if supported && level == selected {
+                    [crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "success").or_else(|| crate::design::monarchy_colors().map(|theme| theme.green)).unwrap_or(0x38d39f), crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").or_else(|| crate::design::monarchy_colors().map(|theme| theme.yellow)).unwrap_or(0xf4a340), crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "magenta").or_else(|| crate::design::monarchy_colors().map(|theme| theme.magenta)).unwrap_or(0xd85be8)][index]
+                } else { palette.line }))
+            })
+        ));
+    Button::new("composer-permissions")
+        .with_size(Size::Small)
+        .compact()
+        .h_auto()
+        .min_h(px(0.))
+        .px(px(7.))
+        .py(px(5.))
+        .flex_shrink_0()
+        .when_some(full_width, |button, width| {
+            button.w(width).min_w(width)
+        })
+        .when(permission_compact, |button| {
+            button
+                .w(px(48.))
+                .h(px(28.))
+                .min_w(px(48.))
+                .max_w(px(48.))
+                .min_h(px(28.))
+                .px(px(0.))
+                .py(px(0.))
+                .justify_center()
+        })
+        .rounded(px(design::radius::CONTROL))
+        .font_family(cx.theme().font_family.clone())
+        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(rgba(0x00000000).into())
+                .foreground(rgb(palette.muted).into())
+                .hover(crate::design::surface_color(palette.soft).into())
+                .active(crate::design::surface_color(palette.soft).into()),
+        )
+        .accessibility_label(format!(
+            "Access Permissions: {}",
+            permission_label(selected)
+        ))
+        .child(access_content)
+        .tooltip(tooltip)
+        .disabled(disabled)
+}
+
+/// Display state of the model trigger for a catalog and selected settings.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModelTriggerState {
+    pub label: String,
+    pub effort_steps: usize,
+    pub effort_bars: usize,
+    pub fast: bool,
+}
+
+pub(crate) fn model_trigger_state(catalog: Option<&Value>, settings: &Value) -> ModelTriggerState {
+    let label = catalog
+        .and_then(|c| c.get("models"))
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models.iter().find(|model| {
+                model.get("id").and_then(Value::as_str)
+                    == settings.get("model").and_then(Value::as_str)
+            })
+        })
+        .and_then(|model| model.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| settings.get("model").and_then(Value::as_str))
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Harness default")
+        .to_owned();
+    let model_choices = composer_popup::model_choices(catalog);
+    let selected_model = model_choices.iter().find(|model| {
+        model["id"] == settings["model"] || model["_thinkingModel"].as_str().is_some_and(|id| Some(id) == settings["model"].as_str())
+    });
+    let levels = selected_model.and_then(|model| model["reasoningEfforts"].as_array());
+    let effort = if let Some(model) = selected_model.filter(|model| model["_thinkingModel"].is_string()) {
+        Some(if model["_thinkingModel"] == settings["model"] { "thinking" } else { "normal" })
+    } else {
+        settings["reasoningEffort"].as_str()
+            .or_else(|| selected_model.and_then(|model| model["defaultEffort"].as_str()))
+            .or_else(|| levels.and_then(|levels| levels.first()).and_then(|level| level["id"].as_str()))
+    };
+    let effort_steps = levels.map_or(0, Vec::len);
+    let effort_bars = levels.and_then(|levels| levels.iter().position(|level| level["id"].as_str() == effort)).map_or(0, |index| index + 1);
+    let fast = selected_model
+        .is_some_and(|model| model.get("supportsFast").and_then(Value::as_bool) == Some(true))
+        && settings.get("fastMode").and_then(Value::as_bool) == Some(true);
+    ModelTriggerState { label, effort_steps, effort_bars, fast }
+}
+
+/// The composer's model trigger: label, effort scale, optional fast mark.
+pub(crate) fn model_trigger(
+    state: &ModelTriggerState,
+    jev_enabled: bool,
+    loading: bool,
+    compact_footer: bool,
+    interface_font_ratio: f32,
+    palette: crate::design::Palette,
+    tooltip: &'static str,
+    disabled: bool,
+    cx: &App,
+) -> Button {
+    let model_label = state.label.clone();
+    let effort_step_count = state.effort_steps;
+    let effort_bar_count = state.effort_bars;
+    let fast = state.fast;
+    Button::new("composer-model-selection")
+        .with_size(Size::Small)
+        .compact()
+        .h_auto()
+        .min_h(px(0.))
+        .px(px(7.))
+        .py(px(5.))
+        .max_w(px(220.))
+        .min_w_0()
+        .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).px(px(7.)).py(px(0.)))
+        .rounded(px(design::radius::CONTROL))
+        .font_family(cx.theme().font_family.clone())
+        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(rgba(0x00000000).into())
+                .foreground(rgb(palette.muted).into())
+                .hover(crate::design::surface_color(palette.soft).into())
+                .active(crate::design::surface_color(palette.soft).into()),
+        )
+        .accessibility_label(format!(
+            "{}Model: {}",
+            if jev_enabled {
+                "System One routing enabled for new chats. "
+            } else {
+                ""
+            },
+            model_label
+        ))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(design::space::TIGHT))
+                .when(jev_enabled, |this| {
+                    this.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(mix_rgb(palette.accent, palette.line, 0.55)))
+                            .text_color(rgb(palette.accent))
+                            .font_family(cx.theme().font_family.clone())
+                            .text_size(design::ui_scaled_px(8. * interface_font_ratio))
+                            .child("SYS-1"),
+                    )
+                })
+                .when(loading, |this| {
+                    this.child(
+                        Icon::default()
+                            .data(icon_assets::LoaderCircle.1)
+                            .with_size(px(14.)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(cx.theme().font_family.clone())
+                        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
+                        .truncate()
+                        .child(model_label),
+                )
+                .child({
+                    div().flex().items_end().gap_x(px(2.)).children(
+                        (0..effort_step_count).map(|index| {
+                                let dark = palette.dark;
+                                let c = |key, fallback| crate::custom_theme_render::ui(dark, key).unwrap_or(fallback);
+                                let colors = [c("success", 0x38d39f), c("warning", 0xe3d147), c("warning", 0xf4a340), c("error", 0xef5a68), c("magenta", 0xd85be8)];
+                                let color = colors[index.min(colors.len() - 1)];
+                                div().w(px(3.)).h(px(4. + index as f32 * 2.))
+                                    .rounded_full()
+                                    .bg(rgb(if index < effort_bar_count { color } else { palette.line }))
+                            }),
+                    )
+                })
+                .when(fast && !compact_footer, |this| {
+                    this.child(Icon::default().data(icon_assets::Zap.1)
+                        .with_size(px(11.)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))))
+                }),
+        )
+        .tooltip(tooltip)
+        .disabled(disabled)
+}
+
+/// Shared visual construction of the core chat composer, used by saved chats
+/// and the new-chat draft so both present one input surface.
+pub(crate) mod composer_surface {
+    use crate::design::{self, ui_scaled_px as px};
+    use gpui_kit::{
+        assets::IconName,
+        component::{
+            Disableable as _, Icon, Sizable as _,
+            button::Button,
+            input::{Textarea, TextareaState},
+        },
+        *,
+    };
+    use serde_json::Value;
+
+    /// Style an element as the rounded, raised composer box. Callers add the
+    /// attachment strip and the input row as children.
+    pub(crate) fn frame<E: Styled>(this: E, palette: design::Palette, composer_color: u32) -> E {
+        this.p(px(design::space::INSET))
+            .border_1()
+            .border_color(design::composer_border_color(palette))
+            .rounded(px(design::radius::CONTROL))
+            .overflow_hidden()
+            .bg(crate::surface_blend::raised_background(
+                crate::surface_blend::Area::Composer,
+                composer_color,
+            ))
+    }
+
+    /// Composer fill for idle/working and focused/unfocused states.
+    pub(crate) fn color(palette: design::Palette, working: bool, active: bool) -> u32 {
+        let color = if working {
+            crate::surface_blend::working_composer_color(palette.card, palette.dark)
+        } else {
+            palette.card
+        };
+        if active {
+            crate::surface_blend::theme_tint_color(color, palette.dark, 0.10)
+        } else {
+            color
+        }
+    }
+
+    /// The input row: controls are bottom-aligned with the growing editor.
+    pub(crate) fn input_row() -> Div {
+        div().flex().items_end().gap(px(design::space::TIGHT)).min_w_0()
+    }
+
+    pub(crate) fn attach_button(id: &'static str, pending: bool, disabled: bool) -> Button {
+        Button::new(id)
+            .compact()
+            .w(px(design::COMPOSER_CONTROL_SIZE))
+            .h(px(design::COMPOSER_CONTROL_SIZE))
+            .flex_shrink_0()
+            .icon(Icon::new(IconName::Paperclip))
+            .accessibility_label("Attach files")
+            .tooltip(if pending { "Attaching files…" } else { "Attach files" })
+            .disabled(disabled)
+    }
+
+    pub(crate) fn send_button(
+        id: &'static str,
+        palette: design::Palette,
+        busy: bool,
+        disabled: bool,
+    ) -> Button {
+        Button::new(id)
+            .outline()
+            .w(px(design::COMPOSER_CONTROL_SIZE))
+            .h(px(design::COMPOSER_CONTROL_SIZE))
+            .flex_shrink_0()
+            .border_color(rgb(palette.accent))
+            .text_color(rgb(palette.accent))
+            .compact()
+            .icon(Icon::new(if busy {
+                IconName::LoaderCircle
+            } else {
+                IconName::CornerDownLeft
+            }))
+            .accessibility_label(if busy { "Sending" } else { "Send" })
+            .tooltip("Send message")
+            .disabled(disabled)
+    }
+
+    /// Chat body typography from settings: `(requested family, size, weight, line height)`.
+    pub(crate) fn typography(settings: &Value) -> (String, f32, FontWeight, f32) {
+        let size = settings["chatFontSize"]
+            .as_f64()
+            .unwrap_or(design::CHAT_FONT_SIZE as f64)
+            .clamp(8.0, 32.0) as f32;
+        let weight = settings["chatFontWeight"]
+            .as_f64()
+            .unwrap_or(400.0)
+            .clamp(300.0, 700.0) as f32;
+        let height = settings["chatLineHeight"]
+            .as_f64()
+            .unwrap_or(1.65)
+            .clamp(1.0, 2.5) as f32;
+        (
+            settings["chatFont"].as_str().unwrap_or_default().to_owned(),
+            size,
+            FontWeight(weight),
+            size * height,
+        )
+    }
+
+    /// The borderless, auto-growing editor inside the composer frame.
+    pub(crate) fn editor(
+        state: &Entity<TextareaState>,
+        family: SharedString,
+        weight: FontWeight,
+        size: f32,
+        line_height: f32,
+        disabled: bool,
+    ) -> Textarea {
+        Textarea::new(state)
+            .small()
+            .appearance(false)
+            .bordered(false)
+            .font_family(family)
+            .font_weight(weight)
+            .text_size(px(size))
+            .line_height(px(line_height))
+            .min_h(px(design::COMPOSER_CONTROL_SIZE))
+            .flex_1()
+            .min_w_0()
+            .disabled(disabled)
     }
 }
 
@@ -1353,6 +1604,8 @@ fn permission_capabilities(provider: &str, acp: &Value) -> (bool, bool, bool) {
         "codex"
     } else if provider == "hermes" || provider == "acp" && command.contains("hermes") {
         "hermes"
+    } else if provider == "acp" && command.rsplit(['/', '\\']).next() == Some("omp") {
+        "omp"
     } else if provider == "acp" && (command.contains("gemini") || command.contains("agy")) {
         "gemini"
     } else if provider == "acp" && (command.contains("mcode") || command.contains("minimax")) {
@@ -1362,8 +1615,9 @@ fn permission_capabilities(provider: &str, acp: &Value) -> (bool, bool, bool) {
     } else {
         "opencode"
     };
+    // Keep these capabilities aligned with src/lib/agent-permissions.ts.
     match key {
-        "hermes" => (false, true, false),
+        "hermes" | "omp" => (false, true, false),
         "gemini" => (false, true, true),
         _ => (true, true, true),
     }
@@ -1454,6 +1708,8 @@ fn permission_hint(provider: &str, acp: &Value) -> &'static str {
         "OpenCode supports all three levels."
     } else if provider == "hermes" || command.contains("hermes") {
         "Hermes Agent currently uses its configured ACP permission policy."
+    } else if provider == "acp" && command.rsplit(['/', '\\']).next() == Some("omp") {
+        "OMP uses its configured tool approval policy. Configure approvals in OMP."
     } else if command.contains("gemini") || command.contains("agy") {
         "Gemini doesn’t support Read only — its lowest setting still allows edits."
     } else if command.contains("mcode") || command.contains("minimax") {
@@ -1652,7 +1908,7 @@ mod permission_label_layout_tests {
                 snapshot: Rc::new(json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"label-task","provider":"codex","status":"idle","archived":false,"sandbox":"read-only","model":"fixture-model"}],"agents":[]})),
                 task_id: "label-task".into(), context_cleared_at: None, catalog: None, usage_overview: None,
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });

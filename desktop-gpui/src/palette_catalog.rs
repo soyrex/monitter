@@ -11,19 +11,77 @@ fn entry(
     disabled: bool,
     checked: Option<bool>,
 ) -> E {
+    let id = id.into();
+    let keywords = id.replace([':', '-'], " ");
     E {
-        id: id.into(),
+        id,
         label: label.into(),
         subtitle: subtitle.into(),
         kind,
         disabled,
         checked,
-        keywords: String::new(),
+        keywords,
         keyboard_hint: None,
         search_text: String::new(),
         open_priority: 2,
     }
 }
+
+/// Ctrl-P grammar: Category: Action Target for commands, Type: Name (Context)
+/// for destinations. Use Title Case, one colon, and the next action for toggles.
+/// Categories: Create/Open, Settings, Toggle, Layout/Sidebar/Window, Appearance/
+/// Theme/Motion/Terminal Theme, Keyboard, Chat/Neovim. Destinations use their
+/// concrete type (Chat Pane, Archived Chat, Terminal, Browser, Agent, Project,
+/// Channel, Workspace). Optional context must come from real snapshot metadata.
+/// Keep IDs independent of display names and searchable as compatibility aliases.
+fn toggle_label(setting: &str, enabled: bool) -> String {
+    format!("Toggle: {} {setting}", if enabled { "Disable" } else { "Enable" })
+}
+fn setting_label(prefix: &str, value: &str) -> String {
+    let value = match value {
+        "light" => "Light", "dark" => "Dark", "system" => "System",
+        "opaque" => "Opaque", "translucent" => "Translucent", "glass" => "Glass",
+        "tight" => "Tight", "normal" => "Normal", "spacious" => "Spacious",
+        "classic" => "Classic", "modern" => "Modern", "standard" => "Standard",
+        "vim" => "Vim", other => other,
+    };
+    match prefix {
+        "theme" => format!("Toggle: Switch to {value} Mode"),
+        "window-surface" => format!("Appearance: Set Window Surface to {value}"),
+        "density" => format!("Layout: Set Interface Density to {value}"),
+        "tab-style" => format!("Appearance: Set Tab Style to {value}"),
+        "shortcut-mode" => format!("Keyboard: Switch to {value} Shortcuts"),
+        _ => format!("Settings: Set {prefix} to {value}"),
+    }
+}
+fn chat_label(task: &Value, snapshot: &Value, archived: bool) -> String {
+    let project = snapshot["projects"].as_array().and_then(|projects| projects.iter()
+        .find(|project| project["id"].as_str().is_some_and(|id| task["projectId"].as_str() == Some(id))))
+        .map(|project| field(project, "name")).filter(|name| !name.trim().is_empty());
+    let model = field(task, "model");
+    let context = match (model.trim(), project.as_deref()) {
+        ("", None) => String::new(),
+        ("", Some(project)) => format!(" ({project})"),
+        (model, None) => format!(" ({model})"),
+        (model, Some(project)) => format!(" ({model} @ {project})"),
+    };
+    let title = field(task, "title");
+    format!("{}: {}{context}", if archived { "Archived Chat" } else { "Chat Pane" },
+        if title.trim().is_empty() { "Untitled Chat" } else { &title })
+}
+fn terminal_label(session: &Value) -> String {
+    let title = field(session, "title");
+    let auto_title = field(session, "autoTitle");
+    let title = title.trim().strip_prefix("Terminal: ").unwrap_or(title.trim());
+    let auto_title = auto_title.trim().strip_prefix("Terminal: ").unwrap_or(auto_title.trim());
+    // The backend reports the settled foreground executable, not command args.
+    // A custom title keeps its name and adds that live process context.
+    let context = if !auto_title.is_empty() && auto_title != title {
+        format!(" ({auto_title})")
+    } else { String::new() };
+    format!("Terminal: {}{context}", if title.is_empty() || title == "Terminal" { "Untitled Session" } else { title })
+}
+
 #[cfg(target_os = "macos")]
 const WINDOW_CENTER_PRESETS: &[(&str, u8, u8)] = &[
     ("window-center-80-70", 80, 70),
@@ -32,92 +90,93 @@ const WINDOW_CENTER_PRESETS: &[(&str, u8, u8)] = &[
     ("window-center-95-85", 95, 85),
 ];
 const TOGGLES: &[(&str, &str, &str, bool)] = &[
-    ("tools", "Show tool activity", "showToolActivity", true),
+    ("tools", "Tool Activity", "showToolActivity", true),
     (
         "reasoning",
-        "Show reasoning summaries",
+        "Reasoning Summaries",
         "showReasoningSummaries",
         true,
     ),
     (
         "focus-mouse",
-        "Focus follows mouse",
+        "Focus Follows Mouse",
         "focusFollowsMouse",
         false,
     ),
     (
         "active-pane-border",
-        "Highlight active pane",
+        "Active Pane Highlight",
         "showActivePaneBorder",
         true,
     ),
-    ("dim-panes", "Dim inactive panes", "dimInactivePanes", true),
-    ("enter", "Enter to send", "sendWithEnter", false),
+    ("dim-panes", "Inactive Pane Dimming", "dimInactivePanes", true),
+    ("enter", "Enter to Send", "sendWithEnter", false),
     (
         "compress-tools",
-        "Compress tool calls",
+        "Tool Call Compression",
         "compressToolCalls",
         false,
     ),
     (
         "tint-messages",
-        "Tint my messages",
+        "My Message Tint",
         "tintUserMessages",
         false,
     ),
     (
         "show-tab-close",
-        "Show tab close buttons",
+        "Tab Close Buttons",
         "showTabCloseButtons",
         true,
     ),
-    ("auto-hide-tabs", "Auto-hide tabs", "autoHideTabs", false),
+    ("auto-hide-tabs", "Auto-hide Tabs", "autoHideTabs", false),
 ];
 const SETTINGS: &[(&str, &str, &str)] = &[
-    ("appearance", "Appearance settings", "appearance"),
-    ("typography-settings", "Fonts & text", "typography"),
-    ("behaviour-settings", "Keyboard & focus", "behaviour"),
-    ("session-lock-settings", "Session lock", "security"),
+    ("appearance", "Settings: Open Appearance", "appearance"),
+    ("typography-settings", "Settings: Open Fonts & Text", "typography"),
+    ("behaviour-settings", "Settings: Open Keyboard & Focus", "behaviour"),
+    ("session-lock-settings", "Settings: Open Session Lock", "security"),
     (
         "conversation-settings",
-        "Conversation settings",
+        "Settings: Open Conversation",
         "conversation",
     ),
-    ("environment-secrets", "Environment & Secrets", "secrets"),
+    ("environment-secrets", "Settings: Open Environment & Secrets", "secrets"),
     (
         "pane-appearance-settings",
-        "Layout & panes",
+        "Settings: Open Layout & Panes",
         "interface",
     ),
     (
         "appearance-detail-settings",
-        "Advanced appearance settings",
+        "Settings: Open Advanced Appearance",
         "appearance",
     ),
-    ("agents-directory", "Browse agents", "agents"),
-    ("hosts", "Manage hosts", "agents"),
+    ("projects-settings", "Settings: Open Projects", "projects"),
+    ("agents-directory", "Settings: Open Agents", "agents"),
+    ("hosts", "Settings: Open Hosts", "agents"),
 ];
 const CREATION_COMMANDS: &[(&str, &str)] = &[
-    ("new-task", "New chat"),
-    ("new-terminal", "New terminal"),
-    ("new-neovim", "New Neovim pane"),
-    ("neovim-files", "Show Neovim files"),
-    ("new-agent", "New agent"),
-    ("new-channel", "New channel"),
-    ("new-project", "New project"),
-    ("ideas", "Idea List"),
-    ("new-browser", "New browser tab"),
-    ("balance-panes", "Balance panes"),
-    ("archived", "Archived chats"),
+    ("new-task", "Create: New Chat"),
+    ("new-terminal", "Create: New Terminal"),
+    ("new-neovim", "Create: New Neovim Pane"),
+    ("neovim-files", "Neovim: Show Files"),
+    ("new-agent", "Create: New Agent"),
+    ("new-channel", "Create: New Channel"),
+    ("new-project", "Create: New Project"),
+    ("ideas", "Open: Idea List"),
+    ("new-browser", "Create: New Browser Tab"),
+    ("balance-panes", "Layout: Balance Panes"),
+    ("archived", "Open: Archived Chats"),
 ];
 const LAYOUTS: &[(&str, &str)] = &[
-    ("single", "One pane"),
-    ("columns", "Two columns"),
-    ("columns-3", "3 columns"),
-    ("columns-4", "4 columns"),
-    ("grid", "2 × 2 grid"),
-    ("grid-3x2", "3 × 2 grid"),
-    ("grid-4x2", "4 × 2 grid"),
+    ("single", "Layout: Switch to One Pane"),
+    ("columns", "Layout: Switch to Two Columns"),
+    ("columns-3", "Layout: Switch to Three Columns"),
+    ("columns-4", "Layout: Switch to Four Columns"),
+    ("grid", "Layout: Switch to 2 × 2 Grid"),
+    ("grid-3x2", "Layout: Switch to 3 × 2 Grid"),
+    ("grid-4x2", "Layout: Switch to 4 × 2 Grid"),
 ];
 fn toggle_patch(id: &str, settings: &Value) -> Option<Value> {
     let (_, _, key, default) = TOGGLES.iter().find(|(key, _, _, _)| *key == id)?;
@@ -179,7 +238,7 @@ fn open_pane_entries(view: &Desktop, cx: &App) -> Vec<E> {
             let mut keywords = String::new();
             let kind = if let Some(task_id) = id.strip_prefix("chat:") {
                 if let Some(task) = view.snapshot["tasks"].as_array().and_then(|tasks| tasks.iter().find(|t| t["id"].as_str() == Some(task_id))) {
-                    label = field(task, "title");
+                    label = chat_label(task, &view.snapshot, false);
                     let agent_name = view.snapshot["agents"].as_array()
                         .and_then(|agents| task["agentId"].as_str().and_then(|id| agents.iter().find(|agent| agent["id"].as_str() == Some(id))))
                         .map(|agent| field(agent, "name"))
@@ -200,10 +259,12 @@ fn open_pane_entries(view: &Desktop, cx: &App) -> Vec<E> {
                 K::Task
             } else if let Some(session) = id.strip_prefix("terminal:") {
                 if let Some(metadata) = view.palette_terminal_sessions.iter().find(|row| row["id"].as_str() == Some(session)) {
+                    label = terminal_label(metadata);
                     keywords = format!("{} {}", field(metadata, "title"), field(metadata, "cwd"));
                 }
                 for pane in view.terminal.iter().chain(view.terminal_panes.values()) {
                     if let Some(metadata) = pane.read(cx).palette_sessions().iter().find(|row| row["id"].as_str() == Some(session)) {
+                        label = terminal_label(metadata);
                         keywords = format!("{} {}", field(metadata, "title"), field(metadata, "cwd"));
                     }
                     let content = pane.read(cx).palette_search_text(session);
@@ -221,6 +282,13 @@ fn open_pane_entries(view: &Desktop, cx: &App) -> Vec<E> {
                 }
                 K::Pane
             } else { K::Pane };
+            if !id.starts_with("chat:") && !id.starts_with("terminal:") {
+                let prefix = if neovim_workspace::parse_id(&id).is_some() { "Neovim" }
+                    else if id.starts_with("browser:") { "Browser" } else { "Pane" };
+                label = format!("{prefix}: {label}");
+            } else if !label.starts_with("Chat Pane:") && !label.starts_with("Terminal:") {
+                label = format!("{}: {label}", if kind == K::Task { "Chat Pane" } else { "Terminal" });
+            }
             let row_id = if workspace.is_empty() { format!("pane:{id}") } else { format!("workspace-pane:{workspace}:{id}") };
             let mut row = entry(row_id, if label.trim().is_empty() { id } else { label }, format!("Open · {workspace_name}"), kind, view.preferences_restore || view.preferences_restoring, None);
             row.keywords = keywords;
@@ -236,7 +304,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     let settings = &view.snapshot["settings"];
     let mut result = vec![];
     result.push(entry(
-        "rename-all", "Rename all chat panes",
+        "rename-all", "Chat: Rename All Open Panes",
         "Check open chats across workspaces with System One; name changed topics in one admin request",
         K::Command,
         blocked || view.preferences_restore || view.preferences_restoring || rename_all_targets(view, cx).is_empty(),
@@ -251,9 +319,12 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         ));
     }
     for (id, label, _) in Desktop::palette_routes() {
+        // Keep the legacy route for restoring older preferences, but expose
+        // Projects as a Settings command in the palette.
+        if id == "projects" { continue; }
         result.push(entry(
             format!("route:{id}"),
-            label,
+            format!("Open: {label}"),
             "Open native workspace surface",
             K::Route,
             view.service.is_none(),
@@ -280,7 +351,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         let archived = task["archived"].as_bool() == Some(true);
         let mut row = entry(
             format!("task:{}", field(&task, "id")),
-            field(&task, "title"),
+            chat_label(&task, &view.snapshot, archived),
             format!(
                 "{}{}",
                 if archived {
@@ -316,7 +387,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
             }
             result.push(entry(
                 format!("{prefix}:{}", field(&item, "id")),
-                field(&item, "name"),
+                format!("{}: {}", match kind { K::Agent => "Agent", K::Channel => "Channel", _ => "Project" }, field(&item, "name")),
                 field(&item, "description"),
                 kind,
                 view.service.is_none(),
@@ -327,7 +398,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     if view.draft_creation.is_some() {
         result.push(entry(
             "draft:retained",
-            "New chat",
+            "Chat Draft: New Chat",
             "Retained native draft composer",
             K::Draft,
             blocked,
@@ -358,7 +429,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         if !id.is_empty() && !open_terminals.contains(&id) {
             result.push(entry(
                 format!("terminal:{id}"),
-                field(&session, "title"),
+                terminal_label(&session),
                 field(&session, "cwd"),
                 K::Terminal,
                 view.service.is_none(),
@@ -370,7 +441,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         for workspace in &workspaces.items {
             result.push(entry(
                 format!("workspace:{}", workspace.id),
-                workspace.name.clone(),
+                format!("Workspace: {}", workspace.name),
                 "Switch named workspace",
                 K::Workspace,
                 view.preferences_restore || view.preferences_restoring,
@@ -406,7 +477,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         result.push(entry(
             format!("layout:{id}"),
             label,
-            "Arrange retained native panes",
+            format!("Arrange panes · {}", match id { "single" => "1 pane", "columns" => "2 columns", "columns-3" => "3 columns", "columns-4" => "4 columns", _ => id }),
             K::Command,
             blocked,
             None,
@@ -415,7 +486,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     for (id, label, key, default) in TOGGLES {
         result.push(entry(
             *id,
-            *label,
+            toggle_label(label, settings[*key].as_bool().unwrap_or(*default)),
             "Saved conversation or workspace setting",
             K::Command,
             blocked,
@@ -424,16 +495,16 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     }
     result.push(entry(
         "steer-busy",
-        "Steer busy agents when supported",
+        if field(settings, "busyMessageMode") == "steer" { "Toggle: Queue Messages for Busy Agents" } else { "Toggle: Steer Busy Agents When Supported" },
         "Saved behavior setting",
         K::Command,
         blocked,
         Some(field(settings, "busyMessageMode") == "steer"),
     ));
     for (id, label, view_kind) in [
-        ("standard", "Standard sidebar view", SidebarView::Agents),
-        ("activity", "Activity sidebar view", SidebarView::Activity),
-        ("projects", "Projects sidebar view", SidebarView::Projects),
+        ("standard", "Sidebar: Switch to Agents View", SidebarView::Agents),
+        ("activity", "Sidebar: Switch to Activity View", SidebarView::Activity),
+        ("projects", "Sidebar: Switch to Projects View", SidebarView::Projects),
     ] {
         result.push(entry(
             format!("sidebar:{id}"),
@@ -474,7 +545,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         for value in values {
             result.push(entry(
                 format!("{prefix}:{value}"),
-                format!("{}: {value}", prefix.replace('-', " ")),
+                setting_label(prefix, value),
                 "Saved workspace setting",
                 K::Command,
                 blocked,
@@ -488,9 +559,9 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         .map(|preferences| &preferences.data.appearance);
     for (id, label) in settings::native_appearance::PRESETS {
         for (prefix, scope) in [
-            ("apply-theme", "Apply theme"),
-            ("app-theme-light", "Light app theme"),
-            ("app-theme-dark", "Dark app theme"),
+            ("apply-theme", "Both Modes"),
+            ("app-theme-light", "Light Mode"),
+            ("app-theme-dark", "Dark Mode"),
         ] {
             let checked = appearance.map(|a| match prefix {
                 "app-theme-light" => a.light_palette == *id,
@@ -499,7 +570,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
             });
             result.push(entry(
                 format!("{prefix}:{id}"),
-                format!("{scope}: {label}"),
+                format!("Theme: Set {scope} Palette to {label}"),
                 "Private native appearance preference",
                 K::Command,
                 view.busy || appearance.is_none(),
@@ -508,8 +579,8 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         }
     }
     for (id, label) in [
-        ("monitter", "Live workspace palette"),
-        ("reference", "Warm paper palette"),
+        ("monitter", "Theme: Use Live Workspace Palette"),
+        ("reference", "Theme: Use Warm Paper Palette"),
     ] {
         result.push(entry(
             format!("native-palette:{id}"),
@@ -521,19 +592,19 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         ));
     }
     for (id, label) in [
-        ("scale-up", "Increase interface scale"),
-        ("scale-down", "Decrease interface scale"),
-        ("scale-reset", "Reset interface scale to 125%"),
-        ("contrast-reset", "Reset theme contrast"),
-        ("contrast-down", "Decrease theme contrast"),
-        ("contrast-up", "Increase theme contrast"),
-        ("accent-reset", "Use theme accent colours"),
-        ("tint-reset", "Reset surface tint to 5%"),
-        ("tint-down", "Decrease surface tint"),
-        ("tint-up", "Increase surface tint"),
-        ("border-opacity-reset", "Reset border opacity to 100%"),
-        ("border-opacity-down", "Decrease border opacity"),
-        ("border-opacity-up", "Increase border opacity"),
+        ("scale-up", "Appearance: Increase Interface Scale"),
+        ("scale-down", "Appearance: Decrease Interface Scale"),
+        ("scale-reset", "Appearance: Reset Interface Scale to 125%"),
+        ("contrast-reset", "Appearance: Reset Theme Contrast"),
+        ("contrast-down", "Appearance: Decrease Theme Contrast"),
+        ("contrast-up", "Appearance: Increase Theme Contrast"),
+        ("accent-reset", "Appearance: Use Theme Accent Colours"),
+        ("tint-reset", "Appearance: Reset Surface Tint to 5%"),
+        ("tint-down", "Appearance: Decrease Surface Tint"),
+        ("tint-up", "Appearance: Increase Surface Tint"),
+        ("border-opacity-reset", "Appearance: Reset Border Opacity to 100%"),
+        ("border-opacity-down", "Appearance: Decrease Border Opacity"),
+        ("border-opacity-up", "Appearance: Increase Border Opacity"),
     ] {
         let boundary = appearance.is_some_and(|a| match id {
             "scale-up" => a.interface_scale >= 200,
@@ -556,8 +627,8 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         ));
     }
     for (id, label) in [
-        ("inactive-opacity-down", "Decrease inactive pane opacity"),
-        ("inactive-opacity-up", "Increase inactive pane opacity"),
+        ("inactive-opacity-down", "Appearance: Decrease Inactive Pane Opacity"),
+        ("inactive-opacity-up", "Appearance: Increase Inactive Pane Opacity"),
     ] {
         let opacity = settings["inactivePaneOpacity"].as_f64().unwrap_or(0.6);
         result.push(entry(
@@ -577,7 +648,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     for mode in native_motion::MotionPreference::ALL {
         result.push(entry(
             format!("motion:{}", mode.id()),
-            format!("Motion: {}", mode.label()),
+            format!("Motion: Switch to {}", mode.label()),
             "Private native motion preference",
             K::Command,
             view.busy,
@@ -587,7 +658,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
     for theme in terminal_theme::THEMES {
         result.push(entry(
             format!("terminal-theme:{}", theme.id),
-            format!("Terminal theme: {}", theme.label),
+            format!("Terminal Theme: Switch to {}", theme.label),
             "Private native terminal preference",
             K::Command,
             view.busy,
@@ -601,7 +672,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         let running = field(task, "status") == "running";
         result.push(entry(
             "archive",
-            "Archive current chat",
+            "Chat: Archive Current Chat",
             field(task, "title"),
             K::Command,
             blocked || running,
@@ -610,7 +681,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         if running {
             result.push(entry(
                 "stop",
-                "Stop current chat",
+                "Chat: Stop Current Chat",
                 field(task, "title"),
                 K::Command,
                 blocked,
@@ -619,7 +690,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         }
         result.push(entry(
             "autoname",
-            "Auto-name current pane",
+            "Chat: Auto-name Current Pane",
             field(task, "title"),
             K::Command,
             blocked,
@@ -628,7 +699,7 @@ pub(super) fn entries(view: &Desktop, cx: &App) -> Vec<E> {
         let pane = view.chat_panes.borrow().get(&field(task, "id")).cloned();
         result.push(entry(
             "detail",
-            "Show run detail",
+            if pane.as_ref().is_some_and(|pane| pane.read(cx).secondary_sidebar_state().visible) { "Toggle: Hide Current Chat Run Details" } else { "Toggle: Show Current Chat Run Details" },
             "Toggle current chat details",
             K::Command,
             pane.is_none(),
@@ -692,14 +763,12 @@ impl Desktop {
         rows(&self.snapshot, "tasks").into_iter().find(|task| field(task, "id") == task_id)
             .and_then(|task| task["projectId"].as_str().map(str::to_owned))
     }
-    fn palette_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_surface(Sidebar::Projects, window, cx);
+    pub(super) fn palette_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_settings_category("projects", window, cx);
         if self.window.workspace.is_none() {
             if let Some(service) = self.service.clone() {
                 let preferred_project = self.preferred_project_for_current_pane();
-                self.window.workspace = Some(cx.new(|cx| {
-                    workspace::WorkspacePane::new(service, self.snapshot.clone(), preferred_project, window, cx)
-                }));
+                self.window.workspace = Some(self.new_workspace_pane(service, preferred_project, window, cx));
             }
         }
     }
@@ -1117,6 +1186,7 @@ mod tests {
             "environment-secrets",
             "pane-appearance-settings",
             "appearance-detail-settings",
+            "projects-settings",
             "agents-directory",
             "hosts",
             "tools",
@@ -1131,6 +1201,7 @@ mod tests {
             "auto-hide-tabs",
         ];
         assert_eq!(ids, expected.into_iter().map(str::to_owned).collect());
+        assert_eq!(SETTINGS.iter().find(|(id, _, _)| *id == "projects-settings").unwrap().2, "projects");
         assert_eq!(SETTINGS.iter().find(|(id, _, _)| *id == "pane-appearance-settings").unwrap().2, "interface");
         assert_eq!(SETTINGS.iter().find(|(id, _, _)| *id == "session-lock-settings").unwrap().2, "security");
         let appearance_ids = settings::native_appearance::PRESETS

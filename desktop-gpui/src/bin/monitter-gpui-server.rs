@@ -2,10 +2,10 @@
 #[cfg(target_os = "macos")]
 #[path = "../server_menu.rs"]
 mod server_menu;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "../coordinated_restart.rs"]
 mod coordinated_restart;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "../restart_close.rs"]
 mod restart_close;
 use monitter_lib::experimental_desktop::DesktopServer;
@@ -453,39 +453,35 @@ mod replacement_tests {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "../linux_server_tray.rs"]
+mod linux_server_tray;
+
+#[cfg(target_os = "linux")]
 fn main() {
-    // Accept the same launch interface as macOS. Linux's headless server has no
-    // tray menu; users reopen the sibling GUI executable independently.
-    let mut arguments = std::env::args_os().skip(1);
-    match (arguments.next(), arguments.next(), arguments.next()) {
-        (Some(flag), Some(_path), None) if flag == "--gui-app" => {}
-        (None, None, None) => {}
-        _ => {
-            eprintln!("Usage: monitter-gpui-server [--gui-app GUI_EXECUTABLE]");
-            std::process::exit(2);
+    use std::path::PathBuf;
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "--restart-helper") {
+        if args.len() != 2 { std::process::exit(2); }
+        if let Err(error) = coordinated_restart::helper_main(std::path::Path::new(&args[1])) {
+            eprintln!("Monitter restart failed: {error}"); std::process::exit(1);
         }
+        return;
     }
-    // Only record shutdown intent in a signal handler; the owner thread performs
-    // backend cleanup. Do not block signals inherited by real harness processes.
+    let gui = match args.as_slice() {
+        [flag, path] if flag == "--gui-app" => PathBuf::from(path),
+        [] => std::env::current_exe().expect("server executable path").with_file_name("monitter-gpui-desktop"),
+        _ => { eprintln!("Usage: monitter-gpui-server [--gui-app GUI_EXECUTABLE]"); std::process::exit(2); }
+    };
+    if !gui.is_absolute() { eprintln!("GUI path must be absolute"); std::process::exit(2); }
     if let Err(error) = install_shutdown_signals() {
-        eprintln!("Cannot configure GPUI backend shutdown signals: {error}");
-        std::process::exit(1);
+        eprintln!("Cannot configure GPUI backend shutdown signals: {error}"); std::process::exit(1);
     }
     let server = match DesktopServer::start() {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("GPUI backend server could not start: {error}");
-            std::process::exit(1);
-        }
+        Ok(server) => std::sync::Arc::new(server),
+        Err(error) => { eprintln!("GPUI backend server could not start: {error}"); std::process::exit(1); }
     };
-    eprintln!(
-        "GPUI backend server ready: pid={} instance={} (SIGINT/SIGTERM to stop)",
-        std::process::id(),
-        server.instance_id()
-    );
-    while !SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    eprintln!("GPUI backend server ready: pid={} instance={}", std::process::id(), server.instance_id());
+    linux_server_tray::run(server.clone(), gui, &SHUTDOWN_REQUESTED);
     server.shutdown();
 }
 

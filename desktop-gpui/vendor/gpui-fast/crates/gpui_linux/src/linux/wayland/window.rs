@@ -29,6 +29,7 @@ use wayland_protocols::{
     xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
 };
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
@@ -109,6 +110,7 @@ pub struct WaylandWindowState {
     app_id: Option<String>,
     appearance: WindowAppearance,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
+    background_effect: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: HashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
@@ -618,6 +620,7 @@ impl WaylandWindowState {
             surface,
             app_id: options.app_id,
             blur: None,
+            background_effect: None,
             viewport,
             globals,
             outputs: HashMap::default(),
@@ -793,6 +796,10 @@ impl Drop for WaylandWindow {
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.blur {
             blur.release();
+        }
+
+        if let Some(effect) = state.background_effect.take() {
+            effect.destroy();
         }
 
         // Decorations must be destroyed before the xdg state.
@@ -2197,6 +2204,39 @@ impl PlatformWindow for WaylandWindow {
         // waits for the next frame, which could be the very click we want to
         // allow passing through.
         state.surface.commit();
+    }
+
+    fn set_background_blur_region(&self, region: Option<&[Bounds<Pixels>]>) -> bool {
+        let mut state = self.borrow_mut();
+        if state.globals.background_effect_manager.is_none() { return false; }
+        if region.is_some() && !state.globals.background_blur_capable.load(std::sync::atomic::Ordering::Acquire) { return false; }
+        match region {
+            None => {
+                if let Some(effect) = state.background_effect.take() {
+                    effect.destroy();
+                    state.surface.commit();
+                }
+            }
+            Some(rects) => {
+                if state.background_effect.is_none() {
+                    let Some(manager) = state.globals.background_effect_manager.clone() else { return false; };
+                    let effect = manager.get_background_effect(&state.surface, &state.globals.qh, ());
+                    state.background_effect = Some(effect);
+                }
+                let region = state.globals.compositor.create_region(&state.globals.qh, ());
+                for rect in rects {
+                    let x = f32::from(rect.origin.x).floor() as i32;
+                    let y = f32::from(rect.origin.y).floor() as i32;
+                    let right = f32::from(rect.origin.x + rect.size.width).ceil() as i32;
+                    let bottom = f32::from(rect.origin.y + rect.size.height).ceil() as i32;
+                    if right > x && bottom > y { region.add(x, y, right - x, bottom - y); }
+                }
+                state.background_effect.as_ref().unwrap().set_blur_region(Some(&region));
+                region.destroy();
+                state.surface.commit();
+            }
+        }
+        true
     }
 
     fn window_decorations(&self) -> Decorations {

@@ -588,6 +588,7 @@ mod tests {
             title: "t".into(),
             native_session_id: None,
             archived: false,
+            pinned: false,
             status: status.into(),
             created_at: 0,
             updated_at: 0,

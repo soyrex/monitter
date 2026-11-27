@@ -1,12 +1,13 @@
 //! Private, owner-local Work History. No history or configuration enters Snapshot.
 use crate::design::{Palette, ui_scaled_px as px};
+use crate::settings::settings_design as ui;
 use futures::channel::oneshot;
 use gpui_kit::{
     component::{
         Disableable,
         button::*,
         checkbox::Checkbox,
-        input::{Input, InputState},
+        input::InputState,
         switch::Switch,
     },
     prelude::*,
@@ -144,19 +145,9 @@ fn confirmed_selection(
 fn note(value: impl Into<SharedString>, palette: Palette) -> Div {
     super::settings_hint(value, palette)
 }
-fn field(label: &str, input: &Entity<InputState>) -> Div {
-    div()
-        .min_w(px(150.))
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .child(label.to_owned())
-        .child(
-            Input::new(input)
-                .aria_label(label.to_owned())
-                .text_size(crate::settings::settings_text_size(0.86)),
-        )
+fn field(label: &str, input: &Entity<InputState>, palette: Palette) -> Div {
+    ui::field(label, "", ui::input(input, palette).aria_label(label.to_owned()), palette)
+        .min_w(px(150.)).flex_1()
 }
 
 pub(super) struct WorkHistoryPane {
@@ -559,8 +550,7 @@ impl WorkHistoryPane {
             .as_ref()
             .is_some_and(|settings| settings["enabled"] == true);
         let mut collection = presentation.card("Work History collection", "Private history stored on this desktop. Collection is prospective; earlier work is not reconstructed. Agent access requires separate owner grants.", palette)
-            .child(div().flex().items_center().justify_between().gap(px(12.))
-                .child(div().child("Collect new agent work"))
+            .child(ui::row("Collect new agent work", "", palette)
                 .child(Switch::new("work-history-enabled").checked(enabled).disabled(disabled || self.settings.is_none())
                     .accessibility_label("Collect new agent work locally")
                     .on_change(cx.listener(|pane, enabled, _, cx| pane.configure_enabled(*enabled, cx)))))
@@ -569,39 +559,33 @@ impl WorkHistoryPane {
             collection = collection.child(note(format!("Collector: {}{} · last write: {}", text(health, "state"), health["reason"].as_str().map(|reason| format!(" · {reason}")).unwrap_or_default(), timestamp(&health["lastWriteAt"])), palette))
                 .child(note(format!("Storage: {:.1} MiB database + {:.1} MiB WAL · {} queued records ({:.1} KiB) · {} dropped resource observations", health["databaseBytes"].as_u64().unwrap_or(0) as f64 / MIB as f64, health["walBytes"].as_u64().unwrap_or(0) as f64 / MIB as f64, health["pendingRows"].as_u64().unwrap_or(0), health["pendingBytes"].as_u64().unwrap_or(0) as f64 / 1024., health["droppedResources"].as_u64().unwrap_or(0)), palette));
         }
-        let mut limits = div().flex().flex_wrap().gap(px(10.));
-        for (label, input) in [
-            "Raw retention (days)",
-            "Summary retention (days)",
-            "Soft storage limit (MiB)",
-            "Hard storage limit (MiB)",
-        ]
-        .iter()
-        .zip(&self.limits)
-        {
-            limits = limits.child(field(label, input));
+        let limit_labels = ["Raw retention (days)", "Summary retention (days)",
+            "Soft storage limit (MiB)", "Hard storage limit (MiB)"];
+        let mut limits = div().w_full().flex().flex_col().gap(px(ui::FIELD_GAP));
+        for (labels, inputs) in limit_labels.chunks(2).zip(self.limits.chunks(2)) {
+            let mut row = div().w_full().flex().flex_wrap().gap(px(12.));
+            for (label, input) in labels.iter().zip(inputs) {
+                row = row.child(field(label, input, palette));
+            }
+            limits = limits.child(row);
         }
         collection = collection.child(limits)
             .child(note("Retention removes older detail and summaries automatically. Storage pressure can remove history sooner. Raw: 0–365 days; summaries: up to 3650 days; storage: up to 65536 MiB.", palette))
-            .child(Button::new("work-history-save-limits").compact().label("Save retention & limits").disabled(disabled || self.settings.is_none()).on_click(cx.listener(|pane, _, _, cx| pane.save_limits(cx))));
-        let mut filters = div().flex().flex_wrap().gap(px(10.));
-        for (label, input) in [
-            "Project ID",
-            "Agent ID",
-            "Outcome",
-            "From (UTC)",
-            "Through (UTC)",
-        ]
-        .iter()
-        .zip(&self.filters)
-        {
-            filters = filters.child(field(label, input));
+            .child(ui::button("work-history-save-limits").compact().label("Save retention & limits").disabled(disabled || self.settings.is_none()).on_click(cx.listener(|pane, _, _, cx| pane.save_limits(cx))));
+        let filter_labels = ["Project ID", "Agent ID", "Outcome", "From (UTC)", "Through (UTC)"];
+        let mut filters = div().w_full().flex().flex_col().gap(px(ui::FIELD_GAP));
+        for (labels, inputs) in filter_labels.chunks(2).zip(self.filters.chunks(2)) {
+            let mut row = div().w_full().flex().flex_wrap().gap(px(12.));
+            for (label, input) in labels.iter().zip(inputs) {
+                row = row.child(field(label, input, palette));
+            }
+            filters = filters.child(row);
         }
         let mut history = presentation.card("Recorded work", "Starts with the last 30 UTC days. Filter by exact project or agent ID, outcome, and inclusive UTC dates. Keep a date range or a project to bound history. Apply filters before exporting.", palette)
             .child(filters)
             .child(div().flex().flex_wrap().gap(px(8.))
-                .child(Button::new("work-history-apply").compact().label("Apply filters").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.apply_filters(cx))))
-                .child(Button::new("work-history-refresh").compact().label(if self.busy { "Loading…" } else { "Refresh" }).disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.refresh(false, cx)))));
+                .child(ui::button("work-history-apply").compact().label("Apply filters").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.apply_filters(cx))))
+                .child(ui::button("work-history-refresh").compact().label(if self.busy { "Loading…" } else { "Refresh" }).disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.refresh(false, cx)))));
         if let Some(summary) = &self.summary {
             history = history.child(note(format!("{} runs · {:.1} agent elapsed hours · {:.1} project covered hours · {} runs without usage · {} resolution", summary["runs"].as_u64().unwrap_or(0), summary["agentElapsedMs"].as_u64().unwrap_or(0) as f64 / 3_600_000., summary["projectCoveredMs"].as_u64().unwrap_or(0) as f64 / 3_600_000., summary["missingUsageRuns"].as_u64().unwrap_or(0), text(summary, "resolution")), palette))
                 .child(note("Elapsed time measures agent activity, not human effort. Coverage and usage may be incomplete.", palette));
@@ -631,7 +615,7 @@ impl WorkHistoryPane {
                     .gap(px(5.))
                     .py(px(10.))
                     .border_t_1()
-                    .border_color(rgb(palette.line))
+                    .border_color(rgb(palette.hairline(0)))
                     .child(
                         Checkbox::new(format!("work-history-select-{index}"))
                             .label(if title.is_empty() {
@@ -696,7 +680,7 @@ impl WorkHistoryPane {
                 palette,
             ))
             .child(
-                Button::new("work-history-more")
+                ui::button("work-history-more")
                     .compact()
                     .label("Load more")
                     .disabled(
@@ -710,9 +694,9 @@ impl WorkHistoryPane {
             .is_some_and(|export| export["status"] == "running");
         let mut export = presentation.card("Export & delete", "Export all history matching the applied filters to a new private local file. Choose a directory owned by you; existing files are never overwritten. Deletion removes all recorded events for selected runs.", palette)
             .child(div().flex().flex_wrap().gap(px(8.))
-                .child(Button::new("work-history-export-json").compact().label("Export JSON…").disabled(disabled || exporting).on_click(cx.listener(|pane, _, _, cx| pane.choose_export("json", cx))))
-                .child(Button::new("work-history-export-csv").compact().label("Export CSV…").disabled(disabled || exporting).on_click(cx.listener(|pane, _, _, cx| pane.choose_export("csv", cx))))
-                .child(Button::new("work-history-delete").compact().label(format!("Delete {} selected runs…", self.selected.len())).disabled(disabled || self.selected.is_empty()).on_click(cx.listener(|pane, _, _, cx| { pane.confirmation = Some(selected_runs(&pane.selected)); cx.notify(); }))));
+                .child(ui::button("work-history-export-json").compact().label("Export JSON…").disabled(disabled || exporting).on_click(cx.listener(|pane, _, _, cx| pane.choose_export("json", cx))))
+                .child(ui::button("work-history-export-csv").compact().label("Export CSV…").disabled(disabled || exporting).on_click(cx.listener(|pane, _, _, cx| pane.choose_export("csv", cx))))
+                .child(ui::button("work-history-delete").compact().label(format!("Delete {} selected runs…", self.selected.len())).disabled(disabled || self.selected.is_empty()).on_click(cx.listener(|pane, _, _, cx| { pane.confirmation = Some(selected_runs(&pane.selected)); cx.notify(); }))));
         if let Some(result) = &self.export {
             let receipt = &result["receipt"];
             export = export.child(note(
@@ -737,7 +721,7 @@ impl WorkHistoryPane {
                 let id = text(result, "exportId");
                 let check_id = id.clone();
                 export = export.child(
-                    Button::new("work-history-check-export")
+                    ui::button("work-history-check-export")
                         .compact()
                         .label("Check export status")
                         .disabled(disabled)
@@ -746,7 +730,7 @@ impl WorkHistoryPane {
                         })),
                 );
                 export = export.child(
-                    Button::new("work-history-cancel-export")
+                    ui::button("work-history-cancel-export")
                         .compact()
                         .label("Cancel export")
                         .disabled(disabled)
@@ -759,18 +743,12 @@ impl WorkHistoryPane {
         if let Some(ids) = &self.confirmation {
             export = export.child(note(format!("Permanently delete local history for {} selected runs? This cannot be undone. Agent sessions and transcripts are preserved.", ids.len()), palette))
                 .child(div().flex().gap(px(8.))
-                    .child(Button::new("work-history-confirm-delete").compact().label("Permanently delete selected history").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.confirm_delete(cx))))
-                    .child(Button::new("work-history-cancel-delete").compact().label("Cancel").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| { pane.confirmation = None; cx.notify(); }))));
+                    .child(ui::button("work-history-confirm-delete").compact().label("Permanently delete selected history").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.confirm_delete(cx))))
+                    .child(ui::button("work-history-cancel-delete").compact().label("Cancel").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| { pane.confirmation = None; cx.notify(); }))));
         }
-        let mut pane = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .text_size(crate::settings::settings_text_size(0.86));
+        let mut pane = ui::stack().text_size(ui::font(13.));
         if let Some(error) = &self.error {
-            pane = pane.child(note(format!("Work History error: {error}"), palette));
+            pane = pane.child(ui::error(format!("Work History error: {error}"), palette));
         }
         if let Some(notice) = &self.notice {
             pane = pane.child(note(notice.clone(), palette));

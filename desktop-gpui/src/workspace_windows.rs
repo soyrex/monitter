@@ -50,7 +50,6 @@ pub(super) struct DesktopWindowView {
     pub(super) sidebar_task_navigation_scheduled: bool,
     pub(super) pending_workspace_removal: Option<String>,
     pub(super) workspace_editor: Option<workspace_tabs::WorkspaceEditor>,
-    pub(super) workspace_number_hints: bool,
     pub(super) route_touched: bool,
     pub(super) preferences_restore: bool,
     pub(super) preferences_restore_suppressed: bool,
@@ -511,6 +510,11 @@ impl Desktop {
                 )),
                 focus: false,
                 app_owns_titlebar_drag: true,
+                app_id: Some(monitter_lib::experimental_desktop::APP_ID.into()),
+                window_min_size: Some(size(
+                    gpui_kit::px(window_state::MIN_WINDOW_WIDTH),
+                    gpui_kit::px(window_state::MIN_WINDOW_HEIGHT),
+                )),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Monitter".into()),
                     appears_transparent: true,
@@ -561,10 +565,13 @@ impl Desktop {
                         }
                         let _ = activation_weak.update(cx, |desktop, cx| {
                             desktop.with_workspace_window(window, cx, |desktop, window, cx| {
+                                if !window.is_window_active() { native_pane_highlight::clear(window); }
+                                desktop.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
+                                cx.notify();
+                                window.refresh();
                                 if window.is_window_active() {
                                     desktop.refresh_wallpaper(window, cx);
                                 } else {
-                                    desktop.set_workspace_number_hints(false, cx);
                                     if !cx.has_platform_owned_drag() {
                                         cx.stop_active_drag(window);
                                     }
@@ -655,7 +662,7 @@ impl Desktop {
             }
             Err(error) => {
                 self.window_hosts.remove(&destination);
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                let _ = handle.update(cx, |_, window, _| { crate::pane_blur_regions::remove(window); window.remove_window(); });
                 Err(error)
             }
         }
@@ -884,6 +891,7 @@ impl Desktop {
         if let Err(error) = self.persist_workspace_window_assignments(false) {
             self.preferences_error = Some(error);
         }
+        crate::pane_blur_regions::remove(window);
         window.remove_window();
         cx.notify();
     }
@@ -1564,6 +1572,7 @@ impl Desktop {
                     if let Err(error) = desktop.persist_workspace_window_assignments(false) {
                         desktop.preferences_error = Some(error);
                     }
+                    crate::pane_blur_regions::remove(window);
                     window.remove_window();
                     desktop.focus_primary_workspace_window(cx);
                 }
@@ -2260,7 +2269,7 @@ impl Desktop {
                 let pane = retained_drafts.borrow().get(id)?.clone();
                 return Some(docking::PaneSpec {
                     id: id.into(),
-                    title: "New Chat".into(),
+                    title: "New chat".into(),
                     content: pane.clone().into(),
                     focus: pane.focus_handle(cx),
                     lifecycle: None,
@@ -2461,11 +2470,14 @@ impl Desktop {
             .detach();
         let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
             view.with_workspace_window(window, cx, |view, window, cx| {
+                if !window.is_window_active() { native_pane_highlight::clear(window); }
+                view.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
+                cx.notify();
+                window.refresh();
                 if window.is_window_active() {
                     view.refresh_wallpaper(window, cx);
                 }
                 if !window.is_window_active() {
-                    view.set_workspace_number_hints(false, cx);
                     if !cx.has_platform_owned_drag() {
                         cx.stop_active_drag(window);
                     }
@@ -2478,7 +2490,18 @@ impl Desktop {
                 if matches!(event, ResizablePanelEvent::Resized) {
                     if let Some(width) = state.read(cx).sizes().first() {
                         let width = *width / design::ui_px(1., view.window.sidebar_scale);
+                        // A narrow window forces the rail or hides the sidebar; that
+                        // layout-imposed width is not a user resize and must never
+                        // replace the saved width or collapse preference.
+                        let window_imposed = match view.sidebar_presentation(cx) {
+                            crate::SidebarPresentation::Rail | crate::SidebarPresentation::Hidden => true,
+                            // Sitting on the window's cap is the clamp, not a chosen width.
+                            crate::SidebarPresentation::Saved { max_width } => {
+                                max_width < design::SIDEBAR_MAX_WIDTH - 0.01 && width >= max_width - 0.5
+                            }
+                        };
                         if width.is_finite()
+                            && !window_imposed
                             && !view.window.sidebar_resize_suppressed
                             && !view.sidebar_is_hidden()
                             && !view.window.preferences_restore_suppressed
@@ -2562,7 +2585,6 @@ impl Desktop {
             sidebar_task_navigation_scheduled: false,
             pending_workspace_removal: None,
             workspace_editor: None,
-            workspace_number_hints: false,
             route_touched: false,
             preferences_restore: false,
             preferences_restore_suppressed: false,

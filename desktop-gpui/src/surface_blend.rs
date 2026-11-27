@@ -94,7 +94,7 @@ pub(crate) fn effective_shader(area: Area) -> u32 {
 const FILE: &str = "surface-blend.json";
 static STATE: OnceLock<Mutex<Value>> = OnceLock::new();
 /// Install fixture defaults before any surface is rendered, without profile IO.
-#[cfg(feature = "performance-profiling")]
+#[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
 pub(crate) fn initialize_for_ui_fixture() {
     let _ = STATE.set(Mutex::new(json!({})));
 }
@@ -111,6 +111,7 @@ fn preferences() -> &'static Mutex<Value> {
     })
 }
 pub fn current(area: Area) -> Mode {
+    if let Some(value) = crate::custom_theme_live::device("surfaceBlend").and_then(|v| v.get(area.id()).and_then(Value::as_str).map(str::to_owned)) { return Mode::parse(&value); }
     preferences()
         .lock()
         .ok()
@@ -143,7 +144,13 @@ fn area_tint(area: Area, color: u32) -> u32 {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 pub fn background(area: Area, color: u32) -> Background {
-    let mut fill: Background = crate::design::surface_color(area_tint(area, color)).into();
+    let mut color = crate::design::surface_color(area_tint(area, color));
+    if crate::omarchy_mode::enabled() && matches!(area, Area::Pane | Area::Sidebar) {
+        // Replace the opacity previously supplied by pane + root stacking,
+        // without painting anything into the transparent window gutters.
+        color.a = 1. - (1. - color.a).powi(2);
+    }
+    let mut fill: Background = color.into();
     fill.blend_mode = effective_shader(area);
     fill
 }

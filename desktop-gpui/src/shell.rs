@@ -19,7 +19,7 @@ fn sidebar_primary_text_px(font_size: Pixels) -> Pixels {
 }
 use gpui_kit::{
     assets::{__private as icons_assets, IconName},
-    component::menu::{DropdownMenu, PopupMenuItem},
+    component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu, PopupMenuItem},
     component::{ActiveTheme as _, Icon, Sizable, button::*},
 };
 
@@ -203,6 +203,46 @@ fn sidebar_task_row_frame() -> Div {
     div().px(px(design::space::INSET))
 }
 
+fn sidebar_task_menu(
+    menu: PopupMenu,
+    owner: WeakEntity<Desktop>,
+    task_id: String,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    // Resolve current metadata when the menu opens, not when a retained row
+    // was rendered. Actions always target this row, never the selected chat.
+    let (ready, pinned, running) = owner.read_with(cx, |desktop, _| {
+        let task = desktop.snapshot["tasks"].as_array().into_iter().flatten()
+            .find(|task| field(task, "id") == task_id);
+        (
+            desktop.service.is_some() && !desktop.startup_pending
+                && task.as_ref().is_some_and(|task| task["archived"] != true),
+            task.as_ref().is_some_and(|task| task["pinned"] == true),
+            task.as_ref().is_some_and(|task| field(task, "status") == "running"),
+        )
+    }).unwrap_or((false, false, false));
+    let pin_owner = owner.clone();
+    let pin_id = task_id.clone();
+    menu.item(PopupMenuItem::new(if pinned { "Unpin chat" } else { "Pin chat" })
+        .disabled(!ready)
+        .on_click(move |_, window, cx| {
+            let _ = pin_owner.update(cx, |desktop, cx| {
+                desktop.with_workspace_window(window, cx, |desktop, _, cx| {
+                    desktop.command("set_task_pinned", json!({"taskId":pin_id, "pinned":!pinned}), cx);
+                });
+            });
+        }))
+        .item(PopupMenuItem::new("Archive chat")
+            .disabled(!ready || running)
+            .on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |desktop, cx| {
+                    desktop.with_workspace_window(window, cx, |desktop, _, cx| {
+                        desktop.command("set_task_archived", json!({"taskId":task_id, "archived":true}), cx);
+                    });
+                });
+            }))
+}
+
 impl Desktop {
     /// Narrow icon rail used when the workspace sidebar is collapsed.
     pub(super) fn render_compact_sidebar(
@@ -226,7 +266,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let task_id = field(task, "id");
-        let older = task_is_older(task, sidebar_now_ms());
+        let pinned = task["pinned"] == true;
+        let older = !pinned && task_is_older(task, sidebar_now_ms());
+        let menu_id = task_id.clone();
+        let menu_owner = cx.weak_entity();
+        let button_id = task_id.clone();
+        let button_owner = menu_owner.clone();
         let active = self.window.selected.as_ref() == Some(&task_id);
         let status = field(task, "status");
         let completion_marker = task_marker(task, self.window.sidebar_view, palette, cx);
@@ -268,6 +313,9 @@ impl Desktop {
             div().flex_1().min_w_0().truncate().child(provider.clone())
         };
         let mut accessible_parts = vec![title.clone()];
+        if pinned {
+            accessible_parts.push("Pinned".into());
+        }
         if !provider.is_empty() {
             accessible_parts.push(provider.clone());
         }
@@ -375,12 +423,21 @@ impl Desktop {
                 ),
                 |row| row.child(completion_marker),
             )
+            .when(pinned, |row| row.child(Icon::new(IconName::Pin).size(px(12.)).text_color(rgb(palette.muted))))
+            .child(Button::new("sidebar-chat-actions")
+                .ghost().compact()
+                .icon(IconName::Ellipsis)
+                .accessibility_label("Chat actions")
+                .tooltip("Chat actions")
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .dropdown_menu(move |menu, _, cx| sidebar_task_menu(menu, button_owner.clone(), button_id.clone(), cx)))
             .on_click(cx.workspace_listener(move |view, _, window, cx| {
                 view.navigate_sidebar_task(task_id.clone(), window, cx);
             }))
             .on_hover(cx.workspace_listener(move |_, hovered, _, cx| {
                 sidebar_hover::set(&hover_state, *hovered, cx);
             }))
+            .context_menu(move |menu, _, cx| sidebar_task_menu(menu, menu_owner.clone(), menu_id.clone(), cx))
             .into_any_element()
     }
 
@@ -719,9 +776,16 @@ impl Desktop {
         let group_points = f32::from(tab_metrics.height) * 3. + f32::from(px(2.)) * 2.;
         let glyph_left = (sidebar_points - group_points) / 2.
             + f32::from(tab_metrics.height - tab_metrics.icon_size) / 2.;
-        let navigation_opacity = ((glyph_left - 72.) / 12.).clamp(0., 1.);
+        let navigation_opacity = if cfg!(target_os = "macos") {
+            ((glyph_left - 72.) / 12.).clamp(0., 1.)
+        } else {
+            1.
+        };
         let mut tern_view_toggles = div()
             .id("tern-sidebar-view-toggles")
+            .debug_selector(|| "tern-sidebar-view-toggles".into())
+            // Keep the entire navigation group out of the titlebar drag area.
+            .occlude()
             .opacity(navigation_opacity)
             .flex()
             .items_center()
@@ -909,6 +973,10 @@ impl Desktop {
         };
         let sidebar = div()
             .id("sidebar-root")
+            .relative()
+            .when(!tern, |sidebar| sidebar.child(canvas(|_, _, _| (), |bounds, _, window, _| {
+                crate::pane_blur_regions::observe("sidebar:expanded:whole", bounds, window);
+            }).absolute().inset_0()))
             .text_size(cx.theme().font_size * 0.9)
             .on_scroll_wheel(cx.workspace_listener(|desktop, event: &ScrollWheelEvent, _, cx| {
                 let delta = event.delta.pixel_delta(gpui_kit::px(20.));
@@ -941,13 +1009,17 @@ impl Desktop {
             });
         let footer = div()
             .id("sidebar-footer")
+            .relative()
+            .when(tern, |footer| footer.child(canvas(|_, _, _| (), |bounds, _, window, _| {
+                crate::pane_blur_regions::observe("sidebar:expanded:footer", bounds, window);
+            }).absolute().inset_0()))
             .flex_shrink_0()
             .w_full()
             .flex()
             .flex_col()
             .children(usage_stats);
         let sidebar = if tern {
-            let outer_pad = design::tern_spacing(&self.snapshot["settings"]).gutter / 2.;
+            let outer_pad = if (crate::omarchy_mode::enabled() && !window.is_fullscreen()) { 0. } else { design::tern_spacing(&self.snapshot["settings"]).gutter / 2. };
             let header = div()
                 .id("tern-sidebar-titlebar-row")
                 .absolute()
@@ -969,9 +1041,8 @@ impl Desktop {
             let sidebar_content_top = (tab_metrics.row_height + tab_metrics.height) / 2.
                 + px(design::tern_spacing(&self.snapshot["settings"]).gutter - outer_pad);
             sidebar
-                .p(px(
-                    design::tern_spacing(&self.snapshot["settings"]).gutter / 2.
-                ))
+                .p(px(design::tern_spacing(&self.snapshot["settings"]).gutter / 2.))
+                .when((crate::omarchy_mode::enabled() && !window.is_fullscreen()), |sidebar| sidebar.pl_0().pt_0().pb_0())
                 .gap(px(design::tern_spacing(&self.snapshot["settings"]).gutter))
                 .child(
                     div()
@@ -983,6 +1054,9 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .pt(sidebar_content_top)
+                        .child(canvas(|_, _, _| (), |bounds, _, window, _| {
+                            crate::pane_blur_regions::observe("sidebar:expanded:navigation", bounds, window);
+                        }).absolute().top(sidebar_content_top).left_0().right_0().bottom_0())
                         .child(header)
                         .children(approval_block)
                         .child(tree),
@@ -1138,10 +1212,41 @@ mod sidebar_alignment_tests {
     use super::sidebar_task_row_frame;
     use crate::{Desktop, design};
     use gpui::InteractiveElement as _;
+    use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::{
         AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _,
         TestAppContext, Window, div,
     };
+    struct NavigationFixture(gpui_kit::Entity<Desktop>);
+    impl Render for NavigationFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |view, cx| {
+                view.render_sidebar(&[], &[], design::PRESETS[0].1, window, cx)
+            })
+        }
+    }
+    #[gpui_kit::test]
+    fn sidebar_navigation_group_excludes_titlebar_drag(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let previous_theme = design::tile_theme();
+        design::set_tile_theme(monitter_lib::experimental_desktop::NativeTileTheme::Tern);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let desktop = cx.new(|cx| Desktop::new(window, cx));
+            gpui_kit::component::Root::new(cx.new(|_| NavigationFixture(desktop)), window, cx)
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let controls = visual.debug_bounds("tern-sidebar-view-toggles").unwrap();
+        let tab_width = design::workspace_tab_metrics(visual.update(|_, cx| cx.theme().font_size)).height;
+        // The gap between navigation buttons must not reach the surrounding
+        // titlebar's start_window_move (which panics in TestWindow).
+        visual.simulate_click(
+            gpui_kit::point(controls.left() + tab_width + design::ui_scaled_px(1.), controls.center().y),
+            Default::default(),
+        );
+        visual.run_until_parked();
+        design::set_tile_theme(previous_theme);
+    }
     struct AlignmentFixture;
     impl Render for AlignmentFixture {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

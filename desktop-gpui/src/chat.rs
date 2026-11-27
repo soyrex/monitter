@@ -2,14 +2,14 @@
 use super::*;
 use crate::design::{radius, space, ui_scaled_px as px};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gpui_kit::Animation;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable, Size, WindowExt as _};
-use gpui_kit::Animation;
 use std::{sync::Arc, time::Duration};
 #[path = "agent_exchange.rs"]
 pub(crate) mod agent_exchange;
 #[path = "chat_attachments.rs"]
-mod attachments;
+pub(crate) mod attachments;
 #[path = "chat_copy_feedback.rs"]
 mod copy_feedback;
 #[path = "local_feedback.rs"]
@@ -28,19 +28,27 @@ use attachments::{AttachmentScope, ChatAttachments};
 // preserve an unseen saved draft as well as text entered while connecting.
 // Do not truncate: persistence validation can report an oversized recovery.
 pub(crate) fn merge_startup_draft(saved: &str, local: &str) -> String {
-    if saved.is_empty() { local.to_owned() }
-    else if local.is_empty() || saved == local { saved.to_owned() }
-    else { format!("{saved}\n\n{local}") }
+    if saved.is_empty() {
+        local.to_owned()
+    } else if local.is_empty() || saved == local {
+        saved.to_owned()
+    } else {
+        format!("{saved}\n\n{local}")
+    }
 }
 #[path = "run_activity.rs"]
 pub(crate) mod run_activity;
 use super::transcript::TimelineRow;
+#[path = "composer_autohide_preference.rs"]
+pub(crate) mod composer_autohide_preference;
+#[path = "composer_buttons_preference.rs"]
+pub(crate) mod composer_buttons_preference;
+#[path = "chat_keyboard_scroll.rs"]
+mod keyboard_scroll;
 #[path = "chat_minimap.rs"]
 mod minimap;
 #[path = "transcript_minimap_preference.rs"]
 pub(crate) mod minimap_preference;
-#[path = "composer_autohide_preference.rs"]
-pub(crate) mod composer_autohide_preference;
 #[path = "chat_transcript_view.rs"]
 mod transcript_view;
 #[path = "chat_watcher.rs"]
@@ -69,11 +77,11 @@ mod user_question_tests;
 mod secondary_sidebar_restore_tests;
 
 #[cfg(all(test, feature = "visual-export", feature = "performance-profiling"))]
-#[path = "chat_scroll_chrome_tests.rs"]
-mod chat_scroll_chrome_tests;
-#[cfg(all(test, feature = "visual-export", feature = "performance-profiling"))]
 #[path = "chat_link_tests.rs"]
 mod chat_link_tests;
+#[cfg(all(test, feature = "visual-export", feature = "performance-profiling"))]
+#[path = "chat_scroll_chrome_tests.rs"]
+mod chat_scroll_chrome_tests;
 
 #[cfg(all(test, feature = "visual-export", feature = "performance-profiling"))]
 #[path = "approval_modal_tests.rs"]
@@ -140,7 +148,11 @@ fn transcript_column(content: impl IntoElement) -> gpui_kit::AnyElement {
         .w_full()
         .min_w_0()
         // Only reserve overview breathing room when the minimap is enabled.
-        .px(px(if minimap_preference::enabled() { 5. } else { 0. }))
+        .px(px(if minimap_preference::enabled() {
+            5.
+        } else {
+            0.
+        }))
         .flex()
         .justify_center()
         .child(
@@ -184,7 +196,7 @@ fn split_operator_message(text: &str) -> (Option<String>, String) {
 }
 
 /// Resolve reply content when clicked, after any transcript reset or stream update.
-fn composer_enter_sends(send_with_enter: bool, secondary: bool, shift: bool) -> bool {
+pub(crate) fn composer_enter_sends(send_with_enter: bool, secondary: bool, shift: bool) -> bool {
     !shift && (send_with_enter || secondary)
 }
 
@@ -263,7 +275,11 @@ mod message_stream_tests {
         for status in ["streaming", "completed", "interrupted"] {
             let message = json!({"role":"assistant", "streamStatus":status});
             let rendered = message_stream_presentation(&message, text);
-            assert!(rendered.markdown_source.contains("[result\\.pdf](<./docs/result.pdf>)"));
+            assert!(
+                rendered
+                    .markdown_source
+                    .contains("[result\\.pdf](<./docs/result.pdf>)")
+            );
             assert!(!rendered.markdown_source.contains("codex-file-citation"));
             assert_eq!(text, "Ready :codex-file-citation{path=\"docs/result.pdf\"}");
         }
@@ -562,7 +578,7 @@ fn date_separator(label: &str, palette: design::Palette) -> gpui_kit::AnyElement
         .child(div().h(px(1.)).flex_1().bg(rgb(palette.line)))
         .child(
             div()
-                .text_size(px(9.))
+                .text_size(px(10.))
                 .font_family(design::FONT_MONO)
                 .text_color(rgb(palette.muted))
                 .child(label.to_uppercase()),
@@ -635,12 +651,15 @@ pub(crate) fn open_markdown_link(owner: Option<WeakEntity<ChatPane>>, link: &str
         // Links live in retained child views. Dispatch after their event has
         // finished so updating an ancestor cannot silently lose the click.
         cx.defer(move |cx| {
-            if owner.update(cx, |pane, cx| {
-                cx.emit(ChatEvent::OpenBrowser {
-                    url: link.clone(),
-                    task_id: pane.task_id(),
+            if owner
+                .update(cx, |pane, cx| {
+                    cx.emit(ChatEvent::OpenBrowser {
+                        url: link.clone(),
+                        task_id: pane.task_id(),
+                    })
                 })
-            }).is_err() {
+                .is_err()
+            {
                 cx.open_url(&link);
             }
         });
@@ -757,6 +776,9 @@ pub struct ChatPane {
     message_attachment_rows: HashMap<String, Entity<message_attachments::MessageAttachments>>,
     message_action_focus: HashMap<String, FocusHandle>,
     copy_controls: HashMap<String, Entity<copy_feedback::CopyFeedback>>,
+    cycle_summaries: HashMap<String, Option<Result<String, String>>>,
+    #[cfg(test)]
+    cycle_summary_requests: usize,
     streaming_bodies: HashMap<String, Entity<crate::streaming_message::StreamingMessage>>,
     streaming_bodies_initialized: bool,
     transcript_context_unchanged: bool,
@@ -876,11 +898,19 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe_global::<composer_autohide_preference::Selection>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<composer_autohide_preference::Selection>(|_, cx| cx.notify())
+            .detach();
+        cx.observe_global::<composer_buttons_preference::Selection>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<minimap_preference::Selection>(|pane, cx| {
-            let enabled = cx.try_global::<minimap_preference::Selection>()
+            let enabled = cx
+                .try_global::<minimap_preference::Selection>()
                 .is_some_and(|selection| selection.enabled);
-            if pane.transcript_preparation_key.as_ref().is_some_and(|key| key.minimap_enabled == enabled) {
+            if pane
+                .transcript_preparation_key
+                .as_ref()
+                .is_some_and(|key| key.minimap_enabled == enabled)
+            {
                 return;
             }
             pane.transcript_preparation_key = None;
@@ -890,7 +920,8 @@ impl ChatPane {
                 }
             }
             cx.notify();
-        }).detach();
+        })
+        .detach();
         // A GUI-only update can reconnect to an older resident backend.
         // Probe capabilities without interrupting any resident agent.
         if service.workspace_commands_ready() {
@@ -992,36 +1023,52 @@ impl ChatPane {
                     cx.notify();
                 }
             });
-        let conversation = cx.new(|_| crate::chat_conversation::ChatConversation::new(service.clone(), task_id.clone()));
-        let conversation_change = cx.subscribe_in(&conversation, window, |pane, _, event, window, cx| {
-            use crate::chat_conversation::ConversationEvent;
-            match event {
-                ConversationEvent::Starting => {
-                    pane.voice.update(cx, |voice, cx| voice.cancel(cx));
-                    pane.restore_watch_mode(false, cx);
-                    pane.slash.update(cx, |slash, cx| {
-                        slash.handle_action(crate::slash_palette::PaletteAction::Dismiss, cx);
-                    });
-                    window.focus(&pane.focus, cx);
-                }
-                ConversationEvent::ShowComposer => {
-                    window.focus(&pane.composer.read(cx).focus_handle(cx), cx);
-                    cx.notify();
-                }
-                ConversationEvent::Changed => cx.notify(),
-                ConversationEvent::RefreshRequired => pane.refresh(cx),
-                ConversationEvent::UseDraft { task_id, text } => {
-                    if pane.task_id() != *task_id { return; }
-                    let current = pane.composer.read(cx).value().to_string();
-                    let value = if current.trim().is_empty() { text.clone() } else { format!("{current}\n{text}") };
-                    pane.composer.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
-                    pane.slash.update(cx, |slash, cx| slash.set_input(value.clone(), cx));
-                    pane.voice.update(cx, |voice, cx| voice.set_context(task_id.clone(), value.clone(), cx));
-                    cx.emit(ChatEvent::DraftChanged { task_id: task_id.clone(), text: value });
-                    cx.notify();
-                }
-            }
+        let conversation = cx.new(|_| {
+            crate::chat_conversation::ChatConversation::new(service.clone(), task_id.clone())
         });
+        let conversation_change =
+            cx.subscribe_in(&conversation, window, |pane, _, event, window, cx| {
+                use crate::chat_conversation::ConversationEvent;
+                match event {
+                    ConversationEvent::Starting => {
+                        pane.voice.update(cx, |voice, cx| voice.cancel(cx));
+                        pane.restore_watch_mode(false, cx);
+                        pane.slash.update(cx, |slash, cx| {
+                            slash.handle_action(crate::slash_palette::PaletteAction::Dismiss, cx);
+                        });
+                        window.focus(&pane.focus, cx);
+                    }
+                    ConversationEvent::ShowComposer => {
+                        window.focus(&pane.composer.read(cx).focus_handle(cx), cx);
+                        cx.notify();
+                    }
+                    ConversationEvent::Changed => cx.notify(),
+                    ConversationEvent::RefreshRequired => pane.refresh(cx),
+                    ConversationEvent::UseDraft { task_id, text } => {
+                        if pane.task_id() != *task_id {
+                            return;
+                        }
+                        let current = pane.composer.read(cx).value().to_string();
+                        let value = if current.trim().is_empty() {
+                            text.clone()
+                        } else {
+                            format!("{current}\n{text}")
+                        };
+                        pane.composer
+                            .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                        pane.slash
+                            .update(cx, |slash, cx| slash.set_input(value.clone(), cx));
+                        pane.voice.update(cx, |voice, cx| {
+                            voice.set_context(task_id.clone(), value.clone(), cx)
+                        });
+                        cx.emit(ChatEvent::DraftChanged {
+                            task_id: task_id.clone(),
+                            text: value,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
         let composer_change = cx.subscribe(&composer, |pane, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let text = input.read(cx).value();
@@ -1178,8 +1225,7 @@ impl ChatPane {
             if pane.companion_status_bar_available != available {
                 pane.companion_status_bar_available = available;
                 cx.notify();
-            } else if pane.agent_graph_visible
-                || companion.read(cx).has_open_or_animating_drawer()
+            } else if pane.agent_graph_visible || companion.read(cx).has_open_or_animating_drawer()
             {
                 // A retained child's repaint alone does not invalidate the
                 // enclosing NativePanel's cached chat layout. Reserve the
@@ -1230,9 +1276,9 @@ impl ChatPane {
                 cx,
             )
         });
-        let events = cx.new(|cx| crate::pane_events::PaneEvents::new(
-            service.clone(), snapshot.clone(), &task_id, cx,
-        ));
+        let events = cx.new(|cx| {
+            crate::pane_events::PaneEvents::new(service.clone(), snapshot.clone(), &task_id, cx)
+        });
         let events_change = cx.observe(&events, |_, _, cx| cx.notify());
         let details_change = cx.subscribe(
             &details,
@@ -1300,13 +1346,17 @@ impl ChatPane {
         .detach();
         let focus = cx.focus_handle();
         cx.on_focus_out(&focus, window, |pane, _, _, cx| {
-            pane.conversation.update(cx, |voice, cx| voice.push_to_talk(false, cx));
-        }).detach();
+            pane.conversation
+                .update(cx, |voice, cx| voice.push_to_talk(false, cx));
+        })
+        .detach();
         cx.observe_window_activation(window, |pane, window, cx| {
             if !window.is_window_active() {
-                pane.conversation.update(cx, |voice, cx| voice.push_to_talk(false, cx));
+                pane.conversation
+                    .update(cx, |voice, cx| voice.push_to_talk(false, cx));
             }
-        }).detach();
+        })
+        .detach();
         Self {
             dock_group: None,
             #[cfg(feature = "performance-profiling")]
@@ -1345,6 +1395,9 @@ impl ChatPane {
             message_attachment_rows: HashMap::new(),
             message_action_focus: HashMap::new(),
             copy_controls: HashMap::new(),
+            cycle_summaries: HashMap::new(),
+            #[cfg(test)]
+            cycle_summary_requests: 0,
             streaming_bodies: HashMap::new(),
             streaming_bodies_initialized: false,
             transcript_context_unchanged: false,
@@ -1465,11 +1518,20 @@ impl ChatPane {
     /// A cached pane keeps the same composer, selection, and transcript while
     /// the shared facade becomes authoritative. No constructor or input reset.
     pub(crate) fn startup_service_ready(&mut self, cx: &mut Context<Self>) {
-        let Some(service) = self.service.clone().filter(DesktopService::workspace_commands_ready) else { return; };
+        let Some(service) = self
+            .service
+            .clone()
+            .filter(DesktopService::workspace_commands_ready)
+        else {
+            return;
+        };
         Self::probe_approval_capabilities(service, cx);
-        self.attachments.update(cx, |attachments, cx| attachments.startup_service_ready(cx));
-        self.composer_footer.update(cx, |footer, cx| footer.startup_service_ready(cx));
-        self.composer_git.update(cx, |strip, cx| strip.startup_service_ready(cx));
+        self.attachments
+            .update(cx, |attachments, cx| attachments.startup_service_ready(cx));
+        self.composer_footer
+            .update(cx, |footer, cx| footer.startup_service_ready(cx));
+        self.composer_git
+            .update(cx, |strip, cx| strip.startup_service_ready(cx));
         self.ensure_latest_history(cx);
         cx.notify();
     }
@@ -1551,8 +1613,11 @@ impl ChatPane {
         self.snapshot = snapshot;
         self.revision = revision;
         let voice_task = self.task_id();
-        let explicit_control = self.has_pending_user_question() || self.pending_tool_approval().is_some();
-        self.conversation.update(cx, |voice, cx| voice.set_context(&voice_task, explicit_control, cx));
+        let explicit_control =
+            self.has_pending_user_question() || self.pending_tool_approval().is_some();
+        self.conversation.update(cx, |voice, cx| {
+            voice.set_context(&voice_task, explicit_control, cx)
+        });
         if self
             .error
             .as_deref()
@@ -1800,24 +1865,38 @@ impl ChatPane {
     }
     /// Inspect composition without resetting the editor's marked text. An IME
     /// commit/cancel can unmark without emitting InputEvent::Change.
-    pub fn startup_draft_hydration_blocked(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.attachments.read(cx).pending() || self.composer.update(cx, |input, cx| {
-            EntityInputHandler::marked_text_range(input, window, cx).is_some()
-        })
+    pub fn startup_draft_hydration_blocked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.attachments.read(cx).pending()
+            || self.composer.update(cx, |input, cx| {
+                EntityInputHandler::marked_text_range(input, window, cx).is_some()
+            })
     }
     /// One-time unlocked hydration before startup commands are authorized.
     /// The caller has kept the unseen disk baseline separate from local edits.
-    pub fn hydrate_startup_draft(&mut self, saved: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
+    pub fn hydrate_startup_draft(
+        &mut self,
+        saved: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         let local = self.draft(cx);
         let merged = merge_startup_draft(saved, &local);
         if !saved.is_empty() && !local.is_empty() && saved != local {
             self.error = Some("Restored your saved draft before text entered during startup. Review the combined draft before sending.".into());
         }
         if merged != local {
-            self.composer.update(cx, |input, cx| input.set_value(merged.clone(), window, cx));
+            self.composer
+                .update(cx, |input, cx| input.set_value(merged.clone(), window, cx));
             let task_id = self.task_id();
-            self.voice.update(cx, |voice, cx| voice.set_context(task_id, merged.clone(), cx));
-            self.slash.update(cx, |slash, cx| slash.set_input(merged.clone(), cx));
+            self.voice.update(cx, |voice, cx| {
+                voice.set_context(task_id, merged.clone(), cx)
+            });
+            self.slash
+                .update(cx, |slash, cx| slash.set_input(merged.clone(), cx));
             cx.notify();
         }
         merged
@@ -1832,8 +1911,50 @@ impl ChatPane {
         let restored = self.attachments.update(cx, |attachments, cx| {
             attachments.hydrate_startup_snapshot(&current_task, saved_task, state, cx)
         });
-        if restored.is_some() { cx.notify(); }
+        if restored.is_some() {
+            cx.notify();
+        }
         restored
+    }
+    fn toggle_cycle_summary(&mut self, task_id: String, message_id: String, cx: &mut Context<Self>) {
+        if matches!(self.cycle_summaries.get(&message_id), Some(None)) { return; }
+        if self.cycle_summaries.remove(&message_id).is_some() {
+            if let Some(state) = self.transcripts.get(&self.task_id()) {
+                if let Some(index) = state.source_index(&format!("message:{}", message_id)) {
+                    state.list.remeasure_items(index..index + 1);
+                }
+            }
+            self.invalidate_transcript_list(cx);
+            return;
+        }
+        let Some(service) = self.service.clone() else { return; };
+        #[cfg(test)]
+        { self.cycle_summary_requests += 1; }
+        self.cycle_summaries.insert(message_id.clone(), None);
+        if let Some(state) = self.transcripts.get(&self.task_id()) {
+            if let Some(index) = state.source_index(&format!("message:{}", message_id)) {
+                state.list.remeasure_items(index..index + 1);
+            }
+        }
+        self.invalidate_transcript_list(cx);
+        let request_id = message_id.clone();
+        let worker = cx.background_executor().spawn(async move {
+            service.invoke("summarize_orchestrator_cycle", json!({"taskId":task_id,"messageId":request_id}))
+        });
+        cx.spawn(async move |pane, cx| {
+            let result = worker.await.and_then(|value| value["summary"].as_str().map(str::to_owned).ok_or_else(|| "Backend returned an invalid cycle summary.".to_owned()));
+            let _ = pane.update(cx, |pane, cx| {
+                if matches!(pane.cycle_summaries.get(&message_id), Some(None)) {
+                    pane.cycle_summaries.insert(message_id.clone(), Some(result));
+                    if let Some(state) = pane.transcripts.get(&pane.task_id()) {
+                        if let Some(index) = state.source_index(&format!("message:{}", message_id)) {
+                            state.list.remeasure_items(index..index + 1);
+                        }
+                    }
+                    pane.invalidate_transcript_list(cx);
+                }
+            });
+        }).detach();
     }
     /// Never replaces locally edited text and never triggers send/create.
     pub fn restore_draft(
@@ -1900,22 +2021,44 @@ impl ChatPane {
     /// A generated form can prepare ordinary editable text only. This trusted
     /// host-click path never calls send, resolves a tool or changes permissions.
     /// Append to current typing instead of overwriting a user's newer draft.
-    pub(crate) fn prepare_openui_draft(&mut self, task_id: &str, text: &str,
-        window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if task_id.is_empty() || self.task_id() != task_id || text.len() > 8192 || text.trim().is_empty() {
+    pub(crate) fn prepare_openui_draft(
+        &mut self,
+        task_id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if task_id.is_empty()
+            || self.task_id() != task_id
+            || text.len() > 8192
+            || text.trim().is_empty()
+        {
             return false;
         }
         let previous = self.composer.read(cx).value().to_string();
-        if previous.len().saturating_add(text.len()) > 64 * 1024 { return false; }
-        let draft = if previous.trim().is_empty() { text.to_owned() } else { format!("{previous}\n\n{text}") };
-        self.composer.update(cx, |input, cx| input.set_value(draft.clone(), window, cx));
-        self.slash.update(cx, |slash, cx| slash.set_input(draft.clone(), cx));
-        self.voice.update(cx, |voice, cx| voice.set_context(task_id.to_owned(), draft.clone(), cx));
+        if previous.len().saturating_add(text.len()) > 64 * 1024 {
+            return false;
+        }
+        let draft = if previous.trim().is_empty() {
+            text.to_owned()
+        } else {
+            format!("{previous}\n\n{text}")
+        };
+        self.composer
+            .update(cx, |input, cx| input.set_value(draft.clone(), window, cx));
+        self.slash
+            .update(cx, |slash, cx| slash.set_input(draft.clone(), cx));
+        self.voice.update(cx, |voice, cx| {
+            voice.set_context(task_id.to_owned(), draft.clone(), cx)
+        });
         self.draft_touched = true;
         self.slash_notice = None;
         self.bottom_jump = None;
         self.composer_scroll_distance = gpui_kit::px(0.);
-        cx.emit(ChatEvent::DraftChanged { task_id: task_id.to_owned(), text: draft });
+        cx.emit(ChatEvent::DraftChanged {
+            task_id: task_id.to_owned(),
+            text: draft,
+        });
         self.composer.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -1923,16 +2066,34 @@ impl ChatPane {
     /// A newly activated pane receives keyboard focus before its input finishes
     /// sliding in. Child controls keep their own focus when directly clicked.
     pub(super) fn focus_composer_on_activation(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.conversation.read(cx).presented() { return; }
-        if !self.focus.is_focused(window) || self.busy || self.approval_popup_open
-            || self.has_pending_user_question() || crate::preferences_modal::workspace_blocked(cx) {
+        if self.transcripts.get(&self.task_id()).is_some_and(|state| !state.list.is_following_tail()) {
+            return;
+        }
+        if self.user_questions_in_watch() && self.watcher.composer_hidden {
+            return;
+        }
+        if self.conversation.read(cx).presented() {
+            return;
+        }
+        if !self.focus.is_focused(window)
+            || self.busy
+            || self.approval_popup_open
+            || self.has_pending_user_question()
+            || crate::preferences_modal::workspace_blocked(cx)
+        {
             return;
         }
         let owner = cx.weak_entity();
         window.defer(cx, move |window, cx| {
             let _ = owner.update(cx, |pane, cx| {
-                if pane.focus.is_focused(window) && !pane.busy && !pane.approval_popup_open
-                    && !pane.has_pending_user_question() && !crate::preferences_modal::workspace_blocked(cx) {
+                if !(pane.user_questions_in_watch() && pane.watcher.composer_hidden)
+                    && pane.transcripts.get(&pane.task_id()).is_none_or(|state| state.list.is_following_tail())
+                    && pane.focus.is_focused(window)
+                    && !pane.busy
+                    && !pane.approval_popup_open
+                    && !pane.has_pending_user_question()
+                    && !crate::preferences_modal::workspace_blocked(cx)
+                {
                     window.focus(&pane.composer.read(cx).focus_handle(cx), cx);
                     cx.notify();
                 }
@@ -1970,10 +2131,15 @@ impl ChatPane {
             self.streaming_bodies_initialized = false;
         }
         self.dock_visible = visible;
-        self.events.update(cx, |pane, cx| pane.set_visible(
-            visible && self.companion_visible && !self.agent_graph_visible
-                && self.detail_tab == crate::companion_sidebar::DetailTab::Events, cx,
-        ));
+        self.events.update(cx, |pane, cx| {
+            pane.set_visible(
+                visible
+                    && self.companion_visible
+                    && !self.agent_graph_visible
+                    && self.detail_tab == crate::companion_sidebar::DetailTab::Events,
+                cx,
+            )
+        });
         self.composer_git
             .update(cx, |strip, cx| strip.set_visible(visible, cx));
         self.attachments
@@ -2027,7 +2193,8 @@ impl ChatPane {
         );
     }
     pub(super) fn wants_history_publication(&self) -> bool {
-        self.watcher.modal_open || self.dock_visible
+        self.watcher.modal_open
+            || self.dock_visible
             || self
                 .transcripts
                 .get(&self.task_id())
@@ -2374,8 +2541,10 @@ impl ChatPane {
             .collect();
         self.answers.retain(|(id, _), _| pending.contains(id));
         self.form_choices.retain(|(id, _), _| pending.contains(id));
-        self.question_choices.retain(|(id, _), _| pending.contains(id));
-        self.resolved_user_questions.retain(|id| pending.contains(id));
+        self.question_choices
+            .retain(|(id, _), _| pending.contains(id));
+        self.resolved_user_questions
+            .retain(|id| pending.contains(id));
         self.snapshot = snapshot;
         self.revision = revision;
         if transcript_context_unchanged {
@@ -2413,7 +2582,8 @@ impl ChatPane {
         cx.notify();
     }
     pub(super) fn can_trim_hidden_history(&self) -> bool {
-        !self.watcher.modal_open && !self.dock_visible
+        !self.watcher.modal_open
+            && !self.dock_visible
             && self
                 .transcripts
                 .get(&self.task_id())
@@ -2473,13 +2643,16 @@ impl ChatPane {
             .retain(|id, _| message_ids.contains(id));
     }
     fn reconcile_body_patches(&mut self, patches: &[Value], cx: &mut Context<Self>) -> bool {
-        self.conversation.update(cx, |voice, cx| voice.observe(patches, false, cx));
+        self.conversation
+            .update(cx, |voice, cx| voice.observe(patches, false, cx));
         if !std::mem::take(&mut self.transcript_context_unchanged) {
             return false;
         }
         let state = self.transcripts.entry(self.task_id()).or_default();
         if state.defer_stream_body_patches(patches) {
-            for patch in patches { self.startup_seed_ids.remove(&field(patch, "id")); }
+            for patch in patches {
+                self.startup_seed_ids.remove(&field(patch, "id"));
+            }
             self.activity_refresh_pending = false;
             return true;
         }
@@ -2489,7 +2662,9 @@ impl ChatPane {
         else {
             return false;
         };
-        for patch in patches { self.startup_seed_ids.remove(&field(patch, "id")); }
+        for patch in patches {
+            self.startup_seed_ids.remove(&field(patch, "id"));
+        }
         self.activity_refresh_pending = false;
         if let Some(key) = &mut self.transcript_preparation_key {
             key.advance_stream_rows(&previous_rows, &state.rows);
@@ -2514,8 +2689,14 @@ impl ChatPane {
     }
     /// Authoritative cache integration: pass all known task messages, including
     /// loaded older pages. Never use this with a bounded compact snapshot tail.
-    pub fn reconcile_history(&mut self, mut messages: Vec<Value>, reset: bool, cx: &mut Context<Self>) {
-        self.conversation.update(cx, |voice, cx| voice.observe(&messages, reset, cx));
+    pub fn reconcile_history(
+        &mut self,
+        mut messages: Vec<Value>,
+        reset: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversation
+            .update(cx, |voice, cx| voice.observe(&messages, reset, cx));
         if reset {
             // Explicit authoritative resets may remove data. Cached text must
             // never resurrect those IDs or survive into a new journal epoch.
@@ -2524,11 +2705,17 @@ impl ChatPane {
             // A metadata/stream publication has no coverage of the older page.
             // Retain only presentation-owned IDs until that page arrives;
             // canonical rows immediately replace the matching cached IDs.
-            for message in &messages { self.startup_seed_ids.remove(&field(message, "id")); }
+            for message in &messages {
+                self.startup_seed_ids.remove(&field(message, "id"));
+            }
             if let Some(state) = self.transcripts.get(&self.task_id()) {
-                messages.extend(state.messages.iter()
-                    .filter(|message| self.startup_seed_ids.contains(&field(message, "id")))
-                    .map(|message| message.as_ref().clone()));
+                messages.extend(
+                    state
+                        .messages
+                        .iter()
+                        .filter(|message| self.startup_seed_ids.contains(&field(message, "id")))
+                        .map(|message| message.as_ref().clone()),
+                );
             }
         }
         let task_id = self.task_id();
@@ -2635,7 +2822,9 @@ impl ChatPane {
         self.history_page_inflight = false;
         let startup_ids = if latest_request && result.is_ok() {
             std::mem::take(&mut self.startup_seed_ids)
-        } else { HashSet::new() };
+        } else {
+            HashSet::new()
+        };
         let state = self.transcripts.entry(self.task_id()).or_default();
         state.loading = false;
         match result {
@@ -2672,9 +2861,13 @@ impl ChatPane {
             "{requested}:{size}:{weight}:{height}:{}",
             design::interface_scale()
         );
-        let signature = format!("{signature}:{}", monitter_gpui_desktop::fonts::catalog_revision(cx));
+        let signature = format!(
+            "{signature}:{}",
+            monitter_gpui_desktop::fonts::catalog_revision(cx)
+        );
         if self.typography.as_ref() != Some(&signature) {
-            self.chat_family = monitter_gpui_desktop::fonts::resolve_family(&requested, "IBM Plex Sans", cx);
+            self.chat_family =
+                monitter_gpui_desktop::fonts::resolve_family(&requested, "IBM Plex Sans", cx);
             for state in self.transcripts.values() {
                 state.list.remeasure();
             }
@@ -2745,6 +2938,9 @@ impl ChatPane {
                                 pane.refresh(cx);
                             }
                         }
+                        crate::fork_dialog::ForkDialogEvent::ProviderChanged(_) => {
+                            pane.refresh(cx);
+                        }
                         crate::fork_dialog::ForkDialogEvent::Cancelled => {}
                     }
                     window.close_dialog(cx);
@@ -2758,6 +2954,57 @@ impl ChatPane {
             let cancel = dialog.clone();
             modal
                 .title("Fork chat")
+                .width(px(480.))
+                .overlay_closable(false)
+                .close_button(false)
+                .keyboard(true)
+                .on_cancel(move |_, _, cx| {
+                    cancel.update(cx, |pane, cx| pane.request_cancel(cx));
+                    false
+                })
+                .child(dialog.clone())
+        });
+    }
+
+    fn open_provider_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fork_dialog.is_some() {
+            return;
+        }
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let snapshot = self.snapshot.clone();
+        let task_id = self.task_id();
+        let palette = self
+            .composed_palette
+            .unwrap_or_else(|| design::palette(&snapshot["settings"], window.appearance()));
+        let dialog = cx.new(|cx| {
+            crate::fork_dialog::ForkDialogPane::new_provider_switch(
+                service, snapshot, task_id, palette, window, cx,
+            )
+        });
+        self.fork_subscription =
+            Some(
+                cx.subscribe_in(&dialog, window, |pane, _, event, window, cx| {
+                    if let crate::fork_dialog::ForkDialogEvent::ProviderChanged(task) = event {
+                        if field(task, "id") == pane.task_id() {
+                            pane.refresh(cx);
+                        } else {
+                            pane.error =
+                                Some("The provider change returned an unexpected chat ID.".into());
+                        }
+                    }
+                    window.close_dialog(cx);
+                    pane.fork_dialog = None;
+                    pane.fork_subscription = None;
+                    cx.notify();
+                }),
+            );
+        self.fork_dialog = Some(dialog.clone());
+        window.open_dialog(cx, move |modal, _, _| {
+            let cancel = dialog.clone();
+            modal
+                .title("Change provider")
                 .width(px(480.))
                 .overlay_closable(false)
                 .close_button(false)
@@ -2889,8 +3136,15 @@ impl ChatPane {
         cx.emit(ChatEvent::Refresh);
     }
     pub(super) fn command(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        if self.service.as_ref().is_some_and(|service| !service.workspace_commands_ready()) {
-            self.error = Some("Monitter is still connecting. Your draft is kept until the workspace is ready.".into());
+        if self
+            .service
+            .as_ref()
+            .is_some_and(|service| !service.workspace_commands_ready())
+        {
+            self.error = Some(
+                "Monitter is still connecting. Your draft is kept until the workspace is ready."
+                    .into(),
+            );
             cx.notify();
             return;
         }
@@ -2978,14 +3232,14 @@ impl ChatPane {
         if let Err(error) = std::thread::Builder::new()
             .name("monitter-chat-command".into())
             .spawn(move || {
-                let _ = sender.send(command_service.invoke(
-                    command_wire_name(command), command_args,
-                ));
+                let _ =
+                    sender.send(command_service.invoke(command_wire_name(command), command_args));
             })
         {
             self.busy = false;
             self.starting_turn = false;
-            self.composer_footer.update(cx, |footer, cx| footer.set_busy(false, cx));
+            self.composer_footer
+                .update(cx, |footer, cx| footer.set_busy(false, cx));
             if command == "cancel_task" {
                 self.stop_requests.complete();
             }
@@ -3177,11 +3431,11 @@ impl ChatPane {
         self.bottom_jump = Some(crate::composer_scroll::BottomJump::new(now));
         cx.notify();
     }
-    fn advance_bottom_jump(&mut self, cx: &mut Context<Self>) {
+    fn advance_bottom_jump(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
         let Some(jump) = &mut self.bottom_jump else {
             return;
         };
-        let (ratio, done) = jump.step(std::time::Instant::now());
+        let (ratio, done) = jump.step(now);
         if done {
             self.finish_bottom_jump(cx);
             return;
@@ -3228,8 +3482,15 @@ impl ChatPane {
         if self.is_performance_fixture() {
             return;
         }
-        if self.service.as_ref().is_some_and(|service| !service.workspace_commands_ready()) {
-            self.error = Some("Monitter is still connecting. Your draft is kept until the workspace is ready.".into());
+        if self
+            .service
+            .as_ref()
+            .is_some_and(|service| !service.workspace_commands_ready())
+        {
+            self.error = Some(
+                "Monitter is still connecting. Your draft is kept until the workspace is ready."
+                    .into(),
+            );
             cx.notify();
             return;
         }
@@ -3414,8 +3675,13 @@ impl ChatPane {
         self.voice.update(cx, |voice, cx| voice.cancel(cx));
         self.conversation.update(cx, |voice, cx| voice.pause(cx));
     }
-    pub(crate) fn invalidate_removed_voice_messages(&mut self, removed: &HashSet<String>, cx: &mut Context<Self>) {
-        self.conversation.update(cx, |voice, cx| voice.invalidate_removed(removed, cx));
+    pub(crate) fn invalidate_removed_voice_messages(
+        &mut self,
+        removed: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.conversation
+            .update(cx, |voice, cx| voice.invalidate_removed(removed, cx));
     }
 }
 
@@ -3529,62 +3795,126 @@ impl ChatPane {
         if self.transcript_viewport.is_none() || !self.deferred_transcript_unchanged() {
             return false;
         }
-        let history_ready = self.selected.as_ref().and_then(|id| self.transcripts.get(id))
+        let history_ready = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.transcripts.get(id))
             .is_some_and(|state| self.latest_history_loaded || state.complete());
-        let palette = self.composed_palette.unwrap_or_else(||
-            settings::palette(&self.snapshot["settings"], window.appearance()));
-        history_ready && self.transcript_preparation_key.as_ref() == Some(&TranscriptPreparationKey::capture(
-            self, palette, cx.theme().font_family.clone(), window.appearance()))
+        let palette = self
+            .composed_palette
+            .unwrap_or_else(|| settings::palette(&self.snapshot["settings"], window.appearance()));
+        history_ready
+            && self.transcript_preparation_key.as_ref()
+                == Some(&TranscriptPreparationKey::capture(
+                    self,
+                    palette,
+                    cx.theme().font_family.clone(),
+                    window.appearance(),
+                ))
     }
 
     /// Content-free, opt-in switch diagnostics. The row count distinguishes a
     /// deliberately deferred large history from a stale retained viewport.
-    pub(crate) fn transcript_viewport_readiness_diagnostic(&self, window: &Window, cx: &App) -> (&'static str, usize) {
-        let state = self.selected.as_ref().and_then(|id| self.transcripts.get(id));
+    pub(crate) fn transcript_viewport_readiness_diagnostic(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> (&'static str, usize) {
+        let state = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.transcripts.get(id));
         let row_count = state.map_or(0, |state| state.rows.len());
         if self.transcript_viewport.is_none() && row_count > 256 {
             return ("large_history_deferred", row_count);
         }
-        if self.transcript_viewport.is_none() { return ("viewport_absent", row_count); }
-        if !self.deferred_transcript_unchanged() { return ("deferred_publication", row_count); }
-        let Some(state) = state else { return ("history_absent", row_count); };
-        if !self.latest_history_loaded && !state.complete() { return ("history_pending", row_count); }
-        if self.transcript_preparation_key.is_none() { return ("key_absent", row_count); }
-        let palette = self.composed_palette.unwrap_or_else(||
-            settings::palette(&self.snapshot["settings"], window.appearance()));
-        if self.transcript_preparation_key.as_ref() != Some(&TranscriptPreparationKey::capture(
-            self, palette, cx.theme().font_family.clone(), window.appearance())) {
+        if self.transcript_viewport.is_none() {
+            return ("viewport_absent", row_count);
+        }
+        if !self.deferred_transcript_unchanged() {
+            return ("deferred_publication", row_count);
+        }
+        let Some(state) = state else {
+            return ("history_absent", row_count);
+        };
+        if !self.latest_history_loaded && !state.complete() {
+            return ("history_pending", row_count);
+        }
+        if self.transcript_preparation_key.is_none() {
+            return ("key_absent", row_count);
+        }
+        let palette = self
+            .composed_palette
+            .unwrap_or_else(|| settings::palette(&self.snapshot["settings"], window.appearance()));
+        if self.transcript_preparation_key.as_ref()
+            != Some(&TranscriptPreparationKey::capture(
+                self,
+                palette,
+                cx.theme().font_family.clone(),
+                window.appearance(),
+            ))
+        {
             return ("key_mismatch", row_count);
         }
         ("ready", row_count)
     }
 
-    pub(crate) fn prepare_visible_transcript(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.transcript_viewport_ready(window, cx) { return true; }
+    pub(crate) fn prepare_visible_transcript(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.transcript_viewport_ready(window, cx) {
+            return true;
+        }
         // Warm only a bounded initial page on a background workspace. A larger
         // retained history stays accessible and prepares on its real visible
         // render; the workspace records that case as deferred, never ready.
         const MAX_WARMUP_TIMELINE_ROWS: usize = 256;
         self.apply_deferred_publication(cx);
-        let Some(state) = self.selected.as_ref().and_then(|id| self.transcripts.get(id)) else { return false; };
-        if (!self.latest_history_loaded && !state.complete()) || state.rows.len() > MAX_WARMUP_TIMELINE_ROWS {
+        let Some(state) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.transcripts.get(id))
+        else {
+            return false;
+        };
+        if (!self.latest_history_loaded && !state.complete())
+            || state.rows.len() > MAX_WARMUP_TIMELINE_ROWS
+        {
             return false;
         }
-        let palette = self.composed_palette.unwrap_or_else(||
-            settings::palette(&self.snapshot["settings"], window.appearance()));
+        let palette = self
+            .composed_palette
+            .unwrap_or_else(|| settings::palette(&self.snapshot["settings"], window.appearance()));
         self.prepare_transcript_viewport(palette, window, cx);
         self.transcript_viewport_ready(window, cx)
     }
 
-    fn prepare_transcript_viewport(&mut self, palette: design::Palette, window: &mut Window, cx: &mut Context<Self>) {
+    fn prepare_transcript_viewport(
+        &mut self,
+        palette: design::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let transcript_gap = transcript_block_gap(&self.snapshot["settings"]);
-        let interface_font_ratio = self.snapshot["settings"]["interfaceFontSize"].as_f64()
-            .unwrap_or(14.).clamp(8., 32.) as f32 / 14.;
+        let interface_font_ratio = self.snapshot["settings"]["interfaceFontSize"]
+            .as_f64()
+            .unwrap_or(14.)
+            .clamp(8., 32.) as f32
+            / 14.;
         let interface_family = cx.theme().font_family.clone();
-        let (chat_family, chat_size, chat_weight, chat_line_height) = self.apply_chat_typography(cx);
+        let (chat_family, chat_size, chat_weight, chat_line_height) =
+            self.apply_chat_typography(cx);
         let render_snapshot = self.snapshot.clone();
-        let agents = render_snapshot["agents"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let selected = render_snapshot["tasks"].as_array().into_iter().flatten()
+        let agents = render_snapshot["agents"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let selected = render_snapshot["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .find(|task| task["id"].as_str() == self.selected.as_deref());
         // Composer and decoration invalidations can render this ancestor. They
         // must not traverse, prune, regroup or replace the transcript renderer.
@@ -4037,6 +4367,8 @@ impl ChatPane {
                 self.message_action_focus
                     .retain(|id, _| message_ids.contains(id));
                 self.copy_controls.retain(|id, _| message_ids.contains(id));
+                let cycle_owner = cx.weak_entity();
+                let cycle_summaries = self.cycle_summaries.clone();
                 let copy_owner = cx.weak_entity();
                 let copy_task = self.task_id();
                 for (_, item) in source_rows.iter().copied() {
@@ -4523,6 +4855,32 @@ impl ChatPane {
                                     }
                                     transcript::ConversationItem::Message(message) => message,
                                 };
+                                if field(message, "role") == "user" && field(message, "phase") == "orchestrator_cycle" {
+                                    let message_id = field(message, "id");
+                                    let task_id = field(&task_snapshot, "id");
+                                    let owner = cycle_owner.clone();
+                                    let summary = cycle_summaries.get(&message_id).cloned();
+                                    let click_id = message_id.clone();
+                                    let info_selector_id = message_id.clone();
+                                    let selector_id = message_id.clone();
+                                    let mut bubble = div().debug_selector(move || format!("orchestrator-cycle-{selector_id}"))
+                                        .flex().flex_col().gap_1().px_3().py_2().rounded_md()
+                                        .bg(rgb(palette.panel)).text_color(rgb(palette.muted)).text_size(px(12.))
+                                        .child(div().flex().items_center().gap_2().child("Orchestrator cycle ran")
+                                            .child(div().debug_selector(move || format!("orchestrator-cycle-info-{info_selector_id}"))
+                                              .child(Button::new(SharedString::from(format!("cycle-info-{message_id}")))
+                                                .icon(IconName::Info).ghost().compact()
+                                                .accessibility_label("Summarize orchestrator cycle")
+                                                .tooltip(if summary.is_some() { "Hide cycle summary" } else { "Summarize orchestrator cycle" })
+                                                .on_click(move |_, _, cx| { let _ = owner.update(cx, |pane, cx| pane.toggle_cycle_summary(task_id.clone(), click_id.clone(), cx)); }))));
+                                    if let Some(summary) = summary {
+                                        let text = match summary { None => "Summarizing…".to_owned(), Some(Ok(text)) => text, Some(Err(error)) => format!("Could not summarize: {error}") };
+                                        bubble = bubble.child(div().text_color(rgb(palette.ink)).child(text));
+                                    }
+                                    let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                    if let Some(label) = date_break.as_deref() { wrapped = wrapped.child(date_separator(label, palette)); }
+                                    return transcript_column(wrapped.child(bubble));
+                                }
                                 if let Some(divider) =
                                     system_divider::render(message, &message_settings, palette)
                                 {
@@ -4689,7 +5047,7 @@ impl ChatPane {
                                                     palette.accent,
                                                 )))
                                                 .text_color(rgb(0xffffff))
-                                                .text_size(px(8.))
+                                                .text_size(px(10.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .flex()
                                                 .items_center()
@@ -4990,7 +5348,8 @@ impl ChatPane {
                                         .border(gpui_kit::px(scale))
                                         .border_color(design::surface_color(mix_rgb(
                                             palette.line,
-                                            FINAL_ANSWER_GREEN,
+                                            crate::custom_theme_render::ui(palette.dark, "success")
+                                                .unwrap_or(FINAL_ANSWER_GREEN),
                                             0.18,
                                         )))
                                         .rounded_tl(px(radius::CARD))
@@ -4999,7 +5358,15 @@ impl ChatPane {
                                         .rounded_br(px(radius::CARD))
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
-                                            mix_rgb(palette.panel, FINAL_ANSWER_GREEN, 0.07),
+                                            mix_rgb(
+                                                palette.panel,
+                                                crate::custom_theme_render::ui(
+                                                    palette.dark,
+                                                    "success",
+                                                )
+                                                .unwrap_or(FINAL_ANSWER_GREEN),
+                                                0.07,
+                                            ),
                                         ));
                                 }
                                 let attachments = message_attachment_rows
@@ -5570,7 +5937,6 @@ impl ChatPane {
             ));
         }
     }
-
 }
 
 impl Render for ChatPane {
@@ -5603,7 +5969,7 @@ impl Render for ChatPane {
             let owner = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
                 let _ = owner.update(cx, |pane, cx| {
-                    pane.advance_bottom_jump(cx);
+                    pane.advance_bottom_jump(std::time::Instant::now(), cx);
                     if pane.bottom_button_exit.is_some() {
                         cx.notify();
                     }
@@ -5623,7 +5989,8 @@ impl Render for ChatPane {
             cx,
         );
         if self.agent_graph_visible {
-            self.events.update(cx, |pane, cx| pane.set_visible(false, cx));
+            self.events
+                .update(cx, |pane, cx| pane.set_visible(false, cx));
             let bar = self.companion.update(cx, |pane, cx| {
                 pane.render_graph_bar(
                     palette,
@@ -5704,14 +6071,18 @@ impl Render for ChatPane {
         self.voice.update(cx, |voice, cx| {
             voice.set_engine(&voice_engine, cx);
         });
-        let conversation_enabled = crate::chat_conversation::ChatConversation::enabled() && !self.is_performance_fixture();
+        let conversation_enabled =
+            crate::chat_conversation::ChatConversation::enabled() && !self.is_performance_fixture();
         let conversation_active = self.conversation.read(cx).active();
         let conversation_presented = conversation_enabled && self.conversation.read(cx).presented();
-        let conversation_composer = !conversation_presented || self.conversation.read(cx).composer_visible();
-        let conversation_elsewhere = conversation_enabled && !conversation_active
+        let conversation_composer =
+            !conversation_presented || self.conversation.read(cx).composer_visible();
+        let conversation_elsewhere = conversation_enabled
+            && !conversation_active
             && crate::chat_conversation::ChatConversation::any_active_elsewhere(cx);
         if conversation_presented && self.composer.read(cx).focus_handle(cx).is_focused(window) {
-            self.conversation.update(cx, |voice, cx| voice.push_to_talk(false, cx));
+            self.conversation
+                .update(cx, |voice, cx| voice.push_to_talk(false, cx));
         }
         let voice_status = self.voice.read(cx).status();
         let voice_controls = self
@@ -5760,7 +6131,9 @@ impl Render for ChatPane {
             self.approval_popup_id = next_approval_id;
         }
         crate::activity_effects::set_pane_obscured(
-            &self.task_id(), self.approval_popup_open || conversation_presented, cx,
+            &self.task_id(),
+            self.approval_popup_open || conversation_presented,
+            cx,
         );
         let header = self.render_chat_header(selected, &agents, palette, window, cx);
         let mut content = div()
@@ -5793,8 +6166,12 @@ impl Render for ChatPane {
                     .font_weight(FontWeight::NORMAL)
                     .text_size(px(12. * interface_font_ratio))
                     .line_height(px(16. * interface_font_ratio))
-                    .text_color(rgb(0xe2645a))
-                    .bg(design::raised_surface_color(0x462535))
+                    .text_color(rgb(palette.err()))
+                    .bg(design::raised_surface_color(design::mix_rgb(
+                        palette.panel,
+                        palette.err(),
+                        0.12,
+                    )))
                     .child(format!("Error: {error}")),
             ));
         }
@@ -5812,50 +6189,90 @@ impl Render for ChatPane {
             .clone()
             .cached(StyleRefinement::default().flex_1().min_h_0());
         let task_running = selected.is_some_and(|task| field(task, "status") == "running");
-        self.conversation.update(cx, |voice, cx| voice.set_working(task_running || self.starting_turn, cx));
+        self.conversation.update(cx, |voice, cx| {
+            voice.set_working(task_running || self.starting_turn, cx)
+        });
         let conversation_stage = conversation_presented.then(|| {
-            let agent = selected.and_then(|task| agents.iter().find(|agent| field(agent, "id") == field(task, "agentId")));
-            let name = agent.map(|agent| field(agent, "name")).unwrap_or_else(|| "Assistant".into());
-            let accent = agent.map(|agent| design::parse_color(&field(agent, "color"), palette.accent)).unwrap_or(palette.accent);
+            let agent = selected.and_then(|task| {
+                agents
+                    .iter()
+                    .find(|agent| field(agent, "id") == field(task, "agentId"))
+            });
+            let name = agent
+                .map(|agent| field(agent, "name"))
+                .unwrap_or_else(|| "Assistant".into());
+            let accent = agent
+                .map(|agent| design::parse_color(&field(agent, "color"), palette.accent))
+                .unwrap_or(palette.accent);
             let activity = watcher::voice_activity_text(&self.snapshot, &self.task_id());
-            self.conversation.update(cx, |voice, cx| voice.render_voice_pane(&name, accent, palette, activity, window, cx))
+            self.conversation.update(cx, |voice, cx| {
+                voice.render_voice_pane(&name, accent, palette, activity, window, cx)
+            })
         });
         let composer_working = task_running || self.starting_turn;
         let composer_active = crate::docking::pane_visual_active(&self.focus, window, cx)
             && !crate::preferences_modal::workspace_blocked(cx);
-        if composer_active { self.focus_composer_on_activation(window, cx); }
+        if composer_active {
+            self.focus_composer_on_activation(window, cx);
+        }
         // Unsent text and staged files stay visible when focus moves elsewhere.
-        let composer_has_draft = !self.draft(cx).is_empty()
-            || self.attachments.read(cx).has_draft();
+        let composer_has_draft =
+            !self.draft(cx).is_empty() || self.attachments.read(cx).has_draft();
         let composer_autohide = composer_autohide_preference::enabled();
-        let composer_input_visible = conversation_composer && (!composer_autohide || composer_active || composer_has_draft || conversation_presented);
-        let composer_controls_visible = conversation_composer && (!composer_autohide || composer_active || conversation_presented);
+        let composer_input_visible = conversation_composer
+            && (!composer_autohide
+                || composer_active
+                || composer_has_draft
+                || conversation_presented);
+        let composer_controls_visible = conversation_composer
+            && (!composer_autohide || composer_active || conversation_presented);
         // Exit uses three times the standard 180 ms response, with a soft
         // elastic return. Entry retains the normal control spring.
-        let composer_exit_spring = gpui_kit::base::Spring::new(Duration::from_millis(540))
-            .with_damping(0.82);
+        let composer_exit_spring =
+            gpui_kit::base::Spring::new(Duration::from_millis(540)).with_damping(0.82);
         let composer_input_reveal = if crate::native_motion::motion_allowed() {
-            gpui_kit::base::spring("composer-input-visibility", if composer_input_visible { 1. } else { 0. },
-                if composer_input_visible { cx.theme().motion_tokens().spring_control } else { composer_exit_spring },
-                window, cx).clamp(0., 1.)
-        } else { if composer_input_visible { 1. } else { 0. } };
+            gpui_kit::base::spring(
+                "composer-input-visibility",
+                if composer_input_visible { 1. } else { 0. },
+                if composer_input_visible {
+                    cx.theme().motion_tokens().spring_control
+                } else {
+                    composer_exit_spring
+                },
+                window,
+                cx,
+            )
+            .clamp(0., 1.)
+        } else {
+            if composer_input_visible { 1. } else { 0. }
+        };
         let composer_reveal = if crate::native_motion::motion_allowed() {
-            gpui_kit::base::spring("composer-pane-activation", if composer_controls_visible { 1. } else { 0. },
-                if composer_controls_visible { cx.theme().motion_tokens().spring_control } else { composer_exit_spring },
-                window, cx).clamp(0., 1.)
-        } else { if composer_controls_visible { 1. } else { 0. } };
-        let composer_input_height = self.decoration_bounds.composer.get()
-            .map(|bounds| bounds.size.height).unwrap_or(px(100.));
-        let composer_color = if composer_working {
-            crate::surface_blend::working_composer_color(palette.card, palette.dark)
+            gpui_kit::base::spring(
+                "composer-pane-activation",
+                if composer_controls_visible { 1. } else { 0. },
+                if composer_controls_visible {
+                    cx.theme().motion_tokens().spring_control
+                } else {
+                    composer_exit_spring
+                },
+                window,
+                cx,
+            )
+            .clamp(0., 1.)
         } else {
-            palette.card
+            if composer_controls_visible { 1. } else { 0. }
         };
-        let composer_color = if composer_active {
-            crate::surface_blend::theme_tint_color(composer_color, palette.dark, 0.10)
-        } else {
-            composer_color
-        };
+        let composer_input_height = self
+            .decoration_bounds
+            .composer
+            .get()
+            .map(|bounds| bounds.size.height)
+            .unwrap_or(px(100.));
+        let composer_color = crate::composer_footer::composer_surface::color(
+            palette,
+            composer_working,
+            composer_active,
+        );
         self.composer_git.update(cx, |strip, cx| {
             strip.set_working(composer_working, cx);
             strip.set_active(composer_active, cx);
@@ -5878,7 +6295,11 @@ impl Render for ChatPane {
         // Scroll hiding belongs to the reading position, independently of pane
         // activation and draft retention. Focus-follows-mouse must not reveal it.
         let composer_hidden = crate::composer_scroll::composer_slide(
-            if conversation_presented { gpui_kit::px(0.) } else { self.composer_scroll_distance },
+            if conversation_presented {
+                gpui_kit::px(0.)
+            } else {
+                self.composer_scroll_distance
+            },
             composer_height,
             !crate::native_motion::motion_allowed(),
         );
@@ -5929,18 +6350,27 @@ impl Render for ChatPane {
             )
         });
         let has_status_bar = self.companion.read(cx).has_status_bar();
-        let footer_inline = !composer_input_visible && footer_width.is_some_and(|width| {
-            self.composer_footer.update(cx, |footer, cx| footer.fits_beside_watch(width, window, cx))
-        });
+        let footer_inline = !composer_input_visible
+            && footer_width.is_some_and(|width| {
+                self.composer_footer
+                    .update(cx, |footer, cx| footer.fits_beside_watch(width, window, cx))
+            });
         // A retained workplan alone must not leave controls on an idle,
         // inactive pane after its turn has finished.
         let mut watcher_toggle = (!self.watcher.enabled
             && !conversation_presented
             && (composer_active || composer_working)
             && self.watcher_has_active_work())
-            // Anchor to the visible status controls, including an unfocused
-            // working pane when composer auto-hide is off.
-            .then(|| self.render_watcher_toggle(palette, has_status_bar && composer_controls_visible, footer_inline, cx));
+        // Anchor to the visible status controls, including an unfocused
+        // working pane when composer auto-hide is off.
+        .then(|| {
+            self.render_watcher_toggle(
+                palette,
+                has_status_bar && composer_controls_visible,
+                footer_inline,
+                cx,
+            )
+        });
         // Build the shared surface once, before entering either layout. Besides
         // retaining one set of input listeners, this keeps its construction out
         // of Watch's large native layout frame.
@@ -6047,85 +6477,48 @@ impl Render for ChatPane {
                                                 .absolute()
                                                 .inset_0()
                                             })
-                                            .p(px(space::INSET))
-                                            .border_1()
-                                            .border_color(design::composer_border_color(palette))
-                                            .rounded(px(radius::CONTROL))
+                                            .map(|this| {
+                                                crate::composer_footer::composer_surface::frame(
+                                                    this,
+                                                    palette,
+                                                    composer_color,
+                                                )
+                                            })
                                             .when(git_docked, |this| {
                                                 this.rounded_tl(px(0.)).rounded_tr(px(0.))
                                             })
-                                            .overflow_hidden()
-                                            .bg(crate::surface_blend::raised_background(
-                                                crate::surface_blend::Area::Composer,
-                                                composer_color,
-                                            ))
                                             .child(self.attachments.clone())
                                             .child(
-                                                div()
-                                                    .flex()
-                                                    .items_end()
-                                                    .gap(px(space::TIGHT))
-                                                    .child(
-                                                        Button::new("choose-chat-attachments")
-                                                            .compact()
-                                                            .w(px(design::COMPOSER_CONTROL_SIZE))
-                                                            .h(px(design::COMPOSER_CONTROL_SIZE))
-                                                            .icon(Icon::new(IconName::Paperclip))
-                                                            .accessibility_label("Attach files")
-                                                            .tooltip(
-                                                                if self
-                                                                    .attachments
-                                                                    .read(cx)
-                                                                    .pending()
-                                                                {
-                                                                    "Attaching files…"
-                                                                } else {
-                                                                    "Attach files"
-                                                                },
+                                                crate::composer_footer::composer_surface::input_row()
+                                                    .when(!crate::chat::composer_buttons_preference::enabled(), |row| row.child(
+                                                        crate::composer_footer::composer_surface::attach_button(
+                                                            "choose-chat-attachments",
+                                                            self.attachments.read(cx).pending(),
+                                                            !self.attachments.read(cx).can_choose()
+                                                                || self.is_performance_fixture(),
+                                                        )
+                                                        .on_click(cx.listener(|pane, _, _, cx| {
+                                                            pane.attachments.update(
+                                                                cx,
+                                                                |attachments, cx| attachments.choose(cx),
                                                             )
-                                                            .disabled(
-                                                                !self
-                                                                    .attachments
-                                                                    .read(cx)
-                                                                    .can_choose()
-                                                                    || self
-                                                                        .is_performance_fixture(),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |pane, _, _, cx| {
-                                                                    pane.attachments.update(
-                                                                        cx,
-                                                                        |attachments, cx| {
-                                                                            attachments.choose(cx)
-                                                                        },
-                                                                    )
-                                                                },
-                                                            )),
-                                                    )
+                                                        })),
+                                                    ))
                                                     .child(
-                                                        Textarea::new(&self.composer)
-                                                            .on_paste(move |item, _, cx| {
-                                                                attachments_for_paste.update(
-                                                                    cx,
-                                                                    |attachments, cx| {
-                                                                        attachments.paste(item, cx)
-                                                                    },
-                                                                )
-                                                            })
-                                                            .small()
-                                                            .appearance(false)
-                                                            .bordered(false)
-                                                            .font_family(composer_chat_family)
-                                                            .font_weight(chat_weight)
-                                                            .text_size(px(chat_size))
-                                                            .line_height(px(chat_line_height))
-                                                            .min_h(px(
-                                                                design::COMPOSER_CONTROL_SIZE,
-                                                            ))
-                                                            .flex_1()
-                                                            .disabled(
-                                                                selected.is_none() || self.busy,
-                                                            ),
+                                                        crate::composer_footer::composer_surface::editor(
+                                                            &self.composer,
+                                                            composer_chat_family,
+                                                            chat_weight,
+                                                            chat_size,
+                                                            chat_line_height,
+                                                            selected.is_none() || self.busy,
+                                                        )
+                                                        .on_paste(move |item, _, cx| {
+                                                            attachments_for_paste.update(
+                                                                cx,
+                                                                |attachments, cx| attachments.paste(item, cx),
+                                                            )
+                                                        }),
                                                     )
                                                     .when(
                                                         selected.is_some()
@@ -6149,39 +6542,18 @@ impl Render for ChatPane {
                                                                 window.focus(&pane.focus, cx);
                                                             })),
                                                     ))
-                                                    .child(
-                                                        Button::new("send")
-                                                            .outline()
-                                                            .w(px(design::COMPOSER_CONTROL_SIZE))
-                                                            .h(px(design::COMPOSER_CONTROL_SIZE))
-                                                            .border_color(rgb(palette.accent))
-                                                            .text_color(rgb(palette.accent))
-                                                            .compact()
-                                                            .icon(Icon::new(if self.busy {
-                                                                IconName::LoaderCircle
-                                                            } else {
-                                                                IconName::CornerDownLeft
-                                                            }))
-                                                            .accessibility_label(if self.busy {
-                                                                "Sending"
-                                                            } else {
-                                                                "Send"
-                                                            })
-                                                            .tooltip("Send message")
-                                                            .disabled(
-                                                                selected.is_none()
-                                                                    || self.busy
-                                                                    || self
-                                                                        .attachments
-                                                                        .read(cx)
-                                                                        .pending()
-                                                                    || self
-                                                                        .is_performance_fixture(),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |view, _, _, cx| view.send(cx),
-                                                            )),
-                                                    ),
+                                                    .when(!crate::chat::composer_buttons_preference::enabled(), |row| row.child(
+                                                        crate::composer_footer::composer_surface::send_button(
+                                                            "send",
+                                                            palette,
+                                                            self.busy,
+                                                            selected.is_none()
+                                                                || self.busy
+                                                                || self.attachments.read(cx).pending()
+                                                                || self.is_performance_fixture(),
+                                                        )
+                                                        .on_click(cx.listener(|view, _, _, cx| view.send(cx))),
+                                                    )),
                                             )
                                             .child(
                                                 self.composer_context_bar.clone().cached(
@@ -6265,8 +6637,13 @@ impl Render for ChatPane {
             self.pane_width_design > 0.0 && (self.companion_visible || detail_progress > 0.0);
         self.events.update(cx, |pane, cx| {
             pane.set_context(self.snapshot.clone(), &self.task_id(), cx);
-            pane.set_visible(self.dock_visible && detail_mounted && self.companion_visible
-                && self.detail_tab == crate::companion_sidebar::DetailTab::Events, cx);
+            pane.set_visible(
+                self.dock_visible
+                    && detail_mounted
+                    && self.companion_visible
+                    && self.detail_tab == crate::companion_sidebar::DetailTab::Events,
+                cx,
+            );
         });
         self.companion.update(cx, |pane, cx| {
             pane.set_surface_visibility(
@@ -6326,7 +6703,7 @@ impl Render for ChatPane {
                 Some(self.companion.read(cx).record_count()),
                 body,
                 palette,
-                &self.snapshot["settings"],
+                self.compact_detail,
                 &self.detail_focus,
                 self.detail_tabs_motion.clone(),
                 window,
@@ -6551,7 +6928,7 @@ impl Render for ChatPane {
                                             .font_weight(FontWeight::NORMAL)
                                             .text_size(px(12. * interface_font_ratio))
                                             .line_height(px(16. * interface_font_ratio))
-                                            .text_color(rgb(0xe2645a))
+                                            .text_color(rgb(palette.err()))
                                             .child(error.to_owned())
                                     }),
                             )
@@ -6610,8 +6987,7 @@ impl Render for ChatPane {
                                 0x00000045
                             } else {
                                 0xffffff45
-                            }))
-                            .backdrop_blur(20.))
+                            })))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 let _ = owner.update(cx, |pane, cx| {
                                     pane.companion_visible = false;
@@ -6781,9 +7157,6 @@ impl Render for ChatPane {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(self.watcher.enabled, |this| {
-                this.bg(watcher::watcher_surface(palette))
-            })
             .child({
                 let geometry = self.decoration_bounds.pane.clone();
                 canvas(
@@ -6793,6 +7166,64 @@ impl Render for ChatPane {
                 .absolute()
                 .size_full()
             })
+            .when(
+                detail_mounted
+                    && !self.compact_detail
+                    && has_status_bar
+                    && !self.watcher.enabled
+                    && !conversation_presented,
+                |workspace| {
+                    let toolbar = self.companion.read(cx).status_bar_bounds.clone();
+                    let column = self.decoration_bounds.chat_column.clone();
+                    workspace.child(
+                        div().absolute().inset_0().opacity(composer_reveal).child(
+                            canvas(
+                                |_, _, _| (),
+                                move |pane_bounds, _, window, _| {
+                                    let (Some(toolbar), Some(column)) =
+                                        (toolbar.get(), column.get())
+                                    else {
+                                        return;
+                                    };
+                                    let visible =
+                                        toolbar.intersect(&column).intersect(&pane_bounds);
+                                    let width = pane_bounds.right() - toolbar.right();
+                                    if visible.is_empty() || width <= gpui_kit::px(0.) {
+                                        return;
+                                    }
+                                    // Continue only the exposed right-hand surface. The
+                                    // existing bar paints the left side once, while its
+                                    // controls and drawer keep their original width.
+                                    let extension = Bounds::new(
+                                        point(toolbar.right(), visible.top()),
+                                        size(width, visible.size.height),
+                                    );
+                                    window.paint_quad(fill(
+                                        extension,
+                                        crate::surface_blend::background(
+                                            crate::surface_blend::Area::Pane,
+                                            palette.paper,
+                                        ),
+                                    ));
+                                    if toolbar.top() >= visible.top()
+                                        && toolbar.top() < visible.bottom()
+                                    {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(extension.left(), toolbar.top()),
+                                                size(width, gpui_kit::px(1.)),
+                                            ),
+                                            rgb(palette.line),
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .size_full(),
+                        ),
+                    )
+                },
+            )
             .child(header)
             .child(pane_content);
         div()
@@ -6812,6 +7243,10 @@ impl Render for ChatPane {
             }))
             .capture_action(cx.listener(
                 |pane, _: &gpui_kit::component::input::MoveUp, window, cx| {
+                    if pane.handle_keyboard_scroll("up", &gpui_kit::Modifiers::default(), window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if pane.composer_keyboard_available(window, cx)
                         && pane.slash.update(cx, |slash, cx| {
                             slash.handle_action(crate::slash_palette::PaletteAction::Previous, cx)
@@ -6823,11 +7258,29 @@ impl Render for ChatPane {
             ))
             .capture_action(cx.listener(
                 |pane, _: &gpui_kit::component::input::MoveDown, window, cx| {
+                    if pane.handle_keyboard_scroll("down", &gpui_kit::Modifiers::default(), window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if pane.composer_keyboard_available(window, cx)
                         && pane.slash.update(cx, |slash, cx| {
                             slash.handle_action(crate::slash_palette::PaletteAction::Next, cx)
                         })
                     {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_action(cx.listener(
+                |pane, _: &gpui_kit::component::input::MovePageUp, window, cx| {
+                    if pane.handle_keyboard_scroll("pageup", &gpui_kit::Modifiers::default(), window, cx) {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_action(cx.listener(
+                |pane, _: &gpui_kit::component::input::MovePageDown, window, cx| {
+                    if pane.handle_keyboard_scroll("pagedown", &gpui_kit::Modifiers::default(), window, cx) {
                         cx.stop_propagation();
                     }
                 },
@@ -6892,26 +7345,43 @@ impl Render for ChatPane {
                 }
 
                 let voice_presented = pane.conversation.read(cx).presented();
-                if voice_presented && !window.has_active_dialog(cx)
+                if voice_presented
+                    && !window.has_active_dialog(cx)
                     && !pane.has_pending_user_question()
-                    && !crate::preferences_modal::workspace_blocked(cx) {
-                    if event.keystroke.key == "escape" && !pane.slash.read(cx).is_open()
+                    && !crate::preferences_modal::workspace_blocked(cx)
+                {
+                    if event.keystroke.key == "escape"
+                        && !pane.slash.read(cx).is_open()
                         && !pane.composer.update(cx, |input, cx| {
                             EntityInputHandler::marked_text_range(input, window, cx).is_some()
-                        }) {
+                        })
+                    {
                         pane.conversation.update(cx, |voice, cx| voice.end(cx));
                         window.focus(&pane.composer.read(cx).focus_handle(cx), cx);
                         cx.stop_propagation();
                         return;
                     }
                     let m = &event.keystroke.modifiers;
-                    if event.keystroke.key == "space" && !m.control && !m.platform && !m.alt && !m.shift
+                    if event.keystroke.key == "space"
+                        && !m.control
+                        && !m.platform
+                        && !m.alt
+                        && !m.shift
                         && !pane.composer.read(cx).focus_handle(cx).is_focused(window)
-                        && pane.conversation.read(cx).push_to_talk_enabled() {
-                        pane.conversation.update(cx, |voice, cx| voice.push_to_talk(true, cx));
+                        && pane.conversation.read(cx).push_to_talk_enabled()
+                    {
+                        pane.conversation
+                            .update(cx, |voice, cx| voice.push_to_talk(true, cx));
                         cx.stop_propagation();
                         return;
                     }
+                }
+
+                if pane.handle_picker_shortcut(event, window, cx)
+                    || pane.handle_keyboard_scroll(&event.keystroke.key, &event.keystroke.modifiers, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
                 }
 
                 if std::env::var_os("MONITTER_GPUI_TRACE_COMPOSER_KEYS").is_some()
@@ -6930,7 +7400,8 @@ impl Render for ChatPane {
                 if matches!(
                     event.keystroke.key.as_str(),
                     "up" | "down" | "escape" | "enter"
-                ) && !pane.watcher.enabled && !pane.watcher.modal_open
+                ) && !pane.watcher.enabled
+                    && !pane.watcher.modal_open
                     && pane.composer.read(cx).focus_handle(cx).is_focused(window)
                     && !pane.composer.update(cx, |input, cx| {
                         EntityInputHandler::marked_text_range(input, window, cx).is_some()
@@ -6964,7 +7435,8 @@ impl Render for ChatPane {
             }))
             .capture_key_up(cx.listener(|pane, event: &KeyUpEvent, _, cx| {
                 if event.keystroke.key == "space" {
-                    pane.conversation.update(cx, |voice, cx| voice.push_to_talk(false, cx));
+                    pane.conversation
+                        .update(cx, |voice, cx| voice.push_to_talk(false, cx));
                 }
             }))
             .on_action(cx.listener(|pane, _: &SendMessage, window, cx| {
@@ -6977,16 +7449,31 @@ impl Render for ChatPane {
                 }
             }))
             .on_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
-                if pane.focus.is_focused(window) && !pane.busy
+                if pane.handle_keyboard_scroll(&event.keystroke.key, &event.keystroke.modifiers, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if pane.focus.is_focused(window)
+                    && !pane.busy
+                    && !(pane.user_questions_in_watch() && pane.watcher.composer_hidden)
                     && !pane.conversation.read(cx).presented()
-                    && !pane.has_pending_user_question() && !pane.approval_popup_open
+                    && !pane.has_pending_user_question()
+                    && !pane.approval_popup_open
                     && !crate::preferences_modal::workspace_blocked(cx)
-                    && !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform {
-                    if let Some(text) = event.keystroke.key_char.as_deref()
-                        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control)) {
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                {
+                    if let Some(text) = event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+                    {
                         let focus = pane.composer.read(cx).focus_handle(cx);
                         window.focus(&focus, cx);
-                        pane.composer.update(cx, |input, cx| input.replace_text_in_range(None, text, window, cx));
+                        pane.composer.update(cx, |input, cx| {
+                            input.replace_text_in_range(None, text, window, cx)
+                        });
                         cx.notify();
                         cx.stop_propagation();
                         return;
@@ -7161,11 +7648,7 @@ impl ChatPane {
         cx.notify();
     }
 
-    pub(crate) fn set_header_controls_hovered(
-        &mut self,
-        hovered: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_header_controls_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.header_controls_hovered != hovered {
             self.header_controls_hovered = hovered;
             cx.notify();
@@ -7210,8 +7693,12 @@ impl ChatPane {
                 .find(|agent| field(agent, "id") == field(task, "agentId"))
         });
         let title = task
-            .map(|task| crate::task_identity::title(task,
-                self.snapshot["messages"].as_array().into_iter().flatten()))
+            .map(|task| {
+                crate::task_identity::title(
+                    task,
+                    self.snapshot["messages"].as_array().into_iter().flatten(),
+                )
+            })
             .unwrap_or_else(|| "Workspace".into());
         let title = if crate::activity_effects::is_naming(&self.task_id(), cx) {
             crate::naming_title::render(
@@ -7236,16 +7723,22 @@ impl ChatPane {
         });
         let (tern_tiles, header_padding_y, avatar_size) = self.header_metrics();
         // Working motion belongs to the header in both layouts, never the dock tab.
-        let animate_identity =
-            self.is_working() && !self.conversation.read(cx).presented()
-                && !cx.reduce_motion() && crate::native_motion::motion_allowed();
+        let animate_identity = self.is_working()
+            && !self.conversation.read(cx).presented()
+            && !cx.reduce_motion()
+            && crate::native_motion::motion_allowed();
         let logo_size = px(22. * avatar_size / 30.);
         #[cfg(feature = "performance-profiling")]
         let owner_pane = cx.entity_id();
         self.header_provider_logo.update(cx, |logo, cx| {
             #[cfg(feature = "performance-profiling")]
-            logo.set_content(provider_icon.clone(), logo_size, animate_identity, cx,
-                owner_pane);
+            logo.set_content(
+                provider_icon.clone(),
+                logo_size,
+                animate_identity,
+                cx,
+                owner_pane,
+            );
             #[cfg(not(feature = "performance-profiling"))]
             logo.set_content(provider_icon.clone(), logo_size, animate_identity, cx);
         });
@@ -7258,9 +7751,11 @@ impl ChatPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.header_provider_logo.clone().cached(
-                    StyleRefinement::default().size(logo_size).flex_shrink_0(),
-                ))
+                .child(
+                    self.header_provider_logo
+                        .clone()
+                        .cached(StyleRefinement::default().size(logo_size).flex_shrink_0()),
+                )
                 .into_any_element()
         } else {
             div()
@@ -7304,8 +7799,10 @@ impl ChatPane {
                     let context = group.read(cx).context(cx);
                     let rename_owner = owner.clone();
                     let archive_owner = owner.clone();
+                    let provider_owner = owner.clone();
                     let rename_id = task_id.clone();
                     let archive_id = task_id.clone();
+                    let provider_id = task_id.clone();
                     let menu = menu
                         .item(
                             PopupMenuItem::new("Rename chat…").on_click(move |_, window, cx| {
@@ -7315,6 +7812,17 @@ impl ChatPane {
                                     }
                                 });
                             }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Change provider…")
+                                .disabled(!can_archive)
+                                .on_click(move |_, window, cx| {
+                                    let _ = provider_owner.update(cx, |pane, cx| {
+                                        if pane.task_id() == provider_id {
+                                            pane.open_provider_switch(window, cx);
+                                        }
+                                    });
+                                }),
                         )
                         .item(
                             PopupMenuItem::new("Archive chat")
@@ -7383,7 +7891,11 @@ impl ChatPane {
             // The identity control is square, so matching the row's vertical
             // inset keeps its visible mark equidistant from the top and left
             // pane borders.
-            .pl(px(if tern_tiles { header_padding_y } else { space::GROUP }))
+            .pl(px(if tern_tiles {
+                header_padding_y
+            } else {
+                space::GROUP
+            }))
             .pr(px(if tern_tiles {
                 (avatar_size + 2. * header_padding_y - 24.) / 2.
             } else {
@@ -7398,23 +7910,39 @@ impl ChatPane {
                 .absolute()
                 .size_full()
             })
-            .when(!self.approval_popup_open && !self.watcher.enabled && !self.conversation.read(cx).presented(), |header| {
-                header.children(crate::activity_effects::for_task_in_window(
-                    &self.task_id(),
-                    "header-wash",
-                    crate::activity_sparkles::SparkleLayout::HeaderWash,
-                    true,
-                    window,
-                    cx,
-                ))
-            })
+            .when(
+                !self.approval_popup_open && !self.conversation.read(cx).presented(),
+                |header| {
+                    header.children(crate::activity_effects::for_task_in_window(
+                        &self.task_id(),
+                        "header-wash",
+                        crate::activity_sparkles::SparkleLayout::HeaderWash,
+                        true,
+                        window,
+                        cx,
+                    ))
+                },
+            )
             .when(self.watcher.enabled, |header| {
-                header.child(Button::new("chat-mode-chat")
-                    .compact().ghost().px(px(8.)).h(px(avatar_size)).label("Chat")
-                    .icon(Icon::default().data(gpui_kit::assets::__private::ArrowLeft.1).with_size(px(14.)))
-                    .debug_selector(|| "chat-mode-chat".into())
-                    .accessibility_label("Show chat").tooltip("Return this pane to Chat mode")
-                    .on_click(cx.listener(|pane, _, window, cx| pane.toggle_watcher(window, cx))))
+                header.child(
+                    Button::new("chat-mode-chat")
+                        .compact()
+                        .ghost()
+                        .w(px(avatar_size))
+                        .h(px(avatar_size))
+                        .text_color(rgb(palette.muted))
+                        .icon(
+                            Icon::default()
+                                .data(gpui_kit::assets::__private::ArrowLeft.1)
+                                .with_size(px(14.)),
+                        )
+                        .debug_selector(|| "chat-mode-chat".into())
+                        .accessibility_label("Show chat")
+                        .tooltip("Return this pane to Chat mode")
+                        .on_click(
+                            cx.listener(|pane, _, window, cx| pane.toggle_watcher(window, cx)),
+                        ),
+                )
             })
             .when(!self.watcher.enabled, |header| {
                 header.child(identity_mark).child(identity)
@@ -7424,13 +7952,11 @@ impl ChatPane {
             if let Some(group) = self.dock_group.as_ref().and_then(|group| group.upgrade()) {
                 let context = group.read(cx).context(cx);
                 header = header
-                    .child(
-                        gpui_kit::component::dock::pane_drag_region(
-                            div().flex_1().h_full(),
-                            &context,
-                            cx,
-                        ),
-                    )
+                    .child(gpui_kit::component::dock::pane_drag_region(
+                        div().flex_1().h_full(),
+                        &context,
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("watch-header-controls")

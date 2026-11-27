@@ -205,6 +205,155 @@ pub struct Agent {
     /// to `false` via `#[serde(default)]`.
     #[serde(default)]
     pub internal: bool,
+    /// Per-agent model picker curation, scoped by provider/host/account and
+    /// catalog model ID. `None` (older profiles and clients that omit it) keeps
+    /// the full catalog and, on save, preserves any stored preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_curation: Option<Vec<ModelCurationEntry>>,
+}
+
+/// One saved visibility/specialty preference. Absent entries mean enabled
+/// with no note, so newly discovered models appear automatically.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCurationEntry {
+    pub scope: String,
+    pub model_id: String,
+    #[serde(default = "default_curation_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+fn default_curation_enabled() -> bool {
+    true
+}
+
+pub const MAX_CURATION_NOTE_CHARS: usize = 120;
+pub const MAX_CURATION_ENTRIES: usize = 2_000;
+
+/// Normalise and bound an incoming curation list. Default (enabled, no note)
+/// entries are dropped so profiles stay small and never go stale.
+pub fn normalize_curation(entries: Vec<ModelCurationEntry>) -> Result<Vec<ModelCurationEntry>, String> {
+    let mut out: Vec<ModelCurationEntry> = Vec::new();
+    for mut entry in entries {
+        entry.note = entry
+            .note
+            .map(|note| note.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|note| !note.is_empty());
+        if entry.scope.trim().is_empty() || entry.model_id.trim().is_empty() || entry.scope.len() > 1_024 || entry.model_id.len() > 512 {
+            return Err("Model curation entries need a bounded scope and model ID.".into());
+        }
+        if entry.note.as_ref().is_some_and(|note| note.chars().count() > MAX_CURATION_NOTE_CHARS) {
+            return Err(format!("Model notes are limited to {MAX_CURATION_NOTE_CHARS} characters."));
+        }
+        if entry.enabled && entry.note.is_none() {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|e| e.scope == entry.scope && e.model_id == entry.model_id) {
+            *existing = entry;
+        } else {
+            out.push(entry);
+        }
+    }
+    if out.len() > MAX_CURATION_ENTRIES {
+        return Err("Too many model curation entries.".into());
+    }
+    Ok(out)
+}
+
+/// Identity of the catalog an agent currently reads: provider, host and
+/// account/launcher. Switching any of them isolates saved preferences.
+pub fn curation_scope(agent: &Agent) -> String {
+    let account = if agent.provider == "acp" {
+        agent
+            .acp
+            .as_ref()
+            .map(|launch| format!("{}\u{1f}{}", launch.command, launch.args.join("\u{1f}")))
+            .unwrap_or_default()
+    } else {
+        agent.codex_home.clone().unwrap_or_default()
+    };
+    format!("{}|{}|{}", agent.provider, agent.host_id, account.trim())
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCurationItem {
+    pub model_id: String,
+    pub enabled: bool,
+    pub note: Option<String>,
+}
+
+/// Curation outcome attached to a catalog response. `entries` always covers the
+/// full discovered catalog so the editor can show hidden models.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCurationView {
+    pub scope: String,
+    pub entries: Vec<ModelCurationItem>,
+    pub hidden_count: usize,
+    /// Every discovered model is disabled; pickers only keep the active one.
+    pub all_hidden: bool,
+    /// The active/default model is hidden but kept visible so it is not lost.
+    pub current_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedModelCatalog {
+    #[serde(flatten)]
+    pub catalog: ModelCatalog,
+    pub curation: Option<ModelCurationView>,
+}
+
+/// Apply agent preferences to a discovered catalog. Active selections are never
+/// removed, preferences for models missing from the catalog are retained
+/// inertly, and `include_hidden` returns the full list for the editor.
+pub fn apply_model_curation(
+    catalog: &mut ModelCatalog,
+    prefs: &[ModelCurationEntry],
+    scope: &str,
+    include_hidden: bool,
+) -> ModelCurationView {
+    let find = |id: &str| prefs.iter().find(|e| e.scope == scope && e.model_id == id);
+    let entries: Vec<ModelCurationItem> = catalog
+        .models
+        .iter()
+        .map(|m| {
+            let e = find(&m.id);
+            ModelCurationItem {
+                model_id: m.id.clone(),
+                enabled: e.map(|e| e.enabled).unwrap_or(true),
+                note: e.and_then(|e| e.note.clone()),
+            }
+        })
+        .collect();
+    let current = catalog.current.model.clone();
+    let enabled_of = |id: &str| entries.iter().find(|e| e.model_id == id).map(|e| e.enabled).unwrap_or(true);
+    let hidden_count = entries.iter().filter(|e| !e.enabled).count();
+    let all_hidden = !entries.is_empty() && hidden_count == entries.len();
+    let current_hidden = !current.is_empty()
+        && catalog.models.iter().any(|m| m.id == current)
+        && !enabled_of(&current);
+    if !include_hidden {
+        catalog
+            .models
+            .retain(|m| enabled_of(&m.id) || (!current.is_empty() && m.id == current));
+        if all_hidden {
+            let note = "All models are hidden for this agent in its editor; only the active selection is shown.";
+            catalog.warning = Some(match catalog.warning.take() {
+                Some(existing) if !existing.is_empty() => format!("{existing} {note}"),
+                _ => note.to_string(),
+            });
+        }
+    }
+    ModelCurationView {
+        scope: scope.to_string(),
+        entries,
+        hidden_count,
+        all_hidden,
+        current_hidden,
+    }
 }
 
 /// The resident admin agent must never be visible as a normal chat, channel,
@@ -222,6 +371,8 @@ pub struct Task {
     pub status: String,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
     pub parent_task_id: Option<String>,
@@ -801,6 +952,7 @@ pub fn agent_instructions(agent: &Agent, user_name: &str) -> String {
         ));
     }
     let mut parts = vec![crate::collaboration_mcp::PROGRESS_INSTRUCTIONS.to_string()];
+    parts.push("Interface preferences can be read with interface_settings_get; inspect its returned schema before use. Change interface settings only when the user asks, using interface_settings_update with the current expected_revision for settings or appearance. Device-local updates require a running native GUI and accept one property per update; read back before retrying an uncertain result. Named custom themes use interface_theme_get/list to inspect schemas and revisions, interface_theme_capture to start from current appearance, interface_theme_update for live draft edits, and interface_theme_save/apply/rename/duplicate/delete for the library. interface_theme_disable restores base preferences; interface_theme_revert restores the previous draft. Theme writes require expected_revision and user authorization.".to_string());
     if agent.collaboration_enabled {
         parts.push(crate::collaboration_mcp::QUESTION_INSTRUCTIONS.to_string());
         parts.push(crate::collaboration_mcp::OPENUI_INSTRUCTIONS.to_string());
@@ -1264,6 +1416,9 @@ pub struct Settings {
     pub interface_density: String,
     #[serde(default = "default_activity_animation")]
     pub activity_animation: String,
+    /// Vertical share of the pane that the working animation occupies, in percent.
+    #[serde(default = "default_activity_animation_extent")]
+    pub activity_animation_extent: u8,
     /// Native macOS composer recognition engine. Remote owner voice stays on Whisper.
     #[serde(default = "default_voice_transcription_engine")]
     pub voice_transcription_engine: String,
@@ -1291,6 +1446,9 @@ fn default_interface_density() -> String {
 }
 fn default_activity_animation() -> String {
     "sparkles".into()
+}
+fn default_activity_animation_extent() -> u8 {
+    20
 }
 fn default_voice_transcription_engine() -> String {
     "whisper".into()
@@ -1806,6 +1964,10 @@ pub struct ModelCatalogTarget {
     /// operator changes provider authentication or the harness configuration.
     #[serde(default)]
     pub refresh: bool,
+    /// Return the unfiltered catalog (agent editor). Curation metadata is
+    /// always attached when the target resolves to an agent.
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1934,6 +2096,7 @@ pub fn default_snapshot() -> Snapshot {
             decision_backend: DecisionBackendSelection::default(),
             acp: None,
             internal: false,
+            model_curation: None,
         }],
         tasks: vec![],
         messages: Default::default(),
@@ -1996,6 +2159,7 @@ pub fn default_snapshot() -> Snapshot {
             tab_style: default_tab_style(),
             interface_density: default_interface_density(),
             activity_animation: default_activity_animation(),
+            activity_animation_extent: default_activity_animation_extent(),
             voice_transcription_engine: default_voice_transcription_engine(),
         },
     }
@@ -2065,6 +2229,7 @@ mod tests {
         assert_eq!(settings.tab_style, "classic");
         assert_eq!(settings.interface_density, "normal");
         assert_eq!(settings.activity_animation, "sparkles");
+        assert_eq!(settings.activity_animation_extent, 20);
     }
 
     #[test]
@@ -2116,6 +2281,8 @@ mod tests {
         assert!(
             agent_instructions(agent, "").contains(crate::collaboration_mcp::PROGRESS_INSTRUCTIONS)
         );
+        assert!(agent_instructions(agent, "").contains("interface_settings_get"));
+        assert!(agent_instructions(agent, "").contains("expected_revision"));
         assert!(agent_instructions(agent, "  ").starts_with(identity));
         assert!(agent_instructions(agent, &snapshot.settings.user_name)
             .starts_with(&format!("{identity} Your user is \"Álex \\\"Al\\\"\".")));
@@ -2155,6 +2322,22 @@ mod tests {
             serde_json::from_str::<Settings>(&serialized).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn activity_animation_extent_round_trips_and_defaults_for_older_snapshots() {
+        let mut settings = default_snapshot().settings;
+        settings.activity_animation_extent = 65;
+        let serialized = serde_json::to_string(&settings).unwrap();
+        assert!(serialized.contains("\"activityAnimationExtent\":65"));
+        assert_eq!(
+            serde_json::from_str::<Settings>(&serialized).unwrap(),
+            settings
+        );
+
+        let older: Settings =
+            serde_json::from_str(r##"{"accent":"#3f9d6a","theme":"dark"}"##).unwrap();
+        assert_eq!(older.activity_animation_extent, 20);
     }
 
     #[test]
@@ -2567,6 +2750,7 @@ pub fn task_from_agent(agent: &Agent, input: &CreateTaskInput) -> Task {
         native_session_id: input.native_session_id.clone(),
         status: "idle".into(),
         archived: false,
+        pinned: false,
         created_at: time,
         updated_at: time,
         parent_task_id: input.parent_task_id.clone(),
@@ -2668,4 +2852,126 @@ pub struct BuildRun {
     pub created_at: i64,
     pub updated_at: i64,
     pub lease_expires_at: i64,
+}
+
+#[cfg(test)]
+mod model_curation_tests {
+    use super::*;
+
+    fn catalog(ids: &[&str], current: &str) -> ModelCatalog {
+        ModelCatalog {
+            models: ids
+                .iter()
+                .map(|id| CatalogModel {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: format!("{id} description"),
+                    reasoning_efforts: vec![],
+                    default_effort: None,
+                    supports_fast: false,
+                    fast_description: None,
+                })
+                .collect(),
+            current: ModelCatalogCurrent { model: current.into(), reasoning_effort: None, fast_mode: None },
+            source: "test".into(),
+            warning: None,
+        }
+    }
+    fn pref(scope: &str, id: &str, enabled: bool, note: Option<&str>) -> ModelCurationEntry {
+        ModelCurationEntry { scope: scope.into(), model_id: id.into(), enabled, note: note.map(str::to_string) }
+    }
+    fn ids(c: &ModelCatalog) -> Vec<&str> {
+        c.models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn older_profiles_keep_the_full_catalog() {
+        let mut c = catalog(&["a", "b"], "a");
+        let view = apply_model_curation(&mut c, &[], "s", false);
+        assert_eq!(ids(&c), ["a", "b"]);
+        assert_eq!(view.hidden_count, 0);
+        assert!(view.entries.iter().all(|e| e.enabled && e.note.is_none()));
+    }
+
+    #[test]
+    fn two_agents_sharing_a_provider_keep_independent_choices() {
+        let one = vec![pref("s", "b", false, None), pref("s", "a", true, Some("Design concepting"))];
+        let two = vec![pref("s", "a", false, None), pref("s", "b", true, Some("Design implementation"))];
+        let (mut c1, mut c2) = (catalog(&["a", "b"], ""), catalog(&["a", "b"], ""));
+        let v1 = apply_model_curation(&mut c1, &one, "s", false);
+        let v2 = apply_model_curation(&mut c2, &two, "s", false);
+        assert_eq!(ids(&c1), ["a"]);
+        assert_eq!(ids(&c2), ["b"]);
+        assert_eq!(v1.entries[0].note.as_deref(), Some("Design concepting"));
+        assert_eq!(v2.entries[1].note.as_deref(), Some("Design implementation"));
+    }
+
+    #[test]
+    fn hidden_active_selection_is_preserved_and_flagged() {
+        let mut c = catalog(&["a", "b"], "b");
+        let view = apply_model_curation(&mut c, &[pref("s", "b", false, None)], "s", false);
+        assert_eq!(ids(&c), ["a", "b"]);
+        assert!(view.current_hidden && !view.all_hidden);
+    }
+
+    #[test]
+    fn empty_enabled_list_keeps_only_active_and_warns() {
+        let prefs = [pref("s", "a", false, None), pref("s", "b", false, None)];
+        let mut c = catalog(&["a", "b"], "a");
+        let view = apply_model_curation(&mut c, &prefs, "s", false);
+        assert_eq!(ids(&c), ["a"]);
+        assert!(view.all_hidden && c.warning.is_some());
+        let mut none_selected = catalog(&["a", "b"], "");
+        apply_model_curation(&mut none_selected, &prefs, "s", false);
+        assert!(none_selected.models.is_empty());
+    }
+
+    #[test]
+    fn include_hidden_returns_everything_for_the_editor() {
+        let mut c = catalog(&["a", "b"], "a");
+        let view = apply_model_curation(&mut c, &[pref("s", "b", false, None)], "s", true);
+        assert_eq!(ids(&c), ["a", "b"]);
+        assert!(!view.entries[1].enabled);
+    }
+
+    #[test]
+    fn removed_models_keep_inert_preferences_and_reappear_intact() {
+        let prefs = [pref("s", "b", true, Some("Review")), pref("s", "c", false, None)];
+        let mut gone = catalog(&["a"], "");
+        let view = apply_model_curation(&mut gone, &prefs, "s", false);
+        assert_eq!(view.entries.len(), 1);
+        let mut back = catalog(&["a", "b", "c"], "");
+        let view = apply_model_curation(&mut back, &prefs, "s", false);
+        assert_eq!(ids(&back), ["a", "b"]);
+        assert_eq!(view.entries[1].note.as_deref(), Some("Review"));
+    }
+
+    #[test]
+    fn provider_or_account_switch_is_isolated_by_scope() {
+        let prefs = [pref("codex|h|/one", "a", false, Some("x"))];
+        let mut c = catalog(&["a", "b"], "");
+        let view = apply_model_curation(&mut c, &prefs, "codex|h|/two", false);
+        assert_eq!(ids(&c), ["a", "b"]);
+        assert!(view.entries[0].note.is_none());
+        let mut a = default_snapshot().agents.remove(0);
+        let before = curation_scope(&a);
+        a.codex_home = Some("/two".into());
+        assert_ne!(before, curation_scope(&a));
+        a.provider = "claude".into();
+        assert!(curation_scope(&a).starts_with("claude|"));
+    }
+
+    #[test]
+    fn normalize_drops_defaults_trims_notes_and_bounds_length() {
+        let out = normalize_curation(vec![
+            pref("s", "a", true, Some("  ")),
+            pref("s", "b", true, Some(" Design   work ")),
+            pref("s", "b", false, Some("Later")),
+        ])
+        .unwrap();
+        assert_eq!(out, vec![pref("s", "b", false, Some("Later"))]);
+        let long = "x".repeat(MAX_CURATION_NOTE_CHARS + 1);
+        assert!(normalize_curation(vec![pref("s", "a", true, Some(&long))]).is_err());
+        assert!(normalize_curation(vec![pref("", "a", false, None)]).is_err());
+    }
 }

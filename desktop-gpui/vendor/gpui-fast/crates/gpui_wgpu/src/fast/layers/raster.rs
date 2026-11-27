@@ -81,6 +81,8 @@ pub(crate) fn rasterize(
             paths,
             path_batches,
             view,
+            #[cfg(target_os = "linux")]
+            backdrop: None,
             clear: Some(clear_color(layer.background)),
             label: "layer_tile_pass",
             globals: &globals.globals,

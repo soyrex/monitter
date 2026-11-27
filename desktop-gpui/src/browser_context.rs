@@ -76,7 +76,7 @@ mod native {
     use wry::WebViewExtMacOS;
     pub(super) struct Monitor(Retained<AnyObject>);
     impl Drop for Monitor { fn drop(&mut self) { unsafe { let _: ()=msg_send![class!(NSEvent),removeMonitor:&*self.0]; } } }
-    pub(super) fn install(view:&wry::WebView)->(Option<Monitor>,futures::channel::mpsc::UnboundedReceiver<(f64,f64)>) {
+    pub(super) fn install(view:&gpui_wry::NativeWebView)->(Option<Monitor>,futures::channel::mpsc::UnboundedReceiver<(f64,f64)>) {
         let (sender,receiver)=futures::channel::mpsc::unbounded();
         let native=view.webview();
         let callback=block2::RcBlock::new(move |event:*mut AnyObject|->*mut AnyObject { unsafe {
@@ -101,9 +101,10 @@ mod native {
 }
 pub(super) struct ContextClick { #[cfg(target_os="macos")] _monitor:Option<native::Monitor> }
 impl ContextClick {
-    pub(super) fn install(view:&wry::WebView)->(Self,futures::channel::mpsc::UnboundedReceiver<(f64,f64)>) {
+    pub(super) fn install(view:&gpui_wry::NativeWebView)->(Self,futures::channel::mpsc::UnboundedReceiver<(f64,f64)>) {
         #[cfg(target_os="macos")] {let (monitor,receiver)=native::install(view);(Self{_monitor:monitor},receiver)}
-        #[cfg(not(target_os="macos"))] {let _=view;let (_,receiver)=futures::channel::mpsc::unbounded();(Self{},receiver)}
+        #[cfg(target_os="linux")] {(Self{},view.context_clicks())}
+        #[cfg(not(any(target_os="macos", target_os="linux")))] {let _=view;let (_,receiver)=futures::channel::mpsc::unbounded();(Self{},receiver)}
     }
 }
 #[cfg(test)] mod tests {

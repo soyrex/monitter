@@ -90,9 +90,9 @@ export const UI_PROVIDER_CATALOG: readonly UiProviderOption[] = [
     key: 'opencode',
     friendlyName: 'OpenCode',
     subtitle: 'open source',
-    storedProvider: 'opencode',
-    acpCommand: null,
-    acpArgs: [],
+    storedProvider: 'acp',
+    acpCommand: 'opencode',
+    acpArgs: ['acp'],
     searchTerms: ['opencode', 'oss'],
   },
   {
@@ -224,11 +224,12 @@ export const PERMISSION_CAPABILITIES: Record<ProviderKey, PermissionCapability> 
     hint: 'Codex supports all three levels.',
   },
   opencode: {
-    readOnly: true,
+    // ACP stores harness-configured permission policy, not a read-only sandbox.
+    readOnly: false,
     autoApproveEdits: true,
     fullAccess: true,
     defaultLevel: 'auto-approve-edits',
-    hint: 'OpenCode supports all three levels.',
+    hint: 'OpenCode uses its configured permissions; full access requires live harness support.',
   },
   hermes: {
     // Hermes ACP v0.21.0 does not advertise a configurable read-only or

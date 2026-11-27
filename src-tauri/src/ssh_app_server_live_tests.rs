@@ -41,6 +41,7 @@ fn live_ssh_codex_app_server_handshake() {
         native_session_id: None,
         status: "running".into(),
         archived: false,
+        pinned: false,
         created_at: now(),
         updated_at: now(),
         parent_task_id: None,

@@ -210,7 +210,7 @@ impl Render for ChatTaskActionsPane {
             dialog = dialog.child(
                 div()
                     .text_size(px(11.))
-                    .text_color(rgb(0xdc2626))
+                    .text_color(rgb(palette.err()))
                     .child(error.to_owned()),
             );
         }

@@ -82,6 +82,8 @@ fn theme_tokens(
 
 impl Desktop {
     pub(super) fn publish_report_theme(&mut self, palette: Palette, cx: &mut Context<Self>) {
+        #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
+        if crate::workspace_window_preview::enabled() { return; }
         let Some(service) = self.service.as_ref() else {
             return;
         };

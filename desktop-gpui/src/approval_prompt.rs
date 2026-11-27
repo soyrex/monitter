@@ -228,7 +228,7 @@ pub fn render_approval_prompt(
     let summary = text(request, "summary");
     let tool = text(request, "tool");
     let risk_color = if text(request, "risk") == "high" {
-        0xb84c44
+        palette.err()
     } else {
         palette.accent
     };

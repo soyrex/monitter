@@ -6,7 +6,7 @@
 use crate::design::{self, ui_scaled_px as px};
 use futures::channel::oneshot;
 use gpui_kit::{
-    component::{Disableable, button::*},
+    component::{ActiveTheme as _, Disableable, button::*},
     prelude::*,
     *,
 };
@@ -19,12 +19,14 @@ const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 pub enum ForkDialogEvent {
     Created(Value),
     Cancelled,
+    ProviderChanged(Value),
 }
 
 impl EventEmitter<ForkDialogEvent> for ForkDialogPane {}
 
 pub struct ForkDialogPane {
     service: DesktopService,
+    switch_provider: bool,
     snapshot: Value,
     source_task_id: String,
     through_message_id: String,
@@ -54,6 +56,39 @@ fn visible_agents(snapshot: &Value) -> Vec<Value> {
         .filter(|agent| agent["internal"] != true && agent["archived"] != true)
         .cloned()
         .collect()
+}
+
+fn provider_agents(snapshot: &Value, source_task_id: &str) -> Vec<Value> {
+    let host_id = snapshot["tasks"].as_array().into_iter().flatten()
+        .find(|task| field(task, "id") == source_task_id)
+        .map(|task| field(task, "hostId")).unwrap_or_default();
+    visible_agents(snapshot).into_iter().filter(|agent| {
+        !host_id.is_empty() && field(agent, "hostId") == host_id
+            && agent["collaborationEnabled"] == true
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn provider_picker_keeps_source_profile_and_filters_other_hosts() {
+        let snapshot = json!({
+            "tasks": [{"id": "chat", "hostId": "host-a", "agentId": "source"}],
+            "agents": [
+                {"id": "source", "hostId": "host-a", "collaborationEnabled": true},
+                {"id": "local", "hostId": "host-a", "collaborationEnabled": true},
+                {"id": "remote", "hostId": "host-b", "collaborationEnabled": true},
+                {"id": "disabled", "hostId": "host-a", "collaborationEnabled": false},
+                {"id": "internal", "hostId": "host-a", "collaborationEnabled": true, "internal": true},
+                {"id": "archived", "hostId": "host-a", "collaborationEnabled": true, "archived": true}
+            ]
+        });
+        let ids: Vec<_> = provider_agents(&snapshot, "chat").iter().map(|agent| field(agent, "id")).collect();
+        assert_eq!(ids, vec!["source", "local"]);
+        assert!(provider_agents(&snapshot, "missing").is_empty());
+    }
 }
 
 fn source_model_settings(task: &Value) -> Option<Value> {
@@ -97,7 +132,10 @@ impl ForkDialogPane {
         {
             source_agent_id.clone()
         } else {
-            agents.first().map(|agent| field(agent, "id")).unwrap_or_default()
+            agents
+                .first()
+                .map(|agent| field(agent, "id"))
+                .unwrap_or_default()
         };
         let model_settings = (selected_agent_id == source_agent_id)
             .then(|| source_model_settings(&source_task))
@@ -105,6 +143,7 @@ impl ForkDialogPane {
 
         Self {
             service,
+            switch_provider: false,
             snapshot: snapshot.as_ref().clone(),
             source_task_id,
             through_message_id,
@@ -122,8 +161,42 @@ impl ForkDialogPane {
         }
     }
 
+    pub fn new_provider_switch(
+        service: DesktopService,
+        snapshot: std::rc::Rc<Value>,
+        source_task_id: String,
+        palette: design::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::new(
+            service,
+            snapshot,
+            source_task_id,
+            String::new(),
+            palette,
+            window,
+            cx,
+        );
+        pane.switch_provider = true;
+        pane.selected_agent_id = pane
+            .available_agents()
+            .first()
+            .map(|agent| field(agent, "id"))
+            .unwrap_or_default();
+        pane
+    }
+
+    fn available_agents(&self) -> Vec<Value> {
+        let agents = visible_agents(&self.snapshot);
+        if !self.switch_provider {
+            return agents;
+        }
+        provider_agents(&self.snapshot, &self.source_task_id)
+    }
+
     fn selected_agent(&self) -> Option<Value> {
-        visible_agents(&self.snapshot)
+        self.available_agents()
             .into_iter()
             .find(|agent| field(agent, "id") == self.selected_agent_id)
     }
@@ -150,8 +223,7 @@ impl ForkDialogPane {
         self.catalog_loading_agent_id = Some(agent_id.clone());
         self.catalog_error = None;
 
-        let project_id = self
-            .snapshot["tasks"]
+        let project_id = self.snapshot["tasks"]
             .as_array()
             .and_then(|tasks| {
                 tasks
@@ -223,7 +295,8 @@ impl ForkDialogPane {
     fn select_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         if self.busy
             || agent_id == self.selected_agent_id
-            || !visible_agents(&self.snapshot)
+            || !self
+                .available_agents()
                 .iter()
                 .any(|agent| field(agent, "id") == agent_id)
         {
@@ -243,7 +316,9 @@ impl ForkDialogPane {
             None
         };
         self.error = None;
-        self.request_catalog(cx);
+        if !self.switch_provider {
+            self.request_catalog(cx);
+        }
         cx.notify();
     }
 
@@ -297,7 +372,7 @@ impl ForkDialogPane {
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.busy
             || self.source_task_id.is_empty()
-            || self.through_message_id.is_empty()
+            || (!self.switch_provider && self.through_message_id.is_empty())
             || self.selected_agent_id.is_empty()
             || self.selected_agent().is_none()
         {
@@ -310,12 +385,19 @@ impl ForkDialogPane {
             "agentId": self.selected_agent_id,
             "modelSettings": self.model_settings,
         });
+        let switch_provider = self.switch_provider;
+        let switch_input =
+            json!({"taskId": self.source_task_id, "agentId": self.selected_agent_id});
         let (sender, receiver) = oneshot::channel();
         let started = std::thread::Builder::new()
             .name("monitter-create-chat-fork".into())
             .stack_size(WORKER_STACK_SIZE)
             .spawn(move || {
-                let result = service.invoke("fork_task", json!({"input": input}));
+                let result = if switch_provider {
+                    service.invoke("change_task_provider", switch_input)
+                } else {
+                    service.invoke("fork_task", json!({"input": input}))
+                };
                 let _ = sender.send(result);
             });
         if let Err(error) = started {
@@ -336,11 +418,22 @@ impl ForkDialogPane {
                         // Keep ownership of the modal until the parent refreshes
                         // its canonical snapshot and opens the returned task.
                         pane.busy = true;
-                        cx.emit(ForkDialogEvent::Created(task));
+                        if switch_provider {
+                            cx.emit(ForkDialogEvent::ProviderChanged(task));
+                        } else {
+                            cx.emit(ForkDialogEvent::Created(task));
+                        }
                     }
                     Err(error) => {
                         pane.busy = false;
-                        pane.error = Some(format!("Could not fork this chat: {error}"));
+                        pane.error = Some(format!(
+                            "Could not {}: {error}",
+                            if switch_provider {
+                                "change provider"
+                            } else {
+                                "fork this chat"
+                            }
+                        ));
                     }
                 }
                 cx.notify();
@@ -350,7 +443,10 @@ impl ForkDialogPane {
     }
 
     fn render_models(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected_model = self.model_settings.as_ref().map(|settings| field(settings, "model"));
+        let selected_model = self
+            .model_settings
+            .as_ref()
+            .map(|settings| field(settings, "model"));
         let agent_model = self.selected_agent().map(|agent| field(&agent, "model"));
         let catalog_model = self
             .catalog
@@ -361,30 +457,33 @@ impl ForkDialogPane {
             .as_deref()
             .filter(|model| !model.is_empty())
             .or_else(|| agent_model.as_deref().filter(|model| !model.is_empty()))
-            .map_or_else(|| "Agent default".to_owned(), |model| format!("Agent default · {model}"));
-        let default_entity = cx.entity();
-        let mut choices = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                Button::new("fork-model-default")
-                    .w_full()
-                    .text()
-                    .compact()
-                    .disabled(self.busy)
-                    .accessibility_label(format!(
-                        "{}{}",
-                        if self.model_settings.is_none() { "Selected: " } else { "" },
-                        default_label
-                    ))
-                    .label(if self.model_settings.is_none() {
-                        format!("✓ {default_label}")
-                    } else {
-                        default_label
-                    })
-                    .on_click(cx.listener(|pane, _, _, cx| pane.choose_default_model(cx))),
+            .map_or_else(
+                || "Agent default".to_owned(),
+                |model| format!("Agent default · {model}"),
             );
+        let default_entity = cx.entity();
+        let mut choices = div().flex().flex_col().gap(px(4.)).child(
+            Button::new("fork-model-default")
+                .w_full()
+                .text()
+                .compact()
+                .disabled(self.busy)
+                .accessibility_label(format!(
+                    "{}{}",
+                    if self.model_settings.is_none() {
+                        "Selected: "
+                    } else {
+                        ""
+                    },
+                    default_label
+                ))
+                .label(if self.model_settings.is_none() {
+                    format!("✓ {default_label}")
+                } else {
+                    default_label
+                })
+                .on_click(cx.listener(|pane, _, _, cx| pane.choose_default_model(cx))),
+        );
 
         let catalog = self
             .catalog
@@ -401,6 +500,12 @@ impl ForkDialogPane {
                 } else {
                     field(model, "name")
                 };
+                let note = catalog
+                    .and_then(|value| value["curation"]["entries"].as_array())
+                    .and_then(|entries| entries.iter().find(|entry| field(entry, "modelId") == model_id))
+                    .map(|entry| field(entry, "note"))
+                    .unwrap_or_default();
+                let name = if note.trim().is_empty() { name } else { format!("{name} · {note}") };
                 let selected = selected_model.as_deref() == Some(model_id.as_str());
                 let entity = default_entity.clone();
                 let chosen_model = model.clone();
@@ -415,7 +520,11 @@ impl ForkDialogPane {
                             if selected { "Selected: " } else { "" },
                             name
                         ))
-                        .label(if selected { format!("✓ {name}") } else { name })
+                        .label(if selected {
+                            format!("✓ {name}")
+                        } else {
+                            name
+                        })
                         .on_click(move |_, _, cx| {
                             let model = chosen_model.clone();
                             let _ = entity.update(cx, |pane, cx| pane.choose_model(&model, cx));
@@ -426,7 +535,9 @@ impl ForkDialogPane {
         if let Some(selected_model) = selected_model.as_deref()
             && catalog.is_none_or(|catalog| {
                 !catalog["models"].as_array().is_some_and(|models| {
-                    models.iter().any(|model| field(model, "id") == selected_model)
+                    models
+                        .iter()
+                        .any(|model| field(model, "id") == selected_model)
                 })
             })
         {
@@ -443,9 +554,8 @@ impl ForkDialogPane {
                     .label(format!("✓ Current model · {selected}"))
                     .on_click(move |_, _, cx| {
                         let settings = retained_settings.clone();
-                        let _ = entity.update(cx, |pane, cx| {
-                            pane.choose_retained_model(settings, cx)
-                        });
+                        let _ =
+                            entity.update(cx, |pane, cx| pane.choose_retained_model(settings, cx));
                     }),
             );
         }
@@ -454,8 +564,9 @@ impl ForkDialogPane {
 }
 
 impl Render for ForkDialogPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.catalog_agent_id.as_deref() != Some(self.selected_agent_id.as_str())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.switch_provider
+            && self.catalog_agent_id.as_deref() != Some(self.selected_agent_id.as_str())
             && self.catalog_loading_agent_id.as_deref() != Some(self.selected_agent_id.as_str())
             && self.catalog_error.is_none()
         {
@@ -463,31 +574,35 @@ impl Render for ForkDialogPane {
         }
 
         let palette = self.palette;
-        let agents = visible_agents(&self.snapshot);
+        let agents = self.available_agents();
         let mut content = div()
             .id("fork-dialog-pane")
-            .w(px(440.))
+            .w_full()
             .max_w(px(560.))
-            .max_h(px(560.))
+            .max_h(px(560.).min((window.viewport_size().height - px(96.)).max(px(160.))))
             .overflow_y_scroll()
             .text_color(rgb(palette.ink))
             .flex()
             .flex_col()
             .gap(px(10.))
             .p_3()
-            .font_family("Montserrat")
+            .font_family(cx.theme().font_family.clone())
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(palette.muted))
-                    .child("Copies visible user and agent messages through the selected message. The source session, tools, attachments, approvals, and credentials are not copied. On your first send, the new agent receives the latest 32 copied messages, up to 2,500 characters each, as context."),
+                    .child(if self.switch_provider { "The chat, its agent identity and history stay in place. The selected profile supplies the provider configuration. The new provider receives a bounded handoff of the conversation on the next send." } else { "Copies visible user and agent messages through the selected message. The source session, tools, attachments, approvals, and credentials are not copied. On your first send, the new agent receives the latest 32 copied messages, up to 2,500 characters each, as context." }),
             );
 
         let mut agent_choices = div().flex().flex_wrap().gap(px(5.));
         for agent in agents {
             let agent_id = field(&agent, "id");
             let name = field(&agent, "name");
-            let provider = field(&agent, "provider");
+            let mut provider = field(&agent, "provider");
+            let model = field(&agent, "model");
+            if self.switch_provider && !model.is_empty() {
+                provider = format!("{provider} · {model}");
+            }
             let selected = self.selected_agent_id == agent_id;
             let pane = cx.entity();
             let value = agent_id.clone();
@@ -517,95 +632,118 @@ impl Render for ForkDialogPane {
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .child(div().text_size(px(11.)).text_color(rgb(palette.muted)).child("Continue with"))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.muted))
+                        .child(if self.switch_provider {
+                            "Provider profile"
+                        } else {
+                            "Continue with"
+                        }),
+                )
                 .child(agent_choices),
         );
 
-        let catalog_matches = self.catalog_agent_id.as_deref() == Some(self.selected_agent_id.as_str());
-        if self.catalog_loading_agent_id.as_deref() == Some(self.selected_agent_id.as_str()) {
+        if self.switch_provider && self.selected_agent_id.is_empty() {
             content = content.child(
                 div()
-                    .id("fork-catalog-loading")
-                    .role(Role::Status)
                     .text_size(px(11.))
                     .text_color(rgb(palette.muted))
-                    .child("Reading available models…"),
+                    .child("No collaboration-enabled profiles are available on this host."),
             );
         }
-        if let Some(catalog) = self.catalog.as_ref().filter(|_| catalog_matches)
-            && let Some(warning) = catalog["warning"].as_str().filter(|text| !text.is_empty())
-        {
-            content = content.child(
-                div()
-                    .id("fork-catalog-warning")
-                    .role(Role::Status)
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .child(warning.to_owned()),
-            );
-        }
-        if self
-            .catalog
-            .as_ref()
-            .filter(|_| catalog_matches)
-            .is_some_and(|catalog| {
-                catalog["models"]
-                    .as_array()
-                    .is_some_and(|models| models.is_empty())
-            })
-        {
-            content = content.child(
+        if !self.switch_provider {
+            let catalog_matches =
+                self.catalog_agent_id.as_deref() == Some(self.selected_agent_id.as_str());
+            if self.catalog_loading_agent_id.as_deref() == Some(self.selected_agent_id.as_str()) {
+                content = content.child(
+                    div()
+                        .id("fork-catalog-loading")
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.muted))
+                        .child("Reading available models…"),
+                );
+            }
+            if let Some(catalog) = self.catalog.as_ref().filter(|_| catalog_matches)
+                && let Some(warning) = catalog["warning"].as_str().filter(|text| !text.is_empty())
+            {
+                content = content.child(
+                    div()
+                        .id("fork-catalog-warning")
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.muted))
+                        .child(warning.to_owned()),
+                );
+            }
+            if self
+                .catalog
+                .as_ref()
+                .filter(|_| catalog_matches)
+                .is_some_and(|catalog| {
+                    catalog["models"]
+                        .as_array()
+                        .is_some_and(|models| models.is_empty())
+                })
+            {
+                content = content.child(
                 div()
                     .id("fork-catalog-empty")
-                    .role(Role::Status)
                     .text_size(px(11.))
                     .text_color(rgb(palette.muted))
                     .child("No model overrides were reported. The agent default remains available."),
             );
-        }
-        if let Some(error) = &self.catalog_error {
-            let has_fallback = self.model_settings.is_none()
-                || self
-                    .model_settings
-                    .as_ref()
-                    .is_some_and(|settings| !field(settings, "model").is_empty());
-            let message = if has_fallback {
-                format!("Could not read models: {error}. The agent default or retained current model remains selectable.")
-            } else {
-                format!("Could not read models: {error}.")
-            };
+            }
+            if let Some(error) = &self.catalog_error {
+                let has_fallback = self.model_settings.is_none()
+                    || self
+                        .model_settings
+                        .as_ref()
+                        .is_some_and(|settings| !field(settings, "model").is_empty());
+                let message = if has_fallback {
+                    format!(
+                        "Could not read models: {error}. The agent default or retained current model remains selectable."
+                    )
+                } else {
+                    format!("Could not read models: {error}.")
+                };
+                content = content.child(
+                    div()
+                        .id("fork-catalog-error")
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.muted))
+                        .child(message),
+                );
+            }
+
+            let model_choices = self.render_models(cx);
             content = content.child(
                 div()
-                    .id("fork-catalog-error")
-                    .role(Role::Status)
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .child(message),
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette.muted))
+                            .child("Model for the new chat"),
+                    )
+                    .child(model_choices),
             );
         }
-
-        let model_choices = self.render_models(cx);
-        content = content.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(div().text_size(px(11.)).text_color(rgb(palette.muted)).child("Model for the new chat"))
-                .child(model_choices),
-        );
-
         if let Some(error) = &self.error {
             content = content.child(
                 div()
                     .id("fork-dialog-error")
                     .role(Role::Alert)
                     .text_size(px(11.))
-                    .text_color(rgb(0xc44c79))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }
 
-        let submit_disabled = self.busy || self.selected_agent_id.is_empty() || self.selected_agent().is_none();
+        let submit_disabled =
+            self.busy || self.selected_agent_id.is_empty() || self.selected_agent().is_none();
         content.child(
             div()
                 .flex()
@@ -624,7 +762,17 @@ impl Render for ForkDialogPane {
                 .child(
                     Button::new("fork-submit")
                         .primary()
-                        .label(if self.busy { "Creating fork…" } else { "Create fork" })
+                        .label(if self.switch_provider {
+                            if self.busy {
+                                "Changing provider…"
+                            } else {
+                                "Change provider"
+                            }
+                        } else if self.busy {
+                            "Creating fork…"
+                        } else {
+                            "Create fork"
+                        })
                         .disabled(submit_disabled)
                         .on_click(cx.listener(|pane, _, _, cx| pane.submit(cx))),
                 ),

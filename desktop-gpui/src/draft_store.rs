@@ -5,13 +5,18 @@
 //! the stable UUID of the draft pane.
 
 use crate::draft_creation::{DraftFormState, DraftModelSelection};
-use monitter_lib::experimental_desktop::{profile_dir, APP_ID};
+use monitter_lib::experimental_desktop::{
+    profile_dir, NativeAttachmentDraft, NativeAttachmentRef, APP_ID,
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 const FILE_NAME: &str = "draft-forms.json";
 const LOCK_NAME: &str = ".draft-forms.lock";
-const SCHEMA_VERSION: u64 = 1;
+/// Version 2 adds each form's staged attachment references. Version 1 files
+/// (no `attachments` key) still load; every save writes version 2.
+const SCHEMA_VERSION: u64 = 2;
+const LEGACY_SCHEMA_VERSION: u64 = 1;
 const MAX_DRAFTS: usize = 64;
 const MAX_DRAFT_BYTES: usize = 128 * 1024;
 const MAX_STORE_BYTES: usize = 512 * 1024;
@@ -118,6 +123,9 @@ fn validate_draft(state: &DraftFormState) -> Result<(), String> {
     if state.model_drafts.len() > MAX_MODEL_CACHES {
         return Err("Draft form has too many cached model selections.".into());
     }
+    let attachment_bytes =
+        crate::draft_creation::validate_attachment_refs(state.attachments.as_ref())
+            .map_err(|error| error.replace("Saved chat draft", "Draft form"))?;
     let mut total = state.agent_id.len()
         + state.project_id.len()
         + state.parent_task_id.as_deref().unwrap_or_default().len()
@@ -127,7 +135,8 @@ fn validate_draft(state: &DraftFormState) -> Result<(), String> {
         + state.sandbox.len()
         + state.selected_model.len()
         + state.selected_effort.as_deref().unwrap_or_default().len()
-        + state.created_task_id.as_deref().unwrap_or_default().len();
+        + state.created_task_id.as_deref().unwrap_or_default().len()
+        + attachment_bytes;
     for (key, selection) in &state.model_drafts {
         if key.len() > MAX_ID_BYTES * 2 + 1
             || selection.model.len() > MAX_ID_BYTES
@@ -193,6 +202,16 @@ fn draft_value(state: &DraftFormState) -> Value {
         "selectedFastMode": state.selected_fast_mode,
         "modelDrafts": model_drafts,
         "createdTaskId": state.created_task_id,
+        "attachments": state.attachments.as_ref().map(|refs| json!({
+            "hostId": refs.host_id,
+            "cwd": refs.cwd,
+            "items": refs.attachments.iter().map(|item| json!({
+                "id": item.id,
+                "name": item.name,
+                "mimeType": item.mime_type,
+                "size": item.size,
+            })).collect::<Vec<_>>(),
+        })),
     })
 }
 
@@ -213,9 +232,11 @@ fn read_snapshot(directory: &std::fs::File) -> Result<DraftStoreSnapshot, String
 
 fn parse_snapshot(value: Value) -> Result<DraftStoreSnapshot, String> {
     let object = exact_object(&value, &["version", "revision", "drafts"])?;
-    if object.get("version").and_then(Value::as_u64) != Some(SCHEMA_VERSION) {
+    let version = object.get("version").and_then(Value::as_u64);
+    if version != Some(SCHEMA_VERSION) && version != Some(LEGACY_SCHEMA_VERSION) {
         return Err("Unsupported draft form store version.".into());
     }
+    let legacy = version == Some(LEGACY_SCHEMA_VERSION);
     let revision = object
         .get("revision")
         .and_then(Value::as_str)
@@ -236,31 +257,78 @@ fn parse_snapshot(value: Value) -> Result<DraftStoreSnapshot, String> {
     }
     let mut drafts = BTreeMap::new();
     for (id, value) in draft_values {
-        let state = parse_draft(value)?;
+        let state = parse_draft(value, legacy)?;
         drafts.insert(id.clone(), state);
     }
     validate_drafts(&drafts)?;
     Ok(DraftStoreSnapshot { revision, drafts })
 }
 
-fn parse_draft(value: &Value) -> Result<DraftFormState, String> {
-    let object = exact_object(
-        value,
-        &[
-            "agentId",
-            "projectId",
-            "parentTaskId",
-            "title",
-            "cwd",
-            "message",
-            "sandbox",
-            "selectedModel",
-            "selectedEffort",
-            "selectedFastMode",
-            "modelDrafts",
-            "createdTaskId",
-        ],
-    )?;
+const V1_DRAFT_KEYS: &[&str] = &[
+    "agentId",
+    "projectId",
+    "parentTaskId",
+    "title",
+    "cwd",
+    "message",
+    "sandbox",
+    "selectedModel",
+    "selectedEffort",
+    "selectedFastMode",
+    "modelDrafts",
+    "createdTaskId",
+];
+
+fn parse_draft(value: &Value, legacy: bool) -> Result<DraftFormState, String> {
+    let mut keys = V1_DRAFT_KEYS.to_vec();
+    if !legacy {
+        keys.push("attachments");
+    }
+    let object = exact_object(value, &keys)?;
+    let attachments = if legacy {
+        None
+    } else {
+        parse_attachments(object.get("attachments").unwrap_or(&Value::Null))?
+    };
+    let state = parse_draft_fields(object)?;
+    Ok(DraftFormState { attachments, ..state })
+}
+
+fn parse_attachments(value: &Value) -> Result<Option<NativeAttachmentDraft>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = exact_object(value, &["hostId", "cwd", "items"])?;
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("Invalid draft form attachment list.")?;
+    if items.len() > crate::draft_creation::MAX_DRAFT_ATTACHMENTS {
+        return Err("Draft form has too many attachments.".into());
+    }
+    let attachments = items
+        .iter()
+        .map(|item| {
+            let item = exact_object(item, &["id", "name", "mimeType", "size"])?;
+            Ok(NativeAttachmentRef {
+                id: required_string(item, "id")?,
+                name: required_string(item, "name")?,
+                mime_type: required_string(item, "mimeType")?,
+                size: item
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .ok_or("Invalid draft form attachment size.")?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Some(NativeAttachmentDraft {
+        host_id: required_string(object, "hostId")?,
+        cwd: required_string(object, "cwd")?,
+        attachments,
+    }))
+}
+
+fn parse_draft_fields(object: &Map<String, Value>) -> Result<DraftFormState, String> {
     let model_values = object
         .get("modelDrafts")
         .and_then(Value::as_object)
@@ -293,6 +361,7 @@ fn parse_draft(value: &Value) -> Result<DraftFormState, String> {
         selected_fast_mode: optional_bool(object, "selectedFastMode")?,
         model_drafts,
         created_task_id: optional_string(object, "createdTaskId")?,
+        attachments: None,
     })
 }
 
@@ -447,7 +516,7 @@ mod unix {
         }
     }
 
-    fn read_file(directory: &File, name: &str, limit: usize) -> Result<Vec<u8>, String> {
+    pub(super) fn read_file(directory: &File, name: &str, limit: usize) -> Result<Vec<u8>, String> {
         let mut file = match openat_file(
             directory.as_raw_fd(),
             name,
@@ -479,7 +548,7 @@ mod unix {
         Ok(bytes)
     }
 
-    fn write_atomic(directory: &File, bytes: &[u8]) -> Result<(), String> {
+    pub(super) fn write_atomic(directory: &File, bytes: &[u8]) -> Result<(), String> {
         let temp_name = format!(".draft-forms-{}.tmp", uuid::Uuid::new_v4());
         let destination = CString::new(FILE_NAME).unwrap();
         let temp = CString::new(temp_name.clone()).unwrap();
@@ -586,7 +655,98 @@ mod tests {
             .into_iter()
             .collect(),
             created_task_id: None,
+            attachments: None,
         }
+    }
+
+    fn with_attachments(message: &str) -> DraftFormState {
+        DraftFormState {
+            attachments: Some(NativeAttachmentDraft {
+                host_id: "local".into(),
+                cwd: "/tmp/project".into(),
+                attachments: vec![
+                    NativeAttachmentRef {
+                        id: "6a1c6f0e-6a0e-4f0e-9c1e-2c7d6a3e8b10".into(),
+                        name: "Pasted image.png".into(),
+                        mime_type: "image/png".into(),
+                        size: 2048,
+                    },
+                    NativeAttachmentRef {
+                        id: "0f8b7c2e-3a4d-4b5e-8f60-112233445566".into(),
+                        name: "notes.md".into(),
+                        mime_type: "text/markdown".into(),
+                        size: 12,
+                    },
+                ],
+            }),
+            ..state(message)
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn attachment_refs_round_trip_without_paths_or_bytes() {
+        let (root, store) = fixture();
+        let id = uuid::Uuid::new_v4().to_string();
+        let forms = BTreeMap::from([(id.clone(), with_attachments("with files"))]);
+        let initial = store.load().unwrap();
+        let saved = store.save(&initial.revision, &forms).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded, saved);
+        assert_eq!(loaded.drafts[&id], forms[&id]);
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(store.directory.join(FILE_NAME)).unwrap())
+                .unwrap();
+        assert_eq!(raw["version"], SCHEMA_VERSION);
+        let item = &raw["drafts"][&id]["attachments"]["items"][0];
+        let mut keys = item.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["id", "mimeType", "name", "size"],
+            "only registered IDs and display metadata are stored"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn legacy_v1_store_without_attachment_key_still_loads() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut draft = draft_value(&state("legacy text"));
+        draft.as_object_mut().unwrap().remove("attachments");
+        let legacy = json!({"version": 1, "revision": "0", "drafts": {id.clone(): draft}});
+        let parsed = parse_snapshot(legacy).unwrap();
+        assert_eq!(parsed.drafts[&id].message, "legacy text");
+        assert!(parsed.drafts[&id].attachments.is_none());
+
+        // v1 cannot smuggle the new key, and v2 requires it (null when empty).
+        let mut v1_with_key = draft_value(&with_attachments("x"));
+        v1_with_key["attachments"] = Value::Null;
+        assert!(parse_snapshot(json!({"version":1,"revision":"0","drafts":{id.clone(): v1_with_key}})).is_err());
+        let mut v2_missing = draft_value(&state("x"));
+        v2_missing.as_object_mut().unwrap().remove("attachments");
+        assert!(parse_snapshot(json!({"version":2,"revision":"0","drafts":{id.clone(): v2_missing}})).is_err());
+        assert!(parse_snapshot(json!({"version":3,"revision":"0","drafts":{}})).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn rejects_unsafe_or_oversized_attachment_refs() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut bad_name = with_attachments("x");
+        bad_name.attachments.as_mut().unwrap().attachments[0].name = "../etc/passwd".into();
+        assert!(validate_drafts(&BTreeMap::from([(id.clone(), bad_name)])).is_err());
+        let mut duplicate = with_attachments("x");
+        let first = duplicate.attachments.as_ref().unwrap().attachments[0].clone();
+        duplicate.attachments.as_mut().unwrap().attachments[1] = first;
+        assert!(validate_drafts(&BTreeMap::from([(id.clone(), duplicate)])).is_err());
+        let mut too_many = with_attachments("x");
+        let template = too_many.attachments.as_ref().unwrap().attachments[0].clone();
+        too_many.attachments.as_mut().unwrap().attachments = (0..33)
+            .map(|index| NativeAttachmentRef { id: format!("id-{index}"), ..template.clone() })
+            .collect();
+        assert!(validate_drafts(&BTreeMap::from([(id.clone(), too_many)])).is_err());
+        let mut huge = with_attachments("x");
+        huge.attachments.as_mut().unwrap().attachments[0].size = 21 * 1024 * 1024;
+        assert!(validate_drafts(&BTreeMap::from([(id, huge)])).is_err());
     }
 
     #[::core::prelude::v1::test]

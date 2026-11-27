@@ -1,15 +1,25 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+
+export function lanProfile(platform = process.platform, env = process.env, home = homedir()) {
+  if (env.MONITTER_GPUI_PROFILE_DIR !== undefined) {
+    if (!isAbsolute(env.MONITTER_GPUI_PROFILE_DIR)) throw new Error('MONITTER_GPUI_PROFILE_DIR must be an absolute directory.');
+    return resolve(env.MONITTER_GPUI_PROFILE_DIR);
+  }
+  if (platform === 'darwin') return join(home, 'Library/Application Support/com.monitter.gpui.experimental');
+  if (platform === 'linux') return join(env.XDG_DATA_HOME && isAbsolute(env.XDG_DATA_HOME) ? env.XDG_DATA_HOME : join(home, '.local/share'), 'com.monitter.gpui.experimental');
+  throw new Error(`LAN asset publishing is unsupported on ${platform}.`);
+}
 
 // Publish assets first, then atomically switch the entry page. Keep previous
 // hashed chunks: an already-open browser may still request one lazily.
 export function publishLanWeb(source, destination) {
-  const liveProfile = join(homedir(), 'Library/Application Support/com.monitter.desktop');
+  const liveProfiles = [join(homedir(), 'Library/Application Support/com.monitter.desktop'), join(homedir(), '.local/share/com.monitter.desktop'), ...(process.env.XDG_DATA_HOME && isAbsolute(process.env.XDG_DATA_HOME) ? [join(process.env.XDG_DATA_HOME, 'com.monitter.desktop')] : [])];
   const resolvedDestination = resolve(destination);
-  if (resolvedDestination === liveProfile || resolvedDestination.startsWith(`${liveProfile}/`)) {
+  if (liveProfiles.some(liveProfile => resolvedDestination === liveProfile || resolvedDestination.startsWith(`${liveProfile}/`))) {
     throw new Error('Refusing to publish experimental assets into the live Monitter profile.');
   }
   const entry = join(source, 'index.html');
@@ -34,10 +44,10 @@ export function publishLanWeb(source, destination) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.platform === 'darwin') {
+  if (['darwin', 'linux'].includes(process.platform)) {
     const source = resolve(dirname(fileURLToPath(import.meta.url)), '../build');
-    const destination = join(homedir(), 'Library/Application Support/com.monitter.gpui.experimental/lan-web');
+    const destination = join(lanProfile(), 'lan-web');
     publishLanWeb(source, destination);
     console.log(`Published live LAN web assets: ${destination}`);
-  } else console.log('LAN web auto-publish is macOS-only; web build is available in build/.');
+  } else console.log('LAN web auto-publish is unavailable on this platform; web build is available in build/.');
 }

@@ -409,9 +409,14 @@ fn contains(visible: Bounds<Pixels>, bounds: Bounds<Pixels>) -> bool {
         && bounds.right() <= visible.right()
         && bounds.bottom() <= visible.bottom()
 }
+/// Smallest supported window, in logical points. Native windows request it as
+/// their minimum size; restored placements are raised to it (never past the
+/// display) so a once-tiny window cannot reopen with unreachable controls.
+pub const MIN_WINDOW_WIDTH: f32 = 420.;
+pub const MIN_WINDOW_HEIGHT: f32 = 320.;
 fn clamp(mut bounds: Bounds<Pixels>, visible: Bounds<Pixels>) -> Bounds<Pixels> {
-    bounds.size.width = bounds.size.width.min(visible.size.width);
-    bounds.size.height = bounds.size.height.min(visible.size.height);
+    bounds.size.width = bounds.size.width.max(px(MIN_WINDOW_WIDTH)).min(visible.size.width);
+    bounds.size.height = bounds.size.height.max(px(MIN_WINDOW_HEIGHT)).min(visible.size.height);
     bounds.origin.x = bounds
         .origin
         .x
@@ -559,6 +564,25 @@ mod tests {
         assert!(contains(visible, smaller));
         assert_eq!(smaller.origin.x, px(-800.));
         assert_eq!(smaller.origin.y, px(480.));
+    }
+    #[test]
+    fn tiny_saved_frames_restore_at_the_minimum_window_size() {
+        let visible = b(0., 30., 1920., 1050.);
+        let tiny = clamp(b(100., 100., 100., 100.), visible);
+        assert_eq!(tiny.size, size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
+        assert_eq!(tiny.origin, point(px(100.), px(100.)));
+        assert!(contains(visible, tiny));
+        // A tiny frame at the far corner is enlarged first, then kept onscreen.
+        let corner = clamp(b(1900., 1070., 150., 120.), visible);
+        assert_eq!(corner.size, size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
+        assert!(contains(visible, corner));
+        // The floor never exceeds a display smaller than the minimum.
+        let small_display = b(0., 0., 400., 300.);
+        let fitted = clamp(b(0., 0., 120., 120.), small_display);
+        assert_eq!(fitted, small_display);
+        // Ordinary saved sizes are unchanged.
+        let normal = clamp(b(50., 60., 720., 480.), visible);
+        assert_eq!(normal, b(50., 60., 720., 480.));
     }
     #[test]
     fn main_placement_stays_legacy_compatible_and_secondary_is_independent() {

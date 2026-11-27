@@ -653,7 +653,7 @@ impl MailPane {
                 .detach();
         }
     }
-    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&mut self, palette: crate::design::Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut panel=div().flex().flex_col().gap_3()
             .child("Private Gmail account settings")
             .child("Account credentials are stored in this experimental desktop's isolated Keychain vault.")
@@ -707,7 +707,7 @@ impl MailPane {
                     .gap_2()
                     .p_3()
                     .rounded_md()
-                    .bg(crate::design::surface_color(0x192333))
+                    .bg(crate::design::surface_color(palette.soft))
                     .child(format!(
                         "{} · {}",
                         text(&account, "email"),
@@ -882,7 +882,7 @@ impl MailPane {
             panel = panel.child(
                 div()
                     .text_size(mail_text_size(11., &self.snapshot["settings"]))
-                    .text_color(rgb(0x778391))
+                    .text_color(rgb(palette.muted))
                     .child(format!("Connected account: {email}")),
             );
         }
@@ -943,7 +943,7 @@ impl MailPane {
                         div()
                             .flex_shrink_0()
                             .text_size(super::design::ui_scaled_px(9.))
-                            .text_color(rgb(0x7fb2ff))
+                            .text_color(rgb(palette.accent))
                             .child("NEW"),
                     );
                 }
@@ -1182,7 +1182,7 @@ impl MailPane {
                                                     div()
                                                         .flex_shrink_0()
                                                         .text_size(super::design::ui_scaled_px(9.))
-                                                        .text_color(rgb(0x7fb2ff))
+                                                        .text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "accent").or_else(|| crate::design::monarchy_colors().map(|theme| theme.accent)).unwrap_or(0x7fb2ff)))
                                                         .child("NEW"),
                                                 )
                                             })
@@ -1284,7 +1284,8 @@ impl Render for MailPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.active = true;
         let body = if self.settings {
-            self.render_settings(cx)
+            let settings_palette = super::design::palette(&self.snapshot["settings"], window.appearance());
+            self.render_settings(settings_palette, cx)
         } else {
             self.render_inbox(window, cx)
         };
@@ -1372,7 +1373,7 @@ impl Render for MailPane {
             panel = panel.child(
                 div()
                     .text_size(mail_text_size(11., &self.snapshot["settings"]))
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }

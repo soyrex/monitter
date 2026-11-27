@@ -197,6 +197,58 @@ fn other_tasks_and_subagent_sources_do_not_pin_idle_runtime() {
 }
 
 #[test]
+fn model_relaunch_preserves_session_and_independent_collaboration() {
+    let f = Fixture::new("model-relaunch-collaboration");
+    let task = f.task("Claude coordinator", Some("saved-claude-session"));
+    let owner = f.owned_idle_runtime(&task.id);
+    let mut launched = task.clone();
+    launched.provider = "claude".into();
+    launched.model = "old-model".into();
+    owner.record_launch_model_settings(&launched);
+    f.service.mutate(None, |snapshot| {
+        let current = snapshot.tasks.iter_mut().find(|t| t.id == task.id).unwrap();
+        current.provider = "claude".into();
+        current.model = "opus".into();
+        snapshot.subagent_sessions.push(native_subagent(&task.id, "collaboration", "running"));
+        Ok(())
+    }).unwrap();
+
+    assert!(f.service.runtime_for_model(&task.id).unwrap().is_none());
+    assert!(!f.service.has_resident_run(&task.id));
+    let snapshot = f.service.snapshot().unwrap();
+    let current = snapshot.tasks.iter().find(|t| t.id == task.id).unwrap();
+    assert_eq!(current.native_session_id.as_deref(), Some("saved-claude-session"));
+    assert_eq!(current.model, "opus");
+    assert_eq!(snapshot.subagent_sessions[0].status, "running");
+}
+
+#[test]
+fn model_relaunch_keeps_native_child_and_active_owner_protected() {
+    for native_child in [false, true] {
+        let f = Fixture::new("model-relaunch-protected");
+        let task = f.task("Protected owner", Some("saved-session"));
+        let owner = f.owned_idle_runtime(&task.id);
+        let mut launched = task.clone();
+        launched.provider = "claude".into();
+        launched.model = "old-model".into();
+        owner.record_launch_model_settings(&launched);
+        f.service.mutate(None, |snapshot| {
+            let current = snapshot.tasks.iter_mut().find(|t| t.id == task.id).unwrap();
+            current.provider = "claude".into();
+            current.model = "opus".into();
+            if native_child {
+                snapshot.subagent_sessions.push(native_subagent(&task.id, "codex", "running"));
+            }
+            Ok(())
+        }).unwrap();
+        if !native_child { owner.begin_run().unwrap(); }
+        assert!(f.service.runtime_for_model(&task.id).is_err());
+        assert!(!owner.is_retiring());
+        assert!(f.service.has_resident_run(&task.id));
+    }
+}
+
+#[test]
 fn unsupported_resume_is_pinned() {
     let f = Fixture::new("unsupported");
     let task = f.task("Unsupported", Some("native-unsupported"));

@@ -178,7 +178,7 @@ impl VimCommandBar {
             content = content.child(
                 div()
                     .text_size(px(11.))
-                    .text_color(rgb(0xc35b5b))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }

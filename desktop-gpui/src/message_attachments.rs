@@ -740,7 +740,7 @@ impl MessageAttachments {
                 if let Some(PreviewState::Failed(error)) = item.preview.as_ref() {
                     card = card.child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(px(10.))
                             .text_color(rgb(palette.muted))
                             .child(format!("Image preview unavailable: {error}")),
                     );
@@ -764,7 +764,7 @@ impl MessageAttachments {
             body = body.child(
                 div()
                     .text_size(px(10.))
-                    .text_color(rgb(0xd65b5b))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }
@@ -803,7 +803,7 @@ fn attachment_info(data: &AttachmentData, palette: design::Palette, scale: f32) 
             div()
                 .flex_shrink_0()
                 .font_family(crate::design::FONT_MONO)
-                .text_size(px(9.))
+                .text_size(px(10.))
                 .text_color(rgb(palette.muted))
                 .child(format_size(data.size)),
         )

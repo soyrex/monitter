@@ -327,7 +327,16 @@ impl Render for AttachmentPreview {
                     ),
             );
         } else if let Some(error) = &self.error {
-            body = body.child(div().text_color(rgb(0xdc2626)).child(error.clone()));
+            body = body.child(
+                div()
+                    .text_color(rgb(crate::custom_theme_render::ui(
+                        crate::custom_theme_render::dark(),
+                        "error",
+                    )
+                    .or_else(|| crate::design::monarchy_colors().map(|theme| theme.red))
+                    .unwrap_or(0xdc2626)))
+                    .child(error.clone()),
+            );
         } else {
             body = body.child("Loading original image…");
         }

@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
@@ -162,7 +162,7 @@ pub fn resolve_local_provider(provider: &str, configured: &str) -> Result<PathBu
 /// Fallback for installs outside the fixed locations above (mise or nix shims,
 /// distro packages, custom prefixes). The path is returned as found, not
 /// canonicalized, because a shim decides what to run from its own name.
-fn find_on_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
@@ -191,8 +191,8 @@ fn remote_cli<'a>(host: &'a Host, provider: &'a str) -> Result<&'a str, String> 
     })
 }
 
-fn claude_tool_names() -> String {
-    crate::collaboration_mcp::tool_names()
+fn claude_tool_names(enabled_tools: &[String]) -> String {
+    enabled_tools
         .iter()
         // Installation changes every user's future harness context. Claude's
         // automatic allowlist must keep that one tool in its normal prompt.
@@ -268,7 +268,7 @@ fn merge_opencode_mcp_config(existing: Option<&str>, endpoint: &str) -> Result<S
 }
 
 fn codex_args(task: &Task, collaboration_endpoint: Option<&str>) -> Vec<String> {
-    codex_args_with_jev(task, collaboration_endpoint, None, true)
+    codex_args_with_jev(task, collaboration_endpoint, None, true, &crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect::<Vec<_>>())
 }
 
 fn codex_args_with_jev(
@@ -276,6 +276,7 @@ fn codex_args_with_jev(
     collaboration_endpoint: Option<&str>,
     jev_decisions_endpoint: Option<&str>,
     auto_approve_monitter_mcp: bool,
+    enabled_tools: &[String],
 ) -> Vec<String> {
     // These are exec options and must precede the optional resume subcommand.
     let mut args = vec!["exec".into()];
@@ -311,7 +312,7 @@ fn codex_args_with_jev(
         // This only layers the Monitter server over the user's ordinary Codex
         // configuration. Credentials stay in the child environment, never in
         // an argument, event, or shell fragment.
-        let tools = serde_json::to_string(&crate::collaboration_mcp::tool_names())
+        let tools = serde_json::to_string(enabled_tools)
             .unwrap_or_else(|_| "[]".into());
         args.extend([
             "-c".into(),
@@ -499,6 +500,7 @@ environment.pop("CODEX_THREAD_ID", None)
 environment.pop("CODEX_SESSION_ID", None)
 program = os.path.expanduser(sys.argv[2])
 cwd = os.path.expanduser(sys.argv[1])
+environment["PWD"] = os.path.abspath(cwd)
 program_directory = os.path.dirname(program)
 if program_directory:
     current_path = environment.get("PATH", "")
@@ -755,13 +757,14 @@ fn build_command_with_jev_options(
             collaboration.map(|grant| grant.endpoint.as_str()),
             jev_decisions.map(|grant| grant.endpoint.as_str()),
             auto_approve_monitter_mcp,
+            collaboration.map(|grant| grant.enabled_tools.as_slice()).unwrap_or(&[]),
         ),
         "claude" => {
             let mut args = adapters::claude::args(task);
             if let Some(path) = claude_mcp_config_path {
                 args.extend(["--mcp-config".into(), path.to_string_lossy().into_owned()]);
                 if collaboration.is_some() && auto_approve_monitter_mcp {
-                    args.extend(["--allowedTools".into(), claude_tool_names()]);
+                    args.extend(["--allowedTools".into(), claude_tool_names(&collaboration.map(|grant| grant.enabled_tools.as_slice()).unwrap_or(&[]).to_vec())]);
                 }
             } else if let Some(grant) = collaboration {
                 // --mcp-config layers this config over normal Claude settings.
@@ -771,7 +774,7 @@ fn build_command_with_jev_options(
                     claude_mcp_config(&grant.endpoint),
                 ]);
                 if auto_approve_monitter_mcp {
-                    args.extend(["--allowedTools".into(), claude_tool_names()]);
+                    args.extend(["--allowedTools".into(), claude_tool_names(&grant.enabled_tools)]);
                 }
             }
             args
@@ -799,6 +802,11 @@ fn build_command_with_jev_options(
         };
         let mut command = Command::new(executable);
         command.args(&args).current_dir(&task.cwd);
+        if task.provider == "opencode" {
+            // OpenCode 2.x has no --dir flag. Keep its logical directory in
+            // sync with the OS cwd, even when the desktop inherited stale PWD.
+            command.env("PWD", &task.cwd);
+        }
         command
     } else if host.kind == "ssh" {
         let mut command = ssh_command(host);
@@ -1503,6 +1511,34 @@ pub fn parse_codex_subagent_updates(
     }]
 }
 
+/// Claude identifies a child by the Task tool-use ID, not by the root session ID.
+pub fn parse_claude_subagent_updates(value: &Value, parent_task_id: &str) -> Vec<SubagentSessionUpdate> {
+    if value.get("type").and_then(Value::as_str) == Some("tool_result") {
+        let Some(child) = value.get("tool_use_id").and_then(Value::as_str).filter(|id| !id.trim().is_empty()) else { return vec![]; };
+        let failed = value.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        let detail = value.get("content").and_then(Value::as_str).map(str::to_owned);
+        return vec![SubagentSessionUpdate {
+            id: format!("claude:{child}"), source: "claude".into(), parent_task_id: parent_task_id.into(),
+            agent_thread_id: Some(child.into()), status: Some(if failed { "error" } else { "completed" }.into()),
+            result: if failed { None } else { detail.clone() }, error: if failed { detail } else { None }, ..Default::default()
+        }];
+    }
+    let spawn = value.get("type").and_then(Value::as_str) == Some("tool_use")
+        && matches!(value.get("name").and_then(Value::as_str), Some("Task" | "Agent"));
+    let child = if spawn { value.get("id") } else { value.get("parent_tool_use_id") }
+        .and_then(Value::as_str).filter(|id| !id.trim().is_empty());
+    let Some(child) = child else { return vec![]; };
+    let input = value.get("input");
+    vec![SubagentSessionUpdate {
+        id: format!("claude:{child}"), source: "claude".into(), parent_task_id: parent_task_id.into(),
+        agent_thread_id: Some(child.into()),
+        agent_path: input.and_then(|v| v.get("subagent_type")).and_then(Value::as_str).map(str::to_owned),
+        prompt: input.and_then(|v| v.get("prompt")).and_then(Value::as_str).map(str::to_owned),
+        model: input.and_then(|v| v.get("model")).and_then(Value::as_str).map(str::to_owned),
+        status: Some("running".into()), ..Default::default()
+    }]
+}
+
 /// Extract the durable sub-agent facts from an ACP agent's native subagent
 /// protocol extension (currently implemented by claude-agent-acp's Task/Agent
 /// tool handling). Unlike Codex, there is no separately re-queryable thread:
@@ -1808,7 +1844,18 @@ fn parse_codex_events(value: &Value) -> Vec<Parsed> {
     events
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingClaudeSteer {
+    pub queued_message_id: String,
+    pub text: String,
+    pub run_id: String,
+}
+
 pub struct RunControl {
+    // Serializes stdin injection with replay/result processing. Never acquire
+    // this lock inside a service data mutation.
+    pub(crate) claude_pending_steers: Mutex<VecDeque<PendingClaudeSteer>>,
+    pub(crate) claude_promoted_echoes: Mutex<VecDeque<String>>,
     cancelled: AtomicBool,
     // Process lifecycle is deliberately independent from the task's durable
     // status. A completed task may retain a healthy resident transport, while
@@ -1843,7 +1890,7 @@ pub struct RunControl {
     // the registry while its task is completed so a later message can use the
     // same native context rather than creating a --resume subprocess.
     resident: AtomicBool,
-    launch_model_settings: Mutex<Option<(String, Option<crate::model::ModelSettings>)>>,
+    launch_model_settings: Mutex<Option<(String, Option<crate::model::ModelSettings>, String)>>,
     /// Monitter-owned identity for the current provider turn. It is minted on
     /// every send, including later turns on resident transports.
     run_id: Mutex<String>,
@@ -2064,6 +2111,8 @@ impl RunControl {
             app_server_pending_native_turn: Mutex::new(None),
             app_server_queries: Mutex::new(HashMap::new()),
             app_server_steer_requests: Mutex::new(HashMap::new()),
+            claude_pending_steers: Mutex::new(VecDeque::new()),
+            claude_promoted_echoes: Mutex::new(VecDeque::new()),
             acp_steer_requests: Mutex::new(HashMap::new()),
             acp_config_requests: Mutex::new(HashSet::new()),
             acp_turn_reserved: Mutex::new(false),
@@ -2940,7 +2989,8 @@ impl RunControl {
     }
 
     fn has_pending_runtime_request(&self) -> bool {
-        self.runtime_background_processes.lock().map(|processes| !processes.is_empty()).unwrap_or(true)
+        self.has_pending_claude_steers()
+            || self.runtime_background_processes.lock().map(|processes| !processes.is_empty()).unwrap_or(true)
             || self.current_app_server_turn().is_some()
             || self
                 .acp_turn_reserved
@@ -3061,6 +3111,10 @@ impl RunControl {
         self.lifecycle_changed.notify_all();
         true
     }
+    pub(crate) fn has_pending_claude_steers(&self) -> bool {
+        self.claude_pending_steers.try_lock().map(|p| !p.is_empty()).unwrap_or(true)
+    }
+
     pub(crate) fn current_run_id(&self) -> Result<String, String> {
         self.run_id
             .lock()
@@ -3943,14 +3997,17 @@ impl RunControl {
 
     pub(crate) fn record_launch_model_settings(&self, task: &Task) {
         if let Ok(mut settings) = self.launch_model_settings.lock() {
-            *settings = Some((task.model.clone(), task.model_settings.clone()));
+            *settings = Some((task.model.clone(), task.model_settings.clone(), task.sandbox.clone()));
         }
     }
 
     pub(crate) fn needs_model_relaunch(&self, task: &Task) -> Result<bool, String> {
         if !self.is_resident() || matches!(task.provider.as_str(), "codex" | "acp") { return Ok(false); }
         let settings = self.launch_model_settings.lock().map_err(|_| "Runtime model settings lock failed.")?;
-        Ok(settings.as_ref().is_some_and(|(model, settings)| model != &task.model || settings != &task.model_settings))
+        Ok(settings.as_ref().is_some_and(|(model, settings, sandbox)| {
+            model != &task.model || settings != &task.model_settings
+                || (task.provider == "claude" && sandbox != &task.sandbox)
+        }))
     }
 
     pub(crate) fn mark_resident(&self) {
@@ -5209,6 +5266,7 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                 .map(|remote| remote.endpoint.clone())
                 .unwrap_or_else(|| grant.endpoint.clone()),
             token: grant.token.clone(),
+            enabled_tools: grant.enabled_tools.clone(),
         });
         let grant_for_command = command_grant.as_ref();
         let mut claude_config_value = extensions.claude_config();
@@ -5430,6 +5488,10 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                 let complete_claude_turn = provider == "claude"
                                     && value.get("type").and_then(Value::as_str) == Some("result");
                                 if provider == "claude" {
+                                    if adapters::claude::is_user_replay(&value) {
+                                        service.claude_steer_replay(&task, &control, &value);
+                                        continue;
+                                    }
                                     control.observe_claude_background_task(&value);
                                     if let Some((request_id, tool, input, summary, detail, risk)) =
                                         claude_approval(&value)
@@ -5616,7 +5678,7 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                 // current run before making the resident
                                 // transport eligible for its next prompt.
                                 if complete_claude_turn {
-                                    service.complete_resident_turn_outcome(
+                                    service.claude_steer_result(
                                         &task, &control,
                                         value.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                                     );
@@ -5679,6 +5741,9 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
         });
 
         let result = control.wait();
+        // Close steer admission as soon as the native process is reaped, even
+        // while the reader drains its last replay/result records.
+        if task.provider == "claude" { control.resident.store(false, Ordering::SeqCst); }
         if let Some(handle) = stdout_thread {
             let _ = handle.join();
         }
@@ -5881,6 +5946,7 @@ for line in sys.stdin.buffer:
             native_session_id: native.map(str::to_owned),
             status: "idle".into(),
             archived: false,
+            pinned: false,
             created_at: now(),
             updated_at: now(),
             parent_task_id: None,
@@ -6085,6 +6151,12 @@ for line in sys.stdin.buffer:
         assert!(!control.try_retire_idle(Instant::now(), Duration::ZERO), "active/dormant owner cannot be retired for a model switch");
         current.model = "old-model".into();
         assert!(!control.needs_model_relaunch(&current).unwrap(), "selecting the original model does not restart it");
+        current.sandbox = "yolo".into();
+        assert!(control.needs_model_relaunch(&current).unwrap(), "Claude permission changes require a fresh launch");
+        current.sandbox = "read-only".into();
+        current.model_settings = Some(crate::model::ModelSettings { model: current.model.clone(), reasoning_effort: Some("high".into()), fast_mode: None });
+        assert!(control.needs_model_relaunch(&current).unwrap(), "effort changes require a fresh launch");
+        current.model_settings = None;
         current.model = "new-model".into();
         for provider in ["codex", "acp"] {
             current.provider = provider.into();
@@ -7107,8 +7179,9 @@ for line in sys.stdin.buffer:
                 "-c",
                 "mcp_servers.monitter.tools.install_shared_skill.approval_mode=\"prompt\""
             ]));
-        assert!(!claude_tool_names().contains("install_shared_skill"));
-        assert!(claude_tool_names().contains("skills_help"));
+        let all_tools = crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+        assert!(!claude_tool_names(&all_tools).contains("install_shared_skill"));
+        assert!(claude_tool_names(&all_tools).contains("skills_help"));
         assert!(!args.iter().any(|arg| arg.contains("ignore-user-config")));
         assert!(
             args.iter()
@@ -7133,6 +7206,7 @@ for line in sys.stdin.buffer:
             Some("http://127.0.0.1:4444/mcp"),
             Some("http://127.0.0.1:4555/mcp"),
             true,
+            &crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect::<Vec<_>>(),
         );
         let joined = args.join(" ");
         assert!(joined.contains("mcp_servers.monitter.url"));
@@ -7157,6 +7231,7 @@ for line in sys.stdin.buffer:
         let grant = SessionGrant {
             endpoint: "http://127.0.0.1:4444/mcp".into(),
             token: "not-in-argv".into(),
+            enabled_tools: crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect(),
         };
         let command =
             build_command_with_collaboration(&host, &task(None, ""), Some(&grant)).unwrap();
@@ -7196,11 +7271,12 @@ for line in sys.stdin.buffer:
         let grant = SessionGrant {
             endpoint: "http://127.0.0.1:4444/mcp".into(),
             token: "not-in-argv".into(),
+            enabled_tools: crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect(),
         };
         for enabled in [true, false] {
             task.provider = "codex".into();
             task.sandbox = "workspace-write".into();
-            let args = codex_args_with_jev(&task, Some(&grant.endpoint), None, enabled);
+            let args = codex_args_with_jev(&task, Some(&grant.endpoint), None, enabled, &grant.enabled_tools);
             assert!(args.contains(&format!("mcp_servers.monitter.default_tools_approval_mode={:?}",
                 if enabled { "approve" } else { "prompt" })));
             assert!(args.contains(&"mcp_servers.monitter.tools.install_shared_skill.approval_mode=\"prompt\"".into()));
@@ -7214,7 +7290,7 @@ for line in sys.stdin.buffer:
                 assert_eq!(args.contains(&"--allowedTools".into()), enabled);
                 if enabled {
                     let allowed = args.iter().position(|arg| arg == "--allowedTools").unwrap();
-                    assert_eq!(args[allowed + 1], claude_tool_names());
+                    assert_eq!(args[allowed + 1], claude_tool_names(&grant.enabled_tools));
                     assert!(!args[allowed + 1].contains("install_shared_skill"));
                 }
                 assert!(!args.iter().any(|arg| arg.contains("not-in-argv")));
@@ -7232,6 +7308,7 @@ for line in sys.stdin.buffer:
         let grant = SessionGrant {
             endpoint: "http://127.0.0.1:4444/mcp".into(),
             token: "not-in-argv".into(),
+            enabled_tools: crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect(),
         };
         let command = build_command_with_collaboration(&host, &task, Some(&grant)).unwrap();
         let args = command
@@ -7244,7 +7321,7 @@ for line in sys.stdin.buffer:
             claude_mcp_config("http://127.0.0.1:4444/mcp")
         );
         let allowed = args.iter().position(|arg| arg == "--allowedTools").unwrap();
-        assert_eq!(args[allowed + 1], claude_tool_names());
+        assert_eq!(args[allowed + 1], claude_tool_names(&grant.enabled_tools));
         assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
         assert!(!args.iter().any(|arg| arg.contains("not-in-argv")));
     }
@@ -7271,6 +7348,7 @@ for line in sys.stdin.buffer:
         let grant = SessionGrant {
             endpoint: "http://127.0.0.1:4444/mcp".into(),
             token: "not-in-argv".into(),
+            enabled_tools: crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect(),
         };
         let command = build_command_with_collaboration(&host, &task, Some(&grant)).unwrap();
         let environment = command
@@ -7295,6 +7373,39 @@ for line in sys.stdin.buffer:
                 .any(|(key, value)| key == "OPENCODE_CONFIG_CONTENT"
                     && value.as_deref().unwrap_or_default().contains("approval"))
         );
+    }
+
+    #[test]
+    fn opencode_local_launch_sets_cwd_and_pwd_without_directory_flag() {
+        let mut host = host("local");
+        host.opencode_path = std::env::current_exe().unwrap().display().to_string();
+        let mut task = task(None, "");
+        task.provider = "opencode".into();
+        task.sandbox = "harness-configured".into();
+        task.cwd = "/tmp/project with spaces".into();
+        let command = build_command_with_collaboration(&host, &task, None).unwrap();
+        assert_eq!(command.get_current_dir(), Some(Path::new(&task.cwd)));
+        assert!(command.get_envs().any(|(key, value)|
+            key == "PWD" && value == Some(std::ffi::OsStr::new(&task.cwd))));
+        assert!(!command.get_args().any(|arg| arg == "--dir"));
+    }
+
+    #[test]
+    fn opencode_remote_launch_replaces_stale_pwd_with_task_directory() {
+        let cwd = fs::canonicalize("/tmp").unwrap();
+        let mut child = Command::new("python3")
+            .args(["-c", REMOTE_SUPERVISOR, cwd.to_str().unwrap(), "python3", "-c",
+                "import os,sys; sys.stdin.buffer.read(); print(os.getcwd()); print(os.environ['PWD'])"])
+            .env("PWD", "/stale/desktop/directory")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"MONITTER/1 2\nok").unwrap();
+        let mut output = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(output.lines().collect::<Vec<_>>(), [cwd.to_str().unwrap(); 2]);
     }
 
     #[test]
@@ -7820,7 +7931,7 @@ for line in sys.stdin.buffer:
             Ok(serde_json::json!({"caller":task,"tool":tool}))
         }))
         .unwrap();
-        let grant = broker.session("ssh-proof");
+        let grant = broker.session("ssh-proof", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let control = RunControl::new(false);
         let remote = prepare_remote_collaboration(&host, &grant.endpoint, &control).unwrap();
         let endpoint = remote.endpoint.clone();

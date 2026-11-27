@@ -405,7 +405,7 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   </div>
 {/if}
 <section class="conversation" bind:this={conversationRoot}>
-    <SparkleField active={task.status === 'running'} animation={snapshot.settings.activityAnimation ?? 'sparkles'} pane />
+    <SparkleField active={task.status === 'running'} animation={snapshot.settings.activityAnimation ?? 'sparkles'} extent={snapshot.settings.activityAnimationExtent ?? 20} pane />
     <TaskActivity goal={null} onclear={onClearGoal} tools={computerTools} onstop={onStop} disabled={busy} />
     {#if inboxView && nativeDesktopInbox}
       <div class="mail-inbox-surface" aria-label="Mail inbox">

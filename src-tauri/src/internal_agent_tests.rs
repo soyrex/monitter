@@ -154,11 +154,13 @@ fn internal_admin_reports_readable_error_when_persisted_state_has_multiple() {
     snapshot.agents.push(crate::model::Agent {
         id: crate::id(),
         internal: true,
+        model_curation: None,
         ..snapshot.agents[0].clone()
     });
     snapshot.agents.push(crate::model::Agent {
         id: crate::id(),
         internal: true,
+        model_curation: None,
         ..snapshot.agents[0].clone()
     });
     let json = serde_json::to_string(&snapshot).unwrap();
@@ -926,4 +928,63 @@ fn lan_invoke_delete_agent_archives_by_default() {
         archived.archived_agent_name.as_deref(),
         Some(agent.name.as_str())
     );
+}
+
+fn curation(scope: &str, id: &str, enabled: bool, note: Option<&str>) -> crate::model::ModelCurationEntry {
+    crate::model::ModelCurationEntry {
+        scope: scope.into(),
+        model_id: id.into(),
+        enabled,
+        note: note.map(str::to_string),
+    }
+}
+
+#[test]
+fn model_curation_persists_per_agent_and_survives_omitted_saves_and_reopen() {
+    let root = std::env::temp_dir().join(format!("monitter-model-curation-{}", crate::id()));
+    let service = Service::open(None, root.clone()).unwrap();
+    let first = service.snapshot().unwrap().agents.into_iter().find(|a| !a.internal).unwrap();
+    let mut second = first.clone();
+    second.id = String::new();
+    second.name = "Second".into();
+    second.model_curation = Some(vec![
+        curation("s", "b", true, Some("Design implementation")),
+        curation("s", "a", false, None),
+    ]);
+    service.save_agent(second).unwrap();
+    let mut edited = first.clone();
+    edited.model_curation = Some(vec![
+        curation("s", "a", true, Some("Design concepting")),
+        curation("s", "b", false, None),
+        curation("s", "c", true, None), // default entry is dropped
+    ]);
+    service.save_agent(edited).unwrap();
+    let agents = service.snapshot().unwrap().agents;
+    let one = agents.iter().find(|a| a.id == first.id).unwrap();
+    let two = agents.iter().find(|a| a.name == "Second").unwrap();
+    assert_eq!(one.model_curation.as_ref().unwrap().len(), 2);
+    assert_ne!(one.model_curation, two.model_curation);
+
+    // A client that omits the field (older mobile/web) must not erase it.
+    let mut omitted = one.clone();
+    omitted.description = "renamed by an older client".into();
+    omitted.model_curation = None;
+    service.save_agent(omitted).unwrap();
+    let kept = service.snapshot().unwrap().agents.into_iter().find(|a| a.id == first.id).unwrap();
+    assert_eq!(kept.model_curation, one.model_curation);
+
+    // Invalid notes are rejected visibly and change nothing.
+    let mut bad = kept.clone();
+    bad.model_curation = Some(vec![curation("s", "a", true, Some(&"x".repeat(500)))]);
+    assert!(service.save_agent(bad).is_err());
+
+    // Reopening from disk keeps both agents' independent choices.
+    service.cleanup();
+    drop(service);
+    let reopened = Service::open(None, root.clone()).unwrap();
+    let agents = reopened.snapshot().unwrap().agents;
+    assert_eq!(agents.iter().find(|a| a.id == first.id).unwrap().model_curation, kept.model_curation);
+    assert_eq!(agents.iter().find(|a| a.name == "Second").unwrap().model_curation, two.model_curation);
+    reopened.cleanup();
+    let _ = fs::remove_dir_all(&root);
 }

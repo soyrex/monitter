@@ -26,10 +26,17 @@ pub type GuidanceProvider = dyn Fn(&str) -> String + Send + Sync + 'static;
 pub struct SessionGrant {
     pub endpoint: String,
     pub token: String,
+    /// Tools advertised to this bearer grant. The service still authorizes each call.
+    pub enabled_tools: Vec<String>,
+}
+#[derive(Clone)]
+struct GrantIdentity {
+    task: String,
+    enabled_tools: Vec<String>,
 }
 pub struct Broker {
     endpoint: String,
-    grants: Arc<Mutex<HashMap<String, String>>>,
+    grants: Arc<Mutex<HashMap<String, GrantIdentity>>>,
     running: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
 }
@@ -65,6 +72,7 @@ impl Broker {
         let grants = Arc::new(Mutex::new(HashMap::new()));
         let running = Arc::new(AtomicBool::new(true));
         let active = Arc::new(AtomicUsize::new(0));
+        let inflight = Arc::new(Mutex::new(HashMap::<(String, String), Arc<AtomicBool>>::new()));
         let g = grants.clone();
         let r = running.clone();
         let a = active.clone();
@@ -92,8 +100,9 @@ impl Broker {
                             let handler = handler.clone();
                             let guidance = guidance.clone();
                             let active = a.clone();
+                            let inflight = inflight.clone();
                             thread::spawn(move || {
-                                serve(stream, grants, handler, guidance, catalogue);
+                                serve(stream, grants, inflight, handler, guidance, catalogue);
                                 active.fetch_sub(1, Ordering::Release);
                             });
                         }
@@ -112,14 +121,15 @@ impl Broker {
             listener: Some(listener),
         })
     }
-    pub fn session(&self, task: &str) -> SessionGrant {
+    pub fn session(&self, task: &str, enabled_tools: Vec<String>) -> SessionGrant {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         if let Ok(mut g) = self.grants.lock() {
-            g.insert(token.clone(), task.into());
+            g.insert(token.clone(), GrantIdentity { task: task.into(), enabled_tools: enabled_tools.clone() });
         }
         SessionGrant {
             endpoint: self.endpoint.clone(),
             token,
+            enabled_tools,
         }
     }
     pub fn revoke(&self, token: &str) {
@@ -159,7 +169,8 @@ struct Request {
 }
 fn serve(
     mut s: TcpStream,
-    grants: Arc<Mutex<HashMap<String, String>>>,
+    grants: Arc<Mutex<HashMap<String, GrantIdentity>>>,
+    inflight: Arc<Mutex<HashMap<(String, String), Arc<AtomicBool>>>>,
     handler: Arc<Handler>,
     guidance: Arc<GuidanceProvider>,
     catalogue: Catalogue,
@@ -173,7 +184,7 @@ fn serve(
             return;
         }
     };
-    let Some(task) = grants.lock().ok().and_then(|g| g.get(&req.token).cloned()) else {
+    let Some(grant) = grants.lock().ok().and_then(|g| g.get(&req.token).cloned()) else {
         let _ = write_response(
             s,
             401,
@@ -181,6 +192,7 @@ fn serve(
         );
         return;
     };
+    let task = grant.task;
     if req.method == "GET" {
         let _ = write_response(
             s,
@@ -227,7 +239,7 @@ fn serve(
             let replies: Vec<Value> = batch.iter().filter_map(|v| match catalogue {
                 Catalogue::Collaboration => {
                     let board_guidance = if v.get("method").and_then(Value::as_str) == Some("initialize") { guidance(&task) } else { String::new() };
-                    collaboration_mcp::dispatch_with_guidance(&task, &*handler, v.clone(), &board_guidance)
+                    dispatch_grant(v.clone(), &task, &grant.enabled_tools, &*handler, &board_guidance, &req.token, &grants, &inflight)
                 }
                 Catalogue::JevDecisions => jev_decisions_mcp::dispatch(&task, &*handler, v.clone()),
                 Catalogue::Mail => mail_mcp::dispatch(&task, &*handler, v.clone()),
@@ -242,13 +254,119 @@ fn serve(
         match catalogue {
             Catalogue::Collaboration => {
                 let board_guidance = if parsed.get("method").and_then(Value::as_str) == Some("initialize") { guidance(&task) } else { String::new() };
-                collaboration_mcp::dispatch_with_guidance(&task, &*handler, parsed, &board_guidance)
+                dispatch_grant(parsed, &task, &grant.enabled_tools, &*handler, &board_guidance, &req.token, &grants, &inflight)
             }
             Catalogue::JevDecisions => jev_decisions_mcp::dispatch(&task, &*handler, parsed),
             Catalogue::Mail => mail_mcp::dispatch(&task, &*handler, parsed),
         }
     };
     let _ = write_response(s, if out.is_some() { 200 } else { 202 }, out);
+}
+
+type InflightChains = Mutex<HashMap<(String, String), Arc<AtomicBool>>>;
+
+// Dropping the registration also removes it during unwinding from a handler.
+struct ChainRegistration<'a> {
+    inflight: &'a InflightChains,
+    key: (String, String),
+    cancelled: Arc<AtomicBool>,
+}
+impl Drop for ChainRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.inflight.lock() { active.remove(&self.key); }
+    }
+}
+fn supported_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+fn dispatch_grant(message: Value, task: &str, enabled_tools: &[String], handler: &Handler, guidance: &str,
+    token: &str, grants: &Mutex<HashMap<String, GrantIdentity>>,
+    inflight: &InflightChains) -> Option<Value> {
+    let method = match message.get("method").and_then(Value::as_str) {
+        Some("tools/call") => Some("tools/call"),
+        Some("tools/list") => Some("tools/list"),
+        Some("initialize") => Some("initialize"),
+        Some("notifications/cancelled") => Some("notifications/cancelled"),
+        Some("resources/list") => Some("resources/list"),
+        Some("resources/read") => Some("resources/read"),
+        _ => None,
+    };
+    if method == Some("notifications/cancelled") && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && message.get("id").is_none() {
+        if let Some(id) = message.pointer("/params/requestId").filter(|id| supported_request_id(id)) {
+            let key = (token.to_owned(), id.to_string());
+            if let Ok(active) = inflight.lock() {
+                if let Some(cancelled) = active.get(&key) { cancelled.store(true, Ordering::Release); }
+            }
+        }
+        return None;
+    }
+    if method == Some("tools/call") {
+        let name = message.pointer("/params/name").and_then(Value::as_str);
+        if name.is_none_or(|name| !enabled_tools.iter().any(|enabled| enabled == name)) {
+            if message.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && message.get("id").is_none() {
+                return None;
+            }
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Tool is not enabled for this grant."}}));
+        }
+    }
+    if matches!(method, Some("resources/list" | "resources/read"))
+        && !enabled_tools.iter().any(|name| name == "get_report_styles")
+    {
+        if message.get("jsonrpc").and_then(Value::as_str) == Some("2.0") && message.get("id").is_none() {
+            return None;
+        }
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Resource access is not enabled for this grant."}}));
+    }
+    let chain = method == Some("tools/call") && message.pointer("/params/name").and_then(Value::as_str) == Some("run_tool_chain");
+    let mut response = if chain {
+        let Some(id) = message.get("id") else { return None };
+        if !supported_request_id(id) {
+            return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"A chain requires a string or integer request id."}}));
+        }
+        let key = (token.to_owned(), id.to_string());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let Ok(mut active) = inflight.lock() else {
+                return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Could not register request."}}));
+            };
+            if active.contains_key(&key) {
+                return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Request id is already in use."}}));
+            }
+            active.insert(key.clone(), cancelled.clone());
+        }
+        let registration = ChainRegistration { inflight, key, cancelled };
+        let authorized = |name: &str| {
+            !registration.cancelled.load(Ordering::Acquire) && grants.lock().ok().is_some_and(|g| {
+                g.get(token).is_some_and(|grant| grant.task == task
+                    && grant.enabled_tools.iter().any(|tool| tool == name)
+                    && grant.enabled_tools.iter().any(|tool| tool == "run_tool_chain"))
+            })
+        };
+        collaboration_mcp::dispatch_with_guidance(task, handler, message, guidance, &authorized)?
+    } else {
+        collaboration_mcp::dispatch_with_guidance(task, handler, message, guidance, &|_| false)?
+    };
+    if method == Some("initialize")
+        && !enabled_tools.iter().any(|name| name == "get_report_styles")
+    {
+        if let Some(result) = response.pointer_mut("/result") {
+            if let Some(capabilities) = result.get_mut("capabilities").and_then(Value::as_object_mut) {
+                capabilities.remove("resources");
+            }
+            if let Some(instructions) = result.get_mut("instructions") {
+                *instructions = Value::String("Use interface_settings_get to inspect current values and the returned schema. Change interface settings only when requested by the user. For settings or appearance, pass the latest expected_revision to interface_settings_update; device updates change one property per call and require a running native GUI. Use interface_theme_get/list for custom theme schemas/revisions; capture, update and save a named theme only when requested. Theme writes require expected_revision. Disable restores base appearance; revert restores the previous draft.".into());
+            }
+        }
+    }
+    if method == Some("tools/list") {
+        if let Some(tools) = response.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| tool.get("name").and_then(Value::as_str).is_some_and(|name| enabled_tools.iter().any(|enabled| enabled == name)));
+        }
+    }
+    Some(response)
 }
 fn read_request(s: &mut TcpStream) -> Result<Request, (u16, String)> {
     let mut input = Vec::new();
@@ -496,7 +614,7 @@ mod tests {
             assert_eq!(name, "build_queue_list");
             Ok(json!({"requests": [], "runs": [], "summary": payload}))
         })).unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let response = call(&g.endpoint, &g.token, json!({"jsonrpc": "2.0",
             "id": "queue", "method": "tools/call",
             "params": {"name": "build_queue_list", "arguments": {}}}));
@@ -534,7 +652,7 @@ mod tests {
             Ok(json!({"task":task}))
         }))
         .unwrap();
-        let g = b.session("caller");
+        let g = b.session("caller", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         assert!(call(
             &g.endpoint,
             "no",
@@ -556,10 +674,29 @@ mod tests {
         )
         .starts_with("HTTP/1.1 401"));
     }
+
+    #[test]
+    fn interface_settings_grant_only_advertises_and_invokes_its_two_tools() {
+        let b = Broker::start(Arc::new(|_, name, _| Ok(json!({"called":name})))).unwrap();
+        let grant = b.session("settings-only", vec!["interface_settings_get".into(), "interface_settings_update".into()]);
+        let listing = call(&grant.endpoint, &grant.token, json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
+        let (_, body) = listing.split_once("\r\n\r\n").unwrap();
+        let listed: Value = serde_json::from_str(body).unwrap();
+        let names = listed.pointer("/result/tools").and_then(Value::as_array).unwrap().iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str)).collect::<Vec<_>>();
+        assert_eq!(names, ["interface_settings_get", "interface_settings_update"]);
+
+        let allowed = call(&grant.endpoint, &grant.token, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"interface_settings_get","arguments":{}}}));
+        assert!(allowed.contains("interface_settings_get"));
+        let denied = call(&grant.endpoint, &grant.token, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate_task","arguments":{}}}));
+        assert!(denied.contains("Tool is not enabled for this grant."));
+        let resources = call(&grant.endpoint, &grant.token, json!({"jsonrpc":"2.0","id":4,"method":"resources/list","params":{}}));
+        assert!(resources.contains("Resource access is not enabled for this grant."));
+    }
     #[test]
     fn origin_get_and_malformed() {
         let b = Broker::start(Arc::new(|_, _, _| Ok(json!({})))).unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         assert!(raw(&g.endpoint,"POST /mcp HTTP/1.1\r\nAuthorization: Bearer x\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}").starts_with("HTTP/1.1 403"));
         assert!(call(
             &g.endpoint,
@@ -583,7 +720,7 @@ mod tests {
             Err("Choose a permitted recipient.".into())
         }))
         .unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         assert!(raw(&g.endpoint, &format!("POST /mcp HTTP/1.1\r\nHost: example.test\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", g.token, body.len())).starts_with("HTTP/1.1 400"));
         assert!(raw(&g.endpoint, &format!("POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: text/plain\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", g.token, body.len())).starts_with("HTTP/1.1 415"));
@@ -600,7 +737,7 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_oversized_http_input_before_dispatch() {
         let b = Broker::start(Arc::new(|_, _, _| Ok(json!({})))).unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let headers = format!(
             "Host: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n",
             g.token
@@ -627,7 +764,7 @@ mod tests {
     #[test]
     fn version_and_batch_rules_are_explicit() {
         let b = Broker::start(Arc::new(|_, _, _| Ok(json!({})))).unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#;
         let request = |version: &str| {
             raw(&g.endpoint, &format!(
@@ -644,7 +781,7 @@ mod tests {
     #[test]
     fn fragmented_json_request_is_read_to_completion() {
         let b = Broker::start(Arc::new(|_, _, _| Ok(json!({"ok":true})))).unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
         let mut stream = TcpStream::connect(addr(&g.endpoint)).unwrap();
         write!(stream, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n", g.token, body.len()).unwrap();
@@ -656,6 +793,99 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     }
 
+    fn chain_request(id: i32) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_tool_chain","arguments":{
+            "steps":[{"tool":"list_agents","arguments":{}},{"tool":"project_roster_list","arguments":{}}],
+            "output":{"names":{"step":0,"pointer":"/names"}}
+        }}})
+    }
+    fn rpc_body(response: &str) -> Value {
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+    #[test]
+    fn tool_chain_scope_and_projection() {
+        let b = Broker::start(Arc::new(|task, name, _| {
+            assert_eq!(task, "caller");
+            Ok(match name {
+            "list_agents" => json!({"names":["Ada"],"secret":"hidden"}),
+            _ => json!({"roster":[]}),
+        }) })).unwrap();
+        let limited = b.session("caller", vec!["run_tool_chain".into(), "list_agents".into()]);
+        let names = |g: &SessionGrant| {
+            let listing = rpc_body(&call(&g.endpoint, &g.token, json!({"jsonrpc":"2.0","id":9,"method":"tools/list"})));
+            listing["result"]["tools"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+        };
+        assert!(names(&limited).contains(&"run_tool_chain".to_owned()));
+        let restricted = b.session("caller", vec!["list_agents".into()]);
+        assert!(!names(&restricted).contains(&"run_tool_chain".to_owned()));
+        let denied = rpc_body(&call(&limited.endpoint, &limited.token, chain_request(1)));
+        assert!(denied.get("error").is_some() || denied.pointer("/result/isError") == Some(&json!(true)));
+        let full = b.session("caller", vec!["run_tool_chain".into(), "list_agents".into(), "project_roster_list".into()]);
+        assert!(names(&full).contains(&"run_tool_chain".to_owned()));
+        for invalid in [Value::Null, json!(1.5)] {
+            let mut request = chain_request(3);
+            request["id"] = invalid;
+            assert_eq!(rpc_body(&call(&full.endpoint, &full.token, request))["error"]["code"], -32600);
+        }
+        let reply = rpc_body(&call(&full.endpoint, &full.token, chain_request(2)));
+        let result: Value = serde_json::from_str(reply.pointer("/result/content/0/text").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(result, json!({"names":["Ada"]}));
+    }
+    #[test]
+    fn tool_chain_revocation_and_cancel_stop_before_next_step() {
+        for cancel in [false, true] {
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (seen, gate, count) = (entered.clone(), release.clone(), calls.clone());
+            let b = Broker::start(Arc::new(move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                seen.store(true, Ordering::Release);
+                while !gate.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(1)); }
+                Ok(json!({"names":["Ada"],"secret":"hidden"}))
+            })).unwrap();
+            let g = b.session("caller", vec!["run_tool_chain".into(), "list_agents".into(), "project_roster_list".into()]);
+            let (endpoint, token) = (g.endpoint.clone(), g.token.clone());
+            let request = thread::spawn(move || call(&endpoint, &token, chain_request(42)));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !entered.load(Ordering::Acquire) { assert!(Instant::now() < deadline); thread::sleep(Duration::from_millis(1)); }
+            if cancel {
+                // Another grant cannot cancel this request, even with the same id.
+                let other = b.session("other", vec!["run_tool_chain".into()]);
+                assert!(call(&other.endpoint, &other.token, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}})).starts_with("HTTP/1.1 202"));
+                assert!(call(&g.endpoint, &g.token, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}})).starts_with("HTTP/1.1 202"));
+            } else { b.revoke(&g.token); }
+            release.store(true, Ordering::Release);
+            let response = request.join().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let reply = rpc_body(&response);
+            assert!(reply.get("error").is_some() || reply.pointer("/result/isError") == Some(&json!(true)));
+            assert!(!response.contains("Ada") && !response.contains("hidden"));
+        }
+    }
+    #[test]
+    fn tool_chain_cancel_is_scoped_to_original_grant() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (seen, gate) = (entered.clone(), release.clone());
+        let b = Broker::start(Arc::new(move |task, _, _| {
+            assert_eq!(task, "caller");
+            seen.store(true, Ordering::Release);
+            while !gate.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(1)); }
+            Ok(json!({"names":["Ada"]}))
+        })).unwrap();
+        let g = b.session("caller", vec!["run_tool_chain".into(), "list_agents".into(), "project_roster_list".into()]);
+        let other = b.session("other", vec!["run_tool_chain".into()]);
+        let (endpoint, token) = (g.endpoint.clone(), g.token.clone());
+        let request = thread::spawn(move || call(&endpoint, &token, chain_request(42)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) { assert!(Instant::now() < deadline); thread::sleep(Duration::from_millis(1)); }
+        assert!(call(&other.endpoint, &other.token, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}})).starts_with("HTTP/1.1 202"));
+        release.store(true, Ordering::Release);
+        let reply = rpc_body(&request.join().unwrap());
+        let result: Value = serde_json::from_str(reply.pointer("/result/content/0/text").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(result, json!({"names":["Ada"]}));
+    }
     #[test]
     fn concurrency_is_bounded() {
         let entered = Arc::new(AtomicUsize::new(0));
@@ -670,7 +900,7 @@ mod tests {
             Ok(json!({}))
         }))
         .unwrap();
-        let g = b.session("x");
+        let g = b.session("x", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let mut streams = Vec::new();
         for _ in 0..MAX_CONCURRENT {
             let mut stream = TcpStream::connect(addr(&g.endpoint)).unwrap();

@@ -342,7 +342,7 @@ impl PaneApprovals {
             body = body.child(
                 div()
                     .text_size(detail_size)
-                    .text_color(rgb(0xc44c79))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Approval rule was not revoked: {error}")),
             );
         }

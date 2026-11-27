@@ -69,6 +69,12 @@ gpui-component = { path = "vendor/gpui-component" }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+# Test macros need the same GPUI crate identity that Kit reexports.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_wgpu = { path = "vendor/gpui-fast/crates/gpui_wgpu", features = ["test-support"] }
+naga = { version = "29.0.4", features = ["wgsl-in"] }
+gpui-pre = { version = "=0.3.7", features = ["frame-capture"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "=1.10.1"
 gpui-pre = { version = "=0.3.7", features = ["frame-capture"] }

@@ -444,6 +444,7 @@ mod tests {
         assert!(!runtime.has_http());
         runtime.attach_mail(crate::collaboration_transport::SessionGrant {
             endpoint: "http://127.0.0.1:1234/mcp".into(), token: "task-capability".into(),
+            enabled_tools: vec!["mail_accounts".into(), "mail_search".into(), "mail_read".into(), "mail_thread".into()],
         });
         assert!(runtime.has_http());
         assert!(runtime.prompt("request").contains("read-only access"));

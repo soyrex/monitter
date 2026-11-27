@@ -96,14 +96,16 @@ fn compact_token_count(value: u64) -> String {
 }
 fn accounting(goal: &Value) -> Option<String> {
     let used = goal["tokensUsed"].as_u64()?;
-    Some(match goal["tokenBudget"].as_u64().filter(|budget| *budget > 0) {
-        Some(budget) => format!(
-            "{} / {} tokens",
-            compact_token_count(used),
-            compact_token_count(budget)
-        ),
-        None => format!("{} tokens", compact_token_count(used)),
-    })
+    Some(
+        match goal["tokenBudget"].as_u64().filter(|budget| *budget > 0) {
+            Some(budget) => format!(
+                "{} / {} tokens",
+                compact_token_count(used),
+                compact_token_count(budget)
+            ),
+            None => format!("{} tokens", compact_token_count(used)),
+        },
+    )
 }
 
 pub(super) fn render(view: &TaskActivityPane, palette: design::Palette, ratio: f32) -> AnyElement {
@@ -137,10 +139,17 @@ pub(super) fn render(view: &TaskActivityPane, palette: design::Palette, ratio: f
         .rounded_full()
         .border_1()
         .border_color(rgb(palette.line))
-        .bg(crate::surface_blend::floating_control_background(palette.panel, true))
+        .bg(crate::surface_blend::floating_control_background(
+            palette.panel,
+            true,
+        ))
         .text_size(px(11. * ratio))
         .line_height(px(14. * ratio))
-        .text_color(rgb(if active { palette.accent } else { palette.muted }))
+        .text_color(rgb(if active {
+            palette.accent
+        } else {
+            palette.muted
+        }))
         .child(Icon::default().data(icon_assets::Goal.1).with_size(px(13.)))
         .child(
             div()
@@ -206,12 +215,16 @@ mod tests {
         assert_eq!(status_label("budgetLimited"), "budget reached");
     }
     #[test]
-    fn watch_goal_reads_discover_new_goals_and_stop_when_watch_closes() {
+    fn goal_discovery_continues_in_running_chat_and_stops_in_idle_chat() {
         assert_eq!(
             read_delay(true, None, false, 0),
             Some(Duration::from_secs(60))
         );
-        assert_eq!(read_delay(false, None, true, 0), None);
+        assert_eq!(
+            read_delay(false, None, true, 0),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(read_delay(false, None, false, 0), None);
         assert_eq!(
             read_delay(true, None, true, 3),
             Some(Duration::from_secs(240))

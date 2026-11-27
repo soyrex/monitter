@@ -1336,6 +1336,8 @@ fn safe_jev_error(error: &str) -> String {
     let lower = error.to_lowercase();
     if lower.contains("no typesafe_api_key or jev_api_key") {
         "Add TYPESAFE_API_KEY in Settings > Environment & Secrets.".into()
+    } else if lower.contains("secret service") {
+        "Monitter could not read the System One credential from Secret Service.".into()
     } else if lower.contains("keychain") || lower.contains("credential cache") {
         "Monitter could not read the System One credential from macOS Keychain.".into()
     } else if lower.contains("not configured") || lower.contains("api key") {
@@ -1956,7 +1958,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_rejects_aggregate_state_that_cannot_fit_one_jev_request() {
+    fn batch_rejects_classification_chunk_that_exceeds_state_limit() {
         let mut source = input();
         let template = source.messages[0].clone();
         let long_address = "x".repeat(MAX_ADDRESS_BYTES);
@@ -1971,7 +1973,7 @@ mod tests {
             .collect();
 
         let error = validate_batch(&source).unwrap_err();
-        assert!(error.contains("one System One request") || error.contains("System One's 64 KiB state limit"));
+        assert_eq!(error, "A normalized mail classification chunk exceeds System One's state limit.");
     }
 
     #[test]
@@ -2269,6 +2271,10 @@ mod tests {
                 "Monitter Environment & Secrets has no TYPESAFE_API_KEY or JEV_API_KEY entry."
             ),
             "Add TYPESAFE_API_KEY in Settings > Environment & Secrets."
+        );
+        assert_eq!(
+            safe_jev_error("Cannot access the Secret Service for Environment & Secrets."),
+            "Monitter could not read the System One credential from Secret Service."
         );
         assert_eq!(
             safe_jev_error("Cannot access the macOS Keychain for Environment & Secrets."),

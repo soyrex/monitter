@@ -17,17 +17,16 @@ gpui_kit::actions!(
 
 pub fn install(cx: &mut App) {
     cx.bind_keys([
-        crate::platform_keys::new("cmd-,", OpenSettings, None),
+        crate::platform_keys::with_super("cmd-,", OpenSettings, None),
+        crate::platform_keys::with_super("cmd-shift-l", LockSession, None),
         #[cfg(target_os = "macos")]
-        crate::platform_keys::new("cmd-shift-l", LockSession, None),
-        #[cfg(not(target_os = "macos"))]
-        crate::platform_keys::new("ctrl-shift-l", LockSession, None),
-        KeyBinding::new("cmd-h", HideApp, None),
-        KeyBinding::new("alt-cmd-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        crate::platform_keys::new("ctrl-cmd-f", Fullscreen, None),
-        crate::platform_keys::new("cmd-enter", Fullscreen, None),
-    ]);
+        crate::platform_keys::with_super("ctrl-shift-l", LockSession, None),
+        vec![KeyBinding::new("cmd-h", HideApp, None)],
+        vec![KeyBinding::new("alt-cmd-h", HideOthers, None)],
+        vec![KeyBinding::new("cmd-m", Minimize, None)],
+        crate::platform_keys::with_super("ctrl-cmd-f", Fullscreen, None),
+        crate::platform_keys::with_super("cmd-enter", Fullscreen, None),
+    ].into_iter().flatten());
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

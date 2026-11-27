@@ -12,12 +12,11 @@
 //! hashed whole, it would dirty every tile of a repaint at a new offset.
 
 use crate::{
-    AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Point, ScaledPixels, Scene,
-    TileCoord, TransformationMatrix,
     fast::layers::scene::{drawn_bounds, translate_primitive, visible_bounds},
     point,
     scene::{PaintOperation, Primitive},
-    size,
+    size, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Point, ScaledPixels,
+    Scene, TileCoord, TransformationMatrix,
 };
 use collections::{FxHashMap, FxHasher};
 use std::hash::Hasher;
@@ -319,19 +318,25 @@ fn hash_mask(mask: &ContentMask<ScaledPixels>, tile: &Bounds<ScaledPixels>, hash
     #[cfg(target_os = "macos")]
     {
         hash_bounds(&mask.rounded_bounds, hasher);
-        for value in [
-            mask.rounded_radius,
-            mask.fade_top,
-            mask.fade_bottom,
-            mask.fade_height,
-            mask.fade_bottom_height,
-            mask.fade_left,
-            mask.fade_right,
-            mask.fade_left_height,
-            mask.fade_right_height,
-        ] {
-            hash_f32(value.0, hasher);
-        }
+        hash_f32(mask.rounded_radius.0, hasher);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_arch = "wasm32"
+    ))]
+    for value in [
+        mask.fade_top,
+        mask.fade_bottom,
+        mask.fade_height,
+        mask.fade_bottom_height,
+        mask.fade_left,
+        mask.fade_right,
+        mask.fade_left_height,
+        mask.fade_right_height,
+    ] {
+        hash_f32(value.0, hasher);
     }
 }
 

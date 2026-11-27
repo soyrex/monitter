@@ -4,6 +4,50 @@
   "mobilePolicy": "unchanged",
   "features": [
     {
+      "id": "project_orchestrator_20261114",
+      "sourcePaths": [
+        "src-tauri/src/project_orchestrator.rs",
+        "src-tauri/src/scheduler_impl.rs",
+        "src-tauri/src/experimental_desktop.rs",
+        "src-tauri/src/experimental_desktop_ipc.rs",
+        "desktop-gpui/src/workspace.rs"
+      ],
+      "status": "implemented_unverified",
+      "evidence": "Owner-local project coordinator assignment, explicit mandate, paused configuration, bounded change-driven cycles, retained normal harness task, collaboration/model discovery guidance, build/idea/task/plan awareness and project conversation navigation. Seven backend lifecycle/large-project tests and one native GPUI project-switch/draft-preservation test passed; check:gpui passed before final overview ordering refinement. Corrective release passed (6m54s), including final overview ordering. No live provider orchestration or production restart performed."
+    },
+    {
+      "id": "small_window_and_design_token_pass_20261111",
+      "sourcePaths": [
+        "desktop-gpui/src/main.rs",
+        "desktop-gpui/src/window_state.rs",
+        "desktop-gpui/src/workspace_tabs.rs",
+        "desktop-gpui/src/empty_pane.rs",
+        "desktop-gpui/src/command_palette.rs",
+        "desktop-gpui/src/agents.rs",
+        "desktop-gpui/src/schedules.rs",
+        "desktop-gpui/src/channels.rs",
+        "desktop-gpui/src/design.rs"
+      ],
+      "status": "implemented_unverified",
+      "evidence": "Small-window pass: 420x320 window minimum and restore floor; sidebar presentation capped at 40% of the window, icon rail below 560 and hidden below 420 design px without changing the saved preference; workspace bar is a flex row whose tab strip cannot cover controls and drops low-priority controls by bar width (hidden ones reachable from the command palette); empty-pane actions wrap to 2x2 then icon-only; command palette, notification, admin activity, fork dialog and workspace icon grid clamp to the viewport; Agents, Schedules and Channels stack their list above the editor when narrow. Design-token pass: roughly 60 hard-coded error/status/surface colours replaced by Palette values, 9px text raised to 10px, pane header insets moved to spacing tokens. npm run check:gpui passes. Focused native tests: 220 of 225 pass single-threaded; the 5 failures are in workspace-switch, notification-pulse and Watch fixtures whose code this pass did not change. The whole test binary aborts on Linux in an unrelated settings-portal thread, so no full-suite result exists. Dock split minimums are unchanged and can still overflow very narrow windows. No package build, install, restart or visual acceptance at small sizes was performed."
+    },
+    {
+      "id": "new_chat_core_composer",
+      "sourcePaths": [
+        "desktop-gpui/src/draft_creation.rs",
+        "desktop-gpui/src/draft_store.rs",
+        "desktop-gpui/src/composer_popup.rs",
+        "desktop-gpui/src/composer_footer.rs",
+        "desktop-gpui/src/chat_attachments.rs",
+        "desktop-gpui/src/chat.rs",
+        "desktop-gpui/src/main.rs",
+        "src-tauri/src/experimental_desktop.rs",
+        "src-tauri/src/experimental_desktop_ipc.rs"
+      ],
+      "status": "implemented_unverified",
+      "evidence": "New-chat draft now uses the core composer: shared composer frame/editor/attach/send helpers (also used by ChatPane), send-with-Enter preference, ChatAttachments generalised to a draft destination (agentId + optional projectId via new owner-only store_selected_draft_attachment private IPC with captured host/folder check), and the chat composer's model/effort/fast-mode and access popups bound to the draft through host callbacks that only change the draft's local selection. First send carries attachmentIds; failed sends keep them for a retry to the same created task. draft-forms.json schema v2 persists attachment refs (IDs + display metadata + host/folder); v1 files still load. Responsive layout: pickers stack and access label collapses below ~460/520 design px. Checks: npm run check:gpui passes; focused native tests pass (9 draft_creation incl. narrow 320px layout, submission attachment IDs/retry, draft model choice not touching tasks; 7 draft_store incl. v1 legacy load; chat attachments, empty-session, workspace-window). Four composer_footer/watcher tests fail identically on a baseline without these changes. Not runtime- or visually verified in the running app; custom working folders without a project cannot attach before task creation."
+    },
+    {
       "id": "desktop_ux_sweep_20261030",
       "sourcePaths": [
         "desktop-gpui/src/chat_links.rs",
@@ -102,7 +146,7 @@
         "desktop-gpui/src/empty_session_tests.rs"
       ],
       "status": "implemented_unverified",
-      "evidence": "Partial native docking: retained task-specific ChatPane entities, native tabs/splits and auxiliary panels including archives, shared revision-accepted snapshot data, synchronized auxiliary panes, native child visibility/removal hooks, and custom header with integrated traffic lights. Saved layout restoration and debounced revision-guarded layout saves are in source. Task text drafts and last-route preferences are persisted in source; sidebar/workspace selection persistence, settings docking, forced/platform-quit persistence, and interactive lifecycle validation remain pending. The latest visual-cohort tests passed 14 library and 53 binary tests, but the renderer frame only shows GPUI-rendered content, excludes OS chrome/WKWebView, and is not visual acceptance. Package PID 62670 was used for capture; compact sidebar/toolbar changes came later. Saved-layout/lifecycle and full visual behavior remain unverified. Latest package adds native modern flat tabs. Five existing chat IDs were preflighted against the authoritative snapshot and restored as one group with index 3 selected; renderer export gpui-frame-1790975304763251000.png confirms this layout. A native preference conflict banner and right companion rail remain under investigation/integration. Complete pixel and lifecycle acceptance is not established. 2026-10-13: New landing panes have an always-visible close button, including the final pane with hidden tab headers. New tabs can be created again after the final group is removed. Tern new panes allocate 1/(N+1) of the dock region, shrinking existing leaf areas proportionally; equal and nested layouts balance while custom relative areas and retained entities remain intact. Ordinary tab stacking does not resize splits; explicit requested split sizes remain intentional overrides. Six native/pure allocation tests plus close/reopen and landing-layout tests passed. Installed package build-1791852731937 was checked live: three equal panes became four, its new-pane close control removed the fourth, and original chats were retained. Proof: artifacts/gpui/debug/pane-lifecycle-layout-install-latest.json."
+      "evidence": "Partial native docking: retained task-specific ChatPane entities, native tabs/splits and auxiliary panels including archives, shared revision-accepted snapshot data, synchronized auxiliary panes, native child visibility/removal hooks, and custom header with integrated traffic lights. Saved layout restoration and debounced revision-guarded layout saves are in source. Task text drafts and last-route preferences are persisted in source; sidebar/workspace selection persistence, settings docking, forced/platform-quit persistence, and interactive lifecycle validation remain pending. The latest visual-cohort tests passed 14 library and 53 binary tests, but the renderer frame only shows GPUI-rendered content, excludes OS chrome/WKWebView, and is not visual acceptance. Package PID 62670 was used for capture; compact sidebar/toolbar changes came later. Saved-layout/lifecycle and full visual behavior remain unverified. Latest package adds native modern flat tabs. Five existing chat IDs were preflighted against the authoritative snapshot and restored as one group with index 3 selected; renderer export gpui-frame-1790975304763251000.png confirms this layout. A native preference conflict banner and right companion rail remain under investigation/integration. Complete pixel and lifecycle acceptance is not established. 2026-10-13: New landing panes have an always-visible close button, including the final pane with hidden tab headers. New tabs can be created again after the final group is removed. Tern new panes allocate 1/(N+1) of the dock region, shrinking existing leaf areas proportionally; equal and nested layouts balance while custom relative areas and retained entities remain intact. Ordinary tab stacking does not resize splits; explicit requested split sizes remain intentional overrides. Six native/pure allocation tests plus close/reopen and landing-layout tests passed. Installed package build-1791852731937 was checked live: three equal panes became four, its new-pane close control removed the fourth, and original chats were retained. Proof: artifacts/gpui/debug/pane-lifecycle-layout-install-latest.json. 2026-11-09 Linux header input: sidebar navigation, left/right toolbar groups and centered workspace tabs now mask the titlebar drag hitbox, including control gaps and disabled buttons. Simulated sidebar and toolbar gap/Search regressions pass at 100/125/150 percent scale across three widths; the native app check passes. An unchanged standalone tab-reorder fixture fails on Linux. Live Omarchy interaction and installed GUI activation remain unverified."
     },
     {
       "id": "task_transcripts_history_and_sync",
@@ -194,6 +238,7 @@
         "src-tauri/src/acp_runtime.rs",
         "src-tauri/src/model.rs",
         "src-tauri/src/models.rs",
+        "src-tauri/src/claude_models.rs",
         "src-tauri/src/codex_accounts.rs",
         "src-tauri/src/acp_discovery.rs",
         "desktop-gpui/src/main.rs",
@@ -201,7 +246,7 @@
         "desktop-gpui/src/agents.rs"
       ],
       "status": "implemented_unverified",
-      "evidence": "Partial source: shell lists real agents and can create a basic local Codex agent/task; AgentHostPane provides native agent/host editing and host operations, with model/catalog choices in settings. Full ACP discovery/auth, account management, provider-specific workflows, and feature-specific runtime verification remain pending."
+      "evidence": "Partial source: shell lists real agents and can create a basic local Codex agent/task; AgentHostPane provides native agent/host editing and host operations, with model/catalog choices in settings. Full ACP discovery/auth, account management, provider-specific workflows, and feature-specific runtime verification remain pending. 2026-11-11: native Claude model discovery uses a bounded no-prompt SDK initialization through the configured local launcher, preserving advertised IDs/aliases and labels in the existing shared pickers. Eight focused parser/transport/service-cache tests pass, along with native compilation and a real local no-inference probe returning 14 choices. Reasoning/Fast are not advertised by this adapter. Installed backend activation and actual picker interactions remain unverified. Native Claude discovery requires a local host, matching native Claude execution. 2026-11-18: per-agent model picker curation (source): agent editor shows a Show checkbox and optional specialty note per discovered model (scoped by agent + provider/host/account + model ID); draft, existing-chat, fork and settings pickers and the Svelte ModelPicker apply it via the backend get_model_catalog (hidden active model preserved, empty list, removed/reappearing models, account switch isolation). 34 backend lib tests (8 curation unit + two-agent persistence/omitted-save/reject/reopen) and 8 focused GPUI tests passed. Release package, installed-app picker interactions and non-macOS runtime are unverified; the MCP list_agent_models catalog is not curated."
     },
     {
       "id": "approvals_permissions_and_user_input",
@@ -308,7 +353,7 @@
         "desktop-gpui/src/main.rs"
       ],
       "status": "implemented_unverified",
-      "evidence": "Native Wry isolated browser now hosts each retained BrowserTab as a main Modern dock pane. Package3382108 native explicit public load/title, two-tab same-group creation, focused-group browser/chat cycling, GUI-only restart preserving metadata/order with saved URL unloaded, and last-tab Cmd+W without placeholder replacement passed. 147 GUI tests include six bounded legacy browser-layout migration regressions. Split-browser visibility, extension loading, agent browser control, full history and unload workflows remain open. 2026-10-14: Native browser Cmd-C/V plus Cmd-A/X route through the focused WebKit responder. A native modifier-triggered floating toolbar implements Back/Refresh/Stop/Forward with an 80-percent opacity multiply surface, a 180ms slide, bottom-center 20px inset, Escape/scroll dismissal, pane hide/close cleanup and no page IPC. An isolated real WKWebView preview verified clipboard round trip, Command/Control reveal, Escape/scroll dismissal, back/forward, reload of changed local HTML and cancellation of a pending local HTTP response. Full GPUI integration check and installed-app verification are recorded separately in artifacts/browser-controls-20261014/verification.json."
+      "evidence": "Native Wry isolated browser now hosts each retained BrowserTab as a main Modern dock pane. Package3382108 native explicit public load/title, two-tab same-group creation, focused-group browser/chat cycling, GUI-only restart preserving metadata/order with saved URL unloaded, and last-tab Cmd+W without placeholder replacement passed. 147 GUI tests include six bounded legacy browser-layout migration regressions. Split-browser visibility, extension loading, agent browser control, full history and unload workflows remain open. 2026-11-09 Linux: native Wayland GPUI renders an offscreen Qt WebEngine helper with an isolated profile and bounded asynchronous transport. Real compositor capture (xwayland=false, DISPLAY unset) and desktop smoke verified local HTML, sibling CSS/image assets, GPUI mouse clicks, committed text and Ctrl+L. Helper smoke passed HiDPI, fractional scrolling, clipboard, multiple views, history, denied URLs and local-file directory isolation. CPU frame copies are capped at 30fps; IME preedit/caret, accessibility, drag-and-drop, downloads, file/JavaScript dialogs, permissions and popups remain incomplete. 2026-11-13 Linux HTTP authentication: offscreen native sign-in form supports masked password, paste, keyboard/mouse, rejected-password retries and lifecycle cancellation. Real helper smoke verified HTTP Basic against loopback, origin isolation, no credentials after profile reopen, hidden challenge rejection and pending-auth hide/stop/navigation/close/quit/EOF. Live desktop activation remains pending. 2026-10-14: Native browser Cmd-C/V plus Cmd-A/X route through the focused WebKit responder. A native modifier-triggered floating toolbar implements Back/Refresh/Stop/Forward with an 80-percent opacity multiply surface, a 180ms slide, bottom-center 20px inset, Escape/scroll dismissal, pane hide/close cleanup and no page IPC. An isolated real WKWebView preview verified clipboard round trip, Command/Control reveal, Escape/scroll dismissal, back/forward, reload of changed local HTML and cancellation of a pending local HTTP response. Full GPUI integration check and installed-app verification are recorded separately in artifacts/browser-controls-20261014/verification.json."
     },
     {
       "id": "attachments_images_audio_and_voice",
@@ -360,7 +405,7 @@
         "desktop-gpui/src/native_menu.rs"
       ],
       "status": "implemented_unverified",
-      "evidence": "Partial source: user name, accent, system/light/dark appearance, selected-task model choices, and three interface/chat/terminal font family, size, weight, and line-height controls. IBM Plex Sans/Mono regular, medium, and semibold TTFs are embedded from desktop-gpui/assets/fonts with family OFL notices; registration is source-implemented for offline rendering. Full settings categories, secrets/extensions, LAN settings, complete native menus, and hotkey parity remain pending. Font/settings runtime behavior is unverified. Native application menus now wire settings, focused input edit actions, terminal copy/paste, hide/show and window controls; current source compiles. Native browser responder/menu routing and full keyboard parity still need interaction verification."
+      "evidence": "Partial source: user name, accent, system/light/dark appearance, selected-task model choices, and three interface/chat/terminal font family, size, weight, and line-height controls. IBM Plex Sans/Mono regular, medium, and semibold TTFs are embedded from desktop-gpui/assets/fonts with family OFL notices; registration is source-implemented for offline rendering. Full settings categories, secrets/extensions, LAN settings, complete native menus, and hotkey parity remain pending. Font/settings runtime behavior is unverified. 2026-11-14: Monarchy adds a Linux-only full Omarchy palette option with default Monitter fallback, automatic full-palette refresh, widget/editor/syntax/status/terminal inheritance and preservation of manual preferences. Production check and 14 focused palette/token/terminal tests pass; isolated native preview validates dark/light and missing-palette transitions. Live desktop activation remains pending. Native application menus now wire settings, focused input edit actions, terminal copy/paste, hide/show and window controls; current source compiles. Native browser responder/menu routing and full keyboard parity still need interaction verification. 2026-11-15: Owner-local MCP custom themes support separate light/dark UI, activity, syntax-category and terminal palettes, radii, visual preference overlays and named save/apply/rename/duplicate/delete/disable/revert. Backend 12/12 and native 8/8 focused checks pass, including capture run/revision fencing, conflicting-draft presentation and terminal opacity. An isolated release smoke exercised all 11 tools and same-profile restart persistence; final corrective release passed, and exact-window captures verify custom colour apply/disable/reapply plus restart persistence on Linux. Evidence: artifacts/custom-theme-verification/run-kuoo6nmr. Production activation and other-platform runtime acceptance are not claimed."
     },
     {
       "id": "mail_inbox_triage_and_account_setup",
@@ -376,7 +421,7 @@
         "desktop-gpui/src/mail_html.rs"
       ],
       "status": "implemented_unverified",
-      "evidence": "Partial source: MailPane provides Gmail configuration/connect status, account-agent assignment, inbox refresh, eligible-card filtering, detail and summary requests, and plain-text plus an ephemeral HTML reader. The reader sanitizes markup, applies a restrictive content policy, and supports raster inline images/quoted text. The prior available test log passed malicious-markup and inline-image/quote sanitizer tests as part of 14 library and 24 binary tests; HTML attachments, full triage workflows, and native Gmail/runtime validation remain pending."
+      "evidence": "Partial source: MailPane provides Gmail configuration/connect status, account-agent assignment, inbox refresh, eligible-card filtering, detail and summary requests, and plain-text plus an ephemeral HTML reader. The reader sanitizes markup, applies a restrictive content policy, and supports raster inline images/quoted text. The prior available test log passed malicious-markup and inline-image/quote sanitizer tests as part of 14 library and 24 binary tests; HTML attachments, full triage workflows, and native Gmail/runtime validation remain pending. Linux Mail now uses Secret Service and the portable system-browser opener. Linux release build and non-test backend checking pass, as do 37 mail checks, 19 MCP checks and an isolated real Secret Service round trip. The prior stale mail chunk-size assertion now checks the current validation message. Real Google sign-in and installed Linux runtime validation remain pending."
     },
     {
       "id": "scheduler_and_automation",

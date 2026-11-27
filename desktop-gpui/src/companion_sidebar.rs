@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui_kit::{
     assets::__private as icon_assets,
-    component::{Icon, Sizable, button::*},
+    component::{ActiveTheme, Icon, Sizable, button::*, tooltip::{ManagedTooltipExt as _, Tooltip}},
     prelude::*,
     *,
 };
@@ -64,7 +64,7 @@ pub fn render_detail_frame<F>(
     subagent_count: Option<usize>,
     body: AnyElement,
     palette: Palette,
-    settings: &Value,
+    overlay: bool,
     focus_handles: &[FocusHandle; 5],
     motion: Rc<std::cell::RefCell<crate::sidebar_tabs_motion::SidebarTabsMotion>>,
     window: &mut Window,
@@ -84,12 +84,7 @@ where
     let body_scroll = window.use_keyed_state(format!("{pane_id}-detail-body-overflow"), cx,
         |_, _| ScrollHandle::new()).read(cx).clone();
     let px = design::ui_scaled_px;
-    let (header_height, tab_height) = match settings["interfaceDensity"].as_str() {
-        Some("tight") => (28_f32, 22_f32),
-        Some("spacious") => (38_f32, 30_f32),
-        _ => (32_f32, 24_f32),
-    };
-    let modern = settings["tabStyle"] == "modern";
+    let metrics = design::workspace_tab_metrics(cx.theme().font_size);
     let on_select = Rc::new(on_select);
     motion.borrow_mut().observe(active.index());
     let body = motion.borrow().body(pane_id, body, cx.reduce_motion(), active == DetailTab::Events);
@@ -106,7 +101,7 @@ where
             window.on_next_frame(move |_, cx| {
                 // A newer selection/resize supersedes this pending reveal.
                 if revealed.get() != Some(selection) { return; }
-                scroll.scroll_to_item(active.index());
+                scroll.scroll_to_item(active.index() + 1);
                 cx.notify(owner);
             });
         })
@@ -116,20 +111,15 @@ where
         .aria_label("Task detail views")
         .flex_none()
         .flex()
-        .items_end()
-        .gap(px(3.))
-        .h(px(header_height))
+        .items_center()
+        .gap_0()
+        .h(metrics.height + px(12.))
+        .w_full()
         .min_w_0()
         .overflow_x_scroll()
         .track_scroll(&tab_scroll)
-        .pt(px(6.))
-        .px(px(6.))
-        .when(modern, |tabs| {
-            tabs.h(px((header_height - 2.).max(28.)))
-                .p_0()
-                .gap_0()
-                .items_stretch()
-        });
+        .p(px(6.))
+        .child(div().flex_1().min_w_0());
     let tab_order = [
         DetailTab::Details,
         DetailTab::Timeline,
@@ -143,25 +133,11 @@ where
         let key_select = on_select.clone();
         let click_focus = focus_handles[index].clone();
         let key_focus = (*focus_handles).clone();
-        let hover_motion = gpui_kit::component::hover_motion::HoverMotion::new(
-            SharedString::from(format!("{pane_id}-detail-{}-hover", tab.label())), true, window, cx,
-        );
-        let hover_background = hover_motion.color(
-            "background", crate::design::surface_color(palette.paper).into(),
-            crate::design::surface_color(palette.soft).into(), window, cx,
-        );
-        let hover_foreground = hover_motion.color(
-            "foreground", rgb(if selected { palette.ink } else { palette.muted }).into(),
-            rgb(palette.ink).into(), window, cx,
-        );
-        let label = div()
-            .whitespace_nowrap()
-            .text_size(px(design::SIDEBAR_TAB_FONT_SIZE))
-            .font_family(design::FONT_SANS)
-            .child(tab.label());
-        #[cfg(any(test, feature = "visual-export"))]
-        let label = label.debug_selector(move || format!("detail-tab-label-{}", tab.label()));
-        let mut entry = div()
+        let tooltip = if tab == DetailTab::Subagents {
+            subagent_count.map(|count| format!("{} · {count}", tab.label()))
+                .unwrap_or_else(|| tab.label().to_owned())
+        } else { tab.label().to_owned() };
+        let entry = div()
             .id(SharedString::from(format!(
                 "{pane_id}-detail-{}",
                 tab.label()
@@ -172,46 +148,31 @@ where
             .track_focus(&focus_handles[index])
             .tab_index(index as isize)
             .tab_stop(selected)
-            // Intrinsic-width tabs keep every name readable; the existing strip
-            // scrolls when the rail cannot fit all five views.
+            // Use the main sidebar selector metrics so both glyphs and hit
+            // targets follow the configured interface font and UI scale.
             .flex_none()
+            .when(index > 0, |entry| entry.ml(px(4.)))
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(design::SIDEBAR_TAB_GAP))
-            .min_h(px(tab_height))
-            .px(px(design::SIDEBAR_TAB_ENTRY_PADDING))
-            .rounded_t(px(design::SIDEBAR_TAB_RADIUS))
+            .w(metrics.height)
+            .h(metrics.height)
+            .text_size(cx.theme().font_size)
+            .font_family(cx.theme().font_family.clone())
+            .rounded(px(4.))
             .border_1()
-            .border_b_0()
-            .border_color(rgb(if selected {
-                palette.line
-            } else {
-                palette.paper
-            }))
-            .when(!selected, |entry| entry.bg(hover_background))
-            .text_color(hover_foreground)
+            .border_color(rgb(palette.accent).opacity(if selected { 0.65 } else { 0. }))
+            .bg(rgb(palette.accent).opacity(if selected { 0.14 } else { 0. }))
+            .text_color(rgb(if selected { palette.accent } else { palette.ink }))
             .cursor_pointer()
-            .on_hover(move |hovered, _, cx| hover_motion.on_hover(*hovered, cx))
-            .when(!selected, |entry| entry.border_b_1())
-            .when(modern, |entry| {
-                entry
-                    .rounded_t(px(0.))
-                    .border_0()
-                    .border_r_1()
-                    .border_color(rgb(palette.line))
-            .border_blend_mode(crate::surface_blend::separator_mode())
-                    .mb(px(0.))
-                    .when(!selected, |entry| entry.border_b_1())
-            })
-            .focus_visible(move |style| style.border_1().border_color(rgb(palette.accent)))
+            .hover(move |style| style.bg(design::surface_color(palette.soft)))
+            .focus_visible(move |style| style.border_color(rgb(palette.accent)))
+            .managed_tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .child(
                 Icon::default()
                     .data(tab.icon())
-                    .text_color(hover_foreground)
-                    .with_size(px(design::ICON_SIZE_XS)),
+                    .with_size(metrics.icon_size),
             )
-            .child(label)
             .on_click(move |_, window, cx| {
                 click_focus.focus(window, cx);
                 select(tab, window, cx);
@@ -232,23 +193,16 @@ where
                 key_select(tab_order[next], window, cx);
                 cx.stop_propagation();
             });
-        if tab == DetailTab::Subagents {
-            if let Some(count) = subagent_count {
-                entry = entry.child(
-                    div()
-                        .text_size(px(design::SIDEBAR_TAB_FONT_SIZE))
-                        .font_family(design::FONT_MONO)
-                        .child(count.to_string()),
-                );
-            }
-        }
         #[cfg(any(test, feature = "visual-export"))]
         let entry = entry.debug_selector(move || format!("detail-tab-{}", tab.label()));
         tabs = tabs.child(entry);
     }
+    // Flexible gutters center the group without making overflowing tabs
+    // unreachable at larger interface font sizes.
+    let tabs = tabs.child(div().flex_1().min_w_0());
     #[cfg(any(test, feature = "visual-export"))]
     let tabs = tabs.debug_selector(|| "detail-tab-strip".into());
-    div()
+    let panel = div()
         .id(SharedString::from(format!("{pane_id}-detail-frame")))
         .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
             let delta = event.delta.pixel_delta(gpui_kit::px(20.));
@@ -263,14 +217,12 @@ where
         .flex()
         .flex_col()
         .overflow_hidden()
-        .border_l_1()
-        .border_color(if design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern {
-            design::tile_border_color(palette)
-        } else { rgb(palette.line) })
-        .border_blend_mode(if design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern {
-            0
-        } else { crate::surface_blend::separator_mode() })
-        .bg(crate::surface_blend::secondary_sidebar_background(palette.dark))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette.line).opacity(0.35))
+        .border_blend_mode(0)
+        .bg(Background::from(rgb(palette.panel).opacity(if overlay { 0.8 } else { 0.75 }))
+            .backdrop_blur(20.))
         .text_color(rgb(palette.ink))
         .child(ScrollEdgeFade::new(tabs, tab_scroll, Axis::Horizontal, gpui_kit::px(20.)))
         .child(if active == DetailTab::Events {
@@ -284,11 +236,20 @@ where
                 .min_w_0()
                 .overflow_y_scroll()
                 .track_scroll(&body_scroll)
-                .py(px(17.))
-                .px(px(14.))
+                .py(px(crate::design::space::GROUP))
+                .px(px(crate::design::space::GROUP))
                 .child(body),
             body_scroll, Axis::Vertical, gpui_kit::px(20.),
         ).into_any_element() })
+        .into_any_element();
+    // Keep the rail inside its existing resizable slot, with an inset on every
+    // edge. The rounded panel clips its fixed tabs and scrolling body together.
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .p(px(12.))
+        .child(panel)
         .into_any_element()
 }
 
@@ -456,7 +417,7 @@ mod ux_sweep_tests {
             let frame = render_detail_frame(
                 "ux-sweep", self.active, Some(12),
                 div().child("Bounded detail body").into_any_element(), palette,
-                &serde_json::json!({}), &self.focus, self.motion.clone(), window, cx,
+                false, &self.focus, self.motion.clone(), window, cx,
                 move |tab, _, cx| {
                     let _ = owner.update(cx, |view, cx| { view.active = tab; cx.notify(); });
                 },
@@ -466,7 +427,7 @@ mod ux_sweep_tests {
     }
 
     #[gpui_kit::test]
-    fn ux_sweep_detail_tabs_keep_full_labels_and_reveal_keyboard_selection(cx: &mut TestAppContext) {
+    fn ux_sweep_detail_icon_tabs_reveal_keyboard_selection(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let mut retained = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
@@ -487,24 +448,22 @@ mod ux_sweep_tests {
             let selected = visual.debug_bounds("detail-tab-Subagents").unwrap();
             assert!(selected.left() >= strip.left() && selected.right() <= strip.right(),
                 "restored selection outside {width}px strip: {selected:?}, {strip:?}");
+            let first = visual.debug_bounds("detail-tab-Details").unwrap();
+            assert!(((first.left() + selected.right()) / 2. - strip.center().x).abs() < px(1.),
+                "icon selectors should be centered at {width}px: first={first:?}, last={selected:?}, strip={strip:?}");
             for tab in [DetailTab::Details, DetailTab::Timeline, DetailTab::Events,
                 DetailTab::Approvals, DetailTab::Subagents] {
                 let selector = match tab {
-                    DetailTab::Details => "detail-tab-label-Details",
-                    DetailTab::Timeline => "detail-tab-label-Timeline",
-                    DetailTab::Events => "detail-tab-label-Events",
-                    DetailTab::Approvals => "detail-tab-label-Approvals",
-                    DetailTab::Subagents => "detail-tab-label-Subagents",
+                    DetailTab::Details => "detail-tab-Details",
+                    DetailTab::Timeline => "detail-tab-Timeline",
+                    DetailTab::Events => "detail-tab-Events",
+                    DetailTab::Approvals => "detail-tab-Approvals",
+                    DetailTab::Subagents => "detail-tab-Subagents",
                 };
-                let label = visual.debug_bounds(selector).unwrap();
-                let natural = visual.update(|window, _| {
-                    window.text_system().shape_line(tab.label().into(), design::ui_scaled_px(design::SIDEBAR_TAB_FONT_SIZE),
-                        &[TextRun { len: tab.label().len(), font: font(design::FONT_SANS),
-                            color: rgb(0xffffff).into(), background_color: None,
-                            underline: None, strikethrough: None }], None).x_for_index(tab.label().len())
-                });
-                assert!(label.size.width + px(1.) >= natural,
-                    "{} label shrank at {width}px: {label:?}, natural={natural:?}", tab.label());
+                let button = visual.debug_bounds(selector).unwrap();
+                assert!(button.size.width > px(0.) && button.size.height > px(0.));
+                assert!(button.left() >= strip.left() && button.right() <= strip.right(),
+                    "{} selector outside {width}px strip", tab.label());
             }
             visual.update(|window, cx| {
                 let focus = view.read(cx).focus[4].clone();

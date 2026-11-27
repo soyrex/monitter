@@ -528,7 +528,7 @@ impl SlashPalette {
                             .ml_auto()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_size(px(9. * font_ratio))
+                            .text_size(px(10. * font_ratio))
                             .text_color(rgb(palette.muted))
                             .font_family(crate::design::FONT_MONO)
                             .child(source_label),
@@ -574,7 +574,7 @@ impl SlashPalette {
                         .pt(px(5.))
                         .pb(px(8.))
                         .text_size(px(11. * font_ratio))
-                        .text_color(rgb(0xbd655b))
+                        .text_color(rgb(palette.err()))
                         .child(format!("Provider commands unavailable: {error}")),
                 );
             }

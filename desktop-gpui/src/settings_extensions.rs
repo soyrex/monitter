@@ -1,11 +1,12 @@
 //! Native editor for the private MCP and managed-skill configuration.
 use crate::design::{Palette, ui_scaled_px as px};
+use crate::settings::settings_design as ui;
 use futures::channel::oneshot;
 use gpui_kit::component::{
     Disableable,
     button::*,
     checkbox::Checkbox,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{InputState, TextareaState},
     switch::Switch,
 };
 use gpui_kit::prelude::*;
@@ -395,17 +396,23 @@ impl ExtensionsPane {
         let mut panel = super::card("MCP servers, skills and plugins", palette)
             .child(super::note("Private local configuration. Editing never starts or restarts an agent; changes apply at the next harness launch.", palette));
         if let Some(error) = &self.error {
-            panel = panel.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            panel = panel.child(ui::error(error.clone(), palette));
         }
         if let Some(notice) = &self.notice {
             panel = panel.child(div().text_color(rgb(palette.accent)).child(notice.clone()));
         }
         if self.config.is_none() {
             if self.busy {
-                panel = panel.child("Loading extension configuration…");
+                panel = panel.child(
+                    div()
+                        .p(px(crate::design::space::INSET))
+                        .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                        .text_color(rgb(palette.muted))
+                        .child("Loading extension configuration…"),
+                );
             } else {
                 panel = panel.child(
-                    Button::new("settings-extensions-load")
+                    ui::button("settings-extensions-load")
                         .label("Load extension settings")
                         .on_click(cx.listener(|pane, _, _, cx| pane.load(cx))),
                 );
@@ -418,13 +425,13 @@ impl ExtensionsPane {
                 .flex()
                 .gap(px(crate::design::space::TIGHT))
                 .child(
-                    Button::new("extensions-refresh")
+                    ui::button("extensions-refresh")
                         .label("Refresh")
                         .disabled(self.busy)
                         .on_click(cx.listener(|pane, _, _, cx| pane.load(cx))),
                 )
                 .child(
-                    Button::new("extensions-tab-servers")
+                    ui::button("extensions-tab-servers")
                         .label("MCP servers")
                         .on_click(cx.listener(|pane, _, _, cx| {
                             pane.tab = "servers";
@@ -432,7 +439,7 @@ impl ExtensionsPane {
                         })),
                 )
                 .child(
-                    Button::new("extensions-tab-skills")
+                    ui::button("extensions-tab-skills")
                         .label("Skills")
                         .on_click(cx.listener(|pane, _, _, cx| {
                             pane.tab = "skills";
@@ -440,7 +447,7 @@ impl ExtensionsPane {
                         })),
                 )
                 .child(
-                    Button::new("extensions-tab-plugins")
+                    ui::button("extensions-tab-plugins")
                         .label("Plugins")
                         .on_click(cx.listener(|pane, _, _, cx| {
                             pane.tab = "plugins";
@@ -451,20 +458,20 @@ impl ExtensionsPane {
         if self.tab == "servers" {
             panel = panel.child(super::note("Enabled servers are available only to assigned agents. Leaving assignment blank means no agent can use it.", palette))
                 .child(div().flex().flex_wrap().gap(px(7.))
-                    .child(Button::new("extensions-import-json").label("Import JSON").disabled(self.busy).on_click(cx.listener(|pane, _, _, cx| pane.choose_import(false, cx))))
-                    .child(Button::new("extensions-paste-json").label("Paste JSON").disabled(self.busy).on_click(cx.listener(|pane, _, _, cx| { pane.paste_open = !pane.paste_open; cx.notify(); }))));
+                    .child(ui::button("extensions-import-json").label("Import JSON").disabled(self.busy).on_click(cx.listener(|pane, _, _, cx| pane.choose_import(false, cx))))
+                    .child(ui::button("extensions-paste-json").label("Paste JSON").disabled(self.busy).on_click(cx.listener(|pane, _, _, cx| { pane.paste_open = !pane.paste_open; cx.notify(); }))));
             if self.paste_open {
                 panel = panel
                     .child(super::field(
                         "Paste MCP JSON",
                         "Only a mcpServers object is accepted. Maximum 512 KiB.",
-                        Textarea::new(&self.import_json).text_size(crate::settings::settings_text_size(0.86))
+                        ui::textarea(&self.import_json, palette)
                             .aria_label("Paste MCP JSON")
                             .h(px(105.)),
                         palette,
                     ))
                     .child(
-                        Button::new("extensions-import-pasted-json")
+                        ui::button("extensions-import-pasted-json")
                             .label("Import pasted JSON")
                             .disabled(self.busy)
                             .on_click(cx.listener(|pane, _, _, cx| {
@@ -474,7 +481,7 @@ impl ExtensionsPane {
                     );
             }
             panel = panel.child(
-                Button::new("settings-extension-add-server")
+                ui::button("settings-extension-add-server")
                     .label("Add MCP server")
                     .disabled(self.busy)
                     .on_click(cx.listener(|pane, _, window, cx| pane.new_server(window, cx))),
@@ -486,9 +493,9 @@ impl ExtensionsPane {
                     .flex()
                     .items_center()
                     .gap(px(crate::design::space::TIGHT))
-                    .p(px(crate::design::space::INSET))
-                    .rounded(px(crate::design::radius::CONTROL))
-                    .bg(crate::design::surface_color(palette.paper))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(rgb(palette.hairline(0)))
                     .child(
                         div()
                             .flex_1()
@@ -526,7 +533,7 @@ impl ExtensionsPane {
                 );
                 let edit = server.clone();
                 row = row.child(
-                    Button::new(format!("extension-edit-{id}"))
+                    ui::button(format!("extension-edit-{id}"))
                         .label("Edit")
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, window, cx| {
@@ -535,7 +542,7 @@ impl ExtensionsPane {
                 );
                 let delete_id = id.clone();
                 row = row.child(
-                    Button::new(format!("extension-delete-{id}"))
+                    ui::button(format!("extension-delete-{id}"))
                         .label("Remove")
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, _, cx| {
@@ -551,13 +558,13 @@ impl ExtensionsPane {
                     palette,
                 ))
                 .child(
-                    Button::new("extensions-import-markdown")
+                    ui::button("extensions-import-markdown")
                         .label("Import .md")
                         .disabled(self.busy)
                         .on_click(cx.listener(|pane, _, _, cx| pane.choose_import(true, cx))),
                 );
             panel = panel.child(
-                Button::new("settings-extension-add-skill")
+                ui::button("settings-extension-add-skill")
                     .label("Add skill")
                     .disabled(self.busy)
                     .on_click(cx.listener(|pane, _, window, cx| pane.new_skill(window, cx))),
@@ -569,9 +576,9 @@ impl ExtensionsPane {
                     .flex()
                     .items_center()
                     .gap(px(crate::design::space::TIGHT))
-                    .p(px(crate::design::space::INSET))
-                    .rounded(px(crate::design::radius::CONTROL))
-                    .bg(crate::design::surface_color(palette.paper))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(rgb(palette.hairline(0)))
                     .child(
                         div()
                             .flex_1()
@@ -598,7 +605,7 @@ impl ExtensionsPane {
                 );
                 let edit = skill.clone();
                 row = row.child(
-                    Button::new(format!("skill-edit-{id}"))
+                    ui::button(format!("skill-edit-{id}"))
                         .label("Edit")
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, window, cx| {
@@ -607,7 +614,7 @@ impl ExtensionsPane {
                 );
                 let delete_id = id.clone();
                 row = row.child(
-                    Button::new(format!("skill-delete-{id}"))
+                    ui::button(format!("skill-delete-{id}"))
                         .label("Remove")
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, _, cx| {
@@ -621,29 +628,26 @@ impl ExtensionsPane {
                 panel.child(super::note("Native plugins are not supported. Add reviewed MCP servers or Markdown skills instead.", palette));
         }
         if let Some(kind) = self.draft_kind {
-            let mut editor = div()
-                .flex()
-                .flex_col()
-                .gap(px(crate::design::space::TIGHT))
-                .p(px(18.))
-                .border_1()
-                .border_color(rgb(palette.line))
-                .rounded(px(10.))
-                .child(if kind == "server" {
+            let mut editor = ui::card(
+                if kind == "server" {
                     "MCP server"
                 } else {
                     "Managed skill"
-                })
-                .child(super::field(
-                    "Name",
-                    "A readable name for this extension.",
-                    Input::new(&self.name).text_size(crate::settings::settings_text_size(0.86)).aria_label(if kind == "server" {
-                        "MCP server name"
-                    } else {
-                        "Skill name"
-                    }),
-                    palette,
-                ));
+                },
+                "",
+                palette,
+            )
+            .gap(px(ui::FIELD_GAP))
+            .child(super::field(
+                "Name",
+                "A readable name for this extension.",
+                ui::input(&self.name, palette).aria_label(if kind == "server" {
+                    "MCP server name"
+                } else {
+                    "Skill name"
+                }),
+                palette,
+            ));
             if kind == "server" {
                 let http = self
                     .draft
@@ -654,7 +658,7 @@ impl ExtensionsPane {
                         .flex()
                         .gap(px(crate::design::space::TIGHT))
                         .child(
-                            Button::new("extension-stdio")
+                            ui::button("extension-stdio")
                                 .label("Local stdio")
                                 .on_click(cx.listener(|pane, _, _, cx| {
                                     if let Some(d) = &mut pane.draft {
@@ -664,7 +668,7 @@ impl ExtensionsPane {
                                 })),
                         )
                         .child(
-                            Button::new("extension-http")
+                            ui::button("extension-http")
                                 .label("HTTP endpoint")
                                 .on_click(cx.listener(|pane, _, _, cx| {
                                     if let Some(d) = &mut pane.draft {
@@ -676,30 +680,13 @@ impl ExtensionsPane {
                 );
                 if http {
                     editor = editor
-                        .child("URL")
-                        .child(Input::new(&self.url).text_size(crate::settings::settings_text_size(0.86)).aria_label("MCP server URL"))
-                        .child("HTTP headers (stored privately; shown only while editing)")
-                        .child(
-                            Textarea::new(&self.headers).text_size(crate::settings::settings_text_size(0.86))
-                                .aria_label("MCP HTTP headers")
-                                .h(px(72.)),
-                        );
+                        .child(ui::field("URL", "", ui::input(&self.url, palette).aria_label("MCP server URL"), palette))
+                        .child(ui::field("HTTP headers", "Stored privately; shown only while editing. One KEY=value pair per line.", ui::textarea(&self.headers, palette).aria_label("MCP HTTP headers").h(px(72.)), palette));
                 } else {
                     editor = editor
-                        .child("Command")
-                        .child(Input::new(&self.command).text_size(crate::settings::settings_text_size(0.86)).aria_label("MCP executable command"))
-                        .child("Literal arguments, one per line")
-                        .child(
-                            Textarea::new(&self.args).text_size(crate::settings::settings_text_size(0.86))
-                                .aria_label("MCP literal arguments")
-                                .h(px(72.)),
-                        )
-                        .child("Environment values (stored privately; shown only while editing)")
-                        .child(
-                            Textarea::new(&self.env).text_size(crate::settings::settings_text_size(0.86))
-                                .aria_label("MCP environment values")
-                                .h(px(72.)),
-                        );
+                        .child(ui::field("Command", "", ui::input(&self.command, palette).aria_label("MCP executable command"), palette))
+                        .child(ui::field("Literal arguments", "One argument per line.", ui::textarea(&self.args, palette).aria_label("MCP literal arguments").h(px(72.)), palette))
+                        .child(ui::field("Environment values", "Stored privately; shown only while editing. One KEY=value pair per line.", ui::textarea(&self.env, palette).aria_label("MCP environment values").h(px(72.)), palette));
                 }
                 editor = editor.child("Available to selected agents");
                 let assigned = list(self.draft.as_ref().unwrap_or(&Value::Null), "agentIds");
@@ -721,14 +708,20 @@ impl ExtensionsPane {
                 }
             } else {
                 editor = editor
-                    .child("Description")
-                    .child(Input::new(&self.description).text_size(crate::settings::settings_text_size(0.86)).aria_label("Skill description"))
-                    .child("Markdown content")
-                    .child(
-                        Textarea::new(&self.skill_content).text_size(crate::settings::settings_text_size(0.86))
+                    .child(ui::field(
+                        "Description",
+                        "",
+                        ui::input(&self.description, palette).aria_label("Skill description"),
+                        palette,
+                    ))
+                    .child(ui::field(
+                        "Markdown content",
+                        "",
+                        ui::textarea(&self.skill_content, palette)
                             .aria_label("Skill Markdown content")
                             .h(px(160.)),
-                    )
+                        palette,
+                    ))
                     .child(
                         Checkbox::new("skill-all-agents")
                             .label("Available to all agents, including future agents")
@@ -760,25 +753,28 @@ impl ExtensionsPane {
                     }
                 }
             }
-            editor =
-                editor.child(
-                    div()
-                        .flex()
-                        .gap(px(crate::design::space::TIGHT))
-                        .child(
-                            Button::new("extension-save")
-                                .label(if self.busy { "Saving…" } else { "Save" })
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|pane, _, _, cx| pane.save_draft(cx))),
-                        )
-                        .child(Button::new("extension-cancel").label("Cancel").on_click(
-                            cx.listener(|pane, _, _, cx| {
+            editor = editor.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        ui::button("extension-cancel")
+                            .label("Cancel")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|pane, _, _, cx| {
                                 pane.draft = None;
                                 pane.draft_kind = None;
                                 cx.notify();
-                            }),
-                        )),
-                );
+                            })),
+                    )
+                    .child(
+                        ui::button("extension-save")
+                            .label(if self.busy { "Saving…" } else { "Save" })
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|pane, _, _, cx| pane.save_draft(cx))),
+                    ),
+            );
             panel = panel.child(editor);
         }
         panel.into_any_element()

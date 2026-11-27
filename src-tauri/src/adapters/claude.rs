@@ -12,12 +12,19 @@ pub fn args(task: &Task) -> Vec<String> {
         "--output-format".into(),
         "stream-json".into(),
         "--verbose".into(),
+        "--replay-user-messages".into(),
         "--permission-prompts".into(),
         "host".into(),
     ];
     if task.sandbox == "yolo" {
-        // Claude Code's documented non-interactive permission bypass.
-        args.push("--dangerously-skip-permissions".into());
+        args.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+    }
+    // Leave all other policies to Claude's configured permissions. In particular,
+    // unknown or legacy values must never enable a more permissive mode.
+    if let Some(effort) = task.model_settings.as_ref().and_then(|s| s.reasoning_effort.as_deref()) {
+        if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+            args.extend(["--effort".into(), effort.into()]);
+        }
     }
     if let Some(session_id) = &task.native_session_id {
         args.extend(["--resume".into(), session_id.clone()]);
@@ -269,7 +276,25 @@ fn content_events(value: &Value, session_id: Option<String>) -> Vec<Parsed> {
 /// Monitter events. The final `result` envelope carries usage only: its `result`
 /// text is intentionally ignored because the same assistant text already arrives
 /// in an earlier `assistant` record.
+pub(crate) fn is_user_replay(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("user")
+        && value.get("isReplay").and_then(Value::as_bool) == Some(true)
+}
+
+pub(crate) fn replay_text(value: &Value) -> Option<String> {
+    let content = value.pointer("/message/content")?;
+    if let Some(text) = content.as_str() { return Some(text.into()); }
+    let blocks = content.as_array()?;
+    let mut text = String::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("text") { return None; }
+        text.push_str(block.get("text")?.as_str()?);
+    }
+    Some(text)
+}
+
 pub fn parse_event(value: &Value) -> Vec<Parsed> {
+    if is_user_replay(value) { return vec![]; }
     let session_id = session_id(value);
     match value
         .get("type")
@@ -285,17 +310,47 @@ pub fn parse_event(value: &Value) -> Vec<Parsed> {
             })
             .into_iter()
             .collect(),
-        "assistant" => content_events(value, session_id),
+        "assistant" => {
+            // Child messages are not replies from the parent session.
+            if value.get("parent_tool_use_id").and_then(Value::as_str).is_some() {
+                return vec![event(session_id, "subagent", "Sub-agent activity", value.to_string(), false)];
+            }
+            let mut events = content_events(value, session_id.clone());
+            if let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_use") { continue; }
+                    match block.get("name").and_then(Value::as_str) {
+                        Some("TodoWrite") => {
+                            if let Some(todos) = block.pointer("/input/todos").and_then(Value::as_array) {
+                                let entries: Vec<Value> = todos.iter().filter_map(|todo| {
+                                    let content = todo.get("content").and_then(Value::as_str)?;
+                                    let status = todo.get("status").and_then(Value::as_str)?;
+                                    if !matches!(status, "pending" | "in_progress" | "completed") { return None; }
+                                    Some(serde_json::json!({"content": content, "status": status, "priority": "medium"}))
+                                }).collect();
+                                events.push(event(session_id.clone(), "tool", "Plan", serde_json::json!({
+                                    "sessionId": session_id, "update": {"sessionUpdate": "plan", "entries": entries}
+                                }).to_string(), false));
+                            }
+                        }
+                        Some("Task" | "Agent") => events.push(event(session_id.clone(), "subagent", "Sub-agent activity", block.to_string(), false)),
+                        _ => {}
+                    }
+                }
+            }
+            events
+        },
+        "user" if value.get("parent_tool_use_id").and_then(Value::as_str).is_some() =>
+            vec![event(session_id, "subagent", "Sub-agent activity", value.to_string(), false)],
         "user" => value
             .pointer("/message/content")
             .and_then(Value::as_array)
             .map(|content| {
                 content
                     .iter()
-                    .filter_map(|block| {
-                        (block.get("type").and_then(Value::as_str) == Some("tool_result")).then(
-                            || {
-                                event(
+                    .flat_map(|block| {
+                        if block.get("type").and_then(Value::as_str) != Some("tool_result") { return Vec::new(); }
+                        vec![event(
                                     session_id.clone(),
                                     "tool",
                                     "Tool result",
@@ -305,9 +360,7 @@ pub fn parse_event(value: &Value) -> Vec<Parsed> {
                                         .unwrap_or(Value::Null)
                                         .to_string(),
                                     false,
-                                )
-                            },
-                        )
+                                ), event(session_id.clone(), "claude_result", "Sub-agent result", block.to_string(), false)]
                     })
                     .collect()
             })
@@ -388,6 +441,7 @@ mod tests {
             native_session_id: native_session_id.map(str::to_owned),
             status: "idle".into(),
             archived: false,
+            pinned: false,
             created_at: now(),
             updated_at: now(),
             parent_task_id: None,
@@ -471,6 +525,7 @@ mod tests {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--replay-user-messages",
                 "--permission-prompts",
                 "host",
                 "--resume",
@@ -505,14 +560,59 @@ mod tests {
     }
 
     #[test]
-    fn yolo_uses_claudes_documented_permission_bypass() {
+    fn permission_modes_only_bypass_for_yolo() {
         let mut task = task(None, "sonnet");
+        for policy in ["harness-configured", "read-only", "workspace-write", "unknown"] {
+            task.sandbox = policy.into();
+            let args = args(&task);
+            assert!(!args.iter().any(|arg| arg == "--permission-mode" || arg.contains("skip-permissions")));
+            assert!(args.windows(2).any(|pair| pair == ["--permission-prompts", "host"]));
+        }
         task.sandbox = "yolo".into();
-        assert!(
-            args(&task)
-                .iter()
-                .any(|arg| arg == "--dangerously-skip-permissions")
-        );
+        let args = args(&task);
+        assert!(args.windows(2).any(|pair| pair == ["--permission-mode", "bypassPermissions"]));
+        assert!(!args.iter().any(|arg| arg.contains("skip-permissions")));
+    }
+
+    #[test]
+    fn supported_effort_is_forwarded_and_unknown_effort_is_omitted() {
+        let mut task = task(None, "sonnet");
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            task.model_settings = Some(crate::model::ModelSettings {
+                model: "sonnet".into(), reasoning_effort: Some(effort.into()), fast_mode: None,
+            });
+            assert!(args(&task).windows(2).any(|pair| pair == ["--effort", effort]));
+        }
+        task.model_settings.as_mut().unwrap().reasoning_effort = Some("unsupported".into());
+        assert!(!args(&task).iter().any(|arg| arg == "--effort"));
+        task.model_settings.as_mut().unwrap().reasoning_effort = None;
+        assert!(!args(&task).iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
+    fn todo_and_subagent_stream_events_preserve_raw_activity() {
+        let events = parse_event(&serde_json::json!({"type":"assistant","session_id":"root","message":{"content":[
+            {"type":"tool_use","id":"todo-1","name":"TodoWrite","input":{"todos":[{"content":"Inspect","status":"in_progress"},{"content":"Ship","status":"pending"}]}},
+            {"type":"tool_use","id":"task-1","name":"Task","input":{"prompt":"Inspect code","subagent_type":"Explore"}}
+        ]}}));
+        assert!(events.iter().any(|e| e.event.as_ref().is_some_and(|x| x.1 == "TodoWrite")));
+        let plan = events.iter().find_map(|e| e.event.as_ref().filter(|x| x.1 == "Plan")).unwrap();
+        let detail: Value = serde_json::from_str(&plan.2).unwrap();
+        assert_eq!(detail["update"]["entries"][0]["status"], "in_progress");
+        let child = events.iter().find_map(|e| e.event.as_ref().filter(|x| x.0 == "subagent")).unwrap();
+        let detail: Value = serde_json::from_str(&child.2).unwrap();
+        let updates = crate::runner::parse_claude_subagent_updates(&detail, "parent");
+        assert_eq!(updates[0].id, "claude:task-1");
+        assert_eq!(updates[0].prompt.as_deref(), Some("Inspect code"));
+        let nested = parse_event(&serde_json::json!({"type":"assistant","session_id":"root","parent_tool_use_id":"task-1","message":{"content":[{"type":"text","text":"Child output"}]}}));
+        assert!(nested.iter().all(|e| e.assistant.is_none()));
+        assert_eq!(nested[0].event.as_ref().unwrap().0, "subagent");
+        let result = parse_event(&serde_json::json!({"type":"user","session_id":"root","message":{"content":[{"type":"tool_result","tool_use_id":"task-1","content":"Finished"}]}}));
+        let candidate = result.iter().find_map(|e| e.event.as_ref().filter(|x| x.0 == "claude_result")).unwrap();
+        let detail: Value = serde_json::from_str(&candidate.2).unwrap();
+        let updates = crate::runner::parse_claude_subagent_updates(&detail, "parent");
+        assert_eq!(updates[0].status.as_deref(), Some("completed"));
+        assert_eq!(updates[0].result.as_deref(), Some("Finished"));
     }
 
     #[test]

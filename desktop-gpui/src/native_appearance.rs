@@ -101,6 +101,19 @@ pub fn palette(
     palette
 }
 
+/// Monarchy uses Omarchy's palette with readable secondary text. Missing themes use the default
+/// Monitter palette; saved custom palettes and adjustments are left intact.
+pub fn monarchy_palette(dark: bool, colors: Option<crate::omarchy_theme::ThemeColors>) -> Palette {
+    let Some(c) = colors else { return palette("monitter", dark, None, 0, 5); };
+    Palette {
+        dark: c.dark, paper: c.background, sidebar: c.dark_background,
+        panel: c.lighter_background, card: c.lighter_background,
+        ink: c.foreground, muted: c.secondary_foreground(),
+        line: design::mix_rgb(c.background, c.foreground, 0.18),
+        soft: c.selection, code: c.darker_background, accent: c.accent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +147,30 @@ mod tests {
         assert_eq!(parse_accent("#fff"), None);
         assert_eq!(parse_accent("red"), None);
         assert_eq!(parse_accent(" #00A8F0 "), Some(0x00a8f0));
+    }
+}
+
+#[cfg(test)]
+mod monarchy_tests {
+    use super::*;
+    #[test]
+    fn monarchy_unavailable_matches_default_monitter_in_both_modes() {
+        for dark in [false, true] {
+            assert!(monarchy_palette(dark, None) == palette("monitter", dark, None, 0, 5));
+        }
+    }
+    #[test]
+    fn monarchy_preserves_palette_surfaces_and_uses_theme_mode() {
+        let c = crate::omarchy_theme::ThemeColors {
+            dark: false, background:0xfafafa, dark_background:0xf0f0f0,
+            darker_background:0xe0e0e0, lighter_background:0xffffff, foreground:0x111111,
+            muted:0x555555, selection:0xcccccc, accent:0x123456, focus:0x654321,
+            red:0xaa0000,yellow:0xaaaa00,green:0x00aa00,blue:0x0000aa,
+            cyan:0x00aaaa,magenta:0xaa00aa,ansi:[0;16],
+        };
+        let p=monarchy_palette(true,Some(c));
+        assert!(!p.dark);
+        assert_eq!((p.paper,p.sidebar,p.panel,p.card,p.code),(c.background,c.dark_background,c.lighter_background,c.lighter_background,c.darker_background));
+        assert_eq!((p.ink,p.muted,p.soft,p.accent),(c.foreground,c.secondary_foreground(),c.selection,c.accent));
     }
 }

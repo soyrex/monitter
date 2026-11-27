@@ -147,19 +147,29 @@ fn narrow_final_answer_stays_inside_transcript_and_wraps(cx: &mut TestAppContext
         let viewport = visual.debug_bounds("retained-transcript-viewport").unwrap();
         let bubble = visual.debug_bounds("message-bubble-narrow-final").unwrap();
         let body = visual.debug_bounds("message-body-narrow-final").unwrap();
-        assert!(bubble.left() >= viewport.left() - gpui_kit::px(0.5),
-            "{width}px bubble starts outside transcript: {bubble:?} / {viewport:?}");
-        assert!(bubble.right() <= viewport.right() + gpui_kit::px(0.5),
-            "{width}px bubble extends outside transcript: {bubble:?} / {viewport:?}");
+        assert!(
+            bubble.left() >= viewport.left() - gpui_kit::px(0.5),
+            "{width}px bubble starts outside transcript: {bubble:?} / {viewport:?}"
+        );
+        assert!(
+            bubble.right() <= viewport.right() + gpui_kit::px(0.5),
+            "{width}px bubble extends outside transcript: {bubble:?} / {viewport:?}"
+        );
         let left_margin = (bubble.left() - viewport.left()).as_f32();
         let right_margin = (viewport.right() - bubble.right()).as_f32();
-        assert!((left_margin - right_margin).abs() <= 1.5,
-            "{width}px final answer has uneven margins: left {left_margin}px, right {right_margin}px");
-        assert!(body.right() <= bubble.right() + gpui_kit::px(0.5),
-            "{width}px body extends outside bubble: {body:?} / {bubble:?}");
+        assert!(
+            (left_margin - right_margin).abs() <= 1.5,
+            "{width}px final answer has uneven margins: left {left_margin}px, right {right_margin}px"
+        );
+        assert!(
+            body.right() <= bubble.right() + gpui_kit::px(0.5),
+            "{width}px body extends outside bubble: {body:?} / {bubble:?}"
+        );
         if let Some(wide_height) = wide_body_height {
-            assert!(body.size.height > wide_height,
-                "final-answer markdown must wrap in the narrow pane");
+            assert!(
+                body.size.height > wide_height,
+                "final-answer markdown must wrap in the narrow pane"
+            );
         } else {
             wide_body_height = Some(body.size.height);
         }

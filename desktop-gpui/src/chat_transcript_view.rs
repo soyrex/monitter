@@ -15,14 +15,15 @@ pub(super) struct TranscriptGeometry {
 impl TranscriptGeometry {
     pub(super) fn from_viewport_width(width: f32) -> Self {
         Self {
-            width: width
+            width: (width
                 - (space::SECTION
                     + if minimap_preference::enabled() {
                         5.
                     } else {
                         0.
                     })
-                    * 2.,
+                    * 2.)
+                .max(0.),
         }
     }
     pub(super) fn bubble_fraction(self) -> f32 {

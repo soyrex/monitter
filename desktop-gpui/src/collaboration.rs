@@ -702,6 +702,7 @@ struct PaneStatusSummary {
 }
 
 pub struct SubagentPane {
+    pub(crate) status_bar_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     service: DesktopService,
     snapshot: Rc<Value>,
     parent_task: Option<String>,
@@ -908,6 +909,7 @@ impl SubagentPane {
         _cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            status_bar_bounds: Default::default(),
             service,
             snapshot,
             parent_task: None,
@@ -1311,6 +1313,7 @@ impl SubagentPane {
         let has_subagents = !self.items.is_empty();
         let has_plan = self.status_summary.has_plan;
         let build_project = self.status_summary.build_project.clone();
+        self.status_bar_bounds.set(None);
         if !self.has_status_bar() {
             return div().into_any_element();
         }
@@ -1355,6 +1358,7 @@ impl SubagentPane {
                         .text_size((cx.theme().font_size - px(4.)).max(px(8.))),
                 )
         };
+        let bar_bounds = self.status_bar_bounds.clone();
         let mut bar = div()
             .w_full()
             .h(px(PANE_STATUS_BAR_HEIGHT))
@@ -1476,6 +1480,12 @@ impl SubagentPane {
                     ),
             );
         }
+        // Measure an unpadded wrapper so the shared surface includes the
+        // toolbar's border and padding rather than its inner content box.
+        let bar = div().relative().w_full().flex_shrink_0()
+            .child(canvas(move |bounds, _, _| bar_bounds.set(Some(bounds)), |_, _, _, _| ())
+                .absolute().inset_0())
+            .child(bar);
         let mut visor = div()
             .w_full()
             .min_w_0()
@@ -1690,7 +1700,7 @@ impl SubagentPane {
                     div()
                         .p(px(8.))
                         .font_family(crate::design::FONT_MONO)
-                        .text_size(px(9.))
+                        .text_size(px(10.))
                         .text_color(rgb(palette.muted))
                         .child("Waiting for child output…"),
                 );
@@ -1717,7 +1727,7 @@ impl SubagentPane {
                             .min_w_0()
                             .py(px(3.))
                             .font_family(crate::design::FONT_MONO)
-                            .text_size(px(9.))
+                            .text_size(px(10.))
                             .text_color(rgb(palette.ink))
                             .child(SelectableLogLine::new(
                                 selection.read(cx).clone(),
@@ -1744,7 +1754,7 @@ impl SubagentPane {
                 body = body.child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(0xdc2626))
+                        .text_color(rgb(palette.err()))
                         .child(format!("Transcript unavailable: {error}")),
                 );
             }
@@ -1752,7 +1762,7 @@ impl SubagentPane {
                 div()
                     .flex()
                     .justify_between()
-                    .text_size(px(9.))
+                    .text_size(px(10.))
                     .font_family(crate::design::FONT_MONO)
                     .text_color(rgb(palette.muted))
                     .child({
@@ -1794,10 +1804,10 @@ impl SubagentPane {
 /// These are session states, independent of which child is currently selected.
 fn status_marker(status: &str, palette: crate::design::Palette) -> (&'static str, u32) {
     match status {
-        "completed" => ("✓", 0x6f9278),
+        "completed" => ("✓", palette.ok()),
         "running" => ("◌", palette.accent),
         "queued" => ("◷", palette.accent),
-        "error" => ("!", 0xdc6262),
+        "error" => ("!", palette.err()),
         "interrupted" => ("■", palette.muted),
         "idle" => ("◷", palette.muted),
         _ => ("?", palette.muted),
@@ -1861,15 +1871,15 @@ fn format_time(milliseconds: i64) -> String {
 
 fn status_chip(status: &str, palette: crate::design::Palette) -> AnyElement {
     let color = match status {
-        "Done" => 0x6f9278,
-        "Needs attention" => 0xdc6262,
+        "Done" => palette.ok(),
+        "Needs attention" => palette.err(),
         _ => palette.accent,
     };
     div()
         .flex()
         .items_center()
         .gap(px(4.))
-        .text_size(px(9.))
+        .text_size(px(10.))
         .font_family(crate::design::FONT_MONO)
         .text_color(rgb(palette.muted))
         .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
@@ -2047,7 +2057,7 @@ impl Render for SubagentPane {
                                 .justify_center()
                                 .rounded_md()
                                 .bg(rgb(palette.accent))
-                                .text_size(px(9.))
+                                .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .font_family(crate::design::FONT_MONO)
                                 .text_color(rgb(0xffffff))
@@ -2122,13 +2132,13 @@ mod tests {
     #[::core::prelude::v1::test]
     fn sidebar_and_visor_share_session_status_markers() {
         let palette = crate::design::palette(&Value::Null, WindowAppearance::Dark);
-        assert_eq!(status_marker("completed", palette), ("✓", 0x6f9278));
+        assert_eq!(status_marker("completed", palette), ("✓", palette.ok()));
         assert_eq!(status_label("completed"), "Done");
         assert_eq!(status_marker("running", palette), ("◌", palette.accent));
         assert_eq!(status_label("running"), "Working");
         assert_eq!(status_marker("queued", palette), ("◷", palette.accent));
         assert_eq!(status_label("queued"), "Starting");
-        assert_eq!(status_marker("error", palette), ("!", 0xdc6262));
+        assert_eq!(status_marker("error", palette), ("!", palette.err()));
         assert_eq!(status_label("error"), "Needs attention");
     }
 

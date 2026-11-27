@@ -279,6 +279,7 @@ mod tests {
             native_session_id: native_session_id.map(str::to_owned),
             status: "idle".into(),
             archived: false,
+            pinned: false,
             created_at: now(),
             updated_at: now(),
             parent_task_id: None,

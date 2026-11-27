@@ -24,6 +24,7 @@
     { id: 'density', category: 'interface', label: 'Interface density', description: 'Review your desktop spacing preference.', keywords: ['layout', 'panes', 'compact', 'spacious'], target: 'mobile-density-title' },
     { id: 'theme', category: 'appearance', label: 'Appearance mode', description: 'Review the theme from your desktop.', keywords: ['light', 'dark', 'system', 'theme'], target: 'mobile-theme-title' },
     { id: 'accent', category: 'appearance', label: 'Accent colour', description: 'Review the accent from your desktop.', keywords: ['color', 'theme'], target: 'mobile-theme-title' },
+    { id: 'animation', category: 'appearance', label: 'Working animation', description: 'Review the working animation from your desktop.', keywords: ['animation', 'sparkles', 'liquid', 'wave', 'height', 'pane'], target: 'mobile-animation-title' },
     { id: 'sending', category: 'conversation', label: 'Sending messages', description: 'Review Enter and Cmd/Ctrl+Enter behavior.', keywords: ['keyboard', 'send', 'shortcut'], target: 'mobile-sending-title' },
     { id: 'workspace-view', category: 'conversation', label: 'Workspace view', description: 'Review the view saved on this device.', keywords: ['chats', 'activity', 'standard'], target: 'mobile-view-title' },
   ];
@@ -119,6 +120,7 @@
       {:else if selected === 'appearance'}
         <p class="intro">These appearance preferences come from your connected desktop.</p>
         <section class="card"><h2 id="mobile-theme-title" tabindex="-1" class:search-highlight={highlightTarget === 'mobile-theme-title'}>Theme & colour</h2><p class="readonly">Read-only · change on desktop</p><dl><div><dt>Appearance mode</dt><dd>{settings.theme || 'system'}</dd></div><div><dt>Accent</dt><dd>{settings.accent || 'Default'}</dd></div></dl></section>
+        <section class="card"><h2 id="mobile-animation-title" tabindex="-1" class:search-highlight={highlightTarget === 'mobile-animation-title'}>Working animation</h2><p class="readonly">Read-only · change on desktop</p><dl><div><dt>Effect</dt><dd>{settings.activityAnimation ?? 'sparkles'}</dd></div><div><dt>Animation height</dt><dd>{Math.min(90, Math.max(20, Math.round(settings.activityAnimationExtent ?? 20)))}% of the pane</dd></div></dl></section>
       {:else if selected === 'conversation'}
         <p class="intro">Review how this workspace sends messages and organises chats.</p>
         <section class="card"><h2 id="mobile-sending-title" tabindex="-1" class:search-highlight={highlightTarget === 'mobile-sending-title'}>Sending messages</h2><p class="readonly">Read-only · change on desktop</p><p class="value">{settings.sendWithEnter ? 'Enter sends messages.' : 'Cmd/Ctrl+Enter sends messages.'}</p></section>

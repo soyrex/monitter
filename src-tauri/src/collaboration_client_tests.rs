@@ -86,7 +86,7 @@ mod tests {
             .expect("set MONITTER_TEST_CODEX to the installed Codex binary");
         let broker = Broker::start(Arc::new(|_, _, _| Ok(json!({}))))
             .expect("start real Monitter MCP broker");
-        let grant = broker.session("compatibility-probe");
+        let grant = broker.session("compatibility-probe", crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect());
         let codex_home = TempCodexHome::create();
 
         let mut command = Command::new(codex);

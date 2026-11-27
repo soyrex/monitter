@@ -45,20 +45,8 @@ fn status_label(status: &str) -> &'static str {
 fn status_color(status: &str, palette: Palette) -> u32 {
     match status {
         "in_progress" | "active" => palette.accent,
-        "completed" => {
-            if palette.dark {
-                0x34d399
-            } else {
-                0x147d59
-            }
-        }
-        "blocked" => {
-            if palette.dark {
-                0xff5c6c
-            } else {
-                0xb82c3e
-            }
-        }
+        "completed" => palette.ok(),
+        "blocked" => palette.err(),
         "skipped" | "closed" => palette.muted,
         _ => palette.muted,
     }
@@ -597,21 +585,9 @@ impl Render for PlanCard {
                     .min_w(px(0.))
                     .h(px(5.))
                     .bg(rgb(match status.as_str() {
-                        "completed" => {
-                            if palette.dark {
-                                0x34d399
-                            } else {
-                                0x147d59
-                            }
-                        }
+                        "completed" => palette.ok(),
                         "in_progress" => palette.accent,
-                        "blocked" => {
-                            if palette.dark {
-                                0xff5c6c
-                            } else {
-                                0xb82c3e
-                            }
-                        }
+                        "blocked" => palette.err(),
                         "skipped" => mix_rgb(palette.panel, palette.muted, 0.55),
                         _ => mix_rgb(palette.panel, palette.muted, 0.19),
                     }))
@@ -830,8 +806,8 @@ impl PlanCard {
             .whitespace_normal()
             .border_t_1()
             .border_color(rgb(palette.line))
-            .px(px(18.))
-            .py(px(11.))
+            .px(px(crate::design::space::GROUP))
+            .py(px(crate::design::space::INSET))
             .flex()
             .flex_col()
             .gap(px(6.))

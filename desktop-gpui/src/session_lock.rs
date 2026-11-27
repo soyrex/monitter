@@ -49,7 +49,7 @@ impl SessionLock {
         Self::new_with_storage(!cfg!(test), window, cx)
     }
     /// Native workspace previews must not open the independent PIN database.
-    #[cfg(feature = "performance-profiling")]
+    #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
     pub(crate) fn new_for_ui_fixture(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_with_storage(false, window, cx)
     }
@@ -514,7 +514,7 @@ impl SessionLock {
             card = card.child("Please wait before trying again.");
         }
         if let Some(error) = &self.error {
-            card = card.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            card = card.child(div().text_color(rgb(self.palette.err())).child(error.clone()));
         }
         if let Some(notice) = &self.notice {
             card = card.child(
@@ -682,7 +682,7 @@ impl Render for SessionLock {
                                 )
                             })
                             .when_some(self.error.clone(), |entry, error| {
-                                entry.child(div().text_sm().text_color(rgb(0xd65b5b)).child(error))
+                                entry.child(div().text_sm().text_color(rgb(palette.err())).child(error))
                             })
                             .when(remaining > 0, |entry| {
                                 entry.child(

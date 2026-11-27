@@ -41,6 +41,9 @@ mod agy_migration_tests;
 #[cfg(test)]
 mod app_server_live_tests;
 mod app_server_service;
+mod claude_steer;
+#[cfg(test)]
+mod claude_steer_tests;
 #[cfg(test)]
 mod app_server_tests;
 mod attachments;
@@ -58,6 +61,9 @@ mod delegation_catalog;
 #[cfg(test)]
 mod collaboration_client_tests;
 mod collaboration_mcp;
+mod interface_settings;
+pub mod custom_themes;
+mod interface_themes;
 mod collaboration_runtime;
 mod collaboration_transport;
 mod jev_decisions;
@@ -123,8 +129,11 @@ mod runner;
 mod runtime_gc;
 mod subagent_reconciliation;
 mod auto_archive;
+mod orchestrator_tasks;
 pub mod server_restart;
 mod scheduler;
+mod project_orchestrator;
+mod chat_provider;
 pub(crate) mod scheduler_impl;
 #[cfg(test)]
 mod scheduler_tests;
@@ -413,6 +422,10 @@ fn approval_session_scope(input: &CreateApprovalRequest) -> Option<String> {
 
 pub(crate) struct Service {
     #[cfg(feature = "experimental-gpui")]
+    native_preferences: experimental_desktop::NativePreferenceStore,
+    #[cfg(feature = "experimental-gpui")]
+    device_preferences: interface_settings::DeviceQueue,
+    #[cfg(feature = "experimental-gpui")]
     native_subscribers: Mutex<Vec<async_channel::Sender<()>>>,
     #[cfg(feature = "experimental-gpui")]
     voice_sessions: Mutex<voice_session::VoiceSessions>,
@@ -443,6 +456,7 @@ pub(crate) struct Service {
     data: Mutex<Arc<ServiceData>>,
     runs: Mutex<RunRegistry>,
     project_roster: Mutex<project_roster::RosterState>,
+    project_orchestrators: project_orchestrator::Orchestrators,
     // Serializes only the admin accept/reserve/register/dispatch window.
     // The caller drops this before waiting for its reply.
     // A real CUA image result is held only until the same run emits its next
@@ -607,7 +621,7 @@ fn model_catalog_key(
     let mut parts = vec![
         provider.to_owned(), host.id.clone(), host.kind.clone(), host.address.clone(),
         host.user.clone(), host.port.to_string(), host.identity_file.clone(),
-        host.codex_path.clone(), host.opencode_path.clone(), cwd.to_owned(),
+        host.codex_path.clone(), host.claude_path.clone(), host.opencode_path.clone(), cwd.to_owned(),
         codex_home.unwrap_or_default().to_owned(),
     ];
     // Generic ACP launchers are user configuration, not a provider label.
@@ -776,6 +790,7 @@ fn ensure_internal_admin(snapshot: &mut Snapshot) -> InternalAdminState {
             decision_backend: model::DecisionBackendSelection::default(),
             acp: None,
             internal: true,
+            model_curation: None,
             codex_home: None,
         };
         snapshot.agents.push(admin);
@@ -888,6 +903,10 @@ impl Service {
         let shortcut_mode = native_shortcut_mode_code(&snapshot.settings.shortcut_mode);
         let service = Arc::new(Self {
             #[cfg(feature = "experimental-gpui")]
+            native_preferences: experimental_desktop::NativePreferenceStore::new(dir.clone()),
+            #[cfg(feature = "experimental-gpui")]
+            device_preferences: Default::default(),
+            #[cfg(feature = "experimental-gpui")]
             voice_sessions: Mutex::new(Default::default()),
             app,
             store,
@@ -924,6 +943,7 @@ impl Service {
             })),
             runs: Mutex::new(RunRegistry::default()),
             project_roster: Mutex::new(project_roster::RosterState::default()),
+            project_orchestrators: project_orchestrator::Orchestrators::open(dir.clone())?,
             pending_codex_images: Mutex::new(HashMap::new()),
             app_server_message_ids: Mutex::new(HashMap::new()),
             mail_details: Mutex::new(HashMap::new()),
@@ -1065,6 +1085,7 @@ impl Service {
                 native_session_id: None,
                 status: "idle".into(),
                 archived: false,
+                pinned: false,
                 created_at: now(),
                 updated_at: now(),
                 parent_task_id: None,
@@ -1399,6 +1420,16 @@ impl Service {
                 .find(|host| host.id == agent.host_id)
                 .expect("validated host exists");
             normalize_agent_codex_home(&mut agent, host)?;
+            // Omitted curation preserves what is stored; an explicit list
+            // replaces it after validation.
+            agent.model_curation = match agent.model_curation.take() {
+                Some(entries) => Some(model::normalize_curation(entries)?),
+                None => snapshot
+                    .agents
+                    .iter()
+                    .find(|current| current.id == agent.id)
+                    .and_then(|current| current.model_curation.clone()),
+            };
             // Editing the existing admin preserves its internal identity.
             // Creating a new internal agent, or renaming an existing one
             // away from the canonical name, is rejected: only the bootstrap
@@ -2082,6 +2113,7 @@ impl Service {
             "delete_task",
             "delete_archived_task",
             "set_task_archived",
+            "set_task_pinned",
             "clear_task_context",
             "send_message",
             "resume_task",
@@ -2129,7 +2161,7 @@ impl Service {
         let snapshot_value = |snapshot: Snapshot| -> Result<serde_json::Value, String> {
             if native {
                 return match command {
-                    "autoname" => value(json!({"tasks": snapshot.tasks.iter()
+                    _ if command == "autoname" => value(json!({"tasks": snapshot.tasks.iter()
                         .filter(|task| Some(task.id.as_str()) == args["target"]["taskId"].as_str())
                         .map(|task| json!({"id": task.id, "title": task.title}))
                         .collect::<Vec<_>>()})),
@@ -2333,6 +2365,9 @@ impl Service {
             }
             "set_task_archived" => snapshot_value(
                 self.set_task_archived(&arg::<String>(&args, "taskId")?, arg(&args, "archived")?)?,
+            ),
+            "set_task_pinned" => snapshot_value(
+                self.set_task_pinned(&arg::<String>(&args, "taskId")?, arg(&args, "pinned")?)?,
             ),
             "save_project" => {
                 let mut project: Project = arg(&args, "project")?;
@@ -3255,6 +3290,8 @@ impl Service {
         }
         let catalog = if provider == "codex" {
             models::read_codex_catalog(host, cwd, codex_home)?
+        } else if provider == "claude" {
+            models::read_claude_catalog(host, cwd)?
         } else if provider == "opencode" {
             models::read_opencode_catalog(host, cwd)?
         } else {
@@ -3483,6 +3520,8 @@ impl Service {
     }
 
     fn set_task_sandbox(&self, task_id: &str, sandbox: String) -> Result<Snapshot, String> {
+        let _selection = self.model_settings_save_lock.lock()
+            .map_err(|_| "Model settings save lock failed.".to_string())?;
         let (task, _) = self.task_and_host(task_id)?;
         if task.status == "running" && !supports_live_model_change(&task.provider) {
             return Err("Wait for the current run to finish before changing permissions.".into());
@@ -3937,7 +3976,7 @@ impl Service {
         let Some(control) = self.available_runtime(task_id)? else { return Ok(None); };
         let (task, host) = self.task_and_host(task_id)?;
         if !control.needs_model_relaunch(&task)? { return Ok(Some(control)); }
-        let pending = "The selected model is saved. Its previous agent session must become safely idle before the next turn can use it.";
+        let pending = "The selected launch settings are saved. The previous agent session must become safely idle before the next turn can use them.";
         if host.kind != "local" || task.native_session_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
             return Err(pending.into());
         }
@@ -3957,13 +3996,16 @@ impl Service {
                 return Err(pending.into());
             }
             if data.snapshot.approval_requests.iter().any(|request| request.task_id == task_id && request.status == "pending")
-                || data.snapshot.subagent_sessions.iter().any(|session| session.parent_task_id == task_id
+                // Collaboration delegates own independent runtimes and
+                // survive this transport's relaunch. Keep native or unknown
+                // child sources conservative.
+                || data.snapshot.subagent_sessions.iter().any(|session| session.source != "collaboration" && session.parent_task_id == task_id
                     && !matches!(session.status.as_str(), "completed" | "error" | "interrupted"))
                 || !control.try_retire_idle(Instant::now(), Duration::ZERO) {
                 return Err(pending.into());
             }
         }
-        control.retire_owned().map_err(|error| format!("The selected model is saved, but its idle session could not finish stopping: {error}"))?;
+        control.retire_owned().map_err(|error| format!("The selected launch settings are saved, but the idle session could not finish stopping: {error}"))?;
         self.release_retired_run(task_id, &control);
         self.available_runtime(task_id)
     }
@@ -4273,6 +4315,15 @@ impl Service {
         if changed {
             self.changed(Some(task_id.into()));
         }
+    }
+
+    fn set_task_pinned(&self, task_id: &str, pinned: bool) -> Result<Snapshot, String> {
+        self.mutate(Some(task_id.to_string()), |snapshot| {
+            let task = snapshot.tasks.iter_mut().find(|task| task.id == task_id)
+                .ok_or("Task was not found.")?;
+            task.pinned = pinned;
+            Ok(snapshot.clone())
+        })
     }
 
     fn set_task_archived(&self, task_id: &str, archived: bool) -> Result<Snapshot, String> {
@@ -4824,11 +4875,12 @@ impl Service {
         } = parsed;
         let subagent_updates = event
             .as_ref()
-            .filter(|(kind, _, _)| kind == "subagent")
+            .filter(|(kind, _, _)| kind == "subagent" || kind == "claude_result")
             .and_then(|(_, _, detail)| serde_json::from_str(detail).ok())
             .map(|value: serde_json::Value| {
                 let mut updates = crate::runner::parse_codex_subagent_updates(&value, task_id);
                 updates.extend(crate::runner::parse_acp_subagent_updates(&value, task_id));
+                updates.extend(crate::runner::parse_claude_subagent_updates(&value, task_id));
                 updates
             })
             .unwrap_or_default();
@@ -4915,11 +4967,13 @@ impl Service {
             };
             let mut assigned = false;
             for update in subagent_updates {
+                if event.as_ref().is_some_and(|(kind, _, _)| kind == "claude_result")
+                    && !state.subagent_sessions.iter().any(|row| row.id == update.id && row.parent_task_id == task_id) { continue; }
                 assigned |= crate::model::upsert_task_subagent_session(
                     state, update, observed_at,
                 );
             }
-            if let Some((kind, title, detail)) = event {
+            if let Some((kind, title, detail)) = event.filter(|(kind, _, _)| kind != "claude_result") {
                 // Only a provider's real lifecycle identity may replace activity.
                 // Length-prefixed hashing keeps the opaque UUID scoped to this
                 // task and send, without changing the provider's full detail.
@@ -5102,7 +5156,7 @@ impl Service {
             sample_id: format!("{run_id}:{:x}", hasher.finish()),
             run_id,
             task_id: task_id.into(),
-            provider: task.provider.clone(),
+            provider: usage_quota::recorded_usage_provider(&task.provider, task.acp.as_ref().map(|acp| acp.command.as_str())).to_owned(),
             configured_model: (!task.model.trim().is_empty()).then_some(task.model),
             started_at,
             observed_at: now(),
@@ -5133,19 +5187,45 @@ impl Service {
             .iter()
             .find(|host| host.kind == "local")
             .cloned();
-        let configured_homes = data.snapshot.agents.iter()
-            .filter(|agent| agent.provider == "codex")
-            .map(|agent| agent.codex_home.clone())
-            .chain(data.snapshot.tasks.iter()
-                .filter(|task| task.provider == "codex")
-                .map(|task| task.codex_home.clone()))
-            .flatten()
-            .collect::<Vec<_>>();
+        // Only harnesses that an agent (or a live chat from a removed agent)
+        // actually uses are probed: allowance clients are separate processes
+        // and must not run for a harness this workspace never selects.
+        let allowance_providers = usage_quota::active_allowance_providers(
+            data.snapshot.agents.iter()
+                .filter(|agent| !agent.internal)
+                .map(|agent| {
+                    (agent.provider.as_str(), agent.acp.as_ref().map(|acp| acp.command.as_str()))
+                })
+                .chain(
+                    data.snapshot.tasks.iter()
+                        .filter(|task| !task.archived)
+                        .map(|task| {
+                            (task.provider.as_str(), task.acp.as_ref().map(|acp| acp.command.as_str()))
+                        }),
+                ),
+        );
+        let codex_active = allowance_providers.contains(&"codex");
+        let configured_homes = if codex_active {
+            data.snapshot.agents.iter()
+                .filter(|agent| agent.provider == "codex")
+                .map(|agent| agent.codex_home.clone())
+                .chain(data.snapshot.tasks.iter()
+                    .filter(|task| task.provider == "codex")
+                    .map(|task| task.codex_home.clone()))
+                .flatten()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         // Keep a saved-but-deleted home in quota refreshes as an explicit
         // failure source. Discovery itself remains existing-directory-only.
-        let mut homes = codex_accounts::list_accounts(configured_homes.iter().cloned().map(Some))
-            .into_iter().map(|account| (account.home.clone(), account))
-            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut homes = if codex_active {
+            codex_accounts::list_accounts(configured_homes.iter().cloned().map(Some))
+                .into_iter().map(|account| (account.home.clone(), account))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         for home in configured_homes {
             if std::path::Path::new(&home).is_absolute() {
                 homes.entry(home.clone()).or_insert_with(|| codex_accounts::CodexAccount {
@@ -5159,24 +5239,41 @@ impl Service {
             .quota_cache
             .lock()
             .map_err(|_| "Monitter quota cache lock failed.".to_string())?;
+        let expected = allowance_providers
+            .iter()
+            .flat_map(|provider| {
+                if *provider == "codex" {
+                    homes
+                        .iter()
+                        .map(|account| (*provider, Some(account.home.clone())))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![(*provider, None)]
+                }
+            })
+            .collect::<std::collections::BTreeSet<_>>();
         let stale = cache
             .as_ref()
             .is_none_or(|(fetched, sources)| {
                 fetched.elapsed() >= Duration::from_secs(60)
-                    || sources.iter().filter(|source| source.provider == "codex")
-                        .filter_map(|source| source.codex_home.as_deref())
+                    || sources
+                        .iter()
+                        .map(|source| (source.provider.as_str(), source.codex_home.clone()))
                         .collect::<std::collections::BTreeSet<_>>()
-                        != homes.iter().map(|account| account.home.as_str()).collect()
+                        != expected
             });
         if policy == "refresh" || (policy == "if-stale" && stale) {
             if let Some(host) = local_host.as_ref() {
-                let mut sources = ["claude", "gemini", "minimax", "opencode-go"]
-                    .into_iter()
-                    .map(|provider| usage_quota::refresh_provider_quota(host, provider))
-                    .collect::<Vec<_>>();
-                sources.extend(homes.iter().map(|account| {
-                    usage_quota::refresh_codex_quota(host, &account.home, &account.label)
-                }));
+                let mut sources = Vec::new();
+                for provider in &allowance_providers {
+                    if *provider == "codex" {
+                        sources.extend(homes.iter().map(|account| {
+                            usage_quota::refresh_codex_quota(host, &account.home, &account.label)
+                        }));
+                    } else {
+                        sources.push(usage_quota::refresh_provider_quota(host, provider));
+                    }
+                }
                 *cache = Some((Instant::now(), sources));
             }
         }
@@ -5237,7 +5334,7 @@ impl Service {
                 sample_id: format!("{run_id}:final"),
                 run_id,
                 task_id: task_id.into(),
-                provider: task.provider,
+                provider: usage_quota::recorded_usage_provider(&task.provider, task.acp.as_ref().map(|acp| acp.command.as_str())).to_owned(),
                 configured_model: (!task.model.trim().is_empty()).then_some(task.model),
                 started_at: control.run_started_at()?,
                 observed_at: now(),
@@ -5300,6 +5397,7 @@ impl Service {
         self: &Arc<Self>, task_id: &str, control: &Arc<runner::RunControl>,
         status: &str, error: Option<String>,
     ) {
+        self.restore_pending_claude_steers(task_id, control);
         if self.is_internal_admin_task(task_id) {
             self.complete_app_server_turn(task_id, control, None, status, error);
             self.release_app_server_run(task_id, control);
@@ -6052,6 +6150,7 @@ impl Service {
         attachment_ids: Vec<String>,
         delivery_mode: Option<String>,
     ) -> Result<Option<AcceptedTurn>, String> {
+        if delivery_mode.as_deref() == Some("orchestrator_idle") { return Err("Invalid delivery mode.".into()); }
         self.accept_send_inner(
             task_id,
             text,
@@ -6076,9 +6175,19 @@ impl Service {
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return Err("Message cannot be empty.".into());
         }
-        if !matches!(delivery_mode, None | Some("queue" | "steer")) {
+        if !matches!(delivery_mode, None | Some("queue" | "steer" | "orchestrator_idle")) {
             return Err("deliveryMode must be queue or steer.".into());
         }
+        // The scheduler already includes the role and holds the orchestrator
+        // lock while admitting its cycle. Manual turns use the saved task ID.
+        let coordinator_instruction = if slash_command.is_none()
+            && delivery_mode != Some("orchestrator_idle")
+            && self.project_orchestrators.is_coordinator_task(&task_id)?
+        {
+            Some(project_orchestrator::COORDINATOR_ROLE)
+        } else {
+            None
+        };
         let user_text = if text.trim().is_empty() { String::new() } else { text };
         // ACP startup makes the process available before the session is
         // marked resident. The extension is learned during that handshake;
@@ -6127,6 +6236,7 @@ impl Service {
             let task = state.tasks.iter().find(|task| task.id == task_id).ok_or("Task was not found.")?;
             let attachments = resolve_attachment_ids(&data.attachments, &task.host_id, &task.cwd, &attachment_ids)?;
             if state.tasks[ix].status == "running" {
+                if delivery_mode == Some("orchestrator_idle") { return Err("Coordinator conversation became busy.".into()); }
                 if queued_identity.is_some() { return Err("Task became busy before queued delivery.".into()); }
                 if slash_command.is_some() {
                     return Err("Provider commands are available after the current turn finishes.".into());
@@ -6141,6 +6251,7 @@ impl Service {
                     match state.tasks[ix].provider.as_str() {
                         "codex" => Some("codex"),
                         "acp" if acp_steering => Some("acp"),
+                        "claude" if data.task_hosts.get(&task_id).is_some_and(|host| host.kind == "local") => Some("claude"),
                         _ => None,
                     }
                 }).flatten();
@@ -6168,22 +6279,28 @@ impl Service {
                     origin: steer.is_some().then(|| "steering".into()),
                 });
                 if let Some(steer) = steer {
+                    let prompt = match coordinator_instruction {
+                        Some(role) => format!("{role}\n\nUser request:\n{user_text}"),
+                        None => user_text,
+                    };
                     return Ok((
                         None,
-                        Some((append_attachment_paths(user_text, &attachments), queued_message_id, steer)),
+                        Some((append_attachment_paths(prompt, &attachments), queued_message_id, steer)),
                     ));
                 }
                 return Ok((None, None));
             }
             let message_id = voice_identity.map(|(_, row, _, _)| row.to_owned()).or_else(|| queued_identity.map(str::to_owned)).unwrap_or_else(id);
             if let Some((utterance, _, client, digest)) = voice_identity { data.voice_admission = Some(voice_admission_record(&task_id, utterance, &message_id, "accepted", client, digest)); }
-            state.messages.push(Message { stream_status: None, phase: None, response_metadata: None,
+            state.messages.push(Message { stream_status: None, phase: (delivery_mode == Some("orchestrator_idle")).then(|| "orchestrator_cycle".into()), response_metadata: None,
                 sender_agent_id: None,
                 collaboration_id: None,
                 id: message_id,
                 task_id: task_id.clone(),
                 role: "user".into(),
-                text: user_text.clone(),
+                // The real prompt is sent to the harness below and retained in its
+                // native session. Never publish the generated mandate in chat.
+                text: if delivery_mode == Some("orchestrator_idle") { "Orchestrator cycle ran".into() } else { user_text.clone() },
                 created_at: now(),
                 attachments: attachments.clone(),
             });
@@ -6201,6 +6318,10 @@ impl Service {
                 format!("{}\n\nPeer updates since the previous user request:\n{peer_updates}\n\n{prompt}", collaboration::PEER_CONTEXT_GUIDANCE)
             };
             let prompt = if slash_command.is_some() { prompt } else { with_project_board_context(state, &task_id, prompt) };
+            let prompt = match coordinator_instruction {
+                Some(role) => format!("{role}\n\n{prompt}"),
+                None => prompt,
+            };
             let accepted = AcceptedTurn {
                 receipt: id(),
                 prompt: append_attachment_paths(prompt, &attachments),
@@ -6210,7 +6331,9 @@ impl Service {
             Ok((Some(accepted), None))
         })?;
         if let Some((prompt, queued_message_id, provider)) = pending_steer {
-            if provider == "acp" {
+            if provider == "claude" {
+                self.send_claude_steer(&task_id, &prompt, &queued_message_id);
+            } else if provider == "acp" {
                 self.acp_steer_pending(task_id, prompt, queued_message_id);
             } else {
                 self.steer_accepted(task_id, prompt, queued_message_id);
@@ -6738,6 +6861,9 @@ impl Service {
     }
 
     fn dispatch_queued(self: &Arc<Self>, task_id: &str) {
+        if self.available_runtime(task_id).ok().flatten().is_some_and(|c| c.has_pending_claude_steers()) {
+            return;
+        }
         let queued = match self.mutate(None, |snapshot| {
             let task = snapshot
                 .tasks
@@ -6763,7 +6889,7 @@ impl Service {
                 }
                 return Ok(None);
             }
-            if task.status == "running" {
+            if task.status == "running" || (task.provider == "claude" && task.status == "interrupted") {
                 return Ok(None);
             }
             let Some(index) = snapshot
@@ -6949,6 +7075,10 @@ impl Service {
 
     fn resume(self: &Arc<Self>, task_id: String) -> Result<Snapshot, String> {
         const CONTINUATION: &str = "Continue from where we left off. If the last request is complete, let me know and wait for my next instruction.";
+        self.resume_with_text(task_id, CONTINUATION.into())
+    }
+
+    fn resume_with_text(self: &Arc<Self>, task_id: String, text: String) -> Result<Snapshot, String> {
 
         // Resume has no attachment input and must not consume a draft's queued
         // attachments. Preflight read-only so every rejection preserves the full
@@ -6995,7 +7125,7 @@ impl Service {
         {
             return Err("This task already has an active turn.".into());
         }
-        self.send(task_id, CONTINUATION.into(), vec![])
+        self.send(task_id, text, vec![])
     }
 
     fn cancel(&self, task_id: &str) -> Result<Snapshot, String> {
@@ -7863,6 +7993,13 @@ fn initial_task_instructions(snapshot: &Snapshot, task_id: &str) -> Option<Strin
         .iter()
         .filter(|message| message.task_id == task_id)
         .collect::<Vec<_>>();
+    if snapshot.tasks.iter().any(|t| t.id == task_id && t.native_session_id.is_none()) {
+        if let Some(boundary) = messages.iter().rposition(|m| m.role == "system" && m.sender_agent_id.is_none() && m.text.starts_with(chat_provider::SWITCH_PREFIX)) {
+            if !messages[boundary + 1..].iter().any(|m| is_context_cleared_message(m)) {
+                return Some(messages[boundary].text.clone());
+            }
+        }
+    }
     let context_start = messages
         .iter()
         .rposition(|message| is_context_cleared_message(message))
@@ -9411,6 +9548,18 @@ async fn set_task_archived(
 }
 
 #[tauri::command]
+async fn set_task_pinned(
+    state: State<'_, AppState>,
+    task_id: String,
+    pinned: bool,
+) -> Result<Snapshot, String> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.set_task_pinned(&task_id, pinned))
+        .await
+        .map_err(|error| format!("Task pin worker failed: {error}"))?
+}
+
+#[tauri::command]
 async fn clear_task_context(
     state: State<'_, AppState>,
     task_id: String,
@@ -9660,6 +9809,9 @@ fn validate_settings(settings: &Settings) -> Result<(), String> {
         "sparkles" | "liquid" | "grid" | "matrix"
     ) {
         return Err("Activity animation must be sparkles, liquid, grid, or matrix.".into());
+    }
+    if !(20..=90).contains(&settings.activity_animation_extent) {
+        return Err("Activity animation extent must be between 20% and 90% of the pane.".into());
     }
     if !matches!(settings.voice_transcription_engine.as_str(), "whisper" | "apple") {
         return Err("Voice transcription engine must be Whisper or Apple on-device.".into());
@@ -10499,11 +10651,12 @@ async fn clear_task_goal(state: State<'_, AppState>, task_id: String) -> Result<
 fn get_model_catalog_blocking(
     service: &Service,
     target: ModelCatalogTarget,
-) -> Result<ModelCatalog, String> {
+) -> Result<model::CuratedModelCatalog, String> {
     let data = service
         .data
         .lock()
         .map_err(|_| "Monitter state lock failed.".to_string())?;
+    let mut curation_agent: Option<Agent> = None;
     let (host, provider, cwd, selected, codex_home, acp_launch) = if let Some(task_id) = target.task_id.as_deref() {
         let task = data
             .snapshot
@@ -10511,6 +10664,20 @@ fn get_model_catalog_blocking(
             .iter()
             .find(|task| task.id == task_id)
             .ok_or("Task was not found.")?;
+        // Curation follows the owning agent, but only while the chat reads the
+        // same provider and account/launcher catalog the agent curated.
+        curation_agent = data
+            .snapshot
+            .agents
+            .iter()
+            .find(|agent| {
+                agent.id == task.agent_id
+                    && agent.provider == task.provider
+                    && (agent.provider == "acp" && agent.acp == task.acp
+                        || agent.provider != "acp"
+                            && (agent.codex_home.is_none() || agent.codex_home == task.codex_home))
+            })
+            .cloned();
         (
             data.task_hosts
                 .get(task_id)
@@ -10533,6 +10700,7 @@ fn get_model_catalog_blocking(
             .iter()
             .find(|agent| agent.id == agent_id)
             .ok_or("Agent was not found.")?;
+        curation_agent = Some(agent.clone());
         let host = data
             .snapshot
             .hosts
@@ -10616,14 +10784,22 @@ fn get_model_catalog_blocking(
             catalog.current.fast_mode = selected.fast_mode;
         }
     }
-    Ok(catalog)
+    let curation = curation_agent.map(|agent| {
+        model::apply_model_curation(
+            &mut catalog,
+            agent.model_curation.as_deref().unwrap_or(&[]),
+            &model::curation_scope(&agent),
+            target.include_hidden,
+        )
+    });
+    Ok(model::CuratedModelCatalog { catalog, curation })
 }
 
 #[tauri::command]
 async fn get_model_catalog(
     state: State<'_, AppState>,
     target: ModelCatalogTarget,
-) -> Result<ModelCatalog, String> {
+) -> Result<model::CuratedModelCatalog, String> {
     let service = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || get_model_catalog_blocking(&service, target))
     .await
@@ -11007,6 +11183,7 @@ pub fn run() {
             preview_task_deletion,
             delete_archived_task,
             set_task_archived,
+            set_task_pinned,
             clear_task_context,
             send_message,
             send_message_fast,
@@ -11624,6 +11801,25 @@ name@rafa.test",
         assert_eq!(
             validate_settings(&settings),
             Err("Activity animation must be sparkles, liquid, grid, or matrix.".into())
+        );
+    }
+
+    #[test]
+    fn settings_validation_limits_activity_animation_extent() {
+        let mut settings = default_snapshot().settings;
+        for extent in [20u8, 50, 90] {
+            settings.activity_animation_extent = extent;
+            assert!(validate_settings(&settings).is_ok());
+        }
+        settings.activity_animation_extent = 19;
+        assert_eq!(
+            validate_settings(&settings),
+            Err("Activity animation extent must be between 20% and 90% of the pane.".into())
+        );
+        settings.activity_animation_extent = 91;
+        assert_eq!(
+            validate_settings(&settings),
+            Err("Activity animation extent must be between 20% and 90% of the pane.".into())
         );
     }
 
@@ -12546,6 +12742,70 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                 Err("Fast mode is not supported by this model.".into())
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn orchestrator_cycle_keeps_prompt_in_accepted_turn_only() {
+        let dir = temp_dir("orchestrator-cycle-marker");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service.create_task(task_input(agent_id, "coordinator", None)).unwrap();
+        let prompt = "private generated cycle prompt";
+        let accepted = service.accept_send_inner(task.id.clone(), prompt.into(), vec![], None, Some("orchestrator_idle"), None, None).unwrap().unwrap();
+        assert!(accepted.prompt.contains(prompt));
+        let snapshot = service.snapshot().unwrap();
+        let message = snapshot.messages.iter().find(|message| message.task_id == task.id && message.role == "user").unwrap();
+        assert_eq!(message.role, "user");
+        assert_eq!(message.phase.as_deref(), Some("orchestrator_cycle"));
+        assert_eq!(message.text, "Orchestrator cycle ran");
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains(prompt));
+        drop(service);
+        let reopened = Service::open(None, dir.clone()).unwrap();
+        let snapshot = reopened.snapshot().unwrap();
+        let message = snapshot.messages.iter().find(|message| message.task_id == task.id && message.role == "user").unwrap();
+        assert_eq!(message.phase.as_deref(), Some("orchestrator_cycle"));
+        assert_eq!(message.text, "Orchestrator cycle ran");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_pin_persists_and_legacy_tasks_default_unpinned() {
+        let dir = temp_dir("task-pin");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service.create_task(task_input(agent_id, "pin", None)).unwrap();
+        let mut legacy = serde_json::to_value(&task).unwrap();
+        legacy.as_object_mut().unwrap().remove("pinned");
+        let legacy_task: Task = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy_task.pinned);
+
+        service.mutate(Some(task.id.clone()), |snapshot| {
+            snapshot.tasks.iter_mut().find(|item| item.id == task.id).unwrap().status = "running".into();
+            Ok(())
+        }).unwrap();
+        let receipt = service.native_invoke("set_task_pinned", json!({"taskId": task.id, "pinned": true})).unwrap();
+        assert_eq!(receipt["accepted"], true);
+        let pinned = service.snapshot().unwrap();
+        let saved = pinned.tasks.iter().find(|item| item.id == task.id).unwrap();
+        assert!(saved.pinned);
+        assert_eq!(saved.updated_at, task.updated_at);
+        service.mutate(Some(task.id.clone()), |snapshot| {
+            snapshot.tasks.iter_mut().find(|item| item.id == task.id).unwrap().status = "idle".into();
+            Ok(())
+        }).unwrap();
+        service.set_task_archived(&task.id, true).unwrap();
+        assert!(service.snapshot().unwrap().tasks.iter().find(|item| item.id == task.id).unwrap().pinned);
+        service.set_task_archived(&task.id, false).unwrap();
+        assert!(service.snapshot().unwrap().tasks.iter().find(|item| item.id == task.id).unwrap().pinned);
+        drop(service);
+        let reopened = Service::open(None, dir.clone()).unwrap();
+        assert!(reopened.snapshot().unwrap().tasks.iter().find(|item| item.id == task.id).unwrap().pinned);
+        reopened.set_task_pinned(&task.id, false).unwrap();
+        assert!(!reopened.snapshot().unwrap().tasks.iter().find(|item| item.id == task.id).unwrap().pinned);
+        assert_eq!(reopened.set_task_pinned("missing", true).unwrap_err(), "Task was not found.");
+        drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -14413,6 +14673,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     native_session_id: None,
                     status: "idle".into(),
                     archived: false,
+                    pinned: false,
                     created_at: now(),
                     updated_at: now(),
                     parent_task_id: None,

@@ -179,7 +179,7 @@ impl TaskProjectPicker {
                 div()
                     .id("task-project-picker-missing-task")
                     .role(Role::Status)
-                    .text_color(rgb(0xbd655b))
+                    .text_color(rgb(palette.err()))
                     .child("The selected chat is no longer available."),
             );
         } else {
@@ -191,7 +191,7 @@ impl TaskProjectPicker {
                         .id("task-project-picker-no-projects")
                         .role(Role::Status)
                         .text_color(rgb(palette.muted))
-                        .child("No projects are available. Create a project in Projects first."),
+                        .child("No projects are available. Create a project in Settings → Projects first."),
                 );
             }
             content = content.child(project_choice(
@@ -258,7 +258,7 @@ impl TaskProjectPicker {
                 div()
                     .id("task-project-picker-error")
                     .role(Role::Alert)
-                    .text_color(rgb(0xbd655b))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }

@@ -294,6 +294,7 @@ impl BasePanel for NativePanel {
             ideas.update(cx, |ideas, cx| ideas.set_dock_group(None, cx));
         }
         crate::native_pane_highlight::observe_candidate(&self.spec.id, false, window);
+        crate::pane_blur_regions::remove_pane(&self.spec.id, window);
         if let Some(background) = &self.background { background.update(cx, |background, cx| background.set_visible(false, cx)); }
         if self.retaining_layout.get() {
             if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
@@ -379,21 +380,29 @@ impl Panel for NativePanel {
     fn pane_overlay(&mut self, tab: Rc<Cell<Option<gpui::Bounds<Pixels>>>>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let appearance = self.appearance.get();
         let focused = appearance.as_ref().is_some_and(|appearance| appearance.show_active_border)
+            && window.is_window_active()
             && pane_visual_active(&self.spec.focus, window, cx);
         let working = self.working;
         let candidate = (focused || working) && !crate::preferences_modal::workspace_blocked(cx);
         crate::native_pane_highlight::observe_candidate(&self.spec.id, candidate, window);
+        if !candidate {
+            let pane_id = self.spec.id.clone();
+            return Some(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                crate::pane_blur_regions::observe(&pane_id, bounds, window);
+            }).absolute().inset_0().into_any_element());
+        }
         let appearance = appearance.filter(|_| candidate)?;
         let border_width = px(appearance.active_border_width);
         let pane_id = self.spec.id.clone();
         let mut color = rgb(appearance.active_border_color);
-        if !focused { color.a = 0.; }
+        color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
         let mut glow_color: Rgba = cx.theme().primary.into();
         if !working { glow_color.a = 0.; }
         if appearance.tile_theme == NativeTileTheme::Tern {
             let mut color = rgb(appearance.resolved_active_border_color());
             color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
             return Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                crate::pane_blur_regions::observe(&pane_id, bounds, window);
                 if crate::preferences_modal::workspace_blocked(cx) { return; }
                 let contour = crate::pane_appearance::rounded_contour(bounds, px(15.), border_width);
                 // Native and GPUI strokes must not stack their alpha.
@@ -415,6 +424,7 @@ impl Panel for NativePanel {
             }).absolute().inset_0().into_any_element());
         }
         Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
+            crate::pane_blur_regions::observe(&pane_id, bounds, window);
             if crate::preferences_modal::workspace_blocked(cx) { return; }
             let contour = crate::pane_highlight_geometry::contour(bounds, tab.get(), border_width);
             if !crate::native_pane_highlight::paint(
@@ -653,9 +663,12 @@ fn pane_content_layers(
     decorations: impl IntoIterator<Item = Entity<crate::activity_sparkles::SparkleField>>,
     content_opacity: f32,
 ) -> Div {
+    // Paint decorations first so composer surfaces and controls cover them.
+    // Keep the animated entities outside the content cache: animation frames
+    // must not rerender the transcript or composer.
     div().size_full().relative()
-        .child(div().size_full().opacity(content_opacity).child(content))
         .children(decorations)
+        .child(div().size_full().opacity(content_opacity).child(content))
 }
 
 #[derive(Clone)]
@@ -1019,6 +1032,16 @@ impl DockWorkspace {
     }
     pub fn set_close_buttons_visible(&self, visible: bool, cx: &mut App) {
         self.skin.set_close_button_visible(visible, cx);
+    }
+    /// Retained contents may cache semantic or syntax colors that do not
+    /// change the pane's basic surface appearance.
+    pub fn refresh_theme_contents(&self, cx: &mut App) {
+        for panel in self.panels.borrow().values() {
+            panel.update(cx, |panel, cx| {
+                App::notify(cx, panel.spec.content.entity_id());
+                cx.notify();
+            });
+        }
     }
     pub fn set_pane_appearance(
         &self,
@@ -2492,6 +2515,7 @@ impl DockWorkspace {
         let shown = shown && !crate::session_lock::locked(cx);
         if !shown {
             crate::native_pane_highlight::clear(window);
+            crate::pane_blur_regions::clear(window);
         }
         let changed = self.paint.borrow().shown != shown;
         self.paint.borrow_mut().shown = shown;
@@ -2507,6 +2531,7 @@ impl DockWorkspace {
         cx: &mut Context<Self>,
     ) {
         crate::native_pane_highlight::retain_panes(&next.iter().cloned().collect::<Vec<_>>(), window);
+        crate::pane_blur_regions::retain(&next.iter().cloned().collect::<Vec<_>>(), window);
         let prior = std::mem::replace(&mut self.paint.borrow_mut().visible, next.clone());
         for id in prior.symmetric_difference(&next) {
             let visible = next.contains(id);
@@ -2613,7 +2638,7 @@ impl Render for DockWorkspace {
                     .child(div().text_size(px(16.)).child("Nothing to see here."))
                     .child(div().flex().flex_wrap().justify_center().gap(px(8.))
                         .children([
-                            ("empty-workspace-chat", "New Chat", EmptyPaneAction::Chat),
+                            ("empty-workspace-chat", "New chat", EmptyPaneAction::Chat),
                             ("empty-workspace-terminal", "Terminal", EmptyPaneAction::Terminal),
                             ("empty-workspace-neovim", "Neovim", EmptyPaneAction::Neovim),
                             ("empty-workspace-browser", "Browser", EmptyPaneAction::Browser),

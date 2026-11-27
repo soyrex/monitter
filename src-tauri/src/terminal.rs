@@ -547,7 +547,17 @@ fn process_name(pid: libc::pid_t) -> Option<String> {
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
     }
-    #[cfg(not(target_os = "macos"))]
+    // `/proc/<pid>/comm` is the Linux equivalent: one bounded read for one PID
+    // that the kernel already truncates to 15 bytes. It carries the executable
+    // name only, never arguments.
+    #[cfg(target_os = "linux")]
+    {
+        return std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = pid;
         None
@@ -719,6 +729,16 @@ mod tests {
             tracker.observe(foreground(21, "node"), start + Duration::from_secs(11)),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_process_name_reads_only_the_executable_name() {
+        // SAFETY: getpid has no preconditions.
+        let own = process_name(unsafe { libc::getpid() }).expect("own comm is readable");
+        assert!(!own.is_empty() && own.len() <= 15, "comm is kernel-bounded: {own:?}");
+        // A PID that cannot exist stays unknown instead of inventing a name.
+        assert_eq!(process_name(libc::pid_t::MAX), None);
     }
 
     #[test]

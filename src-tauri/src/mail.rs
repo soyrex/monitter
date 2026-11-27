@@ -1,6 +1,6 @@
 //! Provider-neutral, local-only mailbox access for agent MCP tools.
 //!
-//! Credentials live only in the macOS Keychain vault below.  The public
+//! Credentials live only in the native credential-store vault below.  The public
 //! configuration deliberately contains no tokens and must never be copied into
 //! a Snapshot.  Gmail is the first provider; providers are reached exclusively
 //! through `call_for_agent`, which checks the account grant before *and after*
@@ -21,9 +21,9 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
 const KEYCHAIN_SERVICE: &str = "com.monitter.gpui.experimental.mail";
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
 const KEYCHAIN_ACCOUNT: &str = "default";
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 const MAX_ACCOUNTS: usize = 16;
@@ -33,8 +33,8 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const CALLBACK_MAX_BYTES: usize = 16 * 1024;
 const HTTP_MAX_BYTES: usize = 2 * 1024 * 1024;
 const ACCESS_TOKEN_TTL_SKEW: i64 = 30_000;
-#[cfg(not(target_os = "macos"))]
-const UNSUPPORTED: &str = "Mail connections are supported only on macOS.";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const UNSUPPORTED: &str = "Mail connections are supported only on macOS and Linux.";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -253,7 +253,7 @@ impl MailService {
     /// Metadata-only fast path for harness setup. The cache holds agent IDs,
     /// never refresh/access tokens or mailbox content.
     pub(crate) fn has_agent_access(&self, agent_id: &str) -> Result<bool, String> {
-        #[cfg(all(not(target_os = "macos"), not(test)))]
+        #[cfg(all(not(any(target_os = "macos", target_os = "linux")), not(test)))]
         {
             let _ = agent_id;
             return Ok(false);
@@ -1796,11 +1796,33 @@ fn save_vault(vault: &MailVault) -> Result<(), String> {
         .set_password(&raw)
         .map_err(|_| "Cannot save Mail settings to the macOS Keychain.".to_string())
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "linux", not(test)))]
+fn load_vault() -> Result<MailVault, String> {
+    let raw = crate::environment_secrets::linux_secret_service::read(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+        .map_err(|_| "Cannot access the Secret Service for Mail. Start and unlock a Secret Service provider, then try again.".to_string())?;
+    let Some(raw) = raw else {
+        return Ok(MailVault::default());
+    };
+    if raw.len() > MAX_PAYLOAD_BYTES {
+        return Err("Stored Mail data is invalid. It was not changed.".into());
+    }
+    let mut vault = serde_json::from_slice::<MailVault>(&raw)
+        .map_err(|_| "Stored Mail data is invalid. It was not changed.".to_string())?;
+    normalize_vault(&mut vault)?;
+    Ok(vault)
+}
+#[cfg(all(target_os = "linux", not(test)))]
+fn save_vault(vault: &MailVault) -> Result<(), String> {
+    let raw = serde_json::to_string(vault)
+        .map_err(|_| "Cannot prepare Mail settings for storage.".to_string())?;
+    crate::environment_secrets::linux_secret_service::write(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &raw)
+        .map_err(|_| "Cannot save Mail settings to the Secret Service. Start and unlock a Secret Service provider, then try again.".to_string())
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn load_vault() -> Result<MailVault, String> {
     Err(UNSUPPORTED.into())
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn save_vault(_: &MailVault) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }

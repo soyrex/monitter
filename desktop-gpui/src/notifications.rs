@@ -462,7 +462,7 @@ impl NotificationBell {
             .id("notification-list")
             .debug_selector(|| "notification-list".into())
             .w_full()
-            .max_h(px(480.))
+            .max_h(px(480.).min((window.viewport_size().height - px(72.)).max(px(120.))))
             .overflow_y_scroll()
             .flex()
             .flex_col();

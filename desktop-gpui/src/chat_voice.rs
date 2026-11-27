@@ -127,7 +127,7 @@ impl VoiceComposer {
     }
 
     pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
-        if !matches!(&self.state, VoiceState::Idle) {
+        if crate::omarchy_window_border::available() || !matches!(&self.state, VoiceState::Idle) {
             return;
         }
         if self.task_id.is_empty() {
@@ -412,6 +412,10 @@ impl VoiceComposer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut root = div().flex().items_center().gap_2();
+        // Omarchy provides system-wide dictation through Superwhisper.
+        if crate::omarchy_window_border::available() {
+            return root.into_any_element();
+        }
         match &self.state {
             VoiceState::Idle => {
                 root = root.child(

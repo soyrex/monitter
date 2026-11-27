@@ -204,12 +204,12 @@ pub fn acknowledge(profile: &Path, request: &CloseRequest) -> Result<(), String>
 }
 
 pub fn acknowledged(profile: &Path, request: &CloseRequest) -> Result<bool, String> {
+    acknowledged_at(profile, request, now_ms()?)
+}
+
+fn acknowledged_at(profile: &Path, request: &CloseRequest, now: u64) -> Result<bool, String> {
     validate_profile(profile)?;
-    let now = now_ms()?;
     validate_request(request, request.pid, now)?;
-    if now >= request.deadline_ms {
-        return Ok(false);
-    }
     match read_request(&ack_path(profile, request))? {
         Some(ack) => Ok(ack == *request),
         None => Ok(false),
@@ -262,6 +262,15 @@ mod tests {
         let next = request_close(&profile, 4242).unwrap();
         assert_ne!(next.token, expired.token);
         assert!(!acknowledged(&profile, &next).unwrap());
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn durable_ack_remains_valid_after_request_expires() {
+        let profile = profile();
+        let request = request_close(&profile, 4242).unwrap();
+        acknowledge(&profile, &request).unwrap();
+        assert!(acknowledged_at(&profile, &request, request.deadline_ms + 1).unwrap());
         fs::remove_dir_all(profile).unwrap();
     }
 

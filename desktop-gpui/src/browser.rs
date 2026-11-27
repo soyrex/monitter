@@ -244,7 +244,7 @@ fn validated_url(text: &str) -> Result<Url, String> {
 
 /// WKWebView needs an explicit, narrow read grant for file pages and their
 /// sibling assets. Wry's generic load_url uses loadRequest on macOS.
-fn load_browser_url(view: &wry::WebView, url: &Url) -> Result<(), String> {
+fn load_browser_url(view: &gpui_wry::NativeWebView, url: &Url) -> Result<(), String> {
     if url.scheme() != "file" {
         return view.load_url(url.as_str()).map_err(|error| error.to_string());
     }
@@ -265,8 +265,10 @@ fn load_browser_url(view: &wry::WebView, url: &Url) -> Result<(), String> {
         if navigation.is_null() { return Err("Native browser rejected the HTML file.".into()); }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
-    { Err("Local HTML browsing currently requires macOS.".into()) }
+    #[cfg(target_os = "linux")]
+    { view.load_url(url.as_str()).map_err(|error| error.to_string()) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { Err("Local HTML browsing is unavailable on this platform.".into()) }
 }
 
 // Used only when the optional installed-Safari metadata is unavailable or
@@ -312,7 +314,10 @@ fn prepare_native_browser() -> Result<&'static str, String> {
     }).as_ref().map(String::as_str).map_err(Clone::clone)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn prepare_native_browser() -> Result<&'static str, String> { Ok("") }
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn prepare_native_browser() -> Result<&'static str, String> {
     Err("This experimental browser currently supports macOS only.".into())
 }
@@ -321,14 +326,33 @@ fn create_native(
     window: &Window,
     events: futures::channel::mpsc::UnboundedSender<BrowserEvent>,
     user_agent: &str,
-) -> Result<wry::WebView, String> {
-    #[cfg(not(target_os = "macos"))]
+    cx: &mut App,
+) -> Result<gpui_wry::NativeWebView, String> {
+    #[cfg(target_os = "linux")]
     {
-        let _ = (window, events, user_agent);
+        let _ = (window, user_agent);
+        let profile = monitter_lib::experimental_desktop::profile_dir()?.join("browser-qt");
+        return gpui_wry::NativeWebView::new(
+            profile.join("data"), profile.join("cache"),
+            move |event, _| {
+                let event = match event {
+                    gpui_wry::NativeEvent::Load { loading, url } => BrowserEvent::PageLoad { loading, location: url },
+                    gpui_wry::NativeEvent::Location(url) => BrowserEvent::Location(url),
+                    gpui_wry::NativeEvent::Title(title) => BrowserEvent::Title(title),
+                    gpui_wry::NativeEvent::Error(error) => BrowserEvent::Error(error),
+                };
+                let _ = events.unbounded_send(event);
+            }, cx,
+        ).map_err(|error| format!("Cannot start Linux browser: {error:#}"));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (window, events, user_agent, cx);
         return Err("This experimental browser currently supports macOS only.".into());
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = cx;
         // Preparation normally warms this cached API check in the background.
         // Always enforce it before using the isolated data-store identifier.
         if !native_browser_supported() {
@@ -393,12 +417,12 @@ fn reparent_target(window: &Window) -> Result<objc2::rc::Retained<objc2::runtime
 }
 
 #[cfg(feature = "performance-profiling")]
-fn create_performance_native(window: &Window) -> Result<wry::WebView, String> {
+fn create_performance_native(window: &Window) -> Result<gpui_wry::NativeWebView, String> {
     create_private_static_native(window, "<!doctype html><meta charset=utf-8><title>Fixture</title><body>Static browser fixture</body>")
 }
 
 #[cfg(feature = "performance-profiling")]
-fn create_private_static_native(window: &Window, html: &'static str) -> Result<wry::WebView, String> {
+fn create_private_static_native(window: &Window, html: &'static str) -> Result<gpui_wry::NativeWebView, String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (window, html);
@@ -515,7 +539,9 @@ impl BrowserTab {
                         let native_loading = tab.webview.as_ref().is_some_and(|view| {
                             #[cfg(target_os = "macos")]
                             { unsafe { view.read(cx).raw().webview().isLoading() } }
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(target_os = "linux")]
+                            { view.read(cx).raw().is_loading() }
+                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                             { let _ = view; false }
                         });
                         if !native_loading {
@@ -685,7 +711,11 @@ impl BrowserTab {
         self.context_generation = self.context_generation.wrapping_add(1);
         self.focus.focus(window, cx);
         if self.visible && !self.unloaded && !self.omnibar_open && !crate::session_lock::locked(cx) {
-            if let Some(view) = &self.webview { view.update(cx, |view, _| { view.show(); let _ = view.raw().focus(); }); }
+            if let Some(view) = &self.webview { view.update(cx, |view, cx| {
+                    view.show(); let _ = view.raw().focus();
+                    #[cfg(target_os = "linux")]
+                    view.focus_handle(cx).focus(window, cx);
+                }); }
         }
         cx.notify();
     }
@@ -699,7 +729,11 @@ impl BrowserTab {
         self.focus.focus(window, cx);
         if self.visible && !self.unloaded && !crate::session_lock::locked(cx) {
             if let Some(view) = &self.webview {
-                view.update(cx, |view, _| { view.show(); let _ = view.raw().focus(); });
+                view.update(cx, |view, cx| {
+                    view.show(); let _ = view.raw().focus();
+                    #[cfg(target_os = "linux")]
+                    view.focus_handle(cx).focus(window, cx);
+                });
             }
         }
         cx.notify();
@@ -738,7 +772,7 @@ impl BrowserTab {
                 if !tab.native_deferred { return; }
                 tab.native_deferred = false;
                 let (events, receiver) = futures::channel::mpsc::unbounded();
-                let native = create_native(window, events, user_agent);
+                let native = create_native(window, events, user_agent, cx);
                 // Reuse the normal native hook installation while preserving
                 // this entity's input, metadata, focus, visibility and dock state.
                 let ready = Self::new_with_native(window, cx, native, Some(receiver));
@@ -778,7 +812,7 @@ impl BrowserTab {
     fn new_with_native(
         window: &mut Window,
         cx: &mut Context<Self>,
-        native: Result<wry::WebView, String>,
+        native: Result<gpui_wry::NativeWebView, String>,
         receiver: Option<futures::channel::mpsc::UnboundedReceiver<BrowserEvent>>,
     ) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Address or search"));
@@ -1268,6 +1302,12 @@ impl BrowserTab {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(view) = self.webview.clone() {
+            let result = if forward { view.read(cx).raw().go_forward() }
+                else { view.read(cx).raw().go_back() };
+            if let Err(error) = result { self.error = Some(error.to_string()); }
+        }
         cx.notify();
     }
 
@@ -1526,7 +1566,7 @@ impl Render for BrowserTab {
                     .px(px(10.))
                     .py(px(5.))
                     .text_size(px(12. * font_ratio))
-                    .text_color(rgb(0xdc2626))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }
@@ -1585,7 +1625,8 @@ impl Render for BrowserTab {
                 let revealed = self.pane_toolbar_hovered;
                 // Match the bottom native navigation HUD: vibrant dark,
                 // 70% charcoal tint, rounded corners, and opaque light icons.
-                let toolbar_ink = 0xf1f3f4;
+                let toolbar_ink = crate::custom_theme_render::ui(palette.dark, "ink").unwrap_or(0xf1f3f4);
+                let toolbar_background = crate::custom_theme_render::ui(palette.dark, "panel").unwrap_or(0x1a1a1a);
                 let button_style = ButtonCustomVariant::new(cx)
                     .foreground(rgb(toolbar_ink).into())
                     .hover(rgb(toolbar_ink).opacity(0.08).into())
@@ -1636,7 +1677,7 @@ impl Render for BrowserTab {
                     .items_center()
                     .px(px(4.))
                     .gap(px(2.))
-                    .bg(Background::from(rgb(0x1a1a1a).opacity(0.7)).backdrop_blur(20.))
+                    .bg(Background::from(rgb(toolbar_background).opacity(0.7)).backdrop_blur(20.))
                     .rounded(px(14.))
                     .border_1()
                     .border_color(rgb(toolbar_ink).opacity(0.10))
@@ -1810,7 +1851,7 @@ impl Render for BrowserTab {
                         .on_click(cx.listener(|this, _, window, cx| this.submit_omnibar(window, cx)))));
             if let Some(error) = &self.error {
                 card = card.child(div().pt(px(8.)).text_size(px(12. * font_ratio))
-                    .text_color(rgb(0xdc2626)).child(error.clone()));
+                    .text_color(rgb(palette.err())).child(error.clone()));
             }
             // Paint after pane contents/chrome so the empty-state text and
             // native-pane adornments cannot cross the address composer.
@@ -1934,18 +1975,18 @@ impl BrowserPane {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.bind_keys([
-            crate::platform_keys::new("cmd-l", FocusAddress, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("ctrl-l", FocusAddress, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("cmd-[", BackTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("cmd-]", ForwardTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("alt-left", BackTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("alt-right", ForwardTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("cmd-r", ReloadTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("cmd-t", NewTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("cmd-w", CloseTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("ctrl-tab", NextTab, Some("MonitterNativeBrowser")),
-            crate::platform_keys::new("ctrl-shift-tab", PreviousTab, Some("MonitterNativeBrowser")),
-        ]);
+            crate::platform_keys::with_super("cmd-l", FocusAddress, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("ctrl-l", FocusAddress, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("cmd-[", BackTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("cmd-]", ForwardTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("alt-left", BackTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("alt-right", ForwardTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("cmd-r", ReloadTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("cmd-t", NewTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("cmd-w", CloseTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("ctrl-tab", NextTab, Some("MonitterNativeBrowser")),
+            crate::platform_keys::with_super("ctrl-shift-tab", PreviousTab, Some("MonitterNativeBrowser")),
+        ].into_iter().flatten());
         let tab = cx.new(|cx| BrowserTab::new(window, cx));
         Self::with_initial_tab(tab, cx)
     }
@@ -2517,11 +2558,12 @@ impl Render for BrowserPane {
     }
 }
 
-/// Isolated native smoke: uses the real tab and WebKit without any backend.
+/// Isolated native smoke: uses the real browser tab without any backend.
 #[cfg(feature = "visual-export")]
 pub(crate) fn open_html_smoke_if_requested(cx: &mut App) -> bool {
     let Some(path) = std::env::var_os("MONITTER_GPUI_HTML_SMOKE_FILE") else { return false; };
     let path = path.to_string_lossy().into_owned();
+    cx.bind_keys(crate::platform_keys::with_super("ctrl-l", FocusAddress, Some("MonitterNativeBrowser")));
     gpui_kit::open_window(WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(gpui_kit::px(900.), gpui_kit::px(640.)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("Monitter HTML browser smoke".into()), ..Default::default() }),
@@ -2532,20 +2574,75 @@ pub(crate) fn open_html_smoke_if_requested(cx: &mut App) -> bool {
             tab.docked_mode = true;
             tab.open_url(&path, None, cx).expect("open native HTML smoke");
             tab.show(cx);
+            let host_window = window.window_handle();
             cx.spawn_in(window, async move |tab, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                #[cfg(target_os = "linux")]
+                if std::env::var_os("MONITTER_GPUI_HTML_SMOKE_INPUT").is_some() {
+                    // The fixture places its input at (24,100) and button at
+                    // (24,180). Exercise actual GPUI dispatch, not page JS.
+                    let (bounds, focus) = tab.update(cx, |tab, cx| {
+                        let view = tab.webview.as_ref().expect("native view").read(cx);
+                        (view.bounds(), view.focus_handle(cx))
+                    }).expect("smoke browser bounds");
+                    eprintln!("MONITTER_HTML_SMOKE_BOUNDS={bounds:?}");
+                    let _ = cx.update_window(host_window, |_, window, cx| {
+                        focus.focus(window, cx);
+                        let position = bounds.origin + point(gpui::px(40.), gpui::px(115.));
+                        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                            position, button: MouseButton::Left, ..Default::default()
+                        }), cx);
+                        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                            position, button: MouseButton::Left, ..Default::default()
+                        }), cx);
+                    });
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let _ = cx.update_window(host_window, |_, window, cx| {
+                        let mut committed = Keystroke::parse("x").expect("fixture key");
+                        committed.key_char = Some("x café ☃ 😀".into());
+                        window.dispatch_keystroke(committed, cx);
+                        let position = bounds.origin + point(gpui::px(40.), gpui::px(195.));
+                        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                            position, button: MouseButton::Left, ..Default::default()
+                        }), cx);
+                        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                            position, button: MouseButton::Left, ..Default::default()
+                        }), cx);
+                    });
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let _ = cx.update_window(host_window, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse("ctrl-l").expect("address key"), cx);
+                    });
+                    let _ = tab.update_in(cx, |tab, window, cx| {
+                        eprintln!("MONITTER_HTML_SMOKE_OMNIBAR={}", tab.omnibar_open);
+                        tab.dismiss_omnibar(window, cx);
+                    });
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                }
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let _ = tab.update_in(cx, |tab, _, cx| {
                     tab.webview.as_ref().expect("native view").read(cx).raw()
                         .evaluate_script_with_callback(
-                            "JSON.stringify({title:document.title, heading:document.querySelector('h1')?.textContent, color:getComputedStyle(document.querySelector('h1')).color, image:document.querySelector('img')?.naturalWidth, url:location.href})",
+                            "JSON.stringify({title:document.title, heading:document.querySelector('h1')?.textContent, color:getComputedStyle(document.querySelector('h1')).color, image:document.querySelector('img')?.naturalWidth, input:document.querySelector('input')?.value, clicked:document.body.dataset.clicked, url:location.href})",
                             move |result| { let _ = sender.send(result); }
                         ).expect("evaluate native HTML");
                 });
                 for _ in 0..50 {
                     if let Ok(result) = receiver.try_recv() {
                         eprintln!("MONITTER_HTML_SMOKE_RESULT={result}");
-                        let _ = tab.update_in(cx, |_, _, cx| cx.quit());
+                        let hold = std::env::var("MONITTER_GPUI_HTML_SMOKE_HOLD_MS")
+                            .ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0).min(5000);
+                        if hold > 0 { cx.background_executor().timer(Duration::from_millis(hold)).await; }
+                        let _ = tab.update_in(cx, |tab, window, cx| {
+                            if let Some(path) = std::env::var_os("MONITTER_GPUI_HTML_SMOKE_CAPTURE") {
+                                match window.render_to_image().and_then(|image| image.save(&path).map_err(Into::into)) {
+                                    Ok(()) => eprintln!("MONITTER_HTML_SMOKE_CAPTURE={}", std::path::Path::new(&path).display()),
+                                    Err(error) => eprintln!("MONITTER_HTML_SMOKE_CAPTURE_ERROR={error}"),
+                                }
+                            }
+                            tab.close(cx);
+                            cx.quit();
+                        });
                         return;
                     }
                     cx.background_executor().timer(Duration::from_millis(100)).await;

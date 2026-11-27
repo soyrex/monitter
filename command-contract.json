@@ -1485,6 +1485,31 @@
         "lan"
       ]
     },
+    "set_task_pinned": {
+      "arguments": [
+        {
+          "name": "taskId",
+          "rustName": "task_id",
+          "rustType": "String",
+          "tsType": "string",
+          "optional": false
+        },
+        {
+          "name": "pinned",
+          "rustName": "pinned",
+          "rustType": "bool",
+          "tsType": "boolean",
+          "optional": false
+        }
+      ],
+      "resultRustType": "Snapshot",
+      "resultTsType": "Snapshot",
+      "legacyCompatible": false,
+      "surfaces": [
+        "native",
+        "lan"
+      ]
+    },
     "clear_task_context": {
       "arguments": [
         {
@@ -2021,8 +2046,8 @@
           "optional": false
         }
       ],
-      "resultRustType": "ModelCatalog",
-      "resultTsType": "ModelCatalog",
+      "resultRustType": "model::CuratedModelCatalog",
+      "resultTsType": "CuratedModelCatalog",
       "legacyCompatible": true,
       "surfaces": [
         "native",
@@ -2857,6 +2882,7 @@
       "ChannelMessagesPage",
       "CodexAccount",
       "CommandCapabilities",
+      "CuratedModelCatalog",
       "EnvironmentSecretsConfig",
       "EventDetailChunk",
       "ExtensionConfig",
@@ -2873,7 +2899,6 @@
       "MailDetailRequestResult",
       "MailThreadSummary",
       "MarkdownDocument",
-      "ModelCatalog",
       "ModelSettings",
       "ModelTarget",
       "ProbeResult",

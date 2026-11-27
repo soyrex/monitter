@@ -170,7 +170,7 @@ impl Service {
                     let residents = runs.tasks.keys().map(String::as_str).collect();
                     let selection = select(snapshot, &residents, Some((project_id, days)), time);
                     let result = selection.report(dry_run, time);
-                    if !dry_run { apply(snapshot, &selection, time, Some(caller))?; }
+                    if !dry_run { apply(snapshot, &selection, time, Some(caller), None)?; }
                     Ok(result)
                 },
                 _ => unreachable!(),
@@ -204,23 +204,24 @@ impl Service {
                 .map_err(|_| "Monitter run registry lock failed.")?;
             let residents = runs.tasks.keys().map(String::as_str).collect();
             let selection = select(snapshot, &residents, None, time);
-            apply(snapshot, &selection, time, None)?;
+            apply(snapshot, &selection, time, None, None)?;
             Ok(selection.matches.len())
         })
     }
 }
 
-struct Match {
-    id: String,
+pub(crate) struct Match {
+    pub(crate) id: String,
     title: String,
     project_id: Option<String>,
     last_activity_at: i64,
     days: u32,
 }
 #[derive(Default)]
-struct Selection {
-    matches: Vec<Match>,
-    skipped: BTreeMap<&'static str, usize>,
+pub(crate) struct Selection {
+    pub(crate) matches: Vec<Match>,
+    pub(crate) skipped: BTreeMap<&'static str, usize>,
+    pub(crate) skipped_tasks: Vec<(String, &'static str)>,
 }
 impl Selection {
     fn report(&self, dry_run: bool, time: i64) -> Value {
@@ -234,7 +235,7 @@ impl Selection {
     }
 }
 
-fn select(
+pub(crate) fn select(
     snapshot: &Snapshot,
     residents: &HashSet<&str>,
     one_time: Option<(Option<&str>, u32)>,
@@ -390,6 +391,7 @@ fn select(
         }
         if let Some(reason) = protected.get(task.id.as_str()) {
             *result.skipped.entry(reason).or_default() += 1;
+            result.skipped_tasks.push((task.id.clone(), reason));
             continue;
         }
         if task.agent_worktree.as_ref().is_some_and(|worktree| {
@@ -399,6 +401,7 @@ fn select(
                 .skipped
                 .entry("managed_worktree_changes")
                 .or_default() += 1;
+            result.skipped_tasks.push((task.id.clone(), "managed_worktree_changes"));
             continue;
         }
         result.matches.push(Match {
@@ -412,11 +415,12 @@ fn select(
     result
 }
 
-fn apply(
+pub(crate) fn apply(
     snapshot: &mut Snapshot,
     selection: &Selection,
     time: i64,
     caller: Option<&str>,
+    note: Option<&str>,
 ) -> Result<(), String> {
     let ids: HashSet<&str> = selection
         .matches
@@ -446,6 +450,10 @@ fn apply(
         }
     }
     for task in &selection.matches {
+        if let Some(note) = note {
+            audit(snapshot, &task.id, "Chat archived by project orchestrator", note.to_owned(), time);
+            continue;
+        }
         audit(snapshot, &task.id, "Chat auto-archived", format!("Inactive for more than {} days. Last activity: {}. Trigger: {}. History preserved; chat can be restored.", task.days, task.last_activity_at, caller.unwrap_or("recurring rule")), time);
     }
     Ok(())

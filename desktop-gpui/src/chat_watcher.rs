@@ -2,14 +2,6 @@
 use super::*;
 use gpui_kit::base::Selectable as _;
 
-pub(super) fn watcher_surface(palette: design::Palette) -> gpui_kit::Rgba {
-    design::surface_color(mix_rgb(
-        palette.paper,
-        palette.panel,
-        if palette.dark { 0.28 } else { 0.55 },
-    ))
-}
-
 fn watcher_mode_button(
     id: &'static str,
     label: &'static str,
@@ -20,11 +12,20 @@ fn watcher_mode_button(
     cx: &mut App,
 ) -> Button {
     let hover = gpui_kit::component::hover_motion::HoverMotion::new(
-        SharedString::from(format!("{id}-ink")), enabled, window, cx,
+        SharedString::from(format!("{id}-ink")),
+        enabled,
+        window,
+        cx,
     );
     let primary = cx.theme().primary;
     let foreground = hover.color("foreground", rgb(palette.ink).into(), primary, window, cx);
-    let glow = hover.color("glow", primary.opacity(0.), primary.opacity(0.32), window, cx);
+    let glow = hover.color(
+        "glow",
+        primary.opacity(0.),
+        primary.opacity(0.32),
+        window,
+        cx,
+    );
     Button::new(id)
         .disabled(!enabled)
         .compact()
@@ -46,24 +47,37 @@ fn watcher_mode_button(
 // Build state comes from the queue, not the agent's narrative or task status.
 // Include combined requests, but never attribute another project's build to this pane.
 fn watcher_running_build<'a>(snapshot: &'a Value, task_id: &str) -> Option<&'a Value> {
-    let project = values(snapshot, "tasks")
-        .find(|task| task["id"] == task_id)?["projectId"].as_str()?;
+    let project =
+        values(snapshot, "tasks").find(|task| task["id"] == task_id)?["projectId"].as_str()?;
     values(snapshot, "buildRuns").find(|run| {
-        run["status"] == "running" && run["projectId"] == project
-            && (run["ownerTaskId"] == task_id || values(snapshot, "buildRequests").any(|request| {
-                request["taskId"] == task_id && request["projectId"] == project
-                    && run["requestIds"].as_array().is_some_and(|ids| ids.contains(&request["id"]))
-            }))
+        run["status"] == "running"
+            && run["projectId"] == project
+            && (run["ownerTaskId"] == task_id
+                || values(snapshot, "buildRequests").any(|request| {
+                    request["taskId"] == task_id
+                        && request["projectId"] == project
+                        && run["requestIds"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&request["id"]))
+                }))
     })
 }
 
 fn watcher_pending_build<'a>(snapshot: &'a Value, task_id: &str) -> Option<&'a Value> {
-    let project = values(snapshot, "tasks")
-        .find(|task| task["id"] == task_id)?["projectId"].as_str()?;
-    values(snapshot, "buildRequests").filter(|request| {
-        request["taskId"] == task_id && request["projectId"] == project
-            && matches!(request["status"].as_str(), Some("ready" | "planned"))
-    }).max_by_key(|request| (request["status"] == "ready", request["createdAt"].as_i64().unwrap_or(0)))
+    let project =
+        values(snapshot, "tasks").find(|task| task["id"] == task_id)?["projectId"].as_str()?;
+    values(snapshot, "buildRequests")
+        .filter(|request| {
+            request["taskId"] == task_id
+                && request["projectId"] == project
+                && matches!(request["status"].as_str(), Some("ready" | "planned"))
+        })
+        .max_by_key(|request| {
+            (
+                request["status"] == "ready",
+                request["createdAt"].as_i64().unwrap_or(0),
+            )
+        })
 }
 
 #[derive(Default)]
@@ -74,6 +88,7 @@ pub(super) struct WatcherState {
     modal_sparkles: Option<Entity<crate::activity_sparkles::SparkleField>>,
     modal_tokens: std::collections::BTreeSet<u64>,
     pub(super) interject_open: bool,
+    pub(super) composer_hidden: bool,
     interjection: Option<InterjectionExchange>,
     scroll: ScrollHandle,
     content_width: Pixels,
@@ -156,19 +171,21 @@ impl InterjectionExchange {
                 && field(message, "text") == self.wire_text
                 && !self.known_message_ids.contains(&field(message, "id"))
         });
-        let response = acknowledged.then(|| {
-            messages.iter().rev().find(|message| {
-                if field(message, "role") != "assistant" {
-                    return false;
-                }
-                let id = field(message, "id");
-                let text = field(message, "text");
-                let stream_status = field(message, "streamStatus");
-                self.assistant_baseline.iter().all(|baseline| {
-                    baseline.0 != id || baseline.1 != text || baseline.2 != stream_status
+        let response = acknowledged
+            .then(|| {
+                messages.iter().rev().find(|message| {
+                    if field(message, "role") != "assistant" {
+                        return false;
+                    }
+                    let id = field(message, "id");
+                    let text = field(message, "text");
+                    let stream_status = field(message, "streamStatus");
+                    self.assistant_baseline.iter().all(|baseline| {
+                        baseline.0 != id || baseline.1 != text || baseline.2 != stream_status
+                    })
                 })
             })
-        }).flatten();
+            .flatten();
         let (response_id, response_text) = response
             .map(|message| (Some(field(message, "id")), Some(field(message, "text"))))
             .unwrap_or_default();
@@ -324,7 +341,11 @@ fn watcher_event_detail(event: &Value) -> Value {
     let parsed = super::run_activity::parsed_event_detail(event);
     if parsed.is_null() {
         let raw = field(event, "detail");
-        if raw.trim().is_empty() { Value::Null } else { Value::String(raw) }
+        if raw.trim().is_empty() {
+            Value::Null
+        } else {
+            Value::String(raw)
+        }
     } else {
         parsed
     }
@@ -365,23 +386,56 @@ fn watcher_usage_text(event: &Value) -> Option<String> {
         }
         return Some(format!("{} context used", grouped_integer(used)));
     }
-    let input = number_at(&detail, &[
-        "/input_tokens", "/inputTokens", "/input", "/tokens/input",
-        "/tokens/input_tokens", "/usage/input_tokens", "/usage/inputTokens",
-    ]);
-    let output = number_at(&detail, &[
-        "/output_tokens", "/outputTokens", "/output", "/tokens/output",
-        "/tokens/output_tokens", "/usage/output_tokens", "/usage/outputTokens",
-    ]);
-    let reasoning = number_at(&detail, &[
-        "/reasoning_tokens", "/reasoningTokens", "/tokens/reasoning",
-        "/tokens/reasoning_tokens", "/usage/reasoning_tokens",
-    ]);
-    let total = number_at(&detail, &[
-        "/total_tokens", "/totalTokens", "/total", "/tokens/total",
-        "/tokens/total_tokens", "/usage/total_tokens", "/usage/totalTokens",
-    ]);
-    let cost = number_at(&detail, &["/cost", "/cost_usd", "/total_cost_usd", "/usage/cost"]);
+    let input = number_at(
+        &detail,
+        &[
+            "/input_tokens",
+            "/inputTokens",
+            "/input",
+            "/tokens/input",
+            "/tokens/input_tokens",
+            "/usage/input_tokens",
+            "/usage/inputTokens",
+        ],
+    );
+    let output = number_at(
+        &detail,
+        &[
+            "/output_tokens",
+            "/outputTokens",
+            "/output",
+            "/tokens/output",
+            "/tokens/output_tokens",
+            "/usage/output_tokens",
+            "/usage/outputTokens",
+        ],
+    );
+    let reasoning = number_at(
+        &detail,
+        &[
+            "/reasoning_tokens",
+            "/reasoningTokens",
+            "/tokens/reasoning",
+            "/tokens/reasoning_tokens",
+            "/usage/reasoning_tokens",
+        ],
+    );
+    let total = number_at(
+        &detail,
+        &[
+            "/total_tokens",
+            "/totalTokens",
+            "/total",
+            "/tokens/total",
+            "/tokens/total_tokens",
+            "/usage/total_tokens",
+            "/usage/totalTokens",
+        ],
+    );
+    let cost = number_at(
+        &detail,
+        &["/cost", "/cost_usd", "/total_cost_usd", "/usage/cost"],
+    );
     let mut parts = Vec::new();
     if let Some(value) = input {
         parts.push(format!("{} input", grouped_integer(value)));
@@ -392,7 +446,9 @@ fn watcher_usage_text(event: &Value) -> Option<String> {
     if let Some(value) = reasoning.filter(|value| *value > 0.) {
         parts.push(format!("{} reasoning", grouped_integer(value)));
     }
-    if parts.is_empty() && let Some(value) = total {
+    if parts.is_empty()
+        && let Some(value) = total
+    {
         parts.push(format!("{} tokens", grouped_integer(value)));
     }
     if let Some(value) = cost {
@@ -455,7 +511,9 @@ fn friendly_tool_name(value: &str) -> String {
 // Project nested multi-tool envelopes without exposing the transport JSON or
 // evaluating Code Mode source. Raw, redacted diagnostics remain in Activity detail.
 fn nested_tool_actions(value: &Value, depth: usize, actions: &mut Vec<String>) {
-    if depth > 8 || actions.len() >= 8 { return; }
+    if depth > 8 || actions.len() >= 8 {
+        return;
+    }
     match value {
         Value::String(text) if text.len() <= 256 * 1024 => {
             if let Ok(value) = serde_json::from_str::<Value>(text) {
@@ -465,37 +523,75 @@ fn nested_tool_actions(value: &Value, depth: usize, actions: &mut Vec<String>) {
             }
         }
         Value::Array(values) => {
-            for value in values { nested_tool_actions(value, depth + 1, actions); }
+            for value in values {
+                nested_tool_actions(value, depth + 1, actions);
+            }
         }
         Value::Object(object) => {
             if let Some(name) = ["recipient_name", "tool_name", "name"]
-                .iter().find_map(|key| object.get(*key).and_then(Value::as_str))
+                .iter()
+                .find_map(|key| object.get(*key).and_then(Value::as_str))
                 .filter(|name| name.contains('.') || name.contains("__") || name.contains('_'))
             {
-                let detail = object.get("parameters").or_else(|| object.get("arguments"))
-                    .or_else(|| object.get("input")).cloned().unwrap_or(Value::Null);
-                let event = serde_json::json!({"kind":"tool", "title":name, "detail":detail.to_string()});
+                let detail = object
+                    .get("parameters")
+                    .or_else(|| object.get("arguments"))
+                    .or_else(|| object.get("input"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let event =
+                    serde_json::json!({"kind":"tool", "title":name, "detail":detail.to_string()});
                 let action = watcher_tool_text(&event);
-                if !actions.contains(&action) { actions.push(action); }
+                if !actions.contains(&action) {
+                    actions.push(action);
+                }
                 return;
             }
             if let Some(code) = object.get("code").and_then(Value::as_str) {
                 // Only inspect literal tool identifiers, never execute source or
                 // pretend that its commands have completed successfully.
                 for tail in code.split("tools.").skip(1) {
-                    let name: String = tail.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    let name: String = tail
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
                     if !name.is_empty() {
                         let event = serde_json::json!({"kind":"tool", "title":name});
                         let action = super::run_activity::tool_intent(&event);
-                        let action = if action == "Used a tool" { friendly_tool_name(&name) } else { action };
-                        if !actions.contains(&action) && actions.len() < 8 { actions.push(action); }
+                        let action = if action == "Used a tool" {
+                            friendly_tool_name(&name)
+                        } else {
+                            action
+                        };
+                        if !actions.contains(&action) && actions.len() < 8 {
+                            actions.push(action);
+                        }
                     }
                 }
-                if actions.is_empty() { actions.push("Ran code".to_owned()); }
+                if actions.is_empty() {
+                    actions.push("Ran code".to_owned());
+                }
                 return;
             }
-            for key in ["detail", "payload", "update", "input", "rawInput", "arguments", "tool_uses", "tool_calls", "toolUses", "toolCalls", "calls", "tools", "function", "content"] {
-                if let Some(value) = object.get(key) { nested_tool_actions(value, depth + 1, actions); }
+            for key in [
+                "detail",
+                "payload",
+                "update",
+                "input",
+                "rawInput",
+                "arguments",
+                "tool_uses",
+                "tool_calls",
+                "toolUses",
+                "toolCalls",
+                "calls",
+                "tools",
+                "function",
+                "content",
+            ] {
+                if let Some(value) = object.get(key) {
+                    nested_tool_actions(value, depth + 1, actions);
+                }
             }
         }
         _ => {}
@@ -505,10 +601,14 @@ fn nested_tool_actions(value: &Value, depth: usize, actions: &mut Vec<String>) {
 pub(super) fn voice_activity_text(snapshot: &Value, task_id: &str) -> Option<String> {
     let user_at = values(snapshot, "messages")
         .filter(|m| m["taskId"] == task_id && m["role"] == "user")
-        .filter_map(|m| m["createdAt"].as_i64()).max()?;
+        .filter_map(|m| m["createdAt"].as_i64())
+        .max()?;
     let event = values(snapshot, "events")
-        .filter(|e| e["taskId"] == task_id && e["kind"] == "tool"
-            && e["createdAt"].as_i64().unwrap_or_default() >= user_at)
+        .filter(|e| {
+            e["taskId"] == task_id
+                && e["kind"] == "tool"
+                && e["createdAt"].as_i64().unwrap_or_default() >= user_at
+        })
         .max_by_key(|e| e["createdAt"].as_i64().unwrap_or_default())?;
     Some(watcher_tool_text(event))
 }
@@ -532,8 +632,19 @@ fn watcher_tool_text(event: &Value) -> String {
         if let Some(argument) = detail_text(
             &detail,
             &[
-                "cmd", "command", "path", "file_path", "query", "q", "pattern", "url",
-                "title", "question", "objective", "message", "prompt",
+                "cmd",
+                "command",
+                "path",
+                "file_path",
+                "query",
+                "q",
+                "pattern",
+                "url",
+                "title",
+                "question",
+                "objective",
+                "message",
+                "prompt",
             ],
             0,
         ) {
@@ -564,7 +675,10 @@ fn watcher_tool_text(event: &Value) -> String {
     if intent != "Used a tool" {
         intent
     } else if !title.is_empty()
-        && !matches!(title.to_ascii_lowercase().as_str(), "tool activity" | "sub-agent activity")
+        && !matches!(
+            title.to_ascii_lowercase().as_str(),
+            "tool activity" | "sub-agent activity"
+        )
     {
         title
     } else {
@@ -581,13 +695,17 @@ fn watcher_activity_text(event: &Value) -> String {
         "usage" => watcher_usage_text(event),
         "jevdecision" => watcher_decision_text(event),
         "reasoning" => detail_text(&detail, &["summary", "text", "thinking", "reasoning"], 0),
-        "computer" | "computer_image" => detail_text(&detail, &["summary", "context", "action", "url"], 0),
+        "computer" | "computer_image" => {
+            detail_text(&detail, &["summary", "context", "action", "url"], 0)
+        }
         "output" => detail_text(&detail, &["text", "content", "summary"], 0),
         "error" | "warning" => detail_text(&detail, &["message", "error", "detail", "summary"], 0)
-            .map(|detail| if title.is_empty() || title.eq_ignore_ascii_case(&detail) {
-                detail
-            } else {
-                format!("{title} · {detail}")
+            .map(|detail| {
+                if title.is_empty() || title.eq_ignore_ascii_case(&detail) {
+                    detail
+                } else {
+                    format!("{title} · {detail}")
+                }
             }),
         "goal" => detail_text(&detail, &["objective", "goal", "summary", "text"], 0),
         _ => None,
@@ -611,7 +729,9 @@ fn agent_duration(record: &Value) -> String {
 /// Task lifetime, explicitly labelled so an old chat is not a days-long turn.
 fn task_duration(task: &Value) -> String {
     let started = at(task, "createdAt");
-    if started <= 0 { return String::new(); }
+    if started <= 0 {
+        return String::new();
+    }
     let ended = if active(&field(task, "status")) {
         chrono::Utc::now().timestamp_millis()
     } else {
@@ -641,38 +761,67 @@ thread_local! {
 }
 fn watcher_plan_height(window: &Window) -> Pixels {
     let id = window.window_handle().window_id();
-    WATCH_CARD_HEIGHTS.with(|entries| entries.borrow().iter()
-        .filter(|entry| entry.window == id)
-        .map(|entry| entry.height).fold(px(0.), Pixels::max))
+    WATCH_CARD_HEIGHTS.with(|entries| {
+        entries
+            .borrow()
+            .iter()
+            .filter(|entry| entry.window == id)
+            .map(|entry| entry.height)
+            .fold(px(0.), Pixels::max)
+    })
 }
 fn forget_watch_card(owner: &WeakEntity<ChatPane>, cx: &mut App) {
     WATCH_CARD_HEIGHTS.with(|entries| {
         let mut entries = entries.borrow_mut();
         entries.retain(|entry| &entry.owner != owner);
         for entry in entries.iter() {
-            if let Some(pane) = entry.owner.upgrade() { cx.notify(pane.entity_id()); }
+            if let Some(pane) = entry.owner.upgrade() {
+                cx.notify(pane.entity_id());
+            }
         }
     });
 }
-fn measure_watch_card(owner: WeakEntity<ChatPane>, height: Pixels, window: &mut Window, cx: &mut App) {
+fn measure_watch_card(
+    owner: WeakEntity<ChatPane>,
+    height: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let id = window.window_handle().window_id();
     window.defer(cx, move |_, cx| {
         WATCH_CARD_HEIGHTS.with(|entries| {
             let mut entries = entries.borrow_mut();
-            let before = entries.iter().filter(|entry| entry.window == id)
-                .map(|entry| entry.height).fold(px(0.), Pixels::max);
-            entries.retain(|entry| entry.owner.upgrade().is_some_and(|pane| pane.read(cx).watcher.enabled));
+            let before = entries
+                .iter()
+                .filter(|entry| entry.window == id)
+                .map(|entry| entry.height)
+                .fold(px(0.), Pixels::max);
+            entries.retain(|entry| {
+                entry
+                    .owner
+                    .upgrade()
+                    .is_some_and(|pane| pane.read(cx).watcher.enabled)
+            });
             if let Some(entry) = entries.iter_mut().find(|entry| entry.owner == owner) {
                 entry.window = id;
                 entry.height = height;
             } else if owner.upgrade().is_some() {
-                entries.push(WatchCardMeasurement { window: id, owner, height });
+                entries.push(WatchCardMeasurement {
+                    window: id,
+                    owner,
+                    height,
+                });
             }
-            let after = entries.iter().filter(|entry| entry.window == id)
-                .map(|entry| entry.height).fold(px(0.), Pixels::max);
+            let after = entries
+                .iter()
+                .filter(|entry| entry.window == id)
+                .map(|entry| entry.height)
+                .fold(px(0.), Pixels::max);
             if (after - before).abs() >= px(0.5) {
                 for entry in entries.iter().filter(|entry| entry.window == id) {
-                    if let Some(pane) = entry.owner.upgrade() { cx.notify(pane.entity_id()); }
+                    if let Some(pane) = entry.owner.upgrade() {
+                        cx.notify(pane.entity_id());
+                    }
                 }
             }
         });
@@ -686,22 +835,35 @@ fn watcher_final_reply(
     latest_user_at: Option<i64>,
     messages: &[Rc<Value>],
 ) -> Option<Rc<Value>> {
-    if !matches!(status, "idle" | "completed" | "succeeded" | "failed" | "error" | "blocked") {
+    if !matches!(
+        status,
+        "idle" | "completed" | "succeeded" | "failed" | "error" | "blocked"
+    ) {
         return None;
     }
     let scoped = |message: &Value| message["taskId"].as_str() == Some(task_id);
-    let latest_user_at = latest_user_at.into_iter().chain(messages.iter()
-        .filter(|message| scoped(message) && message["role"] == "user")
-        .map(|message| at(message, "createdAt"))).max()?;
-    let answer = messages.iter().filter(|message| {
-        scoped(message) && message["role"] == "assistant"
-            && field(message, "senderAgentId").is_empty()
-            && field(message, "collaborationId").is_empty()
-            && matches!(field(message, "phase").as_str(), "" | "final_answer")
-            && at(message, "createdAt") >= latest_user_at
-    }).max_by_key(|message| at(message, "createdAt"))?;
-    (field(answer, "streamStatus") != "streaming"
-        && !field(answer, "text").trim().is_empty()).then(|| answer.clone())
+    let latest_user_at = latest_user_at
+        .into_iter()
+        .chain(
+            messages
+                .iter()
+                .filter(|message| scoped(message) && message["role"] == "user")
+                .map(|message| at(message, "createdAt")),
+        )
+        .max()?;
+    let answer = messages
+        .iter()
+        .filter(|message| {
+            scoped(message)
+                && message["role"] == "assistant"
+                && field(message, "senderAgentId").is_empty()
+                && field(message, "collaborationId").is_empty()
+                && matches!(field(message, "phase").as_str(), "" | "final_answer")
+                && at(message, "createdAt") >= latest_user_at
+        })
+        .max_by_key(|message| at(message, "createdAt"))?;
+    (field(answer, "streamStatus") != "streaming" && !field(answer, "text").trim().is_empty())
+        .then(|| answer.clone())
 }
 
 #[derive(Debug)]
@@ -729,12 +891,7 @@ struct WatcherProjection {
 }
 
 impl WatcherProjection {
-    fn new(
-        snapshot: &Value,
-        task_id: &str,
-        records: &[Value],
-        messages: &[Rc<Value>],
-    ) -> Self {
+    fn new(snapshot: &Value, task_id: &str, records: &[Value], messages: &[Rc<Value>]) -> Self {
         let task = values(snapshot, "tasks")
             .find(|task| task["id"] == task_id)
             .cloned();
@@ -760,9 +917,7 @@ impl WatcherProjection {
                 )
             })
             .cloned();
-        let plan_active = plan
-            .as_ref()
-            .is_some_and(|plan| plan["status"] == "active");
+        let plan_active = plan.as_ref().is_some_and(|plan| plan["status"] == "active");
         let finished_plan = values(snapshot, "workPlans")
             .filter(|plan| plan["taskId"] == task_id && plan["status"] != "active")
             .max_by_key(|plan| (at(plan, "updatedAt"), at(plan, "createdAt")))
@@ -833,7 +988,9 @@ impl WatcherProjection {
         // Live Watch needs only eight rows. Retain more only when the user can
         // open the completed card's Activity detail.
         activity.truncate(if final_reply.is_some() { 200 } else { 8 });
-        let last_turn_status = activity.iter().find(|event| field(event, "kind") == "status")
+        let last_turn_status = activity
+            .iter()
+            .find(|event| field(event, "kind") == "status")
             .map(|event| field(event, "title"));
         let completion_failed = matches!(status.as_str(), "failed" | "error" | "blocked")
             || last_turn_status.as_deref() == Some("turn.failed");
@@ -881,27 +1038,44 @@ impl ChatPane {
     }
     pub(crate) fn begin_activity_watch_modal(&mut self, cx: &mut Context<Self>) -> u64 {
         self.watcher.modal_generation = self.watcher.modal_generation.wrapping_add(1);
-        self.watcher.modal_tokens.insert(self.watcher.modal_generation);
+        self.watcher
+            .modal_tokens
+            .insert(self.watcher.modal_generation);
         self.watcher.modal_open = true;
-        self.activity.update(cx, |activity, cx| activity.set_watch_mode(true, cx));
+        self.activity
+            .update(cx, |activity, cx| activity.set_watch_mode(true, cx));
         cx.notify();
         self.watcher.modal_generation
     }
     pub(crate) fn release_activity_watch_modal(&mut self, generation: u64, cx: &mut Context<Self>) {
-        if !self.watcher.modal_tokens.remove(&generation) { return; }
+        if !self.watcher.modal_tokens.remove(&generation) {
+            return;
+        }
         self.watcher.modal_open = !self.watcher.modal_tokens.is_empty();
         if !self.watcher.modal_open {
             self.watcher.interject_open = false;
             self.watcher.modal_sparkles = None;
         }
-        self.activity.update(cx, |activity, cx| activity.set_watch_mode(self.watcher.modal_open || self.watcher.enabled, cx));
+        self.activity.update(cx, |activity, cx| {
+            activity.set_watch_mode(self.watcher.modal_open || self.watcher.enabled, cx)
+        });
         cx.notify();
     }
-    pub(crate) fn render_activity_watch_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_activity_watch_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = design::palette(&self.snapshot, window.appearance());
-        let ratio = self.snapshot["settings"]["interfaceFontSize"].as_f64().unwrap_or(14.).clamp(8., 32.) as f32 / 14.;
+        let ratio = self.snapshot["settings"]["interfaceFontSize"]
+            .as_f64()
+            .unwrap_or(14.)
+            .clamp(8., 32.) as f32
+            / 14.;
         let inset = match field(&self.snapshot["settings"], "interfaceDensity").as_str() {
-            "tight" => space::TIGHT, "spacious" => space::SECTION, _ => space::INSET,
+            "tight" => space::TIGHT,
+            "spacious" => space::SECTION,
+            _ => space::INSET,
         };
         self.activity.update(cx, |activity, cx| {
             activity.set_appearance(palette, ratio, inset, cx);
@@ -947,7 +1121,9 @@ impl ChatPane {
         self.watcher.fade_in = false;
         self.watcher.enabled = enabled;
         self.watcher.interject_open = false;
-        if !enabled { forget_watch_card(&cx.weak_entity(), cx); }
+        if !enabled {
+            forget_watch_card(&cx.weak_entity(), cx);
+        }
         self.activity.update(cx, |activity, cx| {
             activity.set_watch_mode(enabled || self.watcher.modal_open, cx);
         });
@@ -955,7 +1131,9 @@ impl ChatPane {
     }
 
     #[cfg(test)]
-    pub(crate) fn watcher_is_open(&self) -> bool { self.watcher.enabled }
+    pub(crate) fn watcher_is_open(&self) -> bool {
+        self.watcher.enabled
+    }
 
     pub(super) fn toggle_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.conversation.read(cx).presented() {
@@ -991,7 +1169,9 @@ impl ChatPane {
             if pane
                 .update(cx, |pane, cx| {
                     pane.watcher.enabled = target;
-                    if !target { forget_watch_card(&cx.weak_entity(), cx); }
+                    if !target {
+                        forget_watch_card(&cx.weak_entity(), cx);
+                    }
                     pane.watcher.fade_in = true;
                     cx.notify();
                 })
@@ -1013,7 +1193,11 @@ impl ChatPane {
     }
 
     pub(super) fn send_watcher_interjection(&mut self, cx: &mut Context<Self>) {
-        if self.busy || self.has_pending_user_question() || self.is_performance_fixture() || self.attachments.read(cx).pending() {
+        if self.busy
+            || self.has_pending_user_question()
+            || self.is_performance_fixture()
+            || self.attachments.read(cx).pending()
+        {
             return;
         }
         let text = self.composer.read(cx).value().to_string();
@@ -1067,15 +1251,16 @@ impl ChatPane {
             meta.push(state.model.clone());
         }
         let status_color = if matches!(state.status.as_str(), "error" | "failed" | "blocked") {
-            0xe2645a
+            palette.err()
         } else if active(&state.status) {
             palette.accent
         } else {
             palette.muted
         };
-        let request = state.request.clone().unwrap_or_else(|| {
-            "No request has been sent in this chat yet.".to_owned()
-        });
+        let request = state
+            .request
+            .clone()
+            .unwrap_or_else(|| "No request has been sent in this chat yet.".to_owned());
         let mut surface = div()
             .id("watcher-task-summary")
             .debug_selector(|| "watcher-task-summary".into())
@@ -1231,9 +1416,7 @@ impl ChatPane {
                                 .debug_selector(|| "watcher-last-plan-card".into())
                                 .w_full()
                                 .min_w_0()
-                                .child(crate::plans::render_plan_card(
-                                    &plan, palette, ratio, true,
-                                )),
+                                .child(crate::plans::render_plan_card(&plan, palette, ratio, true)),
                         )
                     }),
             );
@@ -1249,20 +1432,73 @@ impl ChatPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let active = self.watcher.modal_open || crate::docking::pane_visual_active(&self.focus, window, cx);
-        if active { self.focus_composer_on_activation(window, cx); }
+        if self.watcher.composer_hidden {
+            self.decoration_bounds.composer.set(None);
+            return div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    Button::new("watch-composer-show")
+                        .ghost()
+                        .compact()
+                        .text_color(rgb(palette.muted))
+                        .debug_selector(|| "watch-composer-show".into())
+                        .icon(IconName::Keyboard)
+                        .accessibility_label("Show composer")
+                        .tooltip("Show composer")
+                        .on_click(cx.listener(|pane, _, window, cx| {
+                            pane.watcher.composer_hidden = false;
+                            window.focus(&pane.composer.read(cx).focus_handle(cx), cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+        let active =
+            self.watcher.modal_open || crate::docking::pane_visual_active(&self.focus, window, cx);
+        if active {
+            self.focus_composer_on_activation(window, cx);
+        }
         let has_text = !self.draft(cx).is_empty();
-        let visible = !super::composer_autohide_preference::enabled() || active || has_text
+        let visible = !super::composer_autohide_preference::enabled()
+            || active
+            || has_text
             || self.attachments.read(cx).has_draft();
         let reveal = if crate::native_motion::motion_allowed() {
-            let policy = if visible { cx.theme().motion_tokens().spring_control.with_travel(!has_text) }
-                else { gpui_kit::base::Spring::new(Duration::from_millis(540)).with_damping(0.82) };
-            gpui_kit::base::spring("watch-composer-visibility", if visible { 1. } else { 0. }, policy, window, cx).clamp(0., 1.)
-        } else { if visible { 1. } else { 0. } };
-        let input_height = self.decoration_bounds.composer.get().map(|bounds| bounds.size.height).unwrap_or(px(100.));
-        self.composer_footer.update(cx, |footer, cx| footer.set_appearance(palette, Some(width / px(1.)), cx));
-        self.composer_context_bar.update(cx, |bar, cx| bar.set_appearance(palette, cx));
-        let (chat_family, chat_size, chat_weight, chat_line_height) = self.apply_chat_typography(cx);
+            let policy = if visible {
+                cx.theme()
+                    .motion_tokens()
+                    .spring_control
+                    .with_travel(!has_text)
+            } else {
+                gpui_kit::base::Spring::new(Duration::from_millis(540)).with_damping(0.82)
+            };
+            gpui_kit::base::spring(
+                "watch-composer-visibility",
+                if visible { 1. } else { 0. },
+                policy,
+                window,
+                cx,
+            )
+            .clamp(0., 1.)
+        } else {
+            if visible { 1. } else { 0. }
+        };
+        let input_height = self
+            .decoration_bounds
+            .composer
+            .get()
+            .map(|bounds| bounds.size.height)
+            .unwrap_or(px(100.));
+        self.composer_footer.update(cx, |footer, cx| {
+            footer.set_appearance(palette, Some(width / px(1.)), cx)
+        });
+        self.composer_context_bar
+            .update(cx, |bar, cx| bar.set_appearance(palette, cx));
+        let (chat_family, chat_size, chat_weight, chat_line_height) =
+            self.apply_chat_typography(cx);
         let attachments_for_paste = self.attachments.clone();
         let geometry = self.decoration_bounds.composer.clone();
         let task_id = self.task_id();
@@ -1302,8 +1538,11 @@ impl ChatPane {
         let attachment_count = self.attachments.read(cx).ids().len();
         let draft_empty = self.composer.read(cx).value().trim().is_empty();
         let pending_attachment = self.attachments.read(cx).pending();
-        let can_send = !self.busy && !pending_attachment && !self.has_pending_user_question()
-            && !self.is_performance_fixture() && (!draft_empty || attachment_count > 0);
+        let can_send = !self.busy
+            && !pending_attachment
+            && !self.has_pending_user_question()
+            && !self.is_performance_fixture()
+            && (!draft_empty || attachment_count > 0);
         let error = self.error.clone();
         let font_family = cx.theme().font_family.clone();
         let danger = cx.theme().danger;
@@ -1314,7 +1553,14 @@ impl ChatPane {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .child(canvas(move |bounds, _, _| geometry.set(Some(bounds)), |_, _, _, _| ()).absolute().size_full())
+            .child(
+                canvas(
+                    move |bounds, _, _| geometry.set(Some(bounds)),
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .size_full(),
+            )
             .font_family(font_family.clone())
             .text_color(rgb(palette.ink))
             .when_some(exchange, |surface, exchange| {
@@ -1332,69 +1578,51 @@ impl ChatPane {
                         .px(px(12.))
                         .py(px(11.))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .debug_selector(|| "watcher-interject-request".into())
-                                        .min_w_0()
-                                        .flex_shrink_1()
-                                        .max_w(px(310.))
-                                        .px(px(10.))
-                                        .py(px(8.))
-                                        .rounded(px(10.))
-                                        .bg(design::surface_color(mix_rgb(
-                                            palette.panel,
-                                            palette.accent,
-                                            if palette.dark { 0.22 } else { 0.12 },
-                                        )))
-                                        .text_size(px(12. * ratio))
-                                        .child(exchange.text),
-                                ),
+                            div().w_full().min_w_0().flex().justify_end().child(
+                                div()
+                                    .debug_selector(|| "watcher-interject-request".into())
+                                    .min_w_0()
+                                    .flex_shrink_1()
+                                    .max_w(px(310.))
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(10.))
+                                    .bg(design::surface_color(mix_rgb(
+                                        palette.panel,
+                                        palette.accent,
+                                        if palette.dark { 0.22 } else { 0.12 },
+                                    )))
+                                    .text_size(px(12. * ratio))
+                                    .child(exchange.text),
+                            ),
                         )
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .justify_start()
-                                .child(
-                                    div()
-                                        .id("watcher-interject-reply")
-                                        .debug_selector(|| "watcher-interject-reply".into())
-                                        .min_w_0()
-                                        .flex_shrink_1()
-                                        .max_w(px(326.))
-                                        .px(px(10.))
-                                        .py(px(8.))
-                                        .rounded(px(10.))
-                                        .border_1()
-                                        .border_color(rgb(palette.line))
-                                        .bg(design::surface_color(palette.paper))
-                                        .text_size(px(12. * ratio))
-                                        .when_some(response_body, |bubble, body| {
-                                            bubble.child(body)
-                                        })
-                                        .when(response.is_none(), |bubble| {
-                                            bubble.child(
-                                                div()
-                                                    .text_color(rgb(palette.muted))
-                                                    .child(
-                                                        projection
-                                                            .as_ref()
-                                                            .map(|projection| {
-                                                                projection.status.clone()
-                                                            })
-                                                            .unwrap_or_else(|| {
-                                                                "Sending steer…".into()
-                                                            }),
-                                                    ),
-                                            )
-                                        }),
-                                ),
+                            div().w_full().min_w_0().flex().justify_start().child(
+                                div()
+                                    .id("watcher-interject-reply")
+                                    .debug_selector(|| "watcher-interject-reply".into())
+                                    .min_w_0()
+                                    .flex_shrink_1()
+                                    .max_w(px(326.))
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(rgb(palette.line))
+                                    .bg(design::surface_color(palette.paper))
+                                    .text_size(px(12. * ratio))
+                                    .when_some(response_body, |bubble, body| bubble.child(body))
+                                    .when(response.is_none(), |bubble| {
+                                        bubble.child(
+                                            div().text_color(rgb(palette.muted)).child(
+                                                projection
+                                                    .as_ref()
+                                                    .map(|projection| projection.status.clone())
+                                                    .unwrap_or_else(|| "Sending steer…".into()),
+                                            ),
+                                        )
+                                    }),
+                            ),
                         )
                         .when(response.is_some(), |exchange| {
                             exchange.child(
@@ -1440,53 +1668,89 @@ impl ChatPane {
                                 palette.card,
                             ))
                             .child(self.attachments.clone())
-                            .child(div().flex().items_end().gap(px(design::space::TIGHT))
-                            .child(Button::new("watcher-attach-files").compact()
-                                .w(px(design::COMPOSER_CONTROL_SIZE)).h(px(design::COMPOSER_CONTROL_SIZE))
-                                .icon(Icon::new(IconName::Paperclip)).accessibility_label("Attach files").tooltip("Attach files")
-                                .disabled(!self.attachments.read(cx).can_choose() || self.is_performance_fixture())
-                                .on_click(cx.listener(|pane, _, _, cx| pane.attachments.update(cx, |attachments, cx| attachments.choose(cx)))))
                             .child(
-                                Textarea::new(&self.composer)
-                                    .on_paste(move |item, _, cx| attachments_for_paste.update(cx, |attachments, cx| attachments.paste(item, cx)))
-                                    .small()
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .font_family(chat_family)
-                                    .font_weight(chat_weight)
-                                    .text_size(px(chat_size))
-                                    .line_height(px(chat_line_height))
-                                    .min_h(px(design::COMPOSER_CONTROL_SIZE))
-                                    .max_h(px(108.))
-                                    .flex_1()
-                                    .disabled(self.busy),
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(design::space::TIGHT))
+                                    .when(!super::composer_buttons_preference::enabled(), |row| {
+                                        row.child(
+                                            Button::new("watcher-attach-files")
+                                                .compact()
+                                                .w(px(design::COMPOSER_CONTROL_SIZE))
+                                                .h(px(design::COMPOSER_CONTROL_SIZE))
+                                                .icon(Icon::new(IconName::Paperclip))
+                                                .accessibility_label("Attach files")
+                                                .tooltip("Attach files")
+                                                .disabled(
+                                                    !self.attachments.read(cx).can_choose()
+                                                        || self.is_performance_fixture(),
+                                                )
+                                                .on_click(cx.listener(|pane, _, _, cx| {
+                                                    pane.attachments
+                                                        .update(cx, |attachments, cx| {
+                                                            attachments.choose(cx)
+                                                        })
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Textarea::new(&self.composer)
+                                            .on_paste(move |item, _, cx| {
+                                                attachments_for_paste
+                                                    .update(cx, |attachments, cx| {
+                                                        attachments.paste(item, cx)
+                                                    })
+                                            })
+                                            .small()
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .font_family(chat_family)
+                                            .font_weight(chat_weight)
+                                            .text_size(px(chat_size))
+                                            .line_height(px(chat_line_height))
+                                            .min_h(px(design::COMPOSER_CONTROL_SIZE))
+                                            .max_h(px(108.))
+                                            .flex_1()
+                                            .disabled(self.busy),
+                                    )
+                                    .when(!super::composer_buttons_preference::enabled(), |row| {
+                                        row.child(
+                                            Button::new("watcher-interject-send")
+                                                .debug_selector(|| "watcher-interject-send".into())
+                                                .outline()
+                                                .compact()
+                                                .w(px(design::COMPOSER_CONTROL_SIZE))
+                                                .h(px(design::COMPOSER_CONTROL_SIZE))
+                                                .border_color(rgb(palette.accent))
+                                                .text_color(rgb(palette.accent))
+                                                .icon(Icon::new(if self.busy {
+                                                    IconName::LoaderCircle
+                                                } else {
+                                                    IconName::CornerDownLeft
+                                                }))
+                                                .accessibility_label(if self.busy {
+                                                    "Sending steer"
+                                                } else {
+                                                    "Send steer"
+                                                })
+                                                .tooltip("Send steer")
+                                                .disabled(!can_send)
+                                                .on_click(cx.listener(|pane, _, _, cx| {
+                                                    pane.send_watcher_interjection(cx)
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
-                                Button::new("watcher-interject-send")
-                                    .debug_selector(|| "watcher-interject-send".into())
-                                    .outline()
-                                    .compact()
-                                    .w(px(design::COMPOSER_CONTROL_SIZE))
-                                    .h(px(design::COMPOSER_CONTROL_SIZE))
-                                    .border_color(rgb(palette.accent))
-                                    .text_color(rgb(palette.accent))
-                                    .icon(Icon::new(if self.busy {
-                                        IconName::LoaderCircle
-                                    } else {
-                                        IconName::CornerDownLeft
-                                    }))
-                                    .accessibility_label(if self.busy {
-                                        "Sending steer"
-                                    } else {
-                                        "Send steer"
-                                    })
-                                    .tooltip("Send steer")
-                                    .disabled(!can_send)
-                                    .on_click(cx.listener(|pane, _, _, cx| {
-                                        pane.send_watcher_interjection(cx)
-                                    })),
-                            ))
-                            .child(self.composer_context_bar.clone().cached(StyleRefinement::default().absolute().bottom_0().left_0().right_0())),
+                                self.composer_context_bar.clone().cached(
+                                    StyleRefinement::default()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0(),
+                                ),
+                            ),
                     )
                     .when(attachment_count > 0, |footer| {
                         footer.child(
@@ -1500,13 +1764,48 @@ impl ChatPane {
                                 )),
                         )
                     }),
+            );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .child(
+                div().w_full().flex().justify_center().child(
+                    Button::new("watch-composer-hide")
+                        .ghost()
+                        .compact()
+                        .text_color(rgb(palette.muted))
+                        .debug_selector(|| "watch-composer-hide".into())
+                        .icon(IconName::ChevronDown)
+                        .accessibility_label("Hide composer")
+                        .tooltip("Hide composer without clearing your draft")
+                        .on_click(cx.listener(|pane, _, window, cx| {
+                            pane.watcher.composer_hidden = true;
+                            pane.decoration_bounds.composer.set(None);
+                            window.focus(&pane.focus, cx);
+                            cx.notify();
+                        })),
+                ),
             )
-            ;
-        div().w_full().flex().flex_col().flex_shrink_0()
-            .child(div().w_full().overflow_hidden()
-                .when(reveal < 0.999, |view| view.h(input_height * reveal))
-                .child(div().relative().top(px(12. * (1. - reveal))).opacity(reveal).child(surface)))
-            .child(self.composer_footer.clone().cached(self.composer_footer.read(cx).cached_style()))
+            .child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(reveal < 0.999, |view| view.h(input_height * reveal))
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(12. * (1. - reveal)))
+                            .opacity(reveal)
+                            .child(surface),
+                    ),
+            )
+            .child(
+                self.composer_footer
+                    .clone()
+                    .cached(self.composer_footer.read(cx).cached_style()),
+            )
             .into_any_element()
     }
 
@@ -1530,7 +1829,9 @@ impl ChatPane {
         let color = if active(&status) {
             palette.accent
         } else if matches!(status.as_str(), "error" | "failed" | "blocked") {
-            0xe2645a
+            crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error")
+                .or_else(|| crate::design::monarchy_colors().map(|theme| theme.red))
+                .unwrap_or(0xe2645a)
         } else {
             palette.muted
         };
@@ -1550,7 +1851,11 @@ impl ChatPane {
                         .text_size(px(11. * ratio))
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
-                        .child(if title.is_empty() { name.clone() } else { title.clone() }),
+                        .child(if title.is_empty() {
+                            name.clone()
+                        } else {
+                            title.clone()
+                        }),
                 ),
             )
             .child(
@@ -1664,7 +1969,10 @@ impl ChatPane {
         ratio: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let answer = state.final_reply.as_ref().expect("completed Watch has a final reply");
+        let answer = state
+            .final_reply
+            .as_ref()
+            .expect("completed Watch has a final reply");
         let failed = state.completion_failed;
         let outcome_color = if failed { palette.err() } else { palette.ok() };
         let plan = state.finished_plan.as_ref().or(state.plan.as_ref());
@@ -1679,111 +1987,246 @@ impl ChatPane {
             .flex_wrap()
             .gap(px(8.));
         if plan.is_some() {
-            links = links.child(Button::new("watcher-completed-plan-link")
-                .compact().xsmall().text().label("View work plan")
-                .debug_selector(|| "watcher-completed-plan-link".into())
-                .on_click(cx.listener(|pane, _, _, cx| {
-                    pane.watcher.completed_detail =
-                        (pane.watcher.completed_detail != Some(CompletedWatchDetail::Plan))
-                            .then_some(CompletedWatchDetail::Plan);
-                    cx.notify();
-                })));
+            links = links.child(
+                Button::new("watcher-completed-plan-link")
+                    .compact()
+                    .xsmall()
+                    .text()
+                    .label("View work plan")
+                    .debug_selector(|| "watcher-completed-plan-link".into())
+                    .on_click(cx.listener(|pane, _, _, cx| {
+                        pane.watcher.completed_detail = (pane.watcher.completed_detail
+                            != Some(CompletedWatchDetail::Plan))
+                        .then_some(CompletedWatchDetail::Plan);
+                        cx.notify();
+                    })),
+            );
         }
         if goal.is_some() {
-            links = links.child(Button::new("watcher-completed-goal-link")
-                .compact().xsmall().text().label("View goal")
-                .debug_selector(|| "watcher-completed-goal-link".into())
-                .on_click(cx.listener(|pane, _, _, cx| {
-                    pane.watcher.completed_detail =
-                        (pane.watcher.completed_detail != Some(CompletedWatchDetail::Goal))
-                            .then_some(CompletedWatchDetail::Goal);
-                    cx.notify();
-                })));
+            links = links.child(
+                Button::new("watcher-completed-goal-link")
+                    .compact()
+                    .xsmall()
+                    .text()
+                    .label("View goal")
+                    .debug_selector(|| "watcher-completed-goal-link".into())
+                    .on_click(cx.listener(|pane, _, _, cx| {
+                        pane.watcher.completed_detail = (pane.watcher.completed_detail
+                            != Some(CompletedWatchDetail::Goal))
+                        .then_some(CompletedWatchDetail::Goal);
+                        cx.notify();
+                    })),
+            );
         }
         if !state.activity.is_empty() {
-            links = links.child(Button::new("watcher-completed-activity-link")
-                .compact().xsmall().text().label("View activity")
-                .debug_selector(|| "watcher-completed-activity-link".into())
-                .on_click(cx.listener(|pane, _, _, cx| {
-                    pane.watcher.completed_detail =
-                        (pane.watcher.completed_detail != Some(CompletedWatchDetail::Activity))
-                            .then_some(CompletedWatchDetail::Activity);
-                    cx.notify();
-                })));
+            links = links.child(
+                Button::new("watcher-completed-activity-link")
+                    .compact()
+                    .xsmall()
+                    .text()
+                    .label("View activity")
+                    .debug_selector(|| "watcher-completed-activity-link".into())
+                    .on_click(cx.listener(|pane, _, _, cx| {
+                        pane.watcher.completed_detail = (pane.watcher.completed_detail
+                            != Some(CompletedWatchDetail::Activity))
+                        .then_some(CompletedWatchDetail::Activity);
+                        cx.notify();
+                    })),
+            );
         }
         let detail: Option<AnyElement> = match self.watcher.completed_detail {
             Some(CompletedWatchDetail::Plan) => plan.map(|plan| {
-                div().id("watcher-completed-plan").debug_selector(|| "watcher-completed-plan".into())
-                    .w_full().min_w_0()
+                div()
+                    .id("watcher-completed-plan")
+                    .debug_selector(|| "watcher-completed-plan".into())
+                    .w_full()
+                    .min_w_0()
                     .child(crate::plans::render_plan_card(plan, palette, ratio, true))
                     .into_any_element()
             }),
             Some(CompletedWatchDetail::Goal) => goal.as_ref().map(|goal| {
-                div().id("watcher-completed-goal").debug_selector(|| "watcher-completed-goal".into())
-                    .w_full().min_w_0().flex().flex_col().gap(px(10.))
-                    .child(self.activity.read(cx).render_watch_goal_pill(palette, ratio))
-                    .child(div().text_size(px(13. * ratio)).text_color(rgb(palette.ink))
-                        .child(field(goal, "objective")))
+                div()
+                    .id("watcher-completed-goal")
+                    .debug_selector(|| "watcher-completed-goal".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        self.activity
+                            .read(cx)
+                            .render_watch_goal_pill(palette, ratio),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13. * ratio))
+                            .text_color(rgb(palette.ink))
+                            .child(field(goal, "objective")),
+                    )
                     .into_any_element()
             }),
             Some(CompletedWatchDetail::Activity) if !state.activity.is_empty() => {
-                let mut rows = div().id("watcher-completed-activity")
+                let mut rows = div()
+                    .id("watcher-completed-activity")
                     .debug_selector(|| "watcher-completed-activity".into())
-                    .w_full().min_w_0().flex().flex_col().gap(px(9.));
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.));
                 for event in &state.activity {
-                    rows = rows.child(div().w_full().min_w_0().flex().items_start().gap(px(8.))
-                        .child(div().w(px(60. * ratio)).flex_shrink_0().font_family(design::FONT_MONO)
-                            .text_size(px(design::SECONDARY_TEXT_SIZE * ratio)).text_color(rgb(palette.text(3)))
-                            .child(event_time(event)))
-                        .child(div().flex_1().min_w_0().text_size(px(12. * ratio))
-                            .text_color(rgb(palette.text(1)))
-                            .child(watcher_activity_text(event))));
+                    rows = rows.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(60. * ratio))
+                                    .flex_shrink_0()
+                                    .font_family(design::FONT_MONO)
+                                    .text_size(px(design::SECONDARY_TEXT_SIZE * ratio))
+                                    .text_color(rgb(palette.text(2)))
+                                    .child(event_time(event)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12. * ratio))
+                                    .text_color(rgb(palette.text(1)))
+                                    .child(watcher_activity_text(event)),
+                            ),
+                    );
                 }
                 Some(rows.into_any_element())
             }
             _ => None,
         };
-        div().id("watcher-final-reply")
+        div()
+            .id("watcher-final-reply")
             .debug_selector(|| "watcher-final-reply".into())
-            .w_full().min_w_0().max_w(px(design::CHAT_MAX_WIDTH))
+            .w_full()
+            .min_w_0()
+            .max_w(px(design::CHAT_MAX_WIDTH))
             .p(px(20.))
             .rounded(px(16.))
-            .border_1().border_color(rgb(palette.line))
+            .border_1()
+            .border_color(rgb(palette.line))
             .bg(design::surface_color(palette.panel))
-            .flex().flex_col().gap(px(16.))
-            .child(div().w_full().flex().items_center().gap(px(14.))
-                .child(div().id("watcher-completed-outcome")
-                    .debug_selector(move || if failed {
-                        "watcher-completed-failed".into()
-                    } else {
-                        "watcher-completed-success".into()
-                    })
-                    .size(px(56.)).flex_shrink_0().rounded_full()
-                    .bg(rgb(outcome_color).opacity(0.14))
-                    .flex().items_center().justify_center()
-                    .child(Icon::new(if failed { IconName::X } else { IconName::Check })
-                        .size(px(32.)).text_color(rgb(outcome_color))))
-                .child(div().min_w_0().flex().flex_col().gap(px(3.))
-                    .child(div().font_family(design::FONT_MONO).text_size(px(11. * ratio))
-                        .text_color(rgb(palette.text(2))).child("FINAL REPLY"))
-                    .child(div().text_size(px(15. * ratio)).font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(outcome_color))
-                        .child(if failed { "Turn failed" } else { "Turn completed" }))))
-            .child(div().w_full().min_w_0().font_family(family)
-                .text_size(px(size)).font_weight(weight).line_height(px(line_height))
-                .text_color(rgb(palette.ink))
-                .child(gpui_kit::component::text::TextView::markdown(
-                    SharedString::from(format!("watcher-final-{}-{}", self.task_id(), field(answer, "id"))),
-                    field(answer, "text"),
-                ).selectable(true).scrollable(false).w_full().min_w_0().max_w_full()
-                    .on_link_click(move |url, _, _, cx| {
-                        open_markdown_link(Some(owner.clone()), url.as_str(), cx);
-                    })))
-            .when(plan.is_some() || goal.is_some() || !state.activity.is_empty(), |card| card
-                .child(div().w_full().pt(px(10.)).border_t_1()
-                    .border_color(rgb(palette.line)).child(links)))
-            .when_some(detail, |card, detail| card.child(div().w_full().min_w_0()
-                .pt(px(12.)).border_t_1().border_color(rgb(palette.line)).child(detail)))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .id("watcher-completed-outcome")
+                            .debug_selector(move || {
+                                if failed {
+                                    "watcher-completed-failed".into()
+                                } else {
+                                    "watcher-completed-success".into()
+                                }
+                            })
+                            .size(px(56.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(outcome_color).opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(if failed { IconName::X } else { IconName::Check })
+                                    .size(px(32.))
+                                    .text_color(rgb(outcome_color)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .font_family(design::FONT_MONO)
+                                    .text_size(px(11. * ratio))
+                                    .text_color(rgb(palette.text(2)))
+                                    .child("FINAL REPLY"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15. * ratio))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(outcome_color))
+                                    .child(if failed {
+                                        "Turn failed"
+                                    } else {
+                                        "Turn completed"
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .font_family(family)
+                    .text_size(px(size))
+                    .font_weight(weight)
+                    .line_height(px(line_height))
+                    .text_color(rgb(palette.ink))
+                    .child(
+                        gpui_kit::component::text::TextView::markdown(
+                            SharedString::from(format!(
+                                "watcher-final-{}-{}",
+                                self.task_id(),
+                                field(answer, "id")
+                            )),
+                            field(answer, "text"),
+                        )
+                        .selectable(true)
+                        .scrollable(false)
+                        .w_full()
+                        .min_w_0()
+                        .max_w_full()
+                        .on_link_click(move |url, _, _, cx| {
+                            open_markdown_link(Some(owner.clone()), url.as_str(), cx);
+                        }),
+                    ),
+            )
+            .when(
+                plan.is_some() || goal.is_some() || !state.activity.is_empty(),
+                |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .pt(px(10.))
+                            .border_t_1()
+                            .border_color(rgb(palette.line))
+                            .child(links),
+                    )
+                },
+            )
+            .when_some(detail, |card, detail| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(palette.line))
+                        .child(detail),
+                )
+            })
             .into_any_element()
     }
 
@@ -1795,7 +2238,8 @@ impl ChatPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.watcher.activity_observer.is_none() {
-            self.watcher.activity_observer = Some(cx.observe(&self.activity, |_, _, cx| cx.notify()));
+            self.watcher.activity_observer =
+                Some(cx.observe(&self.activity, |_, _, cx| cx.notify()));
         }
         let records = self.companion.read(cx).records();
         let messages: Vec<Rc<Value>> = self
@@ -1804,7 +2248,9 @@ impl ChatPane {
             .map(|state| state.messages.iter().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
         let state = WatcherProjection::new(&self.snapshot, &self.task_id(), &records, &messages);
-        let completed_reply_id = state.final_reply.as_ref()
+        let completed_reply_id = state
+            .final_reply
+            .as_ref()
             .map(|reply| format!("{}:{}", field(reply, "id"), at(reply, "createdAt")));
         if self.watcher.completed_reply_id != completed_reply_id {
             self.watcher.completed_reply_id = completed_reply_id;
@@ -1822,25 +2268,49 @@ impl ChatPane {
         let modal = self.watcher.modal_open;
         let working = modal && state.status == "running";
         let motion = !cx.reduce_motion() && crate::native_motion::motion_allowed();
+        let animation = crate::native_motion::ActivityAnimation::from_snapshot(
+            self.snapshot["settings"]["activityAnimation"].as_str(),
+        );
+        let extent = crate::native_motion::ActivityExtent::new(
+            self.snapshot["settings"]["activityAnimationExtent"].as_i64(),
+        );
         // A modal owns its decoration: a hidden docked pane must not obscure it.
         if working {
             let sparkle_id = format!("activity-watch-{}", self.task_id());
-            let field = self.watcher.modal_sparkles.get_or_insert_with(|| cx.new(|_| {
-                crate::activity_sparkles::SparkleField::new(
-                    sparkle_id.into(),
-                    crate::activity_sparkles::SparkleLayout::Pane, false, palette, motion,
-                )
-            }));
+            let field = self.watcher.modal_sparkles.get_or_insert_with(|| {
+                cx.new(|_| {
+                    crate::activity_sparkles::SparkleField::new(
+                        sparkle_id.into(),
+                        crate::activity_sparkles::SparkleLayout::Pane,
+                        false,
+                        palette,
+                        motion,
+                    )
+                })
+            });
             field.update(cx, |field, cx| {
-                let changed = field.set_config(crate::activity_sparkles::SparkleLayout::Pane, false, palette, motion);
+                let changed = field.set_config(
+                    crate::activity_sparkles::SparkleLayout::Pane,
+                    false,
+                    palette,
+                    motion,
+                );
+                let animation_changed = field.set_animation(animation);
+                let extent_changed = field.set_extent(extent);
                 let visible = field.set_visible(true).is_some();
-                if changed || visible { cx.notify(); }
+                if changed || animation_changed || extent_changed || visible {
+                    cx.notify();
+                }
             });
         } else {
             self.watcher.modal_sparkles = None;
         }
         let modal_sparkles = self.watcher.modal_sparkles.clone();
-        let two_columns = if modal { width >= 680. } else { width >= 720. && width > self.pane_height_design };
+        let two_columns = if modal {
+            width >= 680.
+        } else {
+            width >= 720. && width > self.pane_height_design
+        };
         let label = |text: String| {
             div()
                 .min_w_0()
@@ -1858,9 +2328,14 @@ impl ChatPane {
             .flex_col()
             .gap(px(if modal { 12. } else { 20. }));
         if state.final_reply.is_some() {
-            body = body.child(div().w_full().min_w_0().flex().justify_center().child(
-                self.render_watcher_completed_card(&state, palette, ratio, cx),
-            ));
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .justify_center()
+                    .child(self.render_watcher_completed_card(&state, palette, ratio, cx)),
+            );
         }
         if let Some(error) = self
             .error
@@ -1870,16 +2345,23 @@ impl ChatPane {
             body = body.child(
                 div()
                     .text_size(px(12. * ratio))
-                    .text_color(rgb(0xe2645a))
+                    .text_color(rgb(crate::custom_theme_render::ui(
+                        crate::custom_theme_render::dark(),
+                        "error",
+                    )
+                    .or_else(|| crate::design::monarchy_colors().map(|theme| theme.red))
+                    .unwrap_or(0xe2645a)))
                     .child(format!("Connection: {error}")),
             );
         }
         let question_count = self.pending_user_questions().len();
         let permission_count = values(&self.snapshot, "approvalRequests")
-            .filter(|request| request["taskId"] == self.task_id()
-                && request["status"] == "pending"
-                && (request["input"].is_null()
-                    || !crate::approval_prompt::mcp_approval_choices(request).is_empty()))
+            .filter(|request| {
+                request["taskId"] == self.task_id()
+                    && request["status"] == "pending"
+                    && (request["input"].is_null()
+                        || !crate::approval_prompt::mcp_approval_choices(request).is_empty())
+            })
             .count();
         if question_count > 0 {
             body = body.children(user_question_form);
@@ -1901,90 +2383,150 @@ impl ChatPane {
             );
         }
         if state.final_reply.is_none() {
-        let build_pill_palette = design::palette(&Value::Null, WindowAppearance::Dark);
-        let mut build_pill = None;
-        let running_build = watcher_running_build(&self.snapshot, &self.task_id());
-        if let Some(build) = running_build.or_else(|| watcher_pending_build(&self.snapshot, &self.task_id())) {
-            let running = running_build.is_some();
-            let stale = running && build["leaseExpiresAt"].as_i64().is_some_and(|expires| expires < std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64);
-            let title = if !running { Some(field(build, "title")) } else { values(&self.snapshot, "buildRequests")
-                .find(|request| request["taskId"] == self.task_id()
-                    && request["projectId"] == build["projectId"]
-                    && build["requestIds"].as_array().is_some_and(|ids| ids.contains(&request["id"])))
-                .map(|request| field(request, "title")) }.filter(|title| !title.is_empty())
+            let build_pill_palette = design::palette(&Value::Null, WindowAppearance::Dark);
+            let mut build_pill = None;
+            let running_build = watcher_running_build(&self.snapshot, &self.task_id());
+            if let Some(build) =
+                running_build.or_else(|| watcher_pending_build(&self.snapshot, &self.task_id()))
+            {
+                let running = running_build.is_some();
+                let stale = running
+                    && build["leaseExpiresAt"].as_i64().is_some_and(|expires| {
+                        expires
+                            < std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64
+                    });
+                let title = if !running {
+                    Some(field(build, "title"))
+                } else {
+                    values(&self.snapshot, "buildRequests")
+                        .find(|request| {
+                            request["taskId"] == self.task_id()
+                                && request["projectId"] == build["projectId"]
+                                && build["requestIds"]
+                                    .as_array()
+                                    .is_some_and(|ids| ids.contains(&request["id"]))
+                        })
+                        .map(|request| field(request, "title"))
+                }
+                .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| "Current build".into());
-            let status = if stale { "Build needs attention" } else if running { "Building" }
-                else if build["status"] == "ready" { "Waiting for build claim" } else { "Preparing build" };
-            let mut indicator = div().id("watcher-build")
-                .debug_selector(|| "watcher-build".into())
-                .max_w_full().min_w_0().h(px(26. * ratio)).px(px(10. * ratio))
-                .flex().items_center().gap(px(6.)).rounded_full().border_1()
-                .border_color(rgb(build_pill_palette.line))
-                .bg(crate::surface_blend::floating_control_background(build_pill_palette.panel, true))
-                .text_size(px(11. * ratio)).line_height(px(14. * ratio)).text_color(rgb(palette.accent));
-            if running && !stale && !cx.reduce_motion() {
-                indicator = indicator.child(gpui_kit::component::spinner::Spinner::new()
-                    .xsmall().color(rgb(palette.accent).into()));
-            } else {
-                indicator = indicator.child(Icon::new(if running { IconName::LoaderCircle } else { IconName::Clock }).size(px(12.)));
+                let status = if stale {
+                    "Build needs attention"
+                } else if running {
+                    "Building"
+                } else if build["status"] == "ready" {
+                    "Waiting for build claim"
+                } else {
+                    "Preparing build"
+                };
+                let mut indicator = div()
+                    .id("watcher-build")
+                    .debug_selector(|| "watcher-build".into())
+                    .max_w_full()
+                    .min_w_0()
+                    .h(px(26. * ratio))
+                    .px(px(10. * ratio))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(build_pill_palette.line))
+                    .bg(crate::surface_blend::floating_control_background(
+                        build_pill_palette.panel,
+                        true,
+                    ))
+                    .text_size(px(11. * ratio))
+                    .line_height(px(14. * ratio))
+                    .text_color(rgb(palette.accent));
+                if running && !stale && !cx.reduce_motion() {
+                    indicator = indicator.child(
+                        gpui_kit::component::spinner::Spinner::new()
+                            .xsmall()
+                            .color(rgb(palette.accent).into()),
+                    );
+                } else {
+                    indicator = indicator.child(
+                        Icon::new(if running {
+                            IconName::LoaderCircle
+                        } else {
+                            IconName::Clock
+                        })
+                        .size(px(12.)),
+                    );
+                }
+                build_pill = Some(
+                    indicator.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{status} · {title}")),
+                    ),
+                );
             }
-            build_pill = Some(indicator.child(div().min_w_0().truncate()
-                .child(format!("{status} · {title}"))));
-        }
-        let mut now = div()
-            .id("watcher-now")
-            .debug_selector(|| "watcher-now".into())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .h(px(78.))
-            .when(modal, |view| view.h_auto())
-            .overflow_hidden();
-        let live_line = div()
-            .id("watcher-live-line")
-            .debug_selector(|| "watcher-live-line".into())
-            .w_full()
-            .h(px(2.))
-            .relative()
-            .overflow_hidden()
-            .rounded_full()
-            .bg(rgb(if state.status == "running" {
-                palette.accent
+            let mut now = div()
+                .id("watcher-now")
+                .debug_selector(|| "watcher-now".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .h(px(78.))
+                .when(modal, |view| view.h_auto())
+                .overflow_hidden();
+            let live_line = div()
+                .id("watcher-live-line")
+                .debug_selector(|| "watcher-live-line".into())
+                .w_full()
+                .h(px(2.))
+                .relative()
+                .overflow_hidden()
+                .rounded_full()
+                .bg(rgb(if state.status == "running" {
+                    palette.accent
+                } else {
+                    palette.line
+                }));
+            let live_line = if state.status == "running" && motion {
+                live_line
+                    .with_animation(
+                        "watcher-live-line-slide",
+                        Animation::new(Duration::from_millis(1800))
+                            .repeat_synced()
+                            .with_max_fps(30.),
+                        move |line, progress| {
+                            let clear = rgba(palette.accent << 8);
+                            let bright = rgb(palette.accent);
+                            line.bg(rgba((palette.accent << 8) | 0x28)).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .h_full()
+                                    .left(relative(progress * 1.6 - 0.6))
+                                    .w(relative(0.6))
+                                    .flex()
+                                    .child(div().flex_1().h_full().bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(clear, 0.),
+                                        linear_color_stop(bright, 1.),
+                                    )))
+                                    .child(div().flex_1().h_full().bg(linear_gradient(
+                                        90.,
+                                        linear_color_stop(bright, 0.),
+                                        linear_color_stop(clear, 1.),
+                                    ))),
+                            )
+                        },
+                    )
+                    .into_any_element()
             } else {
-                palette.line
-            }));
-        let live_line = if state.status == "running" && motion {
-            live_line
-                .with_animation(
-                    "watcher-live-line-slide",
-                    Animation::new(Duration::from_millis(1800))
-                        .repeat_synced()
-                        .with_max_fps(30.),
-                    move |line, progress| {
-                        let clear = rgba(palette.accent << 8);
-                        let bright = rgb(palette.accent);
-                        line.bg(rgba((palette.accent << 8) | 0x28)).child(
-                            div().absolute().top_0().h_full()
-                                .left(relative(progress * 1.6 - 0.6))
-                                .w(relative(0.6)).flex()
-                                .child(div().flex_1().h_full().bg(linear_gradient(
-                                    90., linear_color_stop(clear, 0.), linear_color_stop(bright, 1.),
-                                )))
-                                .child(div().flex_1().h_full().bg(linear_gradient(
-                                    90., linear_color_stop(bright, 0.), linear_color_stop(clear, 1.),
-                                ))),
-                        )
-                    },
-                )
-                .into_any_element()
-        } else {
-            live_line.into_any_element()
-        };
-        now = now
-            .child(live_line)
-            .child(
+                live_line.into_any_element()
+            };
+            now = now.child(live_line).child(
                 div()
                     .id("watcher-latest-update")
                     .debug_selector(|| "watcher-latest-update".into())
@@ -2003,31 +2545,49 @@ impl ChatPane {
                         }
                     })),
             );
-        let goal = self.activity.read(cx).watch_goal().cloned();
-        let goal_pill = goal.as_ref().map(|_| {
-            self.activity.read(cx).render_watch_goal_pill(palette, ratio)
-        });
-        let plan_region: AnyElement = if state.plan_active {
-            crate::plans::render_plan_popup_filling(&self.snapshot, &self.task_id(), palette, ratio)
-        } else {
-            self.render_watcher_task_summary(&state, palette, ratio, cx)
-        };
-        body = body.child(
-            div().w_full().min_w_0().flex().flex_col()
-                .child(now).when(goal.is_none(), |body| body.child(self.activity.clone())),
-        );
-        let plan = div()
+            let goal = self.activity.read(cx).watch_goal().cloned();
+            let goal_pill = goal.as_ref().map(|_| {
+                self.activity
+                    .read(cx)
+                    .render_watch_goal_pill(palette, ratio)
+            });
+            let plan_region: AnyElement = if state.plan_active {
+                crate::plans::render_plan_popup_filling(
+                    &self.snapshot,
+                    &self.task_id(),
+                    palette,
+                    ratio,
+                )
+            } else {
+                self.render_watcher_task_summary(&state, palette, ratio, cx)
+            };
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(now)
+                    .when(goal.is_none(), |body| body.child(self.activity.clone())),
+            );
+            let plan = div()
                 .id("watcher-plan")
                 .debug_selector(|| "watcher-plan".into())
                 .w_full()
                 .min_w_0()
-                .min_h(if modal { px(0.) } else { watcher_plan_height(window) })
+                .min_h(if modal {
+                    px(0.)
+                } else {
+                    watcher_plan_height(window)
+                })
                 .flex_shrink_0()
                 .rounded(px(12.))
                 .border_1()
                 .border_color(rgb(if state.plan_active {
                     mix_rgb(palette.panel, palette.accent, 0.45)
-                } else { palette.line }))
+                } else {
+                    palette.line
+                }))
                 .bg(design::surface_color(palette.panel))
                 .shadow(vec![
                     gpui_kit::BoxShadow::new(
@@ -2039,222 +2599,345 @@ impl ChatPane {
                 ])
                 .child({
                     let owner = cx.weak_entity();
-                    div().relative().w_full().min_w_0().flex_shrink_0()
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
                         .when(build_pill.is_some(), |content| content.pt(px(6. * ratio)))
-                        .child(plan_region).when(!modal, |content| content.child(
-                        canvas(move |bounds, window, cx| {
-                            measure_watch_card(owner.clone(), bounds.size.height + px(2.), window, cx);
-                        }, |_, _, _, _| ()).absolute().size_full()
-                    ))
+                        .child(plan_region)
+                        .when(!modal, |content| {
+                            content.child(
+                                canvas(
+                                    move |bounds, window, cx| {
+                                        measure_watch_card(
+                                            owner.clone(),
+                                            bounds.size.height + px(2.),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                    |_, _, _, _| (),
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                        })
                 });
-        let plan: AnyElement = if working {
-            let glow = div().id("activity-watch-active-glow")
-                .debug_selector(|| "activity-watch-active-glow".into())
-                .w_full().min_w_0().rounded(px(12.)).border_1()
-                .border_color(rgb(palette.accent).opacity(0.8)).child(plan);
-            if motion {
-                glow.with_animation("activity-watch-work-glow",
-                    Animation::new(Duration::from_millis(2200)).repeat_synced().with_max_fps(30.),
-                    move |view, phase| {
-                        let pulse = (phase * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-                        view.shadow(vec![gpui_kit::BoxShadow::new(px(0.), px(0.),
-                            rgb(palette.accent).opacity(0.12 + pulse * 0.14).into())
-                            .blur_radius(px(10. + pulse * 8.))])
-                    }).into_any_element()
-            } else { glow.into_any_element() }
-        } else { plan.into_any_element() };
-        let mut card_slot = div().id("watcher-card-slot")
-            .debug_selector(|| "watcher-card-slot".into())
-            .relative().w_full().min_w_0().child(plan);
-        if let Some(build_pill) = build_pill {
-            // Overlay the border without changing the shared card's measured width.
-            card_slot = card_slot.child(div().absolute().top(px(-13. * ratio))
-                .left(px(8.)).right(px(8.)).flex().justify_center().child(build_pill));
-        }
-        if let Some(goal_pill) = goal_pill {
-            // Match the build indicator's border-straddling treatment without
-            // replacing the Work Plan card with a second goal interface.
-            card_slot = card_slot.child(div().absolute().bottom(px(-13. * ratio))
-                .left(px(8.)).right(px(8.)).flex().justify_center().child(goal_pill));
-        }
-        let finished_agents = state
-            .agents
-            .iter()
-            .filter(|record| !active(&field(record, "status")))
-            .collect::<Vec<_>>();
-        let active_agents = state
-            .agents
-            .iter()
-            .filter(|record| active(&field(record, "status")))
-            .collect::<Vec<_>>();
-        let mut team = div()
-            .id("watcher-agents")
-            .debug_selector(|| "watcher-agents".into())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .child(
-                div()
+            let plan: AnyElement = if working {
+                let glow = div()
+                    .id("activity-watch-active-glow")
+                    .debug_selector(|| "activity-watch-active-glow".into())
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(label("SUBAGENTS".into()))
-                    .when(!state.agents.is_empty(), |heading| heading.child(
-                        div()
-                            .font_family(design::FONT_MONO)
-                            .text_size(px(design::SECONDARY_TEXT_SIZE * ratio))
-                            .text_color(rgb(palette.muted))
-                            .child(format!(
-                                "{} running · {} done",
-                                state.running_agents, finished_agents.len()
-                            )),
-                    )),
-            );
-        let mut agent_cards = div()
-            .id("watcher-agent-cards")
-            .debug_selector(|| "watcher-agent-cards".into())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(2.));
-        for (index, record) in active_agents.iter().enumerate() {
-            agent_cards = agent_cards.child(self.render_watcher_agent_row(
-                index, record, palette, ratio, cx,
-            ));
-        }
-        if !finished_agents.is_empty() {
-            let expanded = self.watcher.finished_expanded;
-            agent_cards = agent_cards.child(
-                Button::new("watcher-finished-agents")
-                    .debug_selector(|| "watcher-finished-agents".into())
-                    .compact()
-                    .xsmall()
-                    .text()
-                    .justify_start()
-                    .h(px(22.))
-                    .p_0()
-                    .opacity(0.5)
-                    .label(format!("> {} finished", finished_agents.len()))
-                    .accessibility_label(if expanded {
-                        "Hide finished subagents"
-                    } else {
-                        "Show finished subagents"
-                    })
-                    .on_click(cx.listener(|pane, _, _, cx| {
-                        pane.watcher.finished_expanded = !pane.watcher.finished_expanded;
-                        cx.notify();
-                    })),
-            );
-            if expanded {
-                for (offset, record) in finished_agents.iter().enumerate() {
-                    agent_cards = agent_cards.child(self.render_watcher_agent_row(
-                        active_agents.len() + offset,
-                        record,
-                        palette,
-                        ratio,
-                        cx,
-                    ));
+                    .min_w_0()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(palette.accent).opacity(0.8))
+                    .child(plan);
+                if motion {
+                    glow.with_animation(
+                        "activity-watch-work-glow",
+                        Animation::new(Duration::from_millis(2200))
+                            .repeat_synced()
+                            .with_max_fps(30.),
+                        move |view, phase| {
+                            let pulse = (phase * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                            view.shadow(vec![
+                                gpui_kit::BoxShadow::new(
+                                    px(0.),
+                                    px(0.),
+                                    rgb(palette.accent).opacity(0.12 + pulse * 0.14).into(),
+                                )
+                                .blur_radius(px(10. + pulse * 8.)),
+                            ])
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    glow.into_any_element()
                 }
-            }
-        }
-        team = team.child(agent_cards);
-        let mut activity_feed = div()
-            .id("watcher-activity")
-            .debug_selector(|| "watcher-activity".into())
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(7.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(label("ACTIVITY".into())),
-            );
-        if state.activity.is_empty() {
-            activity_feed = activity_feed.child(
-                div()
-                    .text_size(px(12. * ratio))
-                    .text_color(rgb(palette.muted))
-                    .child("No activity recorded for this turn yet."),
-            );
-        }
-        let terminal_font = field(&self.snapshot["settings"], "terminalFont");
-        let terminal_font = if terminal_font.trim().is_empty() { "Menlo".to_owned() } else { terminal_font };
-        for (index, event) in state.activity.iter().take(8).enumerate() {
-            let kind = field(event, "kind");
-            let description = watcher_activity_text(event);
-            let icon_color = if matches!(kind.as_str(), "tool" | "computer" | "computer_image") {
-                palette.accent
             } else {
-                palette.muted
+                plan.into_any_element()
             };
-            activity_feed = activity_feed.child(
-                div().id(("watcher-activity-row", index)).w_full().min_w_0()
-                    .flex().items_center().gap(px(7.))
-                    .child(div().id(("watcher-activity-meta", index))
-                        .debug_selector(move || format!("watcher-activity-meta-{index}"))
-                        .flex_shrink_0().flex().items_center().gap(px(4.))
-                        .font_family(design::FONT_MONO).text_size(px(design::SECONDARY_TEXT_SIZE * ratio)).line_height(px(16. * ratio))
-                        .child(div().debug_selector(move || format!("watcher-activity-type-{index}"))
-                            .w(px(10. * ratio)).h(px(10. * ratio)).flex_shrink_0()
-                            .text_color(rgb(icon_color))
-                            .child(Icon::new(watcher_activity_icon(&kind)).size(px(9. * ratio))))
-                        .child(div().debug_selector(move || format!("watcher-activity-time-{index}"))
-                            .whitespace_nowrap().text_color(rgb(palette.muted)).child(event_time(event))))
-                    .child(div().id(("watcher-activity-description", index))
-                        .debug_selector(move || format!("watcher-activity-description-{index}"))
-                        .flex_1().min_w_0().font_family(SharedString::from(terminal_font.clone()))
-                        .text_size(px(design::SECONDARY_TEXT_SIZE * ratio)).line_height(px(16. * ratio))
-                        .text_color(rgb(palette.ink)).truncate()
-                        .child(description))
-            );
-        }
-        let secondary = div()
-            .id("watcher-secondary")
-            .debug_selector(|| "watcher-secondary".into())
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(if modal { 12. } else { 20. }))
-            .when(!modal || !state.agents.is_empty(), |view| view.child(team))
-            .child(activity_feed);
-        body = body.child(
-            div()
-                .id("watcher-columns")
-                .debug_selector(|| "watcher-columns".into())
+            let mut card_slot = div()
+                .id("watcher-card-slot")
+                .debug_selector(|| "watcher-card-slot".into())
+                .relative()
+                .w_full()
+                .min_w_0()
+                .child(plan);
+            if let Some(build_pill) = build_pill {
+                // Overlay the border without changing the shared card's measured width.
+                card_slot = card_slot.child(
+                    div()
+                        .absolute()
+                        .top(px(-13. * ratio))
+                        .left(px(8.))
+                        .right(px(8.))
+                        .flex()
+                        .justify_center()
+                        .child(build_pill),
+                );
+            }
+            if let Some(goal_pill) = goal_pill {
+                // Match the build indicator's border-straddling treatment without
+                // replacing the Work Plan card with a second goal interface.
+                card_slot = card_slot.child(
+                    div()
+                        .absolute()
+                        .bottom(px(-13. * ratio))
+                        .left(px(8.))
+                        .right(px(8.))
+                        .flex()
+                        .justify_center()
+                        .child(goal_pill),
+                );
+            }
+            let finished_agents = state
+                .agents
+                .iter()
+                .filter(|record| !active(&field(record, "status")))
+                .collect::<Vec<_>>();
+            let active_agents = state
+                .agents
+                .iter()
+                .filter(|record| active(&field(record, "status")))
+                .collect::<Vec<_>>();
+            let mut team = div()
+                .id("watcher-agents")
+                .debug_selector(|| "watcher-agents".into())
                 .w_full()
                 .min_w_0()
                 .flex()
-                .gap(px(if modal { 16. } else { 20. }))
-                .when(!two_columns, |layout| layout.flex_col())
-                .child(div().flex_1().min_w_0().child(card_slot))
-                .child(secondary.flex_1()),
-        );
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(label("SUBAGENTS".into()))
+                        .when(!state.agents.is_empty(), |heading| {
+                            heading.child(
+                                div()
+                                    .font_family(design::FONT_MONO)
+                                    .text_size(px(design::SECONDARY_TEXT_SIZE * ratio))
+                                    .text_color(rgb(palette.muted))
+                                    .child(format!(
+                                        "{} running · {} done",
+                                        state.running_agents,
+                                        finished_agents.len()
+                                    )),
+                            )
+                        }),
+                );
+            let mut agent_cards = div()
+                .id("watcher-agent-cards")
+                .debug_selector(|| "watcher-agent-cards".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            for (index, record) in active_agents.iter().enumerate() {
+                agent_cards = agent_cards
+                    .child(self.render_watcher_agent_row(index, record, palette, ratio, cx));
+            }
+            if !finished_agents.is_empty() {
+                let expanded = self.watcher.finished_expanded;
+                agent_cards = agent_cards.child(
+                    Button::new("watcher-finished-agents")
+                        .debug_selector(|| "watcher-finished-agents".into())
+                        .compact()
+                        .xsmall()
+                        .text()
+                        .justify_start()
+                        .h(px(22.))
+                        .p_0()
+                        .opacity(0.5)
+                        .label(format!("> {} finished", finished_agents.len()))
+                        .accessibility_label(if expanded {
+                            "Hide finished subagents"
+                        } else {
+                            "Show finished subagents"
+                        })
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            pane.watcher.finished_expanded = !pane.watcher.finished_expanded;
+                            cx.notify();
+                        })),
+                );
+                if expanded {
+                    for (offset, record) in finished_agents.iter().enumerate() {
+                        agent_cards = agent_cards.child(self.render_watcher_agent_row(
+                            active_agents.len() + offset,
+                            record,
+                            palette,
+                            ratio,
+                            cx,
+                        ));
+                    }
+                }
+            }
+            team = team.child(agent_cards);
+            let mut activity_feed = div()
+                .id("watcher-activity")
+                .debug_selector(|| "watcher-activity".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(div().flex().items_center().child(label("ACTIVITY".into())));
+            if state.activity.is_empty() {
+                activity_feed = activity_feed.child(
+                    div()
+                        .text_size(px(12. * ratio))
+                        .text_color(rgb(palette.muted))
+                        .child("No activity recorded for this turn yet."),
+                );
+            }
+            let terminal_font = field(&self.snapshot["settings"], "terminalFont");
+            let terminal_font = if terminal_font.trim().is_empty() {
+                "Menlo".to_owned()
+            } else {
+                terminal_font
+            };
+            for (index, event) in state.activity.iter().take(8).enumerate() {
+                let kind = field(event, "kind");
+                let description = watcher_activity_text(event);
+                let icon_color = if matches!(kind.as_str(), "tool" | "computer" | "computer_image")
+                {
+                    palette.accent
+                } else {
+                    palette.muted
+                };
+                activity_feed = activity_feed.child(
+                    div()
+                        .id(("watcher-activity-row", index))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .id(("watcher-activity-meta", index))
+                                .debug_selector(move || format!("watcher-activity-meta-{index}"))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .font_family(design::FONT_MONO)
+                                .text_size(px(design::SECONDARY_TEXT_SIZE * ratio))
+                                .line_height(px(16. * ratio))
+                                .child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("watcher-activity-type-{index}")
+                                        })
+                                        .w(px(10. * ratio))
+                                        .h(px(10. * ratio))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(icon_color))
+                                        .child(
+                                            Icon::new(watcher_activity_icon(&kind))
+                                                .size(px(9. * ratio)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("watcher-activity-time-{index}")
+                                        })
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(palette.muted))
+                                        .child(event_time(event)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("watcher-activity-description", index))
+                                .debug_selector(move || {
+                                    format!("watcher-activity-description-{index}")
+                                })
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(SharedString::from(terminal_font.clone()))
+                                .text_size(px(design::SECONDARY_TEXT_SIZE * ratio))
+                                .line_height(px(16. * ratio))
+                                .text_color(rgb(palette.ink))
+                                .truncate()
+                                .child(description),
+                        ),
+                );
+            }
+            let secondary = div()
+                .id("watcher-secondary")
+                .debug_selector(|| "watcher-secondary".into())
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(if modal { 12. } else { 20. }))
+                .when(!modal || !state.agents.is_empty(), |view| view.child(team))
+                .child(activity_feed);
+            body = body.child(
+                div()
+                    .id("watcher-columns")
+                    .debug_selector(|| "watcher-columns".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .gap(px(if modal { 16. } else { 20. }))
+                    .when(!two_columns, |layout| layout.flex_col())
+                    .child(div().flex_1().min_w_0().child(card_slot))
+                    .child(secondary.flex_1()),
+            );
         }
-        let interject_width = (self.watcher.content_width - px(24.)).max(px(0.)).min(px(design::CHAT_MAX_WIDTH));
+        let interject_width = (self.watcher.content_width - px(24.))
+            .max(px(0.))
+            .min(px(design::CHAT_MAX_WIDTH));
         let chat_button = Button::new("chat-mode-chat")
-            .compact().ghost().w(px(96. * ratio)).h(px(28. * ratio))
-            .text_size(px(design::SECONDARY_TEXT_SIZE * ratio))
-            .label(if self.watcher.modal_open { "Activity" } else { "Chat" })
-            .icon(Icon::default().data(gpui_kit::assets::__private::ArrowLeft.1).with_size(px(14.)))
+            .compact()
+            .ghost()
+            .w(px(28. * ratio))
+            .h(px(28. * ratio))
+            .text_color(rgb(palette.muted))
+            .icon(
+                Icon::default()
+                    .data(gpui_kit::assets::__private::ArrowLeft.1)
+                    .with_size(px(14.)),
+            )
             .debug_selector(|| "chat-mode-chat".into())
-            .accessibility_label(if self.watcher.modal_open { "Close Watch and return to Activity" } else { "Show chat" })
-            .tooltip(if self.watcher.modal_open { "Close this Watch view and return to Activity" } else { "Return to this task’s chat" })
+            .accessibility_label(if self.watcher.modal_open {
+                "Close Watch and return to Activity"
+            } else {
+                "Show chat"
+            })
+            .tooltip(if self.watcher.modal_open {
+                "Close this Watch view and return to Activity"
+            } else {
+                "Return to this task’s chat"
+            })
             .on_click(cx.listener(|pane, _, window, cx| {
-                if pane.watcher.modal_open { window.close_dialog(cx); } else { pane.toggle_watcher(window, cx); }
+                if pane.watcher.modal_open {
+                    window.close_dialog(cx);
+                } else {
+                    pane.toggle_watcher(window, cx);
+                }
             }));
-        let interject_dock = div().id("watcher-interject-dock")
+        let interject_dock = div()
+            .id("watcher-interject-dock")
             .debug_selector(|| "watcher-interject-dock".into())
-            .w_full().flex_shrink_0().px(px(12.)).pb(px(8.))
-            .flex().justify_center()
-            .child(div().w_full().max_w(px(design::CHAT_MAX_WIDTH))
-                .child(self.render_watcher_interject_menu(palette, ratio, interject_width, window, cx)));
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.))
+            .pb(px(8.))
+            .flex()
+            .justify_center()
+            .child(div().w_full().max_w(px(design::CHAT_MAX_WIDTH)).child(
+                self.render_watcher_interject_menu(palette, ratio, interject_width, window, cx),
+            ));
         let layout_owner = cx.weak_entity();
         let previous_width = self.watcher.content_width;
         div()
@@ -2271,26 +2954,41 @@ impl ChatPane {
             // The shared parent paints this surface once across header and body.
             .text_color(rgb(palette.ink))
             .font_family(cx.theme().font_family.clone())
-            .when(!self.watcher.modal_open, |view| view.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|pane, _, _, cx| cx.emit(ChatEvent::Focused(pane.task_id()))),
-            ))
-            .children(modal_sparkles.map(|field| div().absolute().size_full()
-                .debug_selector(|| "activity-watch-sparkles".into()).overflow_hidden().child(field)))
-            .child(canvas(move |bounds, window, cx| {
-                let width = bounds.size.width;
-                if width > px(0.) && (width - previous_width).abs() >= px(1.) {
-                    let owner = layout_owner.clone();
-                    window.defer(cx, move |_, cx| {
-                        let _ = owner.update(cx, |pane, cx| {
-                            if (pane.watcher.content_width - width).abs() >= px(1.) {
-                                pane.watcher.content_width = width;
-                                cx.notify();
-                            }
-                        });
-                    });
-                }
-            }, |_, _, _, _| ()).absolute().size_full())
+            .when(!self.watcher.modal_open, |view| {
+                view.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|pane, _, _, cx| cx.emit(ChatEvent::Focused(pane.task_id()))),
+                )
+            })
+            .children(modal_sparkles.map(|field| {
+                div()
+                    .absolute()
+                    .size_full()
+                    .debug_selector(|| "activity-watch-sparkles".into())
+                    .overflow_hidden()
+                    .child(field)
+            }))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let width = bounds.size.width;
+                        if width > px(0.) && (width - previous_width).abs() >= px(1.) {
+                            let owner = layout_owner.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = owner.update(cx, |pane, cx| {
+                                    if (pane.watcher.content_width - width).abs() >= px(1.) {
+                                        pane.watcher.content_width = width;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(crate::transcript_edge_fade::TranscriptEdgeFade::for_scroll(
                 div()
                     .id("watcher-scroll")
@@ -2310,13 +3008,21 @@ impl ChatPane {
                             .px(px(if modal { 20. } else { 44. }))
                             .pt(px(if modal { 16. } else { 48. }))
                             .pb(px((16. * ratio + 32.).max(48.)))
-                            .child(div().w_full().max_w(px(if two_columns { 1200. } else { 760. })).min_w_0().child(body)),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(if two_columns { 1200. } else { 760. }))
+                                    .min_w_0()
+                                    .child(body),
+                            ),
                     ),
                 self.watcher.scroll.clone(),
                 px(24.),
             ))
             .child(interject_dock)
-            .when(modal, |view| view.child(div().absolute().top(px(8.)).left(px(8.)).child(chat_button)))
+            .when(modal, |view| {
+                view.child(div().absolute().top(px(8.)).left(px(8.)).child(chat_button))
+            })
             .into_any_element()
     }
 }
@@ -2331,19 +3037,32 @@ mod tests {
         let answer = Rc::new(json!({"id":"answer","taskId":"t","role":"assistant",
             "createdAt":21,"phase":"final_answer","streamStatus":"complete","text":"**Done**"}));
         let mut messages = vec![user, answer.clone()];
-        assert!(Rc::ptr_eq(&watcher_final_reply("idle", "t", None, &messages).unwrap(), &answer));
-        assert!(watcher_final_reply("failed", "t", None, &messages).is_some(),
-            "an explicit failed turn can still deliver a final explanation");
+        assert!(Rc::ptr_eq(
+            &watcher_final_reply("idle", "t", None, &messages).unwrap(),
+            &answer
+        ));
+        assert!(
+            watcher_final_reply("failed", "t", None, &messages).is_some(),
+            "an explicit failed turn can still deliver a final explanation"
+        );
         for status in ["running", "queued", "pending", "starting", "interrupted"] {
             assert!(watcher_final_reply(status, "t", None, &messages).is_none());
         }
-        for (key, value) in [("taskId", json!("other")), ("senderAgentId", json!("peer")),
-            ("collaborationId", json!("delivery")), ("phase", json!("commentary")),
-            ("streamStatus", json!("streaming")), ("text", json!("  "))] {
+        for (key, value) in [
+            ("taskId", json!("other")),
+            ("senderAgentId", json!("peer")),
+            ("collaborationId", json!("delivery")),
+            ("phase", json!("commentary")),
+            ("streamStatus", json!("streaming")),
+            ("text", json!("  ")),
+        ] {
             let mut invalid = (*answer).clone();
             invalid[key] = value;
             messages[1] = Rc::new(invalid);
-            assert!(watcher_final_reply("idle", "t", None, &messages).is_none(), "{key}");
+            assert!(
+                watcher_final_reply("idle", "t", None, &messages).is_none(),
+                "{key}"
+            );
         }
         messages[1] = answer;
         assert!(watcher_final_reply("idle", "t", Some(22), &messages).is_none());
@@ -2372,7 +3091,10 @@ mod tests {
         assert!(watcher_pending_build(&snapshot, "b").is_some());
         assert!(watcher_pending_build(&snapshot, "a").is_none());
         snapshot["buildRequests"][0]["status"] = json!("ready");
-        assert_eq!(watcher_pending_build(&snapshot, "b").unwrap()["status"], "ready");
+        assert_eq!(
+            watcher_pending_build(&snapshot, "b").unwrap()["status"],
+            "ready"
+        );
         snapshot["buildRequests"][0]["status"] = json!("cancelled");
         assert!(watcher_pending_build(&snapshot, "b").is_none());
         snapshot["buildRuns"][0]["status"] = json!("succeeded");
@@ -2382,8 +3104,6 @@ mod tests {
         assert!(watcher_running_build(&snapshot, "a").is_none());
         assert!(watcher_running_build(&snapshot, "b").is_none());
     }
-
-
 
     #[::core::prelude::v1::test]
     fn watcher_scopes_plan_team_and_activity_and_keeps_completion() {
@@ -2436,14 +3156,20 @@ mod tests {
                     {"id":"three","status":"pending"}]}],
             "events":[],"approvalRequests":[]});
         let messages = vec![
-            Rc::new(json!({"id":"first","taskId":"a","role":"user","text":"Old request",
-                "createdAt":10})),
+            Rc::new(
+                json!({"id":"first","taskId":"a","role":"user","text":"Old request",
+                "createdAt":10}),
+            ),
             Rc::new(json!({"id":"second","taskId":"a","role":"user",
                 "text":"Finish the cutover and ship the release notes","createdAt":40})),
-            Rc::new(json!({"id":"peer","taskId":"a","role":"user","senderAgentId":"builder",
-                "text":"Delegated note", "createdAt":60})),
-            Rc::new(json!({"id":"answer","taskId":"a","role":"assistant","text":"Done",
-                "createdAt":80})),
+            Rc::new(
+                json!({"id":"peer","taskId":"a","role":"user","senderAgentId":"builder",
+                "text":"Delegated note", "createdAt":60}),
+            ),
+            Rc::new(
+                json!({"id":"answer","taskId":"a","role":"assistant","text":"Done",
+                "createdAt":80}),
+            ),
         ];
         let state = WatcherProjection::new(&snapshot, "a", &[], &messages);
         assert!(
@@ -2480,13 +3206,18 @@ mod tests {
         let bare = WatcherProjection::new(&snapshot, "a", &[], &[]);
         assert!(!bare.plan_active);
         assert!(bare.finished_plan.is_none());
-        assert!(bare.request.is_none(), "no request means no summary request");
+        assert!(
+            bare.request.is_none(),
+            "no request means no summary request"
+        );
         let wrapped = WatcherProjection::new(
             &snapshot,
             "a",
             &[],
-            &[Rc::new(json!({"id":"w","role":"user","text":"line one\n\n  line two  ",
-                "createdAt":5}))],
+            &[Rc::new(
+                json!({"id":"w","role":"user","text":"line one\n\n  line two  ",
+                "createdAt":5}),
+            )],
         );
         assert_eq!(wrapped.request.as_deref(), Some("line one line two"));
     }
@@ -2505,14 +3236,21 @@ mod tests {
                 {"recipient_name":"functions.read_file","parameters":{"path":"README.md"}}
             ]}).to_string()
         }).to_string()});
-        assert_eq!(watcher_activity_text(&nested), "Ran cargo test watcher · Read README.md");
+        assert_eq!(
+            watcher_activity_text(&nested),
+            "Ran cargo test watcher · Read README.md"
+        );
         let code = "const results = await Promise.all([tools.exec_command({cmd:'ls'}), tools.web__run({search_query: []})]);";
         let event = json!({"kind":"tool","title":"functions.exec","detail":json!({"arguments":code}).to_string()});
         let text = watcher_activity_text(&event);
         assert!(text.contains("Ran a command"), "{text}");
         assert!(!text.contains("const results"));
         assert!(!text.contains('{'));
-        assert_eq!(watcher_event_detail(&event)["arguments"], code, "raw diagnostics remain available");
+        assert_eq!(
+            watcher_event_detail(&event)["arguments"],
+            code,
+            "raw diagnostics remain available"
+        );
         let opaque = json!({"kind":"tool","title":"functions.exec","detail":json!({"code":"text(42)"}).to_string()});
         assert_eq!(watcher_activity_text(&opaque), "Ran code");
     }
@@ -2520,14 +3258,26 @@ mod tests {
     #[::core::prelude::v1::test]
     fn ux_sweep_watch_task_identity_and_explicit_lifetime() {
         let task = json!({"id":"12345678-abcd","title":"New chat","status":"done","createdAt":1000,"updatedAt":172801000});
-        assert_eq!(crate::task_identity::title(&task, std::iter::empty()), "New chat · 12345678");
+        assert_eq!(
+            crate::task_identity::title(&task, std::iter::empty()),
+            "New chat · 12345678"
+        );
         let messages = vec![
             Rc::new(json!({"taskId":"other","role":"user","text":"Wrong task","createdAt":1})),
-            Rc::new(json!({"taskId":"12345678-abcd","role":"user","senderAgentId":"peer","text":"Peer message","createdAt":2})),
-            Rc::new(json!({"taskId":"12345678-abcd","role":"user","text":"Inspect the Watch panel","createdAt":3})),
-            Rc::new(json!({"taskId":"12345678-abcd","role":"user","text":"Follow-up","createdAt":4})),
+            Rc::new(
+                json!({"taskId":"12345678-abcd","role":"user","senderAgentId":"peer","text":"Peer message","createdAt":2}),
+            ),
+            Rc::new(
+                json!({"taskId":"12345678-abcd","role":"user","text":"Inspect the Watch panel","createdAt":3}),
+            ),
+            Rc::new(
+                json!({"taskId":"12345678-abcd","role":"user","text":"Follow-up","createdAt":4}),
+            ),
         ];
-        assert_eq!(crate::task_identity::title(&task, messages.iter().map(Rc::as_ref)), "Inspect the Watch panel");
+        assert_eq!(
+            crate::task_identity::title(&task, messages.iter().map(Rc::as_ref)),
+            "Inspect the Watch panel"
+        );
         assert_eq!(task_duration(&task), "Task age 2d 0h");
         assert_eq!(task_duration(&json!({"status":"running"})), "");
     }
@@ -2538,43 +3288,64 @@ mod tests {
             "kind":"tool", "title":"exec_command",
             "detail":json!({"arguments":json!({"cmd":"cargo test --lib watcher"}).to_string()}).to_string()
         });
-        assert_eq!(watcher_activity_text(&command), "Ran cargo test --lib watcher");
+        assert_eq!(
+            watcher_activity_text(&command),
+            "Ran cargo test --lib watcher"
+        );
 
         let read = json!({
             "kind":"tool", "title":"read_file",
             "detail":json!({"path":"desktop-gpui/src/chat_watcher.rs"}).to_string()
         });
-        assert_eq!(watcher_activity_text(&read), "Read desktop-gpui/src/chat_watcher.rs");
+        assert_eq!(
+            watcher_activity_text(&read),
+            "Read desktop-gpui/src/chat_watcher.rs"
+        );
 
         let search = json!({
             "kind":"tool", "title":"web_search",
             "detail":json!({"arguments":json!({"search_query":[{"q":"GPUI retained view docs"}]}).to_string()}).to_string()
         });
-        assert_eq!(watcher_activity_text(&search), "Searched for GPUI retained view docs");
+        assert_eq!(
+            watcher_activity_text(&search),
+            "Searched for GPUI retained view docs"
+        );
 
         let plan = json!({
             "kind":"tool", "title":"mcp__monitter__work_plan_start",
             "detail":json!({"arguments":json!({"title":"Improve Watch event rows"}).to_string()}).to_string()
         });
-        assert_eq!(watcher_activity_text(&plan), "Worked in monitter · Improve Watch event rows");
+        assert_eq!(
+            watcher_activity_text(&plan),
+            "Worked in monitter · Improve Watch event rows"
+        );
 
         let build_claim = json!({
             "kind":"tool", "title":"build_claim",
             "detail":json!({"type":"mcpToolCall","server":"monitter","tool":"build_claim","arguments":{"request_ids":["request"]}}).to_string()
         });
-        assert_eq!(watcher_activity_text(&build_claim), "Monitter · Build claim");
+        assert_eq!(
+            watcher_activity_text(&build_claim),
+            "Monitter · Build claim"
+        );
 
         let usage = json!({
             "kind":"usage", "title":"Usage updated",
             "detail":json!({"tokens":{"input":1234,"output":56,"reasoning":7},"cost":0.0025}).to_string()
         });
-        assert_eq!(watcher_activity_text(&usage), "1,234 input · 56 output · 7 reasoning · $0.0025");
+        assert_eq!(
+            watcher_activity_text(&usage),
+            "1,234 input · 56 output · 7 reasoning · $0.0025"
+        );
 
         let context = json!({
             "kind":"usage", "title":"Context usage updated",
             "detail":json!({"usage":{"used":159661,"size":258400}}).to_string()
         });
-        assert_eq!(watcher_activity_text(&context), "159,661 / 258,400 context (62%)");
+        assert_eq!(
+            watcher_activity_text(&context),
+            "159,661 / 258,400 context (62%)"
+        );
 
         let decision = json!({
             "kind":"jevDecision", "title":"System One decision",
@@ -2583,7 +3354,10 @@ mod tests {
                 "response":{"candidateId":"blue_square","confidence":0.48,"status":"ok"}
             }).to_string()
         });
-        assert_eq!(watcher_activity_text(&decision), "System One · Blue square · 48% confidence");
+        assert_eq!(
+            watcher_activity_text(&decision),
+            "System One · Blue square · 48% confidence"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -2592,13 +3366,19 @@ mod tests {
             "kind":"reasoning", "title":"Reasoning",
             "detail":json!({"summary":"Inspect the formatter\nthen update its focused tests"}).to_string()
         });
-        assert_eq!(watcher_activity_text(&reasoning), "Inspect the formatter then update its focused tests");
+        assert_eq!(
+            watcher_activity_text(&reasoning),
+            "Inspect the formatter then update its focused tests"
+        );
 
         let failure = json!({
             "kind":"error", "title":"Codex error",
             "detail":json!({"message":"Capacity temporarily unavailable"}).to_string()
         });
-        assert_eq!(watcher_activity_text(&failure), "Codex error · Capacity temporarily unavailable");
+        assert_eq!(
+            watcher_activity_text(&failure),
+            "Codex error · Capacity temporarily unavailable"
+        );
 
         let long = "word ".repeat(80);
         let output = json!({"kind":"output","title":"Assistant response","detail":long});
@@ -2694,34 +3474,53 @@ mod native_tests {
             "subagentSessions":[],"messages":[],"events":[],"approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]}));
         let mut retained = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| ChatPane::performance_fixture("watch".into(), snapshot, window, cx));
+            let pane =
+                cx.new(|cx| ChatPane::performance_fixture("watch".into(), snapshot, window, cx));
             retained = Some(pane.clone());
             gpui_kit::component::Root::new(pane, window, cx)
         });
         let pane = retained.unwrap();
         visual.update(|window, _| window.activate_window());
         for width in [360., 700.] {
-          for active in [true, false, true] {
-            visual.update(|window, cx| {
-                if active { pane.read(cx).focus.clone().focus(window, cx); }
-                else { window.blur(cx); }
-            });
-            visual.simulate_resize(size(gpui_kit::px(width), gpui_kit::px(800.)));
-            draw(visual);
-            draw(visual);
-            let pill = visual.debug_bounds("chat-watcher-toggle").expect("Watch pill");
-            for position in [pill.center(), gpui_kit::point(gpui_kit::px(20.), gpui_kit::px(100.)), pill.center()] {
-                visual.simulate_mouse_move(position, None, Default::default());
-                for _ in 0..20 {
-                    visual.executor().advance_clock(Duration::from_millis(25));
-                    visual.update(|window, cx| { window.simulate_next_frame(cx); window.draw(cx).clear(cx); });
-                    let pill = visual.debug_bounds("chat-watcher-toggle").expect("Watch pill");
-                    let bar = visual.debug_bounds("pane-drawer-toolbar").expect("status bar");
-                    assert!((pill.center().y - bar.top()).abs() <= gpui_kit::px(2.),
-                        "Watch must straddle status rule on hover, active={active}: pill={pill:?}, bar={bar:?}");
+            for active in [true, false, true] {
+                visual.update(|window, cx| {
+                    if active {
+                        pane.read(cx).focus.clone().focus(window, cx);
+                    } else {
+                        window.blur(cx);
+                    }
+                });
+                visual.simulate_resize(size(gpui_kit::px(width), gpui_kit::px(800.)));
+                draw(visual);
+                draw(visual);
+                let pill = visual
+                    .debug_bounds("chat-watcher-toggle")
+                    .expect("Watch pill");
+                for position in [
+                    pill.center(),
+                    gpui_kit::point(gpui_kit::px(20.), gpui_kit::px(100.)),
+                    pill.center(),
+                ] {
+                    visual.simulate_mouse_move(position, None, Default::default());
+                    for _ in 0..20 {
+                        visual.executor().advance_clock(Duration::from_millis(25));
+                        visual.update(|window, cx| {
+                            window.simulate_next_frame(cx);
+                            window.draw(cx).clear(cx);
+                        });
+                        let pill = visual
+                            .debug_bounds("chat-watcher-toggle")
+                            .expect("Watch pill");
+                        let bar = visual
+                            .debug_bounds("pane-drawer-toolbar")
+                            .expect("status bar");
+                        assert!(
+                            (pill.center().y - bar.top()).abs() <= gpui_kit::px(2.),
+                            "Watch must straddle status rule on hover, active={active}: pill={pill:?}, bar={bar:?}"
+                        );
+                    }
                 }
             }
-          }
         }
         design::set_interface_scale(100);
     }
@@ -2759,12 +3558,16 @@ mod native_tests {
             visual.simulate_resize(size(gpui_kit::px(width), gpui_kit::px(1000.)));
             draw(visual);
             draw(visual);
-            let exchange = visual.debug_bounds("watcher-interject-exchange").expect("exchange");
+            let exchange = visual
+                .debug_bounds("watcher-interject-exchange")
+                .expect("exchange");
             let mut heights = Vec::new();
             for selector in ["watcher-interject-request", "watcher-interject-reply"] {
                 let bubble = visual.debug_bounds(selector).expect("bubble");
-                assert!(bubble.left() >= exchange.left() && bubble.right() <= exchange.right(),
-                    "{width}px bubble {selector} is clipped: {bubble:?} in {exchange:?}");
+                assert!(
+                    bubble.left() >= exchange.left() && bubble.right() <= exchange.right(),
+                    "{width}px bubble {selector} is clipped: {bubble:?} in {exchange:?}"
+                );
                 heights.push(bubble.size.height);
             }
             if width == 700. {
@@ -2789,8 +3592,9 @@ mod native_tests {
             "agents":[],"workPlans":[],"subagentSessions":[],"messages":[],
             "events":[],"approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]});
         let (_, visual) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| ChatPane::performance_fixture(
-                "watch".into(), Rc::new(snapshot), window, cx));
+            let pane = cx.new(|cx| {
+                ChatPane::performance_fixture("watch".into(), Rc::new(snapshot), window, cx)
+            });
             gpui_kit::component::Root::new(pane, window, cx)
         });
         for width in [320., 800.] {
@@ -2798,8 +3602,12 @@ mod native_tests {
             draw(visual);
             draw(visual);
             assert!(visual.debug_bounds("pane-drawer-toolbar").is_none());
-            let dock = visual.debug_bounds("chat-watch-mode-dock").expect("independent Watch row");
-            let pill = visual.debug_bounds("chat-watcher-toggle").expect("visible Watch action");
+            let dock = visual
+                .debug_bounds("chat-watch-mode-dock")
+                .expect("independent Watch row");
+            let pill = visual
+                .debug_bounds("chat-watcher-toggle")
+                .expect("visible Watch action");
             assert!(pill.top() >= dock.top() && pill.bottom() <= dock.bottom());
             assert!(dock.top() >= px(0.) && dock.bottom() <= px(600.));
         }
@@ -2827,13 +3635,18 @@ mod native_tests {
             "approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]});
         let mut retained = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| ChatPane::performance_fixture(
-                "watch".into(), Rc::new(snapshot.clone()), window, cx));
+            let pane = cx.new(|cx| {
+                ChatPane::performance_fixture("watch".into(), Rc::new(snapshot.clone()), window, cx)
+            });
             pane.update(cx, |pane, cx| {
                 pane.reconcile_history(snapshot["messages"].as_array().unwrap().clone(), true, cx);
                 pane.watcher.enabled = true;
-                pane.activity.update(cx, |activity, cx| activity.set_watch_goal_fixture(
-                    Some(json!({"objective":"Complete the goal","status":"complete"})), cx));
+                pane.activity.update(cx, |activity, cx| {
+                    activity.set_watch_goal_fixture(
+                        Some(json!({"objective":"Complete the goal","status":"complete"})),
+                        cx,
+                    )
+                });
             });
             retained = Some(pane.clone());
             gpui_kit::component::Root::new(pane, window, cx)
@@ -2845,27 +3658,49 @@ mod native_tests {
         assert!(visual.debug_bounds("watcher-completed-success").is_some());
         visual.simulate_resize(size(px(320.), px(900.)));
         draw(visual);
-        let card = visual.debug_bounds("watcher-final-reply").expect("completed card in narrow pane");
-        let outcome = visual.debug_bounds("watcher-completed-success").expect("outcome icon");
+        let card = visual
+            .debug_bounds("watcher-final-reply")
+            .expect("completed card in narrow pane");
+        let outcome = visual
+            .debug_bounds("watcher-completed-success")
+            .expect("outcome icon");
         assert!(card.left() >= px(0.) && card.right() <= px(320.));
         assert!(outcome.left() >= card.left() && outcome.right() <= card.right());
-        for hidden in ["watcher-now", "watcher-plan", "watcher-activity", "watcher-agents",
-            "watcher-completed-plan", "watcher-completed-goal", "watcher-completed-activity"] {
-            assert!(visual.debug_bounds(hidden).is_none(), "{hidden} stays out of the completed surface");
+        for hidden in [
+            "watcher-now",
+            "watcher-plan",
+            "watcher-activity",
+            "watcher-agents",
+            "watcher-completed-plan",
+            "watcher-completed-goal",
+            "watcher-completed-activity",
+        ] {
+            assert!(
+                visual.debug_bounds(hidden).is_none(),
+                "{hidden} stays out of the completed surface"
+            );
         }
         for (link, detail) in [
             ("watcher-completed-plan-link", "watcher-completed-plan"),
             ("watcher-completed-goal-link", "watcher-completed-goal"),
-            ("watcher-completed-activity-link", "watcher-completed-activity"),
+            (
+                "watcher-completed-activity-link",
+                "watcher-completed-activity",
+            ),
         ] {
             let bounds = visual.debug_bounds(link).expect("completed detail link");
             visual.simulate_click(bounds.center(), Default::default());
             draw(visual);
-            assert!(visual.debug_bounds(detail).is_some(), "{link} reveals {detail}");
+            assert!(
+                visual.debug_bounds(detail).is_some(),
+                "{link} reveals {detail}"
+            );
         }
         snapshot["tasks"][0]["status"] = json!("failed");
         snapshot["events"][1]["title"] = json!("turn.failed");
-        retained.unwrap().update(visual, |pane, cx| pane.sync(Rc::new(snapshot), Some("failed".into()), cx));
+        retained.unwrap().update(visual, |pane, cx| {
+            pane.sync(Rc::new(snapshot), Some("failed".into()), cx)
+        });
         draw(visual);
         assert!(visual.debug_bounds("watcher-completed-failed").is_some());
         assert!(visual.debug_bounds("watcher-completed-success").is_none());
@@ -2878,13 +3713,23 @@ mod native_tests {
     fn pane_mode_tracks_animation_target_and_restore_cancels_motion(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (_, visual) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| ChatPane::performance_fixture(
-                "mode-fixture".into(), Rc::new(json!({"settings":{},"tasks":[],"messages":[],"events":[]})), window, cx));
+            let pane = cx.new(|cx| {
+                ChatPane::performance_fixture(
+                    "mode-fixture".into(),
+                    Rc::new(json!({"settings":{},"tasks":[],"messages":[],"events":[]})),
+                    window,
+                    cx,
+                )
+            });
             pane.update(cx, |pane, cx| {
                 for enabled in [false, true] {
                     pane.restore_watch_mode(enabled, cx);
                     pane.watcher.modal_open = true;
-                    assert_eq!(pane.persisted_watch_mode(), enabled, "modal state is not pane mode");
+                    assert_eq!(
+                        pane.persisted_watch_mode(),
+                        enabled,
+                        "modal state is not pane mode"
+                    );
                     pane.watcher.modal_open = false;
                     pane.toggle_watcher(window, cx);
                     assert_eq!(pane.persisted_watch_mode(), !enabled);
@@ -2930,40 +3775,82 @@ mod native_tests {
                 });
                 let pane = retained.unwrap();
                 visual.simulate_resize(size(gpui_kit::px(width), gpui_kit::px(1100.)));
-                draw(visual); draw(visual);
-                assert!(visual.debug_bounds("watcher-goal").is_none(), "the full goal interface is removed from Watch");
-                assert!(visual.debug_bounds("watcher-task-summary").is_some(), "the task/work-plan card stays mounted");
+                draw(visual);
+                draw(visual);
+                assert!(
+                    visual.debug_bounds("watcher-goal").is_none(),
+                    "the full goal interface is removed from Watch"
+                );
+                assert!(
+                    visual.debug_bounds("watcher-task-summary").is_some(),
+                    "the task/work-plan card stays mounted"
+                );
                 let slot = visual.debug_bounds("watcher-card-slot").unwrap();
                 let pill = visual.debug_bounds("watcher-goal-pill").unwrap();
-                assert!(pill.top() < slot.bottom() && pill.bottom() > slot.bottom(), "goal pill straddles the card's bottom border");
+                assert!(
+                    pill.top() < slot.bottom() && pill.bottom() > slot.bottom(),
+                    "goal pill straddles the card's bottom border"
+                );
                 assert!(visual.debug_bounds("watcher-goal-usage").is_some());
                 assert!(visual.debug_bounds("watcher-goal-status").is_some());
                 assert!(visual.debug_bounds("watcher-card-previous").is_none());
                 assert!(visual.debug_bounds("watcher-card-next").is_none());
                 let kind = visual.debug_bounds("watcher-activity-type-0").unwrap();
                 let time = visual.debug_bounds("watcher-activity-time-0").unwrap();
-                let description = visual.debug_bounds("watcher-activity-description-0").unwrap();
-                assert!((time.center().y - kind.center().y).abs() <= px(1.), "icon and timestamp share one line");
+                let description = visual
+                    .debug_bounds("watcher-activity-description-0")
+                    .unwrap();
+                assert!(
+                    (time.center().y - kind.center().y).abs() <= px(1.),
+                    "icon and timestamp share one line"
+                );
                 assert!(time.left() >= kind.right() && description.left() > time.right());
-                assert!((description.center().y - time.center().y).abs() <= px(2.), "description shares the activity line");
-                assert!(description.right() <= visual.debug_bounds("watcher-activity").unwrap().right() + px(1.));
-                assert!(description.size.height >= px(15.) && description.size.height <= px(16.1), "readable activity remains one bounded line: {description:?}");
-                assert!(kind.size.height <= px(10.5) && time.size.height >= px(15.) && time.size.height <= px(16.1), "timestamp uses the readable secondary text line");
+                assert!(
+                    (description.center().y - time.center().y).abs() <= px(2.),
+                    "description shares the activity line"
+                );
+                assert!(
+                    description.right()
+                        <= visual.debug_bounds("watcher-activity").unwrap().right() + px(1.)
+                );
+                assert!(
+                    description.size.height >= px(15.) && description.size.height <= px(16.1),
+                    "readable activity remains one bounded line: {description:?}"
+                );
+                assert!(
+                    kind.size.height <= px(10.5)
+                        && time.size.height >= px(15.)
+                        && time.size.height <= px(16.1),
+                    "timestamp uses the readable secondary text line"
+                );
                 pane.update(visual, |pane, cx| pane.activity.update(cx, |view, cx| {
                     view.set_watch_goal_fixture(Some(json!({"status":"paused","objective":"Goal objective","tokensUsed":125000,"tokenBudget":2000000,"createdAt":1,"updatedAt":50})), cx);
                 }));
-                draw(visual); draw(visual);
-                assert!(visual.debug_bounds("watcher-goal-pill").is_some(), "paused goals remain a compact status pill");
-                assert!(visual.debug_bounds("watcher-task-summary").is_some(), "goal updates never replace the work card");
-                pane.update(visual, |pane, cx| pane.activity.update(cx, |view, cx| view.set_watch_goal_fixture(None, cx)));
-                draw(visual); draw(visual);
+                draw(visual);
+                draw(visual);
+                assert!(
+                    visual.debug_bounds("watcher-goal-pill").is_some(),
+                    "paused goals remain a compact status pill"
+                );
+                assert!(
+                    visual.debug_bounds("watcher-task-summary").is_some(),
+                    "goal updates never replace the work card"
+                );
+                pane.update(visual, |pane, cx| {
+                    pane.activity
+                        .update(cx, |view, cx| view.set_watch_goal_fixture(None, cx))
+                });
+                draw(visual);
+                draw(visual);
                 assert!(visual.debug_bounds("watcher-goal-pill").is_none());
             }
         }
     }
 
     #[gpui_kit::test]
-    fn watcher_columns_follow_pane_aspect_and_resize_without_losing_content(cx: &mut TestAppContext) {
+    fn watcher_columns_follow_pane_aspect_and_resize_without_losing_content(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::surface_blend::initialize_for_ui_fixture();
@@ -2980,18 +3867,30 @@ mod native_tests {
                 "messages":[],"approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]});
             let (_, visual) = cx.add_window_view(|window, cx| {
                 let pane = cx.new(|cx| {
-                    let mut pane = ChatPane::performance_fixture("watch".into(), Rc::new(snapshot), window, cx);
+                    let mut pane = ChatPane::performance_fixture(
+                        "watch".into(),
+                        Rc::new(snapshot),
+                        window,
+                        cx,
+                    );
                     pane.watcher.enabled = true;
                     pane
                 });
                 gpui_kit::component::Root::new(pane, window, cx)
             });
             for (width, height, landscape) in [
-                (1200., 660., true), (660., 1000., false), (800., 800., false),
-                (800., 600., true), (320., 600., false), (660., 400., false), (1200., 660., true),
+                (1200., 660., true),
+                (660., 1000., false),
+                (800., 800., false),
+                (800., 600., true),
+                (320., 600., false),
+                (660., 400., false),
+                (1200., 660., true),
             ] {
                 visual.simulate_resize(size(px(width), px(height)));
-                draw(visual); draw(visual); draw(visual);
+                draw(visual);
+                draw(visual);
+                draw(visual);
                 let root = visual.debug_bounds("chat-watcher").unwrap();
                 let body = visual.debug_bounds("watcher-body").unwrap();
                 let now = visual.debug_bounds("watcher-now").unwrap();
@@ -2999,25 +3898,64 @@ mod native_tests {
                 let secondary = visual.debug_bounds("watcher-secondary").unwrap();
                 let agents = visual.debug_bounds("watcher-agents").unwrap();
                 let activity = visual.debug_bounds("watcher-activity").unwrap();
-                assert!(plan.top() >= now.bottom(), "current update spans above both columns");
-                assert!(activity.top() >= agents.bottom(), "activity follows subagents");
+                assert!(
+                    plan.top() >= now.bottom(),
+                    "current update spans above both columns"
+                );
+                assert!(
+                    activity.top() >= agents.bottom(),
+                    "activity follows subagents"
+                );
                 if landscape {
-                    assert!((plan.top() - secondary.top()).abs() <= px(1.), "landscape aligns column tops: {plan:?}, {secondary:?}");
-                    assert!(secondary.left() >= plan.right() + px(19.), "landscape columns do not overlap");
-                    assert!((plan.size.width - secondary.size.width).abs() <= px(2.), "columns share available width");
-                    assert!(body.size.width > px(700.), "landscape uses the available width");
+                    assert!(
+                        (plan.top() - secondary.top()).abs() <= px(1.),
+                        "landscape aligns column tops: {plan:?}, {secondary:?}"
+                    );
+                    assert!(
+                        secondary.left() >= plan.right() + px(19.),
+                        "landscape columns do not overlap"
+                    );
+                    assert!(
+                        (plan.size.width - secondary.size.width).abs() <= px(2.),
+                        "columns share available width"
+                    );
+                    assert!(
+                        body.size.width > px(700.),
+                        "landscape uses the available width"
+                    );
                 } else {
-                    assert!(agents.top() >= plan.bottom() + px(19.), "portrait and narrow layouts stack: {plan:?}, {agents:?}");
-                    assert!((plan.size.width - body.size.width).abs() <= px(2.), "stacked plan fills the body");
+                    assert!(
+                        agents.top() >= plan.bottom() + px(19.),
+                        "portrait and narrow layouts stack: {plan:?}, {agents:?}"
+                    );
+                    assert!(
+                        (plan.size.width - body.size.width).abs() <= px(2.),
+                        "stacked plan fills the body"
+                    );
                 }
-                for bounds in [now, plan, secondary, agents, activity,
-                    visual.debug_bounds("watcher-agent-row-0").unwrap()] {
-                    assert!(bounds.left() >= body.left() - px(1.) && bounds.right() <= body.right() + px(1.),
-                        "content fits after resize: {bounds:?} in {body:?}");
+                for bounds in [
+                    now,
+                    plan,
+                    secondary,
+                    agents,
+                    activity,
+                    visual.debug_bounds("watcher-agent-row-0").unwrap(),
+                ] {
+                    assert!(
+                        bounds.left() >= body.left() - px(1.)
+                            && bounds.right() <= body.right() + px(1.),
+                        "content fits after resize: {bounds:?} in {body:?}"
+                    );
                 }
                 let dock = visual.debug_bounds("watcher-interject-dock").unwrap();
-                assert!((dock.center().x - root.center().x).abs() <= px(1.), "controls stay centered");
-                assert!((root.bottom() - dock.bottom()).abs() <= px(1.), "controls stay at the bottom");
+                assert!(
+                    (dock.center().x - root.center().x).abs() <= px(1.),
+                    "controls stay centered"
+                );
+                assert!(
+                    (root.bottom() - dock.bottom()).abs() <= px(1.),
+                    "controls stay at the bottom"
+                );
             }
         }
     }
@@ -3030,32 +3968,55 @@ mod native_tests {
             crate::native_motion::initialize_for_ui_fixture(cx);
         });
         for theme in ["light", "dark"] {
-        let mut snapshot = json!({"settings":{"theme":theme},
+            let mut snapshot = json!({"settings":{"theme":theme},
             "tasks":[{"id":"watch","projectId":"p","title":"Build work","agentId":"agent","provider":"codex","status":"running","queue":[]}],
             "agents":[{"id":"agent","name":"Codex","provider":"codex"}],
             "buildRuns":[{"id":"build","projectId":"p","ownerTaskId":"watch","status":"running","requestIds":["r"],"leaseExpiresAt":i64::MAX}],
             "buildRequests":[{"id":"r","projectId":"p","taskId":"watch","title":"Compile desktop with a long descriptive build title that must fit a narrow pane"}],
             "workPlans":[],"subagentSessions":[],"messages":[],"events":[],"approvalRequests":[],"hosts":[],"channels":[]});
-        let mut retained = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let pane = cx.new(|cx| ChatPane::performance_fixture("watch".into(), Rc::new(snapshot.clone()), window, cx));
-            pane.update(cx, |pane, _| pane.watcher.enabled = true);
-            retained = Some(pane.clone());
-            gpui_kit::component::Root::new(pane, window, cx)
-        });
-        visual.simulate_resize(size(gpui_kit::px(360.), gpui_kit::px(800.)));
-        draw(visual); draw(visual);
-        for width in [320., 900.] {
-            visual.simulate_resize(size(px(width), px(800.)));
-            draw(visual); draw(visual);
-            let pill = visual.debug_bounds("watcher-build").expect("running build pill");
-            let card = visual.debug_bounds("watcher-plan").unwrap();
-            let line = visual.debug_bounds("watcher-live-line").unwrap();
-            assert!(pill.top() > line.bottom(), "build status follows animated progress");
-            assert!((pill.center().y - card.top()).abs() <= px(1.), "pill straddles top border: {pill:?} {card:?}");
-            assert!((pill.center().x - card.center().x).abs() <= px(1.), "pill is centered on card");
-            assert!(pill.left() >= card.left() && pill.right() <= card.right(), "long build title fits narrow card");
-            visual.update(|window, _| {
+            let mut retained = None;
+            let (_, visual) = cx.add_window_view(|window, cx| {
+                let pane = cx.new(|cx| {
+                    ChatPane::performance_fixture(
+                        "watch".into(),
+                        Rc::new(snapshot.clone()),
+                        window,
+                        cx,
+                    )
+                });
+                pane.update(cx, |pane, _| pane.watcher.enabled = true);
+                retained = Some(pane.clone());
+                gpui_kit::component::Root::new(pane, window, cx)
+            });
+            visual.simulate_resize(size(gpui_kit::px(360.), gpui_kit::px(800.)));
+            draw(visual);
+            draw(visual);
+            for width in [320., 900.] {
+                visual.simulate_resize(size(px(width), px(800.)));
+                draw(visual);
+                draw(visual);
+                let pill = visual
+                    .debug_bounds("watcher-build")
+                    .expect("running build pill");
+                let card = visual.debug_bounds("watcher-plan").unwrap();
+                let line = visual.debug_bounds("watcher-live-line").unwrap();
+                assert!(
+                    pill.top() > line.bottom(),
+                    "build status follows animated progress"
+                );
+                assert!(
+                    (pill.center().y - card.top()).abs() <= px(1.),
+                    "pill straddles top border: {pill:?} {card:?}"
+                );
+                assert!(
+                    (pill.center().x - card.center().x).abs() <= px(1.),
+                    "pill is centered on card"
+                );
+                assert!(
+                    pill.left() >= card.left() && pill.right() <= card.right(),
+                    "long build title fits narrow card"
+                );
+                visual.update(|window, _| {
                 let palette = design::palette(&Value::Null, WindowAppearance::Dark);
                 let expected = pill.scale(window.scale_factor());
                 let fill = crate::surface_blend::floating_control_background(palette.panel, true);
@@ -3071,28 +4032,49 @@ mod native_tests {
                     window.painted_quads().iter().filter(|quad| (quad.bounds.origin.y.as_f32() - expected.origin.y.as_f32()).abs() < 5.)
                         .map(|quad| (quad.bounds, quad.background == fill, quad.background)).collect::<Vec<_>>());
             });
-        }
-        snapshot["buildRuns"][0]["status"] = json!("succeeded");
-        let pane = retained.unwrap();
-        pane.update(visual, |pane, cx| pane.sync(Rc::new(snapshot.clone()), Some("active".into()), cx));
-        draw(visual); draw(visual);
-        assert!(visual.debug_bounds("watcher-build").is_none(), "completed build removes spinner");
-        snapshot["buildRequests"][0]["status"] = json!("ready");
-        pane.update(visual, |pane, cx| pane.sync(Rc::new(snapshot.clone()), Some("active".into()), cx));
-        draw(visual); draw(visual);
-        assert!(visual.debug_bounds("watcher-build").is_some(), "waiting request remains visible");
-        snapshot["buildRequests"][0]["status"] = json!("cancelled");
-        pane.update(visual, |pane, cx| pane.sync(Rc::new(snapshot), Some("active".into()), cx));
-        draw(visual); draw(visual);
-        assert!(visual.debug_bounds("watcher-build").is_none(), "cancelled request clears");
+            }
+            snapshot["buildRuns"][0]["status"] = json!("succeeded");
+            let pane = retained.unwrap();
+            pane.update(visual, |pane, cx| {
+                pane.sync(Rc::new(snapshot.clone()), Some("active".into()), cx)
+            });
+            draw(visual);
+            draw(visual);
+            assert!(
+                visual.debug_bounds("watcher-build").is_none(),
+                "completed build removes spinner"
+            );
+            snapshot["buildRequests"][0]["status"] = json!("ready");
+            pane.update(visual, |pane, cx| {
+                pane.sync(Rc::new(snapshot.clone()), Some("active".into()), cx)
+            });
+            draw(visual);
+            draw(visual);
+            assert!(
+                visual.debug_bounds("watcher-build").is_some(),
+                "waiting request remains visible"
+            );
+            snapshot["buildRequests"][0]["status"] = json!("cancelled");
+            pane.update(visual, |pane, cx| {
+                pane.sync(Rc::new(snapshot), Some("active".into()), cx)
+            });
+            draw(visual);
+            draw(visual);
+            assert!(
+                visual.debug_bounds("watcher-build").is_none(),
+                "cancelled request clears"
+            );
         }
     }
 
     struct WatchPair(Vec<Entity<ChatPane>>);
     impl Render for WatchPair {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().flex().children(self.0.iter().map(|pane|
-                div().flex_1().min_w_0().h_full().child(pane.clone())))
+            div().size_full().flex().children(
+                self.0
+                    .iter()
+                    .map(|pane| div().flex_1().min_w_0().h_full().child(pane.clone())),
+            )
         }
     }
     #[gpui_kit::test]
@@ -3122,21 +4104,32 @@ mod native_tests {
             gpui_kit::component::Root::new(pair, window, cx)
         });
         visual.simulate_resize(size(px(1600.), px(1200.)));
-        draw(visual); draw(visual); draw(visual);
+        draw(visual);
+        draw(visual);
+        draw(visual);
         let shortest = visual.debug_bounds("watcher-plan").unwrap();
         let agents = visual.debug_bounds("watcher-agents").unwrap();
-        assert!(agents.top() >= shortest.bottom(),
-            "portrait split panes stay stacked inside a landscape workspace window");
+        assert!(
+            agents.top() >= shortest.bottom(),
+            "portrait split panes stay stacked inside a landscape workspace window"
+        );
         visual.update(|window, _| {
             let id = window.window_handle().window_id();
             WATCH_CARD_HEIGHTS.with(|entries| {
                 let entries = entries.borrow();
-                let heights: Vec<_> = entries.iter().filter(|entry| entry.window == id).map(|entry| entry.height).collect();
+                let heights: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.window == id)
+                    .map(|entry| entry.height)
+                    .collect();
                 assert_eq!(heights.len(), 2);
                 let max = heights.iter().copied().fold(px(0.), Pixels::max);
                 let min = heights.iter().copied().fold(max, Pixels::min);
                 assert!(max > min + px(60.), "fixture has distinct natural heights");
-                assert!((shortest.size.height - max).abs() < px(2.), "short card shares tallest content height: {shortest:?}, {max:?}");
+                assert!(
+                    (shortest.size.height - max).abs() < px(2.),
+                    "short card shares tallest content height: {shortest:?}, {max:?}"
+                );
             });
         });
     }
@@ -3156,28 +4149,41 @@ mod native_tests {
             "subagentSessions":[],"messages":[],"events":[],"approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]});
         let (_, visual) = cx.add_window_view(|window, cx| {
             let pane = cx.new(|cx| {
-                let mut pane = ChatPane::performance_fixture("watch".into(), Rc::new(snapshot), window, cx);
+                let mut pane =
+                    ChatPane::performance_fixture("watch".into(), Rc::new(snapshot), window, cx);
                 pane.watcher.enabled = true;
                 pane
             });
             gpui_kit::component::Root::new(pane, window, cx)
         });
         visual.simulate_resize(size(px(800.), px(1200.)));
-        draw(visual); draw(visual);
+        draw(visual);
+        draw(visual);
         let before = visual.debug_bounds("watcher-plan").unwrap();
         let below = visual.debug_bounds("watcher-agents").unwrap();
         let toggle = visual.debug_bounds("work-plan-popup-history").unwrap();
         visual.simulate_click(toggle.center(), Default::default());
-        draw(visual); draw(visual);
+        draw(visual);
+        draw(visual);
         let expanded = visual.debug_bounds("watcher-plan").unwrap();
         let moved = visual.debug_bounds("watcher-agents").unwrap();
-        assert!(expanded.size.height > before.size.height + px(30.), "history expands card: {before:?} -> {expanded:?}");
-        assert!(moved.top() > below.top() + px(30.), "history pushes following content down");
+        assert!(
+            expanded.size.height > before.size.height + px(30.),
+            "history expands card: {before:?} -> {expanded:?}"
+        );
+        assert!(
+            moved.top() > below.top() + px(30.),
+            "history pushes following content down"
+        );
         let toggle = visual.debug_bounds("work-plan-popup-history").unwrap();
         visual.simulate_click(toggle.center(), Default::default());
-        draw(visual); draw(visual);
+        draw(visual);
+        draw(visual);
         let collapsed = visual.debug_bounds("watcher-plan").unwrap();
-        assert!((collapsed.size.height - before.size.height).abs() < px(2.), "collapse restores intrinsic height");
+        assert!(
+            (collapsed.size.height - before.size.height).abs() < px(2.),
+            "collapse restores intrinsic height"
+        );
     }
     #[gpui_kit::test]
     fn watcher_interject_popover_keeps_the_watch_surface_and_retained_draft(
@@ -3264,10 +4270,7 @@ mod native_tests {
                     visual.debug_bounds("chat-mode-chat").is_none(),
                     "only the destination action is mounted"
                 );
-                visual.simulate_click(
-                    toggle.center(),
-                    Default::default(),
-                );
+                visual.simulate_click(toggle.center(), Default::default());
                 visual
                     .executor()
                     .advance_clock(std::time::Duration::from_millis(601));
@@ -3293,19 +4296,79 @@ mod native_tests {
                     let surface = gpui_kit::Bounds::new(
                         header.origin,
                         size(header.size.width, root.bottom() - header.top()),
-                    ).scale(window.scale_factor());
-                    assert!(window.painted_quads().iter().any(|quad| {
-                        quad.background == watcher_surface(palette).into()
-                            && quad.bounds == surface
-                    }), "Watch header and body must share one continuous painted surface");
+                    )
+                    .scale(window.scale_factor());
+                    let muted_watch_surface = design::surface_color(mix_rgb(
+                        palette.paper,
+                        palette.panel,
+                        if palette.dark { 0.28 } else { 0.55 },
+                    ));
+                    assert!(
+                        !window.painted_quads().iter().any(|quad| {
+                            quad.background == muted_watch_surface.into() && quad.bounds == surface
+                        }),
+                        "Watch must not mask the normal pane background and activity animation"
+                    );
                 });
-                let interject_dock = visual.debug_bounds("watcher-interject-dock")
+                let interject_dock = visual
+                    .debug_bounds("watcher-interject-dock")
                     .expect("steer composer remains at the bottom of Watch");
-                assert!(chat.left() < root.center().x && chat.top() < root.center().y,
-                    "the back arrow sits at the top left");
+                assert!(
+                    chat.left() < root.center().x && chat.top() < root.center().y,
+                    "the back arrow sits at the top left"
+                );
                 assert!((interject_dock.bottom() - root.bottom()).abs() <= gpui_kit::px(1.));
-                assert!(interject_dock.left() >= root.left() && interject_dock.right() <= root.right());
+                assert!(
+                    interject_dock.left() >= root.left() && interject_dock.right() <= root.right()
+                );
                 assert!(visual.debug_bounds("watcher-interject-composer").is_some());
+                let hide = visual
+                    .debug_bounds("watch-composer-hide")
+                    .expect("centered hide control");
+                let composer = visual.debug_bounds("watcher-interject-composer").unwrap();
+                assert!((hide.center().x - composer.center().x).abs() <= px(1.));
+                assert!(hide.bottom() <= composer.top());
+                pane.update_in(visual, |pane, window, cx| {
+                    pane.composer
+                        .update(cx, |input, cx| input.set_value("Hidden draft", window, cx));
+                });
+                draw(visual);
+                draw(visual);
+                let hide = visual.debug_bounds("watch-composer-hide").unwrap();
+                visual.simulate_click(hide.center(), Default::default());
+                draw(visual);
+                draw(visual);
+                pane.read_with(visual, |pane, _| {
+                    assert!(pane.watcher.composer_hidden, "hide button activated")
+                });
+                assert!(visual.debug_bounds("watcher-interject-composer").is_none());
+                assert!(visual.debug_bounds("watch-composer-hide").is_none());
+                let show = visual
+                    .debug_bounds("watch-composer-show")
+                    .expect("only show icon remains");
+                visual.simulate_keystrokes("x");
+                pane.update_in(visual, |pane, window, cx| {
+                    assert!(pane.watcher.composer_hidden);
+                    assert!(!pane.composer_keyboard_available(window, cx));
+                    assert_eq!(pane.composer.read(cx).value().as_ref(), "Hidden draft");
+                });
+                visual.simulate_click(show.center(), Default::default());
+                draw(visual);
+                draw(visual);
+                assert!(visual.debug_bounds("watcher-interject-composer").is_some());
+                pane.update_in(visual, |pane, window, cx| {
+                    assert!(!pane.watcher.composer_hidden);
+                    assert!(pane.composer_keyboard_available(window, cx));
+                    assert_eq!(pane.composer.read(cx).value().as_ref(), "Hidden draft");
+                    pane.composer.update(cx, |input, cx| {
+                        input.set_value("Keep this draft", window, cx);
+                        input.set_cursor_position(
+                            gpui_kit::component::input::Position::new(0, 0),
+                            window,
+                            cx,
+                        );
+                    });
+                });
                 assert!(
                     visual.debug_bounds("send").is_none(),
                     "chat composer is hidden in Watch mode"
@@ -3441,8 +4504,12 @@ mod native_tests {
                     first_finished.top() >= finished.bottom() - gpui_kit::px(1.),
                     "finished rows stay below their disclosure: {first_finished:?} after {finished:?}"
                 );
-                let menu = visual.debug_bounds("watcher-interject-menu").expect("embedded steer surface");
-                let composer = visual.debug_bounds("watcher-interject-composer").expect("steer composer");
+                let menu = visual
+                    .debug_bounds("watcher-interject-menu")
+                    .expect("embedded steer surface");
+                let composer = visual
+                    .debug_bounds("watcher-interject-composer")
+                    .expect("steer composer");
                 assert!(composer.left() >= menu.left() && composer.right() <= menu.right());
                 visual.simulate_click(composer.center(), Default::default());
                 draw(visual);
@@ -3459,6 +4526,17 @@ mod native_tests {
                         pane.composer.read(cx).value().to_string(),
                         "Keep this draft"
                     )
+                });
+                // Composer height now includes the hide control; make this
+                // keyboard assertion independent of the earlier click's caret.
+                pane.update_in(visual, |pane, window, cx| {
+                    pane.composer.update(cx, |input, cx| {
+                        input.set_cursor_position(
+                            gpui_kit::component::input::Position::new(0, 0),
+                            window,
+                            cx,
+                        )
+                    });
                 });
                 visual.simulate_keystrokes("space");
                 draw(visual);
@@ -3522,9 +4600,7 @@ mod native_tests {
     }
 
     #[gpui_kit::test]
-    fn watcher_task_summary_stands_in_for_the_plan_when_none_is_active(
-        cx: &mut TestAppContext,
-    ) {
+    fn watcher_task_summary_stands_in_for_the_plan_when_none_is_active(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::surface_blend::initialize_for_ui_fixture();

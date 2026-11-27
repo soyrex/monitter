@@ -104,11 +104,15 @@ pub(crate) fn initialize(cx: &mut App) {
 }
 
 pub(crate) fn set(enabled: bool, cx: &mut App) {
+    set_confirmed(enabled, cx).detach();
+}
+
+pub(crate) fn set_confirmed(enabled: bool, cx: &mut App) -> gpui_kit::Task<Result<(), String>> {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     publish(enabled, None, cx);
     let write = cx.background_executor().spawn(async move {
         let _guard = SAVE_LOCK.lock().map_err(|_| "Could not save transcript minimap preference.".to_owned())?;
-        if GENERATION.load(Ordering::SeqCst) != generation { return Ok(()); }
+        if GENERATION.load(Ordering::SeqCst) != generation { return Err("Preference change was superseded.".into()); }
         let directory = monitter_lib::experimental_desktop::profile_dir()?;
         let target = directory.join(FILE);
         let temp = directory.join(format!(".{FILE}.{}.{generation}.tmp", std::process::id()));
@@ -128,9 +132,13 @@ pub(crate) fn set(enabled: bool, cx: &mut App) {
         let result = write.await;
         let _ = cx.update(|cx| {
             if GENERATION.load(Ordering::SeqCst) == generation {
-                publish(enabled, result.err(), cx);
+                publish(enabled, result.clone().err(), cx);
             }
         });
+        if GENERATION.load(Ordering::SeqCst) == generation {
+            result
+        } else {
+            Err("Preference change was superseded.".into())
+        }
     })
-    .detach();
 }

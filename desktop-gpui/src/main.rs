@@ -28,7 +28,7 @@ mod agents;
 mod archives;
 mod backend_launcher;
 mod startup_bootstrap;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod restart_close;
 mod branding;
 mod browser;
@@ -58,6 +58,9 @@ mod composer_footer;
 mod composer_git;
 mod docking;
 mod draft_creation;
+// GUI-only bounded storage for unsent draft forms (schema + tests).
+#[allow(dead_code)]
+mod draft_store;
 mod empty_pane;
 mod git;
 mod git_workspace;
@@ -73,6 +76,14 @@ mod wallpaper_backdrop;
 mod wallpaper_macos;
 mod wallpaper_platform;
 mod wallpaper_theme;
+mod workspace_tab_theme;
+mod omarchy_theme;
+mod omarchy_widgets;
+mod omarchy_window_border;
+mod omarchy_mode;
+mod pane_blur_regions;
+mod workspace_bar_position;
+mod pane_border_opacity;
 mod session_lock;
 mod inert_workspace;
 mod session_lock_store;
@@ -134,6 +145,10 @@ mod interactions;
 mod mail;
 mod markdown_pane;
 mod pane_appearance;
+mod interface_settings_sync;
+mod custom_theme_live;
+mod custom_theme_render;
+mod interface_device_settings;
 mod native_pane_highlight;
 mod native_popup_occlusion;
 #[cfg(all(test, feature = "visual-export"))]
@@ -148,10 +163,8 @@ mod pane_events;
 mod pointer_guard;
 // Use the same core crate that Kit reexports so test macro paths and Kit glob
 // imports resolve `gpui` to one identity.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 extern crate gpui;
-#[cfg(all(test, not(target_os = "macos")))]
-extern crate gpui_kit as gpui;
 #[cfg(test)]
 mod cached_modal_replay_tests;
 #[cfg(test)]
@@ -187,9 +200,9 @@ mod performance_metrics;
 mod performance_chat;
 #[cfg(feature = "performance-profiling")]
 mod performance_scenario;
-#[cfg(feature = "performance-profiling")]
+#[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
 mod surface_preview;
-#[cfg(feature = "performance-profiling")]
+#[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
 mod workspace_window_preview;
 mod workspace;
 mod ideas;
@@ -199,6 +212,13 @@ gpui_kit::actions!(
     monitter_desktop,
     [SendMessage, Quit]
 );
+
+// Decide retained-chat publication after effective presentation settings have
+// been overlaid; raw publication indexes alone cannot detect theme changes.
+fn chat_publication_policy(settings_changed: bool, needs_sync: bool, context_unchanged: bool, body_only: bool, lazy_history: bool) -> (bool, bool, bool, bool) {
+    (needs_sync || settings_changed, context_unchanged && !settings_changed,
+     body_only && !settings_changed, lazy_history || settings_changed)
+}
 
 fn retire_snapshot(snapshot: Rc<Value>, cx: &App) {
     if let Some(snapshot) = native_publication::take_unshared_snapshot(snapshot) {
@@ -240,26 +260,99 @@ fn saved_sidebar_width_target(
         .map(|width| expanded_sidebar_width_for_scale(width, scale))
         .filter(|desired| (current - desired).abs() >= 0.5)
 }
+/// Below this window width (design pixels) an expanded sidebar presents as
+/// the icon rail; below `SIDEBAR_HIDE_BREAKPOINT` it is not presented at all.
+const SIDEBAR_RAIL_BREAKPOINT: f32 = 560.;
+const SIDEBAR_HIDE_BREAKPOINT: f32 = 420.;
+/// An expanded sidebar never takes more than this share of the window.
+const SIDEBAR_MAX_WINDOW_FRACTION: f32 = 0.4;
+
+/// Window-width presentation of the main sidebar. This never changes the saved
+/// width or Full/Icons/Hidden preference: enlarging the window restores them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SidebarPresentation {
+    /// The saved mode, with an expanded width capped at `max_width` design px.
+    Saved { max_width: f32 },
+    /// Too narrow for an expanded sidebar: present the icon rail.
+    Rail,
+    /// Too narrow for any sidebar.
+    Hidden,
+}
+
+impl SidebarPresentation {
+    const UNCONSTRAINED: Self = Self::Saved { max_width: design::SIDEBAR_MAX_WIDTH };
+    fn constrained(self) -> bool {
+        match self {
+            Self::Saved { max_width } => max_width < design::SIDEBAR_MAX_WIDTH - 0.01,
+            Self::Rail | Self::Hidden => true,
+        }
+    }
+    /// Width actually shown for a sidebar whose own layout width is `width`.
+    fn shown_width(self, width: f32, scale: u16) -> f32 {
+        match self {
+            Self::Saved { max_width } => width.min(max_width),
+            Self::Rail => design::compact_sidebar_width_design(scale),
+            Self::Hidden => 0.,
+        }
+    }
+}
+
+fn responsive_sidebar_presentation(
+    window_width_design: f32, collapsed: bool, hidden: bool, scale: u16,
+) -> SidebarPresentation {
+    // Unknown geometry (before the first layout) keeps the saved presentation.
+    if !window_width_design.is_finite() || window_width_design <= 0. {
+        return SidebarPresentation::UNCONSTRAINED;
+    }
+    if !hidden && window_width_design < SIDEBAR_HIDE_BREAKPOINT {
+        return SidebarPresentation::Hidden;
+    }
+    if !hidden && !collapsed && window_width_design < SIDEBAR_RAIL_BREAKPOINT {
+        return SidebarPresentation::Rail;
+    }
+    let max_width = (window_width_design * SIDEBAR_MAX_WINDOW_FRACTION)
+        .min(design::SIDEBAR_MAX_WIDTH)
+        .max(expanded_sidebar_width_for_scale(0., scale));
+    SidebarPresentation::Saved { max_width }
+}
+
 fn sidebar_split_element(
     state: &Entity<ResizableState>, width_design: f32, scale: u16,
     sidebar: AnyElement, content: AnyElement,
 ) -> AnyElement {
-    sidebar_split_with_visibility(state, width_design, scale, sidebar, content, false, false)
+    sidebar_split_with_visibility(state, width_design, scale, sidebar, content, false, false, SidebarPresentation::UNCONSTRAINED)
 }
 
 fn sidebar_split_with_visibility(
     state: &Entity<ResizableState>, width_design: f32, scale: u16,
     sidebar: AnyElement, content: AnyElement, hidden: bool, moving: bool,
+    presentation: SidebarPresentation,
 ) -> AnyElement {
+    let compact = gpui_kit::px(design::COMPACT_SIDEBAR_WIDTH_POINTS);
+    let maximum = design::ui_px(design::SIDEBAR_MAX_WIDTH, scale);
+    let minimum = if moving || hidden { gpui_kit::px(0.) } else { compact };
+    // The panel's range clamps only the rendered width; the state's stored
+    // width (and so the saved preference) is untouched by these overrides.
+    let (resizable, range) = if hidden {
+        (false, minimum..maximum)
+    } else {
+        match presentation {
+            SidebarPresentation::Hidden => (false, gpui_kit::px(0.)..gpui_kit::px(0.)),
+            SidebarPresentation::Rail => (false, compact..compact),
+            SidebarPresentation::Saved { max_width } => {
+                (true, minimum..maximum.min(design::ui_px(max_width, scale)).max(minimum))
+            }
+        }
+    };
     h_resizable("native-sidebar-split")
-        .resizable(!hidden)
+        .resizable(resizable)
         .when(design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern, |split| {
             split.with_handle_appearance(gpui_kit::component::resizable::rounded_resize_handle_appearance())
         })
         .with_state(state)
         .child(resizable_panel()
             .size(design::ui_px(width_design, scale))
-            .size_range((if moving || hidden { gpui_kit::px(0.) } else { gpui_kit::px(design::COMPACT_SIDEBAR_WIDTH_POINTS) })..design::ui_px(design::SIDEBAR_MAX_WIDTH, scale))
+            .size_range(range)
             .flex_none().child(div().size_full().overflow_hidden().child(sidebar)))
         .child(resizable_panel().child(div().size_full().child(content)))
         .into_any_element()
@@ -310,6 +403,19 @@ enum Sidebar {
     Schedules,
     Git,
 }
+// Placeholder for saved layouts that contain the former Projects dock tab.
+struct LegacyProjectsPane;
+struct OpenLegacyProjects;
+impl EventEmitter<OpenLegacyProjects> for LegacyProjectsPane {}
+impl Render for LegacyProjectsPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().p_4().flex().flex_col().gap_3()
+            .child("Projects are now in Settings.")
+            .child(Button::new("open-legacy-project-settings").label("Open project settings")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenLegacyProjects))))
+    }
+}
+
 /// A retained focus ancestor for auxiliary views whose own buttons and inputs
 /// have separate focus handles. Dock shortcuts can then resolve their pane.
 struct PaneFocusFrame {
@@ -352,6 +458,11 @@ struct Desktop {
     workspace_window_transfer: bool,
 
     preferences: Option<NativePreferences>,
+    preferences_saved_baseline: Option<NativePreferences>,
+    // The last persisted theme observed for presentation, independent of local
+    // unsaved preferences and their CAS revision.
+    presented_theme: Option<interface_settings_sync::PresentedTheme>,
+    theme_observation_generation: u64,
     named_workspaces: Option<monitter_lib::experimental_desktop::NativeWorkspaceSet>,
     workspaces_dirty: bool,
     workspace_store_revision: i64,
@@ -375,8 +486,10 @@ struct Desktop {
     preferences_busy: bool,
     preferences_error: Option<String>,
     preferences_save_timer: Option<Task<()>>,
+    interface_settings_refresh: Option<Task<()>>,
+    interface_device_settings_task: Option<Task<()>>,
     close_pending: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     restart_close_request: Option<restart_close::CloseRequest>,
     chat_panes: Rc<RefCell<HashMap<String, Entity<chat::ChatPane>>>>,
     chat_subscriptions: HashMap<String, Subscription>,
@@ -419,6 +532,7 @@ struct Desktop {
     browser_requests_seen: HashSet<String>,
     refreshing: bool,
     refresh_requested: bool,
+    reconnecting_backend: bool,
     reload_after_backend_restart: bool,
     _changes: Option<Task<()>>,
     bootstrap_changes: Option<async_channel::Receiver<()>>,
@@ -433,6 +547,9 @@ struct Desktop {
     native_theme_preset: String,
     notification_model: notification_model::NotificationModel,
     workspace_notifications: HashMap<String, notification_center::WorkspaceNotificationFeed>,
+    /// Sidebar splits (one per native window) whose width is currently, or
+    /// was last, limited by a narrow window; restored once it is wide again.
+    sidebar_constrained_windows: HashSet<EntityId>,
 }
 
 fn markdown_path_from_target(target: &str) -> Option<std::path::PathBuf> {
@@ -464,9 +581,9 @@ impl Desktop {
         cx: &mut Context<Self>,
         bootstrap_active: bool,
     ) -> Self {
-        #[cfg(feature = "performance-profiling")]
+        #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
         let disconnected_preview = workspace_window_preview::enabled();
-        #[cfg(not(feature = "performance-profiling"))]
+        #[cfg(not(any(feature = "visual-export", feature = "performance-profiling")))]
         let disconnected_preview = false;
         if !cfg!(test) && !disconnected_preview {
             let handle = window.window_handle();
@@ -536,7 +653,7 @@ impl Desktop {
         cx.observe_global::<chat::minimap_preference::Selection>(|_, cx| cx.notify()).detach();
         cx.observe_global::<chat::composer_autohide_preference::Selection>(|_, cx| cx.notify()).detach();
         let session_lock = cx.new(|cx| {
-            #[cfg(feature = "performance-profiling")]
+            #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
             if disconnected_preview { return session_lock::SessionLock::new_for_ui_fixture(window, cx); }
             session_lock::SessionLock::new(window,cx)
         });
@@ -568,7 +685,7 @@ impl Desktop {
         let draft_panes = Rc::new(RefCell::new(HashMap::<String, Entity<draft_creation::DraftCreationPane>>::new()));
         let wallpaper_accent = cx.new(|_| wallpaper_accent::WallpaperAccent::new());
         cx.observe(&wallpaper_accent, |view, _, cx| { view.window.applied_style = None; view.invalidate_surface_blends(cx); }).detach();
-        if wallpaper_theme::mode() != wallpaper_theme::Mode::Manual {
+        if wallpaper_theme::mode().uses_wallpaper() {
             wallpaper_accent.update(cx, |sampler, cx| sampler.refresh(window, cx));
         }
         cx.spawn_in(window, async move |view, cx| {
@@ -577,8 +694,49 @@ impl Desktop {
                 if view.update_in(cx, |view, window, cx| view.refresh_wallpaper(window, cx)).is_err() { break; }
             }
         }).detach();
+        // Omarchy replaces its current palette on theme switches. Read it off the
+        // UI thread, including at startup, and repaint only when the color changes.
+        #[cfg(target_os = "linux")]
+        cx.spawn_in(window, async move |view, cx| {
+            let mut previous_color = None;
+            loop {
+                let color = cx.background_executor().spawn(async { omarchy_theme::refresh() }).await;
+                let changed = Some(color) != previous_color;
+                previous_color = Some(color);
+                if view.update_in(cx, |view, window, cx| {
+                    if changed {
+                        view.apply_native_theme(window, cx);
+                        view.invalidate_surface_blends(cx);
+                        cx.notify();
+                    }
+                }).is_err() { break; }
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            }
+        }).detach();
+        #[cfg(target_os = "linux")]
+        if omarchy_window_border::available() {
+            cx.spawn_in(window, async move |view, cx| {
+                let mut last_error = None;
+                loop {
+                    let error = cx.background_executor().spawn(async { omarchy_window_border::sync().err() }).await;
+                    if view.update_in(cx, |view, _, cx| {
+                        if error != last_error {
+                            if let Some(error) = &error { view.window.error = Some(error.clone()); }
+                            cx.notify();
+                        }
+                    }).is_err() { break; }
+                    last_error = error;
+                    cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                }
+            }).detach();
+        }
         cx.observe_window_bounds(window, |view, window, cx| { window_state::save(window, cx); view.refresh_wallpaper(window, cx); }).detach();
         cx.observe_window_activation(window, |view, window, cx| {
+            // Retained pane overlays must repaint on both focus transitions.
+            if !window.is_window_active() { native_pane_highlight::clear(window); }
+            view.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
+            cx.notify();
+            window.refresh();
             if window.is_window_active() {
                 startup_workspace::mark("window-activation-observed");
                 // Visibility can arrive first, so activation must also wake a pending action paint.
@@ -631,6 +789,9 @@ impl Desktop {
             workspace_window_restore_pending: true,
             workspace_window_transfer: false,
             preferences: cached.as_ref().map(|cache| cache.preferences.clone()),
+            preferences_saved_baseline: None,
+            presented_theme: None,
+            theme_observation_generation: 0,
             named_workspaces: cached.as_ref().and_then(|cache| cache.workspaces.clone()),
             workspaces_dirty: false,
             workspace_store_revision: 0,
@@ -652,10 +813,12 @@ impl Desktop {
             preferences_blocked: cached.is_some(),
             preferences_dirty: false,
             preferences_busy: false,
+            interface_settings_refresh: None,
+            interface_device_settings_task: None,
             preferences_error: None,
             preferences_save_timer: None,
             close_pending: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             restart_close_request: None,
             chat_panes: chat_panes,
             chat_subscriptions: HashMap::new(),
@@ -698,6 +861,7 @@ impl Desktop {
             browser_requests_seen: HashSet::new(),
             refreshing: false,
             refresh_requested: false,
+            reconnecting_backend: false,
             reload_after_backend_restart: false,
             _changes: None,
             bootstrap_changes: None,
@@ -713,6 +877,7 @@ impl Desktop {
             native_theme_preset: cached_theme.into(),
             notification_model: Default::default(),
             workspace_notifications: HashMap::new(),
+            sidebar_constrained_windows: HashSet::new(),
         }
     }
     fn connect_backend(cx: &mut Context<Self>) {
@@ -736,15 +901,20 @@ impl Desktop {
                         }
                         startup_workspace::mark("backend-connected");
                         let service = view.startup_service.clone();
+                        view.service = Some(service.clone());
                         match subscription {
                             Ok(receiver) => view.start_change_subscription(receiver, cx),
-                            Err(error) => view.window.error = Some(error),
+                            Err(error) => {
+                                view.window.error = Some(error);
+                                view.recover_backend_connection(cx);
+                            }
                         }
                         if let Some(activity) = &view.window.admin_activity {
                             activity.update(cx, |activity, cx| activity.connect(service.clone(), cx));
                         }
-                        view.service = Some(service);
                         view.start_tab_name_refresh(cx);
+                        view.start_interface_settings_refresh(cx);
+                        view.start_interface_device_settings(cx);
                         view.load_preferences(cx);
                         view.refresh(cx);
                     }
@@ -759,9 +929,10 @@ impl Desktop {
         self._changes = Some(cx.spawn(async move |view, cx| {
             while receiver.recv().await.is_ok() {
                 if view.update(cx, |view, cx| view.backend_changed(cx)).is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = view.update(cx, |view, cx| view.recover_backend_connection(cx));
         }));
     }
     fn start_bootstrap(
@@ -828,6 +999,8 @@ impl Desktop {
                     }
                     self.service = Some(service);
                     self.start_tab_name_refresh(cx);
+                    self.start_interface_settings_refresh(cx);
+                    self.start_interface_device_settings(cx);
                     self.preferences_generation = self.preferences_generation.wrapping_add(1);
                     self.preferences_save_timer = None;
                     self.window.preferences_restore_generation = self.window.preferences_restore_generation.wrapping_add(1);
@@ -837,7 +1010,10 @@ impl Desktop {
                     eprintln!("[native-preferences] operation=load generation={} result=started", self.preferences_generation);
                     match subscription {
                         Ok(receiver) => self.bootstrap_changes = Some(receiver),
-                        Err(error) => self.window.error = Some(error),
+                        Err(error) => {
+                            self.window.error = Some(error);
+                            self.recover_backend_connection(cx);
+                        }
                     }
                     cx.notify();
                 }
@@ -863,7 +1039,7 @@ impl Desktop {
                     Ok((_state, _)) => self.request_full_reset(cx),
                     Err(error) => {
                         if chat::connection_recovery::backend_restarted(&error) {
-                            self.reload_after_backend_restart(cx);
+                            self.recover_backend_connection(cx);
                         } else if chat::connection_recovery::transient(&error) {
                             // One fresh full reset uses the existing bounded read
                             // retries. The subscription alone may never wake on a
@@ -908,7 +1084,7 @@ impl Desktop {
         cx.notify();
     }
     fn schedule_startup_cache(&mut self, cx: &mut Context<Self>) {
-        #[cfg(feature = "performance-profiling")]
+        #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
         if workspace_window_preview::enabled() { return; }
         if self.startup_pending || self.startup_cache_timer.is_some() || self.closing { return; }
         self.startup_cache_timer = Some(cx.spawn(async move |view, cx| {
@@ -1081,6 +1257,7 @@ impl Desktop {
     fn switch_surface(&mut self, surface: Sidebar, window: &mut Window, cx: &mut Context<Self>) {
         if session_lock::locked(cx) {return;}
         if surface == Sidebar::Settings { self.show_preferences(window, cx); return; }
+        if surface == Sidebar::Projects { self.palette_projects(window, cx); return; }
         if surface == Sidebar::Subagents {
             let focused = self.window.dock.read(cx).focused_pane_id(window, cx);
             let pane = focused
@@ -1813,6 +1990,18 @@ impl Desktop {
         self.queue_preferences_save(cx);
         cx.notify();
     }
+    fn new_workspace_pane(&mut self, service: DesktopService, preferred_project: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Entity<WorkspacePane> {
+        let pane = cx.new(|cx| WorkspacePane::new(service, self.snapshot.clone(), preferred_project, window, cx));
+        cx.subscribe_workspace(&pane, window, |view, source, event: &workspace::WorkspaceEvent, window, cx| {
+            if view.closing || !view.window.workspace.as_ref().is_some_and(|workspace| workspace.entity_id() == source.entity_id()) { return; }
+            let workspace::WorkspaceEvent::OpenTask(task_id) = event;
+            if !view.hidden_task_ids.contains(task_id) && rows(&view.snapshot, "tasks").iter().any(|task| field(task, "id") == *task_id && task["archived"] != true) {
+                view.close_preferences(window, cx);
+                view.navigate_sidebar_task(task_id.clone(), window, cx);
+            }
+        }).detach();
+        pane
+    }
     fn new_terminal_manager(&mut self, service: DesktopService, window: &mut Window, cx: &mut Context<Self>) -> Entity<terminal::TerminalPane> {
         let pane=cx.new(|cx|terminal::TerminalPane::new(service,&self.snapshot,window,cx));
         cx.subscribe_workspace(&pane,window,|view,source,event:&terminal::TerminalEvent,window,cx| {
@@ -2099,7 +2288,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.restart_close_request.is_some() && (self.startup_pending || self.preferences_busy
             || self.preferences_dirty || self.preferences_blocked || self.preferences.is_none()) {
             self.preferences_error.get_or_insert_with(|| "Restart is waiting for workspace preferences to be saved.".into());
@@ -2107,7 +2296,7 @@ impl Desktop {
             cx.notify();
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(request) = self.restart_close_request.take() {
             // request_close reached this point only after its real preference
             // writer completed successfully. Platform quit's 200ms grace period
@@ -2127,53 +2316,111 @@ impl Desktop {
         let handles = self.workspace_window_handles();
         let current = window.window_handle();
         let reload_after_backend_restart = self.reload_after_backend_restart;
-        // First leave this native window and Desktop lease. Then flush every
-        // host's closing frame before GPUI destroys any native WebView frames.
-        window.on_next_frame(move |window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-            cx.defer(move |cx| {
-                for handle in handles.into_iter().filter(|handle| *handle != current) {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        window.refresh();
-                        window.draw(cx).clear(cx);
-                    });
-                }
-                if reload_after_backend_restart {
-                    cx.restart();
-                } else {
-                    cx.quit();
-                }
-            });
-        });
-    }
-    fn reload_after_backend_restart(&mut self, cx: &mut Context<Self>) {
-        if self.reload_after_backend_restart || self.closing {
-            return;
-        }
-        self.reload_after_backend_restart = true;
-        self.window.error = Some("Backend restarted. Reloading Monitter…".into());
-        let handle = self
-            .active_workspace_window(cx)
-            .or_else(|| self.primary_workspace_window());
-        let weak = cx.weak_entity();
-        if let Some(handle) = handle {
-            cx.defer(move |cx| {
+        // Leave the active Window and Desktop leases before flushing the
+        // closing frame that hides native WebViews. Wayland may withhold frame
+        // callbacks from hidden windows, so Linux must drive this explicitly.
+        let finish = move |cx: &mut App| {
+            for handle in std::iter::once(current).chain(handles.into_iter().filter(|h| *h != current)) {
                 let _ = handle.update(cx, |_, window, cx| {
-                    let _ = weak.update(cx, |desktop, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+            }
+            if reload_after_backend_restart {
+                cx.restart();
+            } else {
+                cx.quit();
+            }
+        };
+        #[cfg(target_os = "linux")]
+        cx.defer(finish);
+        #[cfg(not(target_os = "linux"))]
+        window.on_next_frame(move |_, cx| cx.defer(finish));
+    }
+    fn recover_backend_connection(&mut self, cx: &mut Context<Self>) {
+        if self.reconnecting_backend || self.closing { return; }
+        let Some(previous) = self.service.clone() else { return; };
+        self.reconnecting_backend = true;
+        cx.spawn(async move |view, cx| {
+            let mut delay = 1;
+            loop {
+                let current = previous.clone();
+                let result = cx.background_executor().spawn(async move {
+                    let connected = DesktopService::connect()?;
+                    let service = if connected.server_instance_id() == current.server_instance_id() {
+                        current
+                    } else {
+                        connected
+                    };
+                    let receiver = service.subscribe_changes()?;
+                    Ok::<_, String>((service, receiver))
+                }).await;
+                let finished = view.update(cx, |desktop, cx| {
+                    if desktop.closing { return true; }
+                    match result {
+                        Ok((service, receiver)) => {
+                            if desktop.preferences_busy { return false; }
+                            desktop.reconnecting_backend = false;
+                            let replaced = service.server_instance_id() != previous.server_instance_id();
+                            desktop.service = Some(service);
+                            desktop.start_change_subscription(receiver, cx);
+                            if replaced {
+                                // Retained panes and their outstanding commands stay pinned
+                                // to the old instance. Use the fresh connection to save the
+                                // workspace, then relaunch through normal GUI bootstrap.
+                                desktop.capture_native_drafts(cx);
+                                desktop.reload_after_backend_restart |= !desktop.close_pending;
+                                desktop.close_pending = true;
+                                desktop.drive_recovery_close(cx);
+                                if desktop.preferences_error.as_deref().is_some_and(|error|
+                                    chat::connection_recovery::transient(error)
+                                    || chat::connection_recovery::backend_restarted(error))
+                                    || desktop.preferences.is_none() {
+                                    desktop.load_preferences(cx);
+                                }
+                            }
+                            desktop.request_full_reset(cx);
+                            cx.notify();
+                            true
+                        }
+                        Err(error) => {
+                            if !chat::connection_recovery::transient(&error)
+                                && desktop.window.error.as_ref() != Some(&error) {
+                                desktop.window.error = Some(error);
+                                cx.notify();
+                            }
+                            false
+                        }
+                    }
+                });
+                if finished.unwrap_or(true) { break; }
+                cx.background_executor().timer(std::time::Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(8);
+            }
+        }).detach();
+    }
+    // Background Wayland windows may receive no frames after a save finishes.
+    fn drive_recovery_close(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            let Ok((pending, handle)) = view.read_with(cx, |desktop, cx| {
+                let pending = desktop.close_pending && !desktop.closing;
+                let handle = (!desktop.preferences_busy && !desktop.lock_close_saving)
+                    .then(|| desktop.active_workspace_window(cx).or_else(|| desktop.primary_workspace_window()))
+                    .flatten();
+                (pending, handle)
+            }) else { break; };
+            if !pending { break; }
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = view.update(cx, |desktop, cx| {
                         desktop.with_workspace_window(window, cx, |desktop, window, cx| {
-                            desktop.request_close(window, cx)
+                            desktop.request_close(window, cx);
                         });
                     });
                 });
-            });
-        } else {
-            self.window.error = Some(
-                "Backend restarted, but Monitter could not find a workspace window to reload."
-                    .into(),
-            );
-        }
-        cx.notify();
+            }
+        }).detach();
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         // Backpressure is one read/apply followed by one publication. Continuous
@@ -2257,7 +2504,7 @@ impl Desktop {
                         },
                         Err(error) => {
                             if chat::connection_recovery::backend_restarted(&error) {
-                                view.reload_after_backend_restart(cx);
+                                view.recover_backend_connection(cx);
                             } else {
                                 if force_reset && view.startup_pending && view.native_state.snapshot().is_none()
                                     && chat::connection_recovery::transient(&error) {
@@ -2401,7 +2648,14 @@ impl Desktop {
         self.publication_index = Some(prepared.index);
         self.collaboration_records = prepared.collaboration_records;
         self.collaboration_transcripts = prepared.collaboration_transcripts;
-        let retired_snapshot = std::mem::replace(&mut self.snapshot, Rc::new(prepared.snapshot));
+        let retired_snapshot = std::mem::replace(&mut self.snapshot, Rc::new(custom_theme_live::presentation_snapshot(prepared.snapshot)));
+        let shared_settings_changed = retired_snapshot["settings"] != self.snapshot["settings"];
+        // Preparation compares raw backend settings. A theme overlay is applied
+        // only at commit, so explicitly publish its effective settings changes
+        // to every retained pane, including hidden panes deferred until reveal.
+        if shared_settings_changed {
+            prepared.sync_tasks.extend(self.chat_panes.borrow().keys().cloned());
+        }
         let projection_changed = reset || !Arc::ptr_eq(&self.shell_inputs, &shell_inputs);
         let sidebar_drawn = !self.window.sidebar_hidden || self.window.sidebar_motion.active()
             || self.parked_window_views.iter().any(|(id, view)| self.window_hosts.contains_key(id)
@@ -2448,7 +2702,7 @@ impl Desktop {
                 });
             match reference {
                 Ok(reference) => {
-                    let mut settings = self.snapshot["settings"].clone();
+                    let mut settings = self.base_shared_settings();
                     for key in [
                         "theme",
                         "accent",
@@ -2563,16 +2817,20 @@ impl Desktop {
                     }).cloned().collect();
                     pane.update(cx, |pane, cx| pane.invalidate_removed_voice_messages(&removed, cx));
                 }
-                if !prepared.sync_tasks.contains(id) {
+                let (sync, unchanged, body_only, history_dirty) = chat_publication_policy(
+                    shared_settings_changed, prepared.sync_tasks.contains(id),
+                    prepared.transcript_context_unchanged_tasks.contains(id),
+                    prepared.body_only_tasks.contains(id), prepared.lazy_history_tasks.contains(id));
+                if !sync {
                     pane.update(cx, |pane, cx| pane.advance_revision(self.snapshot.clone(), self.revision.clone(), cx));
                     continue;
                 }
                 let history = prepared.histories.remove(id);
                 let boundary = changes.task_boundary_index(id, self.revision.as_deref(), &self.snapshot, self.publication_index.as_ref().unwrap());
                 pane.update(cx, |pane, cx| {
-                    let patches = prepared.body_only_tasks.contains(id).then(|| prepared.message_updates.remove(id).unwrap_or_default());
-                    pane.publish_indexed(self.snapshot.clone(), self.revision.clone(), self.collaboration_records[id].clone(), self.collaboration_transcripts[id].clone(), prepared.transcript_context_unchanged_tasks.contains(id), history, reset && !first_authoritative_publication,
-                        boundary.map(|boundary| boundary.next_before_id.clone()), self.publication_index.clone(), patches, prepared.lazy_history_tasks.contains(id), cx);
+                    let patches = body_only.then(|| prepared.message_updates.remove(id).unwrap_or_default());
+                    pane.publish_indexed(self.snapshot.clone(), self.revision.clone(), self.collaboration_records[id].clone(), self.collaboration_transcripts[id].clone(), unchanged, history, reset && !first_authoritative_publication,
+                        boundary.map(|boundary| boundary.next_before_id.clone()), self.publication_index.clone(), patches, history_dirty, cx);
                     pane.ensure_latest_history(cx);
                 });
             }
@@ -2627,7 +2885,11 @@ impl Desktop {
         let route_needs_render = self.window.sidebar != Sidebar::Chats
             || self.parked_window_views.iter().any(|(id, view)| self.window_hosts.contains_key(id) && view.sidebar != Sidebar::Chats);
         if shell_changed { self.schedule_startup_cache(cx); }
-        if shell_changed || route_needs_render { cx.notify(); }
+        if shared_settings_changed {
+            for view in std::iter::once(&mut self.window).chain(self.parked_window_views.values_mut()).chain(self.workspace_view_cache.values_mut()) { view.applied_style = None; }
+            self.invalidate_surface_blends(cx);
+        }
+        if shell_changed || route_needs_render || shared_settings_changed { cx.notify(); }
     }
     fn compact_inactive_task(&mut self, task_id: &str, cx: &mut Context<Self>) {
         const INACTIVE_MESSAGE_LIMIT: usize = 256;
@@ -2817,6 +3079,7 @@ impl Desktop {
             let result = task.await;
             let _ = source.update(cx, |view, _, cx| {
                 view.window.busy = false;
+                if command == "save_settings" { view.complete_shared_settings_save(result.is_ok(), cx); }
                 match result {
                     Ok(result) => {
                         // Clear a command failure after the command has
@@ -2856,7 +3119,48 @@ impl Desktop {
         ]
     }
     fn palette_entries(&self, _mode: command_palette::PaletteMode, cx: &App) -> Vec<command_palette::PaletteEntry> {
-        palette_catalog::entries(self, cx)
+        let mut entries = palette_catalog::entries(self, cx);
+        entries.extend(self.toolbar_palette_entries(cx));
+        entries
+    }
+    /// Workspace bar toggles that a narrow bar hides remain available here.
+    fn toolbar_palette_entries(&self, cx: &App) -> Vec<command_palette::PaletteEntry> {
+        let unavailable = self.startup_pending || self.preferences.is_none() || self.preferences_blocked
+            || self.closing || self.close_pending;
+        let auto_size = self.window.dock.read(cx).auto_size_panes();
+        let overview = self.window.activity_overview_open;
+        let entry = |id: &str, label: String, subtitle: &str, keywords: &str, disabled: bool, checked: bool| {
+            command_palette::PaletteEntry {
+                id: id.into(),
+                label,
+                subtitle: subtitle.into(),
+                kind: command_palette::EntryKind::Command,
+                keywords: keywords.into(),
+                search_text: String::new(),
+                open_priority: 2,
+                disabled,
+                checked: Some(checked),
+                keyboard_hint: None,
+            }
+        };
+        vec![
+            entry(
+                "toolbar:auto-size-panes",
+                format!("Toggle: {} Auto Size Panes", if auto_size { "Disable" } else { "Enable" }),
+                "Workspace bar · Equalize panes as they open and close",
+                "toolbar auto size panes equalize layout",
+                false,
+                auto_size,
+            ),
+            entry(
+                "toolbar:activity-overview",
+                format!("Toggle: {} Activity Overview", if overview { "Close" } else { "Open" }),
+                "Workspace bar · All agent tasks",
+                "toolbar activity overview agents tasks",
+                unavailable,
+                overview,
+            ),
+        ]
     }
     fn open_palette(
         &mut self,
@@ -2969,6 +3273,18 @@ impl Desktop {
             return;
         };
         if self.execute_catalog_entry(entry, window, cx) { return; }
+        match entry.id.as_str() {
+            "toolbar:auto-size-panes" => {
+                let enabled = !self.window.dock.read(cx).auto_size_panes();
+                self.window.dock.update(cx, |dock, cx| dock.set_auto_size_panes(enabled, window, cx));
+                return;
+            }
+            "toolbar:activity-overview" => {
+                self.toggle_activity_overview(window, cx);
+                return;
+            }
+            _ => {}
+        }
         if let Some(route) = entry.id.strip_prefix("route:") {
             if let Some((_, _, surface)) = Self::palette_routes()
                 .into_iter()
@@ -2991,7 +3307,7 @@ impl Desktop {
             return;
         }
         if let Some(theme) = entry.id.strip_prefix("theme:") {
-            let mut settings = self.snapshot["settings"].clone();
+            let mut settings = self.base_shared_settings();
             settings["theme"] = json!(theme);
             self.command("save_settings", json!({"settings":settings}), cx);
         } else if let Some(preset) = entry.id.strip_prefix("native-palette:") {
@@ -3417,7 +3733,9 @@ impl Desktop {
                     self.window.dock_current = None;
                 }
                 self.workspaces_dirty |= missing_local_workspaces;
+                self.preferences_saved_baseline = Some(preferences.clone());
                 self.preferences = Some(preferences);
+                self.refresh_custom_theme(cx);
                 self.window.preferences_restore = true;
                 self.initialize_workspace_window_ownership();
                 self.preferences_blocked = false;
@@ -3441,7 +3759,7 @@ impl Desktop {
     }
     fn schedule_preferences_save(&mut self, cx: &mut Context<Self>) {
         self.preferences_dirty = true;
-        #[cfg(feature = "performance-profiling")]
+        #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
         if workspace_window_preview::enabled() { return; }
         self.preferences_generation = self.preferences_generation.wrapping_add(1);
         let generation = self.preferences_generation;
@@ -3554,7 +3872,9 @@ impl Desktop {
                 }
                 match result {
                     Ok(mut preferences) => {
+                        view.complete_private_settings_save(&preferences.data.appearance, cx);
                         preferences.data.appearance.tile_theme = view.preferences.as_ref().map(|current| current.data.appearance.tile_theme).unwrap_or(saved_tile_theme);
+                        view.preferences_saved_baseline = Some(preferences.clone());
                         eprintln!("[native-preferences] operation=save generation={generation} result=success");
                         view.dirty_draft_ids.retain(|id| {
                             view.native_drafts.get(id) != preferences.data.drafts.get(id)
@@ -3592,9 +3912,11 @@ impl Desktop {
                             // payloads are deliberately excluded.
                             eprintln!("[native-preferences] operation=save generation={generation} result=layout-validation-error panes={layout_structure:?}");
                         }
+                        let conflict = error.starts_with("Native preferences changed;");
                         view.preferences_error = Some(error);
                         view.preferences_blocked = true;
                         view.preferences_dirty = true;
+                        if conflict { view.recover_appearance_save_conflict(cx); }
                     }
                 }
                 if status_changed || view.close_pending || view.closing {
@@ -3647,8 +3969,20 @@ impl Desktop {
         }
         entries
     }
+    /// Presentation for the window's current width, from the sidebar split's
+    /// last layout (the split spans the window). Purely presentational.
+    fn sidebar_presentation(&self, cx: &App) -> SidebarPresentation {
+        let container = f32::from(self.window.sidebar_resize.read(cx).container_size());
+        let unit = f32::from(design::ui_px(1., self.window.sidebar_scale));
+        responsive_sidebar_presentation(
+            container / unit, self.window.sidebar_collapsed, self.sidebar_is_hidden(), self.window.sidebar_scale,
+        )
+    }
     fn current_sidebar_width(&self, cx: &App) -> f32 {
         if self.window.sidebar_motion.active() || self.sidebar_is_hidden() { return expanded_sidebar_width_for_scale(self.window.sidebar_expanded_width,self.window.sidebar_scale); }
+        // A narrow window clamps only the rendered width. Report the user's
+        // expanded width so saving never persists the window-imposed one.
+        if self.sidebar_presentation(cx).constrained() { return expanded_sidebar_width_for_scale(self.window.sidebar_expanded_width,self.window.sidebar_scale); }
         if self.window.sidebar_collapsed { return expanded_sidebar_width_for_scale(self.window.sidebar_expanded_width,self.window.sidebar_scale); }
         self.window.sidebar_resize
             .read(cx)
@@ -3677,11 +4011,58 @@ impl Desktop {
     fn sidebar_is_hidden(&self) -> bool {
         self.window.sidebar_hidden
     }
+    /// Hidden by preference, or not presented because the window is too narrow.
+    fn sidebar_effectively_hidden(&self, cx: &App) -> bool {
+        self.sidebar_is_hidden() || self.sidebar_presentation(cx) == SidebarPresentation::Hidden
+    }
     fn displayed_sidebar_width(&self, cx: &App) -> f32 {
-        self.window.sidebar_resize.read(cx).sizes().first()
+        let width = self.window.sidebar_resize.read(cx).sizes().first()
             .map(|width| *width / design::ui_px(1., self.window.sidebar_scale))
             .filter(|width| width.is_finite())
-            .unwrap_or_else(|| if self.sidebar_is_hidden() { 0. } else if self.window.sidebar_collapsed { design::compact_sidebar_width_design(self.window.sidebar_scale) } else { self.window.sidebar_expanded_width })
+            .unwrap_or_else(|| if self.sidebar_is_hidden() { 0. } else if self.window.sidebar_collapsed { design::compact_sidebar_width_design(self.window.sidebar_scale) } else { self.window.sidebar_expanded_width });
+        if self.sidebar_is_hidden() && !self.window.sidebar_motion.active() { return width; }
+        self.sidebar_presentation(cx).shown_width(width, self.window.sidebar_scale)
+    }
+    /// Keep an expanded sidebar within its window-imposed cap while the window
+    /// is narrow, and restore the user's expanded width once it is wide again.
+    /// Layout-only: no persistence event, preference or touched flag changes.
+    fn fit_sidebar_to_window(&mut self, presentation: SidebarPresentation, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.window.sidebar_resize.entity_id();
+        let constrained = presentation.constrained();
+        if constrained {
+            self.sidebar_constrained_windows.insert(key);
+        } else if !self.sidebar_constrained_windows.contains(&key) {
+            return;
+        }
+        let SidebarPresentation::Saved { max_width } = presentation else { return; };
+        let (actual, ready) = {
+            let state = self.window.sidebar_resize.read(cx);
+            let ready = state.sizes().len() == 2 && !state.is_resizing()
+                && state.container_size() > gpui_kit::px(0.);
+            let actual = state.sizes().first()
+                .map(|width| *width / design::ui_px(1., self.window.sidebar_scale))
+                .unwrap_or(f32::NAN);
+            (actual, ready)
+        };
+        // A live gesture, motion or programmatic restore owns the width now;
+        // retry on a later frame. Hidden and rail preferences need no restore.
+        if !ready || self.window.sidebar_resize_suppressed || self.window.sidebar_motion.active() {
+            return;
+        }
+        if !constrained {
+            self.sidebar_constrained_windows.remove(&key);
+        }
+        if self.sidebar_is_hidden() || self.window.sidebar_collapsed || !actual.is_finite() {
+            return;
+        }
+        let desired = expanded_sidebar_width_for_scale(self.window.sidebar_expanded_width, self.window.sidebar_scale)
+            .min(max_width);
+        if (actual - desired).abs() <= 0.5 { return; }
+        self.window.sidebar_resize_suppressed = true;
+        self.window.sidebar_resize.update(cx, |state, cx| {
+            state.resize_panel_for_layout(0, design::ui_px(desired, self.window.sidebar_scale), window, cx)
+        });
+        self.window.sidebar_resize_suppressed = false;
     }
     fn start_sidebar_motion(&mut self, from: f32, target: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.window.sidebar_width_touched = true;
@@ -3758,29 +4139,38 @@ impl Desktop {
         let width = if self.window.sidebar_motion.active() { self.displayed_sidebar_width(cx) } else if self.sidebar_is_hidden() { 0. } else if self.window.sidebar_collapsed { design::compact_sidebar_width_design(design::interface_scale()) } else if self.window.sidebar_resize_suppressed { expanded_sidebar_width_for_scale(self.window.sidebar_expanded_width,self.window.sidebar_scale) } else if self.window.sidebar_width_touched {
             self.current_sidebar_width(cx)
         } else { self.preferences.as_ref().and_then(|preferences| preferences.data.appearance.sidebar_width).map(|width|expanded_sidebar_width_for_scale(width,self.window.sidebar_scale)).unwrap_or(252.0) };
+        let presentation = self.sidebar_presentation(cx);
+        let preference_hidden = self.sidebar_is_hidden() && !self.window.sidebar_motion.active();
         if design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern {
             let spacing = design::tern_spacing(&self.snapshot["settings"]);
             // Keep the newer flush sidebar edge while it slides out; restore
             // the hidden workspace gutter continuously near zero width.
-            let edge = (width / design::compact_sidebar_width_design(self.window.sidebar_scale)).clamp(0., 1.);
+            let shown = if preference_hidden { width } else { presentation.shown_width(width, self.window.sidebar_scale) };
+            let edge = (shown / design::compact_sidebar_width_design(self.window.sidebar_scale)).clamp(0., 1.);
             let tabs = self.render_workspace_tabs(palette, window, cx);
-            let column = div().size_full().flex().flex_col().min_w_0()
-                .child(tabs)
-                .child(div().flex_1().min_h_0().w_full().flex()
-                    .border(design::ui_scaled_px(spacing.outer_padding()))
+            let bottom = workspace_bar_position::position() == workspace_bar_position::Position::Bottom;
+            let omarchy = omarchy_mode::enabled() && !window.is_fullscreen();
+            let panes = div().flex_1().min_h_0().w_full().flex()
+                    .border(design::ui_scaled_px(if omarchy { 0. } else { spacing.outer_padding() }))
                     // The dock frame and its tiles already provide two half
                     // gutters between the workspace tabs and the pane edge.
-                    .border_t_0()
-                    .border_l(design::ui_scaled_px(spacing.outer_padding() * (1. - edge)))
+                    .when(bottom, |panes| panes.border_b_0())
+                    .when(!bottom, |panes| panes.border_t_0())
+                    .border_l(design::ui_scaled_px(if omarchy { 0. } else { spacing.outer_padding() * (1. - edge) }))
                     .border_color(rgba(0x00000000))
                     .child(div().flex_1().min_w_0().h_full()
                         // Cancel the dock frame and tile's left half-gutters
                         // only at the sidebar divider. Other pane gaps stay intact.
-                        .ml(-design::ui_scaled_px(spacing.gutter * edge))
-                        .child(content)));
-            return sidebar_split_with_visibility(&self.window.sidebar_resize, width, self.window.sidebar_scale, sidebar, column.into_any_element(), self.sidebar_is_hidden() && !self.window.sidebar_motion.active(), self.window.sidebar_motion.active());
+                        .ml(-design::ui_scaled_px(spacing.gutter * if omarchy { 1. } else { edge }))
+                        .when(omarchy, |content| content.mr(-design::ui_scaled_px(spacing.gutter)))
+                        .when(omarchy && bottom, |content| content.mt(-design::ui_scaled_px(spacing.gutter)))
+                        .when(omarchy && !bottom, |content| content.mb(-design::ui_scaled_px(spacing.gutter)))
+                        .child(content));
+            let column = div().size_full().flex().flex_col().min_w_0();
+            let column = if bottom { column.child(panes).child(tabs) } else { column.child(tabs).child(panes) };
+            return sidebar_split_with_visibility(&self.window.sidebar_resize, width, self.window.sidebar_scale, sidebar, column.into_any_element(), preference_hidden, self.window.sidebar_motion.active(), presentation);
         }
-        sidebar_split_with_visibility(&self.window.sidebar_resize, width, self.window.sidebar_scale, sidebar, content, self.sidebar_is_hidden() && !self.window.sidebar_motion.active(), self.window.sidebar_motion.active())
+        sidebar_split_with_visibility(&self.window.sidebar_resize, width, self.window.sidebar_scale, sidebar, content, preference_hidden, self.window.sidebar_motion.active(), presentation)
     }
     fn apply_saved_sidebar_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.window.sidebar_width_touched && !self.window.sidebar_motion.active() {
@@ -4499,24 +4889,10 @@ impl Desktop {
                     )
                 }
                 "route:projects" => {
-                    if self.window.workspace.is_none() {
-                        let preferred_project = self.preferred_project_for_current_pane();
-                        self.window.workspace = Some(cx.new(|cx| {
-                            WorkspacePane::new(
-                                service.clone(),
-                                self.snapshot.clone(),
-                                preferred_project,
-                                window,
-                                cx,
-                            )
-                        }));
-                    }
-                    (
-                        Sidebar::Projects,
-                        "Projects",
-                        self.window.workspace.as_ref().unwrap().clone().into(),
-                    )
-                }
+                    let pane = cx.new(|_| LegacyProjectsPane);
+                    cx.subscribe_workspace(&pane, window, |desktop, _, _: &OpenLegacyProjects, window, cx| desktop.palette_projects(window, cx)).detach();
+                    (Sidebar::Projects, "Projects", pane.into())
+                },
                 "route:channels" => {
                     if self.window.channels.is_none() {
                         let channels =
@@ -4799,6 +5175,12 @@ impl Desktop {
                         desktop.with_workspace_window(window, cx, |desktop, window, cx| {
                             let _ = desktop.with_retained_workspace(workspace.as_deref(), window, cx, |desktop, window, cx| {
                                 if desktop.window.dock.read(cx).group_for_pane(&key, cx).is_none() { return; }
+                                // Keep saved Projects dock tabs readable, but route their
+                                // activation to the retained editor in Settings.
+                                if surface == Sidebar::Projects {
+                                    desktop.palette_projects(window, cx);
+                                    return;
+                                }
                                 if surface == Sidebar::Archived && desktop.window.sidebar != surface {
                                     if let Some(pane) = &desktop.window.archives {
                                         pane.update(cx, |pane, cx| pane.activate(window, cx));
@@ -5162,7 +5544,7 @@ impl Desktop {
     fn refresh_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = matches!(self.snapshot["settings"]["windowSurface"].as_str(), Some("glass" | "translucent"));
         self.window.wallpaper_backdrop.update(cx, |backdrop, cx| backdrop.refresh(window, enabled, cx));
-        if wallpaper_theme::mode() != wallpaper_theme::Mode::Manual {
+        if wallpaper_theme::mode().uses_wallpaper() {
             self.wallpaper_accent.update(cx, |sampler, cx| sampler.refresh(window, cx));
         }
     }
@@ -5340,7 +5722,11 @@ impl Desktop {
                 }
             }
         }
-        let sidebar_drawn = !self.sidebar_is_hidden() || self.window.sidebar_motion.active();
+        let presentation = self.sidebar_presentation(cx);
+        let sidebar_drawn = (!self.sidebar_is_hidden() || self.window.sidebar_motion.active())
+            && presentation != SidebarPresentation::Hidden;
+        let compact_sidebar = self.window.sidebar_collapsed || (self.sidebar_is_hidden() && self.window.sidebar_motion_compact) || presentation == SidebarPresentation::Rail;
+        pane_blur_regions::sidebar_kind(if !sidebar_drawn { None } else if compact_sidebar { Some("sidebar:compact:") } else { Some("sidebar:expanded:") }, window);
         let sidebar_snapshot = self.snapshot.clone();
         let agents: Vec<_> = sidebar_snapshot["agents"].as_array().into_iter().flatten()
             .filter(|a| sidebar_drawn && a["internal"] != true)
@@ -5351,8 +5737,9 @@ impl Desktop {
         shell::set_task_markers_visible(
             (!self.sidebar_is_hidden() || self.window.sidebar_motion.active())
                 && !self.window.sidebar_collapsed && !(self.sidebar_is_hidden() && self.window.sidebar_motion_compact)
+                && !matches!(presentation, SidebarPresentation::Rail | SidebarPresentation::Hidden)
                 && !self.window.preferences_open && !session_lock::locked(cx) && !self.closing, self.window.sidebar_view, cx);
-        let sidebar = if self.sidebar_is_hidden() && !self.window.sidebar_motion.active() { div().into_any_element() } else if self.window.sidebar_collapsed || (self.sidebar_is_hidden() && self.window.sidebar_motion_compact) {
+        let sidebar = if (self.sidebar_is_hidden() && !self.window.sidebar_motion.active()) || presentation == SidebarPresentation::Hidden { div().into_any_element() } else if self.window.sidebar_collapsed || (self.sidebar_is_hidden() && self.window.sidebar_motion_compact) || presentation == SidebarPresentation::Rail {
             self.render_compact_sidebar(&agents, &tasks, palette, window, cx)
         } else { self.render_sidebar(&agents, &tasks, palette, window, cx) };
         let sidebar = div()
@@ -5798,39 +6185,10 @@ impl Desktop {
                 ))
                 .child(self.sidebar_split(sidebar, content.into_any_element(), palette, window, cx));
         }
-        if self.window.sidebar == Sidebar::Projects {
-            if self.window.workspace.is_none() {
-                if let Some(service) = self.service.clone() {
-                    let preferred_project = self.preferred_project_for_current_pane();
-                    self.window.workspace = Some(cx.new(|cx| {
-                        WorkspacePane::new(service, self.snapshot.clone(), preferred_project, window, cx)
-                    }));
-                }
-            }
-            let mut content = div().flex_1().h_full().min_w_0();
-            if let Some(workspace) = &self.window.workspace {
-                content = content.child(self.auxiliary_dock(
-                    Sidebar::Projects,
-                    "Projects",
-                    workspace.clone().into(),
-                    window,
-                    cx,
-                ));
-            } else {
-                content = content.child("Opening project service…");
-            }
-            return div()
-                .size_full()
-                .flex()
-                .bg(self.workspace_route_background(palette, cx))
-                .text_color(rgb(palette.ink))
-                .font_weight(FontWeight(
-                    self.snapshot["settings"]["interfaceFontWeight"]
-                        .as_u64()
-                        .unwrap_or(400)
-                        .clamp(300, 700) as f32,
-                ))
-                .child(self.sidebar_split(sidebar, content.into_any_element(), palette, window, cx));
+        // Older preferences may still restore the former Projects surface.
+        if self.window.sidebar == Sidebar::Projects && !self.startup_pending && !self.closing && !session_lock::locked(cx) {
+            self.window.sidebar = Sidebar::Chats;
+            self.palette_projects(window, cx);
         }
         if self.window.sidebar == Sidebar::Settings {
             self.window.dock
@@ -5909,8 +6267,10 @@ impl Render for Desktop {
         // Begin before any child renders: NativePanel records highlight
         // candidates during render, before deferred paint callbacks run.
         native_pane_highlight::begin_frame(window);
+        pane_blur_regions::begin_frame(window);
         if self.session_lock.read(cx).is_locked() {
             native_pane_highlight::clear(window);
+            pane_blur_regions::clear(window);
             native_popup_occlusion::clear(window);
             let palette=self.apply_native_theme(window,cx);
             if self.current_workspace_window!=*self.workspace_window_assignments.primary_window_id() {
@@ -5948,9 +6308,13 @@ impl Render for Desktop {
             self.window.sidebar_resize_suppressed = false;
             self.window.sidebar_hidden = false;
         }
+        let presentation = self.sidebar_presentation(cx);
         let resize_target = {
             let state = self.window.sidebar_resize.read(cx);
-            if state.sizes().len() == 2 && !self.window.sidebar_resize_suppressed && !self.sidebar_is_hidden() {
+            // Rail/Hidden presentations clamp the rendered range only. Do not
+            // normalize the stored width against that range (it would loop).
+            if state.sizes().len() == 2 && !self.window.sidebar_resize_suppressed && !self.sidebar_is_hidden()
+                && !matches!(presentation, SidebarPresentation::Rail | SidebarPresentation::Hidden) {
                 let actual = state.sizes()[0] / design::ui_px(1., self.window.sidebar_scale);
                 sidebar_resize_target(
                     actual,
@@ -5968,6 +6332,8 @@ impl Render for Desktop {
                 state.resize_panel_for_layout(0, design::ui_px(desired, self.window.sidebar_scale), window, cx)
             });
             self.window.sidebar_resize_suppressed = false;
+        } else {
+            self.fit_sidebar_to_window(presentation, window, cx);
         }
         if self.window.sidebar_scale != new_scale {
             self.finish_sidebar_motion(window, cx);
@@ -6001,10 +6367,6 @@ impl Render for Desktop {
         let mut root = div()
             .size_full()
             .relative()
-            .on_modifiers_changed(cx.workspace_listener(|view, event: &ModifiersChangedEvent, window, cx| {
-                view.set_workspace_number_hints(event.modifiers.platform && window.is_window_active(), cx);
-                window.refresh();
-            }))
             .key_context(if self.snapshot["settings"]["shortcutMode"] == "vim" { "MonitterDesktop shortcutMode=vim" } else { "MonitterDesktop shortcutMode=standard" })
             .child(pointer_guard::PointerReleaseGuard)
             .capture_key_down(|event, window, cx| {
@@ -6012,7 +6374,7 @@ impl Render for Desktop {
                     cx.stop_propagation();
                 }
             });
-        if wallpaper_backdrop::needed(window.is_fullscreen(), self.snapshot["settings"]["windowSurface"].as_str().unwrap_or("opaque")) {
+        if !omarchy_mode::enabled() && wallpaper_backdrop::needed(window.is_fullscreen(), self.snapshot["settings"]["windowSurface"].as_str().unwrap_or("opaque")) {
             if let Some(image) = self.window.wallpaper_backdrop.read(cx).image() {
                 // This image is painted above AppKit's backdrop. Restore the
                 // configured window tint above it across the entire window,
@@ -6027,6 +6389,8 @@ impl Render for Desktop {
         if open {
             root = root.bg(design::surface_color(palette.paper));
             let palette = self.window.palette.as_ref().unwrap().clone();
+            // Shares the palette's own clamp so short windows keep its footer.
+            let (palette_top, _) = command_palette::palette_layout(window.viewport_size().height);
             root = root.child(
                 div()
                     .id("native-palette-overlay")
@@ -6036,7 +6400,7 @@ impl Render for Desktop {
                     .flex()
                     .items_start()
                     .justify_center()
-                    .pt(px(80.))
+                    .pt(palette_top)
                     .bg(rgba(0x00000080))
                     .child(palette),
             );
@@ -6047,10 +6411,18 @@ impl Render for Desktop {
                 // The sidebar and the workspace column share full window height.
                 root = root.child(surface);
             } else {
-                root = root.child(div().size_full().flex().flex_col()
-                    .child(self.render_workspace_tabs(palette, window, cx))
-                    .child(div().flex_1().min_h_0().w_full().child(surface)));
+                let tabs = self.render_workspace_tabs(palette, window, cx);
+                let panes = div().flex_1().min_h_0().w_full().child(surface);
+                let column = div().size_full().flex().flex_col();
+                root = root.child(if workspace_bar_position::position() == workspace_bar_position::Position::Bottom {
+                    column.child(panes).child(tabs)
+                } else {
+                    column.child(tabs).child(panes)
+                });
             }
+        }
+        if !open && design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern {
+            root = root.child(self.render_anchored_sidebar_toggle(palette, window, cx));
         }
         if self.startup_pending && !self.startup_cached_dock_ready {
             root = div().size_full().relative().child(inert_workspace::InertWorkspace::new(root.into_any_element()));
@@ -6076,7 +6448,7 @@ impl Render for Desktop {
                 root = root.child(div().id("workspace-layout-error").absolute().top(px(70.)).right(px(16.))
                     .w(px(420.)).max_w_full().p_3().rounded_lg().occlude()
                     .bg(crate::design::surface_color(palette.paper)).border_1().border_color(rgb(palette.line))
-                    .child(div().text_color(rgb(0xd35e5e)).child(format!("Workspace layout: {error}")))
+                    .child(div().text_color(rgb(palette.err())).child(format!("Workspace layout: {error}")))
                     .child(div().flex().flex_wrap().gap_2()
                         .child(Button::new("reload-native-layout").compact().label("Reload saved workspace")
                             .disabled(self.preferences_busy)
@@ -6136,12 +6508,25 @@ impl Render for Desktop {
         self.window.dock.update(cx, |dock, cx| {
             dock.set_shown(native_surfaces_shown, window, cx)
         });
+        // Keep a quiet window edge when Omarchy's focus border is hidden.
+        // Paint only: do not reserve layout space or intercept edge input.
+        if omarchy_window_border::available() && !window.is_fullscreen()
+            && (!omarchy_window_border::show() || omarchy_mode::enabled()) {
+            root = root.child(gpui_kit::deferred(canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let mut outline = gpui::outline(bounds, rgb(palette.line), gpui::BorderStyle::Solid);
+                    outline.border_widths = px(1. / window.scale_factor()).into();
+                    window.paint_quad(outline);
+                },
+            ).absolute().inset_0()).with_priority(6));
+        }
         root
             // Pane highlights are deferred (priorities 1 and 3). Finalize
             // native overlay visibility after those candidates have painted.
             .child(gpui_kit::deferred(canvas(
                 |_, _, _| (),
-                |_, _, window, _| native_pane_highlight::finish_frame(window),
+                |_, _, window, _| { native_pane_highlight::finish_frame(window); pane_blur_regions::finish_frame(window); },
             ).absolute().inset_0()).with_priority(5))
             .child(gpui_kit::deferred(canvas(
                 |_, _, _| (),
@@ -6181,6 +6566,123 @@ mod sidebar_resize_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod responsive_sidebar_tests {
+    use super::{
+        SidebarPresentation, design, responsive_sidebar_presentation, sidebar_split_with_visibility,
+    };
+    use gpui_kit::component::resizable::ResizableState;
+    use gpui_kit::{
+        AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, Styled as _, TestAppContext, VisualTestContext, Window, div, px,
+    };
+
+    fn settle(visual: &mut VisualTestContext) {
+        for _ in 0..2 {
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    fn max_width(presentation: SidebarPresentation) -> f32 {
+        match presentation {
+            SidebarPresentation::Saved { max_width } => max_width,
+            other => panic!("expected a saved presentation, got {other:?}"),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_width_selects_capped_rail_and_hidden_presentations() {
+        use SidebarPresentation::{Hidden, Rail};
+        let unconstrained = SidebarPresentation::UNCONSTRAINED;
+        // Unknown geometry and wide windows keep the saved presentation.
+        assert_eq!(responsive_sidebar_presentation(0., false, false, 100), unconstrained);
+        assert_eq!(responsive_sidebar_presentation(f32::NAN, false, false, 100), unconstrained);
+        assert_eq!(responsive_sidebar_presentation(1200., false, false, 100), unconstrained);
+        assert!(!responsive_sidebar_presentation(900., false, false, 100).constrained());
+        // The expanded width is capped at 40% of the window.
+        assert!((max_width(responsive_sidebar_presentation(720., false, false, 100)) - 288.).abs() < 0.01);
+        assert!(responsive_sidebar_presentation(720., false, false, 100).constrained());
+        assert!((max_width(responsive_sidebar_presentation(560., false, false, 100)) - 224.).abs() < 0.01);
+        // Narrow windows present the rail, then nothing.
+        assert_eq!(responsive_sidebar_presentation(559., false, false, 100), Rail);
+        assert_eq!(responsive_sidebar_presentation(420., false, false, 100), Rail);
+        assert_eq!(responsive_sidebar_presentation(419., false, false, 100), Hidden);
+        assert_eq!(responsive_sidebar_presentation(320., true, false, 100), Hidden);
+        // A saved rail stays a rail until the window hides it.
+        assert!(matches!(responsive_sidebar_presentation(480., true, false, 100), SidebarPresentation::Saved { .. }));
+        // A hidden preference is already hidden: no override, no forced rail.
+        assert!(matches!(responsive_sidebar_presentation(300., false, true, 100), SidebarPresentation::Saved { .. }));
+        // The cap never drops below the 120 logical-pixel expanded minimum.
+        for scale in [100, 150, 200] {
+            let minimum = super::expanded_sidebar_width_for_scale(0., scale);
+            let cap = max_width(responsive_sidebar_presentation(430., true, false, scale));
+            assert!(cap >= minimum - 0.01, "scale {scale}: {cap} < {minimum}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn presented_width_never_exceeds_the_presentation() {
+        let capped = SidebarPresentation::Saved { max_width: 288. };
+        assert_eq!(capped.shown_width(360., 100), 288.);
+        assert_eq!(capped.shown_width(200., 100), 200.);
+        assert_eq!(SidebarPresentation::Rail.shown_width(360., 100), design::compact_sidebar_width_design(100));
+        assert_eq!(SidebarPresentation::Hidden.shown_width(360., 100), 0.);
+        assert_eq!(SidebarPresentation::UNCONSTRAINED.shown_width(360., 100), 360.);
+    }
+
+    struct SplitHarness {
+        state: Entity<ResizableState>,
+        window_width: f32,
+    }
+
+    impl Render for SplitHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let presentation = responsive_sidebar_presentation(self.window_width, false, false, 100);
+            div().w(px(self.window_width)).h(px(300.)).child(sidebar_split_with_visibility(
+                &self.state,
+                360.,
+                100,
+                div().size_full().debug_selector(|| "responsive-sidebar".into()).into_any_element(),
+                div().size_full().debug_selector(|| "responsive-content".into()).into_any_element(),
+                false,
+                false,
+                presentation,
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn narrow_windows_clamp_only_the_rendered_sidebar(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let state = cx.update(|cx| cx.new(|_| ResizableState::default()));
+        let (harness, visual) = cx.add_window_view({
+            let state = state.clone();
+            move |_, _| SplitHarness { state, window_width: 700. }
+        });
+        settle(visual);
+        // A saved 360 sidebar in a 700 window is capped at 40% (280).
+        let sidebar = visual.debug_bounds("responsive-sidebar").unwrap();
+        assert!((sidebar.size.width - px(280.)).abs() < px(1.), "{sidebar:?}");
+        for (width, expected) in [(500., 80.), (400., 0.)] {
+            harness.update(visual, |harness, cx| { harness.window_width = width; cx.notify(); });
+            settle(visual);
+            let content = visual.debug_bounds("responsive-content").unwrap();
+            assert!((content.left() - px(expected)).abs() < px(1.),
+                "{width}px window presents a {expected}px sidebar: {content:?}");
+            assert!((content.right() - px(width)).abs() < px(1.), "content fills the rest");
+            // The stored split width is not replaced by the rail/hidden clamp.
+            let stored = state.read_with(visual, |state, _| state.sizes()[0]);
+            assert!(stored > px(80.), "{width}px: stored width {stored:?} survives the override");
+        }
+        harness.update(visual, |harness, cx| { harness.window_width = 1200.; cx.notify(); });
+        settle(visual);
+        let sidebar = visual.debug_bounds("responsive-sidebar").unwrap();
+        assert!(sidebar.size.width > px(80.) && sidebar.size.width <= px(360.) + px(0.5),
+            "a wide window presents the expanded sidebar again: {sidebar:?}");
+    }
 }
 
 // -----------------------------------------------------------------
@@ -6448,7 +6950,7 @@ impl Desktop {
             }
         });
         let result = self.window.dock.update(cx, |dock, cx| {
-            dock.add(docking::PaneSpec { id: id.clone(), title: "New Chat".into(), content: pane.into(), focus, lifecycle: Some(lifecycle), closable: true }, gpui_kit::component::dock::DockPlacement::Center, None, window, cx)?;
+            dock.add(docking::PaneSpec { id: id.clone(), title: "New chat".into(), content: pane.into(), focus, lifecycle: Some(lifecycle), closable: true }, gpui_kit::component::dock::DockPlacement::Center, None, window, cx)?;
             if let Some(origin) = &origin { dock.replace_pane(origin, &id, window, cx); }
             else if let Some(node) = destination { dock.move_pane(&id, gpui_kit::component::dock::InsertTarget::Tabs { node, ix: None, activate: true }, window, cx); }
             dock.set_shown(true, window, cx);
@@ -6471,6 +6973,7 @@ impl Desktop {
             return;
         };
         pane.update(cx, |draft, cx| draft.set_busy(true, cx));
+        let sent_attachment_ids = submission.attachment_ids.clone();
         let (sender, receiver) = futures::channel::oneshot::channel();
         let worker = std::thread::Builder::new()
             .name("monitter-draft-send".into())
@@ -6492,7 +6995,7 @@ impl Desktop {
                     }
                     service.invoke(
                         "send_message_fast",
-                        json!({"taskId":task_id,"text":submission.text,"attachmentIds":[]}),
+                        json!({"taskId":task_id,"text":submission.text,"attachmentIds":submission.attachment_ids}),
                     )?;
                     Ok(())
                 })();
@@ -6515,6 +7018,11 @@ impl Desktop {
                             draft.set_busy(false, cx);
                             draft.set_created_task_id(task_id.clone(), cx);
                             draft.set_error(result.as_ref().err().cloned(), cx);
+                            // Failed sends keep staged attachments for a retry
+                            // to the same created task.
+                            if result.is_ok() {
+                                draft.acknowledge_sent_attachments(&sent_attachment_ids, cx);
+                            }
                         });
                         if result.is_ok() {
                             if let Some(id) = &task_id { if view.draft_panes.borrow().contains_key(&draft_id) { view.window.pending_draft_chats.insert(id.clone(), draft_id.clone()); } }
@@ -6572,7 +7080,8 @@ fn main() {
             }
             chat::minimap_preference::initialize(cx);
             chat::composer_autohide_preference::initialize(cx);
-            #[cfg(feature = "performance-profiling")]
+            chat::composer_buttons_preference::initialize(cx);
+            #[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
             if workspace_window_preview::open_if_requested(cx) { return; }
             #[cfg(feature = "visual-export")]
             if git::open_preview_if_requested(cx) { return; }
@@ -6624,6 +7133,9 @@ fn main() {
                     show: false,
                     focus: false,
                     app_owns_titlebar_drag: true,
+                    app_id: Some(monitter_lib::experimental_desktop::APP_ID.into()),
+                    // Tiling compositors may ignore this; layouts still degrade below it.
+                    window_min_size: Some(size(gpui_kit::px(window_state::MIN_WINDOW_WIDTH), gpui_kit::px(window_state::MIN_WINDOW_HEIGHT))),
                     titlebar: Some(TitlebarOptions {
                         // Native window identity stays available to macOS and
                         // accessibility; the transparent titlebar hides its text.
@@ -6764,7 +7276,7 @@ fn main() {
                     });
                 });
             });
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let weak = desktop.downgrade();
                 cx.spawn(async move |cx| {
@@ -6781,9 +7293,22 @@ fn main() {
                         let Some(handle) = handle else { continue; };
                         let _ = handle.update(cx, |_, window, cx| {
                             let _ = weak.update(cx, |desktop, cx| {
-                                if desktop.closing || desktop.restart_close_request.as_ref()
-                                    .is_some_and(|current| current.token == request.token) { return; }
-                                desktop.restart_close_request = Some(request);
+                                if desktop.closing {
+                                    return;
+                                }
+                                let is_current = desktop.restart_close_request.as_ref()
+                                    .is_some_and(|current| current.token == request.token);
+                                if is_current {
+                                    // A hidden Wayland window may never render again after its
+                                    // asynchronous save. Resume the pending close from this poll.
+                                    if !cfg!(target_os = "linux") || !desktop.close_pending
+                                        || desktop.preferences_busy || desktop.lock_close_saving
+                                    {
+                                        return;
+                                    }
+                                } else {
+                                    desktop.restart_close_request = Some(request);
+                                }
                                 desktop.with_workspace_window(window, cx, |desktop, window, cx| {
                                     desktop.request_close(window, cx)
                                 });

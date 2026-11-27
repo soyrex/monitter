@@ -628,7 +628,13 @@ impl ChannelPane {
                 })),
         );
         if messages.is_empty() {
-            transcript = transcript.child("No messages in this channel yet.");
+            transcript = transcript.child(
+                div()
+                    .p(px(crate::design::space::INSET))
+                    .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                    .text_color(rgb(palette.muted))
+                    .child("No messages in this channel yet."),
+            );
         }
         transcript = transcript.child(
             list(list_state, move |index, _, _| {
@@ -705,10 +711,11 @@ impl Render for ChannelPane {
                 self.drafts.remove(&channel);
             }
         }
+        let palette = crate::design::palette(&self.snapshot["settings"], window.appearance());
+        let stacked = window.viewport_size().width < px(520.);
         let mut sidebar = div()
             .id("native-channel-list")
-            .w(px(220.))
-            .h_full()
+            .flex_shrink_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -738,6 +745,9 @@ impl Render for ChannelPane {
             self.render_channel(window, cx)
         } else {
             div()
+                .p(px(crate::design::space::INSET))
+                .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                .text_color(rgb(palette.muted))
                 .child("Select a channel or create one.")
                 .into_any_element()
         };
@@ -746,21 +756,23 @@ impl Render for ChannelPane {
             .flex_col()
             .flex_1()
             .min_w(px(0.))
-            .h_full()
+            .min_h(px(0.))
             .gap_2();
         if let Some(error) = &self.error {
-            content = content.child(div().text_color(rgb(0xf87171)).child(error.clone()));
+            content = content.child(div().text_color(rgb(palette.err())).child(error.clone()));
         }
         if let Some(notice) = &self.notice {
             content = content.child(notice.clone());
         }
-        div()
-            .flex()
-            .size_full()
-            .gap_3()
-            .p_4()
-            .child(sidebar)
-            .child(content.child(body))
+        if stacked {
+            sidebar = sidebar.w_full().max_h(px(140.));
+        } else {
+            sidebar = sidebar.w(px(220.)).max_w(relative(0.4)).h_full();
+        }
+        let root = div().flex().size_full().gap_3().p_4();
+        let root = if stacked { root.flex_col() } else { root };
+        root.child(sidebar)
+            .child(if stacked { content } else { content.h_full() }.child(body))
     }
 }
 

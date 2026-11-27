@@ -30,7 +30,7 @@ impl Element for ScrollEdgeFade {
         (self.child.request_layout(window, cx), ())
     }
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
         {
             // Layout/prepaint can update the handle's overflow and offset. Mark
             // both possible ramps before the child decides whether to use a
@@ -42,11 +42,11 @@ impl Element for ScrollEdgeFade {
             };
             window.with_content_mask(Some(mask), |window| self.child.prepaint(window, cx));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32")))]
         self.child.prepaint(window, cx);
     }
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
         {
             let offset = self.scroll.offset();
             let maximum = self.scroll.max_offset();
@@ -62,7 +62,7 @@ impl Element for ScrollEdgeFade {
             };
             window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32")))]
         self.child.paint(window, cx);
     }
 }
@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(hidden_edges(px(-50.), px(0.)), (false, false));
     }
     #[::core::prelude::v1::test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_arch = "wasm32"))]
     fn horizontal_mask_preserves_alpha_edges_through_nested_clips_and_scale() {
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(40.)));
         let mask = ContentMask::horizontal_fade_edges(bounds, px(0.), px(20.));

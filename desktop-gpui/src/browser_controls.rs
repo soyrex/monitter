@@ -392,7 +392,7 @@ mod native {
     }
 
     impl Controls {
-        pub(super) fn install(view: &wry::WebView) -> (Self, UnboundedReceiver<BrowserControlAction>) {
+        pub(super) fn install(view: &gpui_wry::NativeWebView) -> (Self, UnboundedReceiver<BrowserControlAction>) {
             let mtm = MainThreadMarker::new().expect("Browser controls use the AppKit main thread");
             let browser = view.webview();
             let (action_sender, action_receiver) = mpsc::unbounded();
@@ -581,7 +581,7 @@ pub(super) struct BrowserControls {
 }
 
 impl BrowserControls {
-    pub(super) fn install(view: &wry::WebView) -> (Self, futures::channel::mpsc::UnboundedReceiver<BrowserControlAction>) {
+    pub(super) fn install(view: &gpui_wry::NativeWebView) -> (Self, futures::channel::mpsc::UnboundedReceiver<BrowserControlAction>) {
         #[cfg(target_os = "macos")]
         {
             let (native, receiver) = native::Controls::install(view);

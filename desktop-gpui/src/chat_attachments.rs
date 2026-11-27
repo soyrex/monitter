@@ -9,7 +9,7 @@ use gpui_kit::{
     *,
 };
 use monitter_lib::experimental_desktop::{
-    DesktopService, NativeAttachmentDraft, NativeAttachmentRef, ReadAttachmentFile,
+    Attachment, DesktopService, NativeAttachmentDraft, NativeAttachmentRef, ReadAttachmentFile,
 };
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
@@ -41,8 +41,8 @@ pub(super) fn image_thumbnail(
 const MAX_FILE: usize = 20 * 1024 * 1024;
 const MAX_REPLY_TEXT: usize = 8 * 1024 * 1024;
 const MAX_PREVIEW: usize = 256 * 1024;
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct AttachmentScope {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttachmentScope {
     pub host_id: String,
     pub cwd: String,
 }
@@ -51,7 +51,77 @@ impl AttachmentScope {
         !self.host_id.is_empty() && !self.cwd.is_empty()
     }
 }
-pub(super) struct AttachmentDraft {
+/// Who the backend should register a picked file for. A saved chat uses its
+/// task; an unsent draft uses its agent and optional project, and the backend
+/// derives the host/folder from them. Both paths check the captured scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentDestination {
+    Task(String),
+    Draft {
+        agent_id: String,
+        project_id: Option<String>,
+    },
+}
+impl AttachmentDestination {
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::Task(task_id) => !task_id.is_empty(),
+            Self::Draft { agent_id, .. } => !agent_id.is_empty(),
+        }
+    }
+}
+fn store_file(
+    service: &DesktopService,
+    destination: &AttachmentDestination,
+    scope: &AttachmentScope,
+    file: ReadAttachmentFile,
+    preview_data_url: Option<String>,
+) -> Result<Attachment, String> {
+    match destination {
+        AttachmentDestination::Task(task_id) => service.store_selected_attachment(
+            task_id,
+            &scope.host_id,
+            &scope.cwd,
+            file,
+            preview_data_url,
+        ),
+        AttachmentDestination::Draft {
+            agent_id,
+            project_id,
+        } => service.store_selected_draft_attachment(
+            agent_id,
+            project_id.as_deref(),
+            &scope.host_id,
+            &scope.cwd,
+            file,
+            preview_data_url,
+        ),
+    }
+}
+/// Validate saved display metadata without trusting it for file access.
+/// Shared by task preference restore and the native draft-form store.
+pub(crate) fn valid_attachment_refs(refs: &[NativeAttachmentRef]) -> bool {
+    let mut seen = HashSet::new();
+    refs.iter().all(|attachment| {
+        let valid_name = !attachment.name.is_empty()
+            && attachment.name.len() <= 120
+            && attachment.name != "."
+            && attachment.name != ".."
+            && attachment
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '));
+        !attachment.id.is_empty()
+            && attachment.id.len() <= 256
+            && !attachment.id.chars().any(char::is_control)
+            && seen.insert(attachment.id.as_str())
+            && valid_name
+            && attachment.mime_type.len() <= 256
+            && !attachment.mime_type.chars().any(char::is_control)
+            && attachment.size <= MAX_FILE as u64
+    })
+}
+pub(crate) struct AttachmentDraft {
     pub id: String,
     pub name: String,
     pub mime_type: String,
@@ -214,12 +284,15 @@ fn persistence_scope_matches(
         && current_scope.cwd == saved_scope.cwd
 }
 #[derive(Clone)]
-pub(super) enum AttachmentEvent {
+pub(crate) enum AttachmentEvent {
     Changed,
 }
-pub(super) struct ChatAttachments {
+pub(crate) struct ChatAttachments {
     service: DesktopService,
-    task_id: String,
+    destination: AttachmentDestination,
+    /// A known destination the backend cannot register files for yet (for
+    /// example, a draft's custom working folder). Attaching stays disabled.
+    unavailable: Option<String>,
     scope: AttachmentScope,
     scope_resolved: bool,
     drafts: Vec<AttachmentDraft>,
@@ -238,10 +311,18 @@ pub(super) struct ChatAttachments {
 impl EventEmitter<AttachmentEvent> for ChatAttachments {}
 impl ChatAttachments {
     pub fn new(service: DesktopService, task_id: String, scope: AttachmentScope) -> Self {
+        Self::for_destination(service, AttachmentDestination::Task(task_id), scope)
+    }
+    pub(crate) fn for_destination(
+        service: DesktopService,
+        destination: AttachmentDestination,
+        scope: AttachmentScope,
+    ) -> Self {
         let scope_resolved = scope.is_resolved();
         Self {
             service,
-            task_id,
+            destination,
+            unavailable: None,
             scope,
             scope_resolved,
             drafts: vec![],
@@ -258,7 +339,7 @@ impl ChatAttachments {
             paste_wait_timer: None,
         }
     }
-    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
         }
@@ -285,7 +366,7 @@ impl ChatAttachments {
     }
     /// Safe preference projection: registered IDs and display metadata only.
     /// The task UUID is the containing NativePreferenceData map key.
-    pub(super) fn persistence_snapshot(&self) -> NativeAttachmentDraft {
+    pub(crate) fn persistence_snapshot(&self) -> NativeAttachmentDraft {
         NativeAttachmentDraft {
             host_id: self.scope.host_id.clone(),
             cwd: self.scope.cwd.clone(),
@@ -317,45 +398,65 @@ impl ChatAttachments {
         {
             return false;
         }
-        let mut seen = HashSet::new();
-        let restored = saved
+        self.restore_refs(saved, cx)
+    }
+    fn restore_refs(&mut self, saved: &NativeAttachmentDraft, cx: &mut Context<Self>) -> bool {
+        if !valid_attachment_refs(&saved.attachments) {
+            return false;
+        }
+        self.drafts = saved
             .attachments
             .iter()
-            .map(|attachment| {
-                let valid_name = !attachment.name.is_empty()
-                    && attachment.name.len() <= 120
-                    && attachment.name != "."
-                    && attachment.name != ".."
-                    && attachment
-                        .name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '));
-                let size = usize::try_from(attachment.size).ok()?;
-                if attachment.id.is_empty()
-                    || !seen.insert(attachment.id.as_str())
-                    || !valid_name
-                    || attachment.mime_type.len() > 256
-                    || attachment.mime_type.chars().any(char::is_control)
-                    || size > MAX_FILE
-                {
-                    return None;
-                }
-                Some(AttachmentDraft {
-                    id: attachment.id.clone(),
-                    name: attachment.name.clone(),
-                    mime_type: attachment.mime_type.clone(),
-                    size,
-                    preview: None,
-                })
+            .map(|attachment| AttachmentDraft {
+                id: attachment.id.clone(),
+                name: attachment.name.clone(),
+                mime_type: attachment.mime_type.clone(),
+                size: attachment.size as usize,
+                preview: None,
             })
-            .collect::<Option<Vec<_>>>();
-        let Some(restored) = restored else {
-            return false;
-        };
-        self.drafts = restored;
-        if self.service.workspace_commands_ready() { self.restore_thumbnails(cx); }
+            .collect();
+        if self.service.workspace_commands_ready() {
+            self.restore_thumbnails(cx);
+        }
         cx.notify();
         true
+    }
+    /// Replace an unsent draft form's references with a saved projection. The
+    /// refs are restored only into the identical resolved host/folder; this is
+    /// silent so restoring a form cannot enqueue its own autosave.
+    pub(crate) fn replace_draft_refs(
+        &mut self,
+        saved: Option<&NativeAttachmentDraft>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.pending && self.scope_resolved {
+            return Err("Cannot restore attachments while an attachment is being added.".into());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
+        self.drafts.clear();
+        self.entrances.clear();
+        self.touched = false;
+        self.error = None;
+        self.notice = None;
+        let Some(saved) = saved.filter(|saved| !saved.attachments.is_empty()) else {
+            cx.notify();
+            return Ok(());
+        };
+        if !self.scope_resolved
+            || self.scope.host_id != saved.host_id
+            || self.scope.cwd != saved.cwd
+        {
+            cx.notify();
+            return Err(
+                "Saved attachments belong to a different host or folder and were not restored."
+                    .into(),
+            );
+        }
+        if !self.restore_refs(saved, cx) {
+            return Err("Saved attachment references are invalid and were not restored.".into());
+        }
+        Ok(())
     }
     /// Initial authoritative scope setup is not a user deletion. Recover saved
     /// refs once, only after unlock and before attachment commands are enabled.
@@ -366,11 +467,15 @@ impl ChatAttachments {
         saved: &NativeAttachmentDraft,
         cx: &mut Context<Self>,
     ) -> Option<NativeAttachmentDraft> {
-        if self.pending { return None; }
+        if self.pending {
+            return None;
+        }
         if !persistence_scope_matches(current_task, saved_task, &self.scope, saved) {
             // Keep unmatched saved refs in preferences; never expose them under
             // another host/folder or interpret an automatic scope reset as removal.
-            if self.drafts.is_empty() { self.touched = false; }
+            if self.drafts.is_empty() {
+                self.touched = false;
+            }
             return None;
         }
         let mut merged = saved.clone();
@@ -390,7 +495,7 @@ impl ChatAttachments {
         self.touched = was_touched && !previous.is_empty();
         Some(self.persistence_snapshot())
     }
-    pub(super) fn startup_service_ready(&self, cx: &mut Context<Self>) {
+    pub(crate) fn startup_service_ready(&self, cx: &mut Context<Self>) {
         self.restore_thumbnails(cx);
     }
     fn restore_thumbnails(&self, cx: &mut Context<Self>) {
@@ -466,7 +571,7 @@ impl ChatAttachments {
         }
     }
     /// Draft visibility follows staged files/uploads, not connection readiness.
-    pub(super) fn has_draft(&self) -> bool {
+    pub(crate) fn has_draft(&self) -> bool {
         self.pending || !self.drafts.is_empty()
     }
     pub fn pending(&self) -> bool {
@@ -505,9 +610,8 @@ impl ChatAttachments {
         self.touched |= had_drafts;
         self.pending = false;
         self.error = None;
-        self.notice = had_drafts.then(|| {
-            "Attachments from the previous folder were removed from this draft.".into()
-        });
+        self.notice = had_drafts
+            .then(|| "Attachments from the previous folder were removed from this draft.".into());
         if had_drafts {
             self.changed(cx);
         } else {
@@ -515,6 +619,45 @@ impl ChatAttachments {
             // draft before preference hydration has had a chance to run.
             cx.notify();
         }
+    }
+    /// Retarget a draft (for example after its agent/project changed, or once
+    /// its task exists). Staged references follow the same rules as
+    /// `set_scope`: they survive only when the host/folder is unchanged.
+    pub(crate) fn set_destination(
+        &mut self,
+        destination: AttachmentDestination,
+        scope: AttachmentScope,
+        unavailable: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.destination != destination {
+            self.destination = destination;
+            // In-flight results captured the previous destination.
+            self.generation = self.generation.wrapping_add(1);
+            self.pending = false;
+            self.paste_wait_notice = None;
+            self.paste_wait_timer = None;
+            cx.notify();
+        }
+        if self.unavailable != unavailable {
+            self.unavailable = unavailable;
+            cx.notify();
+        }
+        self.set_scope(scope, cx);
+    }
+    /// Stage an already-registered reference without touching the backend.
+    #[cfg(test)]
+    pub(crate) fn stage_registered_for_test(&mut self, id: &str, name: &str) {
+        self.push_ready(AttachmentDraft {
+            id: id.into(),
+            name: name.into(),
+            mime_type: "text/plain".into(),
+            size: 4,
+            preview: None,
+        });
+    }
+    pub(crate) fn unavailable_reason(&self) -> Option<&str> {
+        self.unavailable.as_deref()
     }
     pub fn acknowledge(&mut self, ids: &[String], cx: &mut Context<Self>) {
         let ids = ids.iter().collect::<HashSet<_>>();
@@ -533,7 +676,11 @@ impl ChatAttachments {
         if !self.scope_resolved || !self.service.workspace_commands_ready() || self.pending {
             return;
         }
-        if self.scope.host_id.is_empty() || self.scope.cwd.is_empty() || self.task_id.is_empty() {
+        if self.scope.host_id.is_empty()
+            || self.scope.cwd.is_empty()
+            || !self.destination.is_ready()
+            || self.unavailable.is_some()
+        {
             self.error = Some("This chat has no available attachment destination.".into());
             self.changed(cx);
             return;
@@ -550,10 +697,10 @@ impl ChatAttachments {
         self.error = None;
         self.notice = None;
         let generation = self.generation;
-        let task_id = self.task_id.clone();
+        let destination = self.destination.clone();
         let scope = self.scope.clone();
         let service = self.service.clone();
-        let store_task_id = task_id.clone();
+        let store_destination = destination.clone();
         let store_scope = scope.clone();
         let text = text.to_owned();
         let (sender, receiver) = futures::channel::oneshot::channel();
@@ -562,14 +709,7 @@ impl ChatAttachments {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let file = message_text_attachment(filename, &text);
-                let stored = service
-                    .store_selected_attachment(
-                        &store_task_id,
-                        &store_scope.host_id,
-                        &store_scope.cwd,
-                        file,
-                        None,
-                    )
+                let stored = store_file(&service, &store_destination, &store_scope, file, None)
                     .and_then(|stored| {
                         serde_json::to_value(stored).map_err(|error| error.to_string())
                     })
@@ -589,7 +729,10 @@ impl ChatAttachments {
                 Err("The message attachment worker stopped before saving the attachment.".into())
             });
             let _ = view.update(cx, |view, cx| {
-                if view.generation != generation || view.task_id != task_id || view.scope != scope {
+                if view.generation != generation
+                    || view.destination != destination
+                    || view.scope != scope
+                {
                     return;
                 }
                 view.pending = false;
@@ -648,11 +791,14 @@ impl ChatAttachments {
     }
     /// Consume native image paste payloads; ordinary text keeps the input's
     /// default paste behavior. Encoding and registration run away from the UI.
-    pub(super) fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         if !self.scope_resolved || !self.service.workspace_commands_ready() {
             // Consume image paste without cloning/encoding/registering it.
             // Ordinary text keeps the editor's default paste behavior.
-            return item.entries().iter().any(|entry| matches!(entry, ClipboardEntry::Image(_)));
+            return item
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, ClipboardEntry::Image(_)));
         }
         let Some(image) = item.entries().iter().find_map(|entry| match entry {
             ClipboardEntry::Image(image) => Some(image.clone()),
@@ -664,8 +810,11 @@ impl ChatAttachments {
             self.show_paste_wait_notice(cx);
             return true;
         }
-        if !self.can_choose() || self.task_id.is_empty() {
-            self.error = Some("This chat has no available attachment destination.".into());
+        if !self.can_choose() {
+            self.error =
+                Some(self.unavailable.clone().unwrap_or_else(|| {
+                    "This chat has no available attachment destination.".into()
+                }));
             self.changed(cx);
             return true;
         }
@@ -673,18 +822,18 @@ impl ChatAttachments {
         self.error = None;
         self.notice = None;
         let generation = self.generation;
-        let task_id = self.task_id.clone();
+        let destination = self.destination.clone();
         let scope = self.scope.clone();
         let service = self.service.clone();
-        let worker_task_id = task_id.clone();
+        let worker_destination = destination.clone();
         let worker_scope = scope.clone();
         let task = cx.background_executor().spawn(async move {
             let file = clipboard_image_file(&image)?;
             let preview = inline_preview(&file.mime_type, &file.data_base64);
-            let stored = service.store_selected_attachment(
-                &worker_task_id,
-                &worker_scope.host_id,
-                &worker_scope.cwd,
+            let stored = store_file(
+                &service,
+                &worker_destination,
+                &worker_scope,
                 file,
                 preview.as_ref().map(|(url, _)| url.clone()),
             )?;
@@ -696,7 +845,10 @@ impl ChatAttachments {
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
-                if view.generation != generation || view.task_id != task_id || view.scope != scope {
+                if view.generation != generation
+                    || view.destination != destination
+                    || view.scope != scope
+                {
                     return;
                 }
                 view.pending = false;
@@ -713,7 +865,7 @@ impl ChatAttachments {
         self.changed(cx);
         true
     }
-    pub(super) fn choose(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn choose(&mut self, cx: &mut Context<Self>) {
         if !self.can_choose() {
             return;
         }
@@ -762,7 +914,7 @@ impl ChatAttachments {
         .detach();
         self.changed(cx);
     }
-    pub(super) fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !self.can_choose() || paths.is_empty() {
             return;
         }
@@ -770,7 +922,7 @@ impl ChatAttachments {
         self.error = None;
         self.notice = None;
         let generation = self.generation;
-        let task_id = self.task_id.clone();
+        let destination = self.destination.clone();
         let scope = self.scope.clone();
         let service = self.service.clone();
         cx.spawn(async move |view, cx| {
@@ -791,7 +943,7 @@ impl ChatAttachments {
                     break;
                 };
                 let service = service.clone();
-                let task_id = task_id.clone();
+                let destination = destination.clone();
                 let scope = scope.clone();
                 let task = cx.background_executor().spawn(async move {
                     // Read only paths explicitly selected in the picker or dropped onto this pane.
@@ -802,13 +954,7 @@ impl ChatAttachments {
                     }
                     let preview = inline_preview(&file.mime_type, encoded);
                     let preview_url = preview.as_ref().map(|(url, _)| url.clone());
-                    let stored = service.store_selected_attachment(
-                        &task_id,
-                        &scope.host_id,
-                        &scope.cwd,
-                        file,
-                        preview_url,
-                    )?;
+                    let stored = store_file(&service, &destination, &scope, file, preview_url)?;
                     let stored = serde_json::to_value(stored).map_err(|error| error.to_string())?;
                     stored_draft(stored, preview.map(|(_, image)| image))
                 });
@@ -839,9 +985,14 @@ impl ChatAttachments {
         .detach();
         self.changed(cx);
     }
-    pub(super) fn can_choose(&self) -> bool {
-        self.scope_resolved && self.service.workspace_commands_ready() && !self.pending
-            && !self.task_id.is_empty() && !self.scope.host_id.is_empty() && !self.scope.cwd.is_empty()
+    pub(crate) fn can_choose(&self) -> bool {
+        self.scope_resolved
+            && self.service.workspace_commands_ready()
+            && !self.pending
+            && self.unavailable.is_none()
+            && self.destination.is_ready()
+            && !self.scope.host_id.is_empty()
+            && !self.scope.cwd.is_empty()
     }
 }
 impl Render for ChatAttachments {
@@ -1010,7 +1161,12 @@ impl Render for ChatAttachments {
             panel = panel.child(
                 div()
                     .text_size(px(12. * font_ratio))
-                    .text_color(rgb(0xf87171))
+                    .text_color(rgb(crate::custom_theme_render::ui(
+                        crate::custom_theme_render::dark(),
+                        "error",
+                    )
+                    .or_else(|| crate::design::monarchy_colors().map(|theme| theme.red))
+                    .unwrap_or(0xf87171)))
                     .child(error.clone()),
             );
         }
@@ -1151,9 +1307,7 @@ mod native_scope_tests {
     use monitter_lib::experimental_desktop::DesktopService;
 
     #[gpui_kit::test]
-    fn transient_missing_destination_keeps_attachments_without_a_warning(
-        cx: &mut TestAppContext,
-    ) {
+    fn transient_missing_destination_keeps_attachments_without_a_warning(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             let original = AttachmentScope {

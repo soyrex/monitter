@@ -18,6 +18,7 @@ struct Presentation {
     titles: HashMap<String, String>,
     palette: Palette,
     animation: native_motion::ActivityAnimation,
+    extent: native_motion::ActivityExtent,
     motion: bool,
 }
 impl Presentation {
@@ -36,6 +37,9 @@ impl Presentation {
             palette,
             animation: native_motion::ActivityAnimation::from_snapshot(
                 snapshot["settings"]["activityAnimation"].as_str(),
+            ),
+            extent: native_motion::ActivityExtent::new(
+                snapshot["settings"]["activityAnimationExtent"].as_i64(),
             ),
             motion: native_motion::motion_allowed(),
         }
@@ -98,6 +102,12 @@ pub fn sync_cached(snapshot: &std::rc::Rc<Value>, palette: Palette, cx: &mut App
             if effects.source.borrow().ptr_eq(&std::rc::Rc::downgrade(snapshot)) { return true; }
             if presentation.animation != native_motion::ActivityAnimation::from_snapshot(
                 snapshot["settings"]["activityAnimation"].as_str()) {
+                return false;
+            }
+            if presentation.extent
+                != native_motion::ActivityExtent::new(
+                    snapshot["settings"]["activityAnimationExtent"].as_i64(),
+                ) {
                 return false;
             }
             let mut titles = 0;
@@ -222,8 +232,9 @@ fn update_existing_fields(presentation: &Presentation, cx: &mut App) {
             let changed =
                 field.set_config(layout, mirror, presentation.palette, presentation.motion && surface_visible);
             let animation_changed = field.set_animation(presentation.animation);
+            let extent_changed = field.set_extent(presentation.extent);
             let transition = field.set_visible(desired);
-            if changed || animation_changed || transition.is_some() {
+            if changed || animation_changed || extent_changed || transition.is_some() {
                 cx.notify();
             }
             (
@@ -377,8 +388,12 @@ fn for_task_scoped(
     if !effect_is_desired(presentation, &effects.naming, task, layout) {
         return None;
     }
-    let (palette, motion, animation) =
-        (presentation.palette, presentation.motion, presentation.animation);
+    let (palette, motion, animation, extent) = (
+        presentation.palette,
+        presentation.motion,
+        presentation.animation,
+        presentation.extent,
+    );
     let anchor = if matches!(layout, SparkleLayout::Tab | SparkleLayout::Header | SparkleLayout::HeaderWash | SparkleLayout::DockWash) {
         anchor_key.as_ref().map(|key| {
             cx.global_mut::<Effects>()
@@ -404,6 +419,7 @@ fn for_task_scoped(
         field.set_anchor(anchor);
         field.set_obscured(obscured);
         field.set_animation(animation);
+        field.set_extent(extent);
         field
     });
     let change = field.update(cx, |field, cx| {

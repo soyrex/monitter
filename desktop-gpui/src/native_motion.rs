@@ -115,6 +115,7 @@ fn read_saved_preference() -> MotionPreference {
 }
 
 fn selected() -> MotionPreference {
+    if let Some(mode) = crate::custom_theme_live::device("motion").as_ref().and_then(|v| v.as_str()).and_then(MotionPreference::parse) { return mode; }
     preference_from_byte(
         CURRENT
             .get_or_init(|| AtomicU8::new(read_saved_preference() as u8))
@@ -180,7 +181,7 @@ fn observe_system_motion(cx: &mut App) {
 }
 
 /// Deterministic, in-memory motion policy for the isolated native fixture.
-#[cfg(feature = "performance-profiling")]
+#[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
 pub(crate) fn initialize_for_ui_fixture(cx: &mut App) {
     let mode = MotionPreference::On;
     CURRENT
@@ -191,7 +192,7 @@ pub(crate) fn initialize_for_ui_fixture(cx: &mut App) {
 }
 
 /// Fixture-only policy changes never persist a profile preference.
-#[cfg(feature = "performance-profiling")]
+#[cfg(any(feature = "visual-export", feature = "performance-profiling"))]
 pub(crate) fn set_preference_for_ui_fixture(mode: MotionPreference, cx: &mut App) {
     CURRENT
         .get_or_init(|| AtomicU8::new(mode as u8))
@@ -210,10 +211,15 @@ pub(crate) fn set_preference_for_ui_fixture(mode: MotionPreference, cx: &mut App
 pub fn set_preference(mode: MotionPreference, cx: &mut App) {
     let current = CURRENT.get_or_init(|| AtomicU8::new(read_saved_preference() as u8));
     current.store(mode as u8, Ordering::Release);
+    refresh_overlay(cx);
+    save_async(mode);
+}
+
+pub(crate) fn refresh_overlay(cx: &mut App) {
+    let mode = selected();
     apply_gpui_policy(mode, cx);
     cx.set_global(MotionSelection(mode));
     crate::activity_effects::sync_motion(cx);
-    save_async(mode);
 }
 
 fn apply_gpui_policy(mode: MotionPreference, cx: &mut App) {
@@ -229,41 +235,68 @@ fn apply_gpui_policy(mode: MotionPreference, cx: &mut App) {
     cx.set_reduce_motion(!allowed_for(mode, SYSTEM_REDUCED.load(Ordering::Acquire)));
 }
 
+pub(crate) fn set_preference_confirmed(mode: MotionPreference, cx: &mut App) -> gpui_kit::Task<Result<(), String>> {
+    CURRENT.get_or_init(|| AtomicU8::new(read_saved_preference() as u8)).store(mode as u8, Ordering::Release);
+    refresh_overlay(cx);
+    let generation = SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    cx.background_executor().spawn(async move { write_preference(mode, generation) })
+}
+
+fn write_preference(mode: MotionPreference, generation: u64) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().map_err(|_| "Could not save motion preference.".to_owned())?;
+    if SAVE_GENERATION.load(Ordering::SeqCst) != generation { return Err("Motion preference change was superseded.".into()); }
+    let directory = monitter_lib::experimental_desktop::profile_dir()?;
+    let temp = directory.join(format!(".{PREFERENCE_FILE}.{}.{}.tmp", std::process::id(), generation));
+    let target = directory.join(PREFERENCE_FILE);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(format!("{}\n", mode.id()).as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result.map_err(|_| "Could not save motion preference.".to_owned())?;
+    if SAVE_GENERATION.load(Ordering::SeqCst) != generation { return Err("Motion preference change was superseded.".into()); }
+    Ok(())
+}
+
 fn save_async(mode: MotionPreference) {
     let generation = SAVE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = thread::Builder::new()
-        .name("gpui-native-motion-preference".into())
-        .stack_size(STACK_SIZE)
-        .spawn(move || {
-            let Ok(_guard) = SAVE_LOCK.lock() else { return };
-            if SAVE_GENERATION.load(Ordering::SeqCst) != generation {
-                return;
-            }
-            let Ok(directory) = monitter_lib::experimental_desktop::profile_dir() else {
-                return;
-            };
-            let temp = directory.join(format!(
-                ".{PREFERENCE_FILE}.{}.{}.tmp",
-                std::process::id(),
-                generation
-            ));
-            let target = directory.join(PREFERENCE_FILE);
-            let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
-                return;
-            };
-            let written = file
-                .write_all(format!("{}\n", mode.id()).as_bytes())
-                .is_ok()
-                && file.sync_all().is_ok();
-            drop(file);
-            if written {
-                if std::fs::rename(&temp, target).is_err() {
-                    let _ = std::fs::remove_file(temp);
-                }
-            } else {
-                let _ = std::fs::remove_file(temp);
-            }
-        });
+    let _ = thread::Builder::new().name("gpui-native-motion-preference".into()).stack_size(STACK_SIZE)
+        .spawn(move || { let _ = write_preference(mode, generation); });
+}
+
+/// Vertical share of the pane that the working animation occupies, in percent.
+///
+/// The animation area is the bottom slice of the pane. A larger extent gives the
+/// effect more room to read as motion; the effect fades out inside that area
+/// exactly as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityExtent(i64);
+
+impl ActivityExtent {
+    /// Smallest supported share of the pane.
+    pub const MIN: i64 = 20;
+    /// Largest supported share of the pane.
+    pub const MAX: i64 = 90;
+    /// Default share of the pane.
+    pub const DEFAULT: i64 = 20;
+
+    /// Clamp a saved or proposed value into the supported range. A missing or
+    /// malformed value keeps the default.
+    pub fn new(value: Option<i64>) -> Self {
+        Self(value.unwrap_or(Self::DEFAULT).clamp(Self::MIN, Self::MAX))
+    }
+
+    /// The share in percent.
+    pub fn percent(self) -> i64 {
+        self.0
+    }
+
+    /// The share as a fraction of the pane height.
+    pub fn fraction(self) -> f32 {
+        self.0 as f32 / 100.
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -586,7 +586,7 @@ impl chat::ChatPane {
                             Err(error) => card = card.child(error),
                             Ok(fields) => {
                                 if fields.is_empty() {
-                                    card = card.child("No fields are required. Submit response continues this request; Cancel declines it.");
+                                    card = card.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("No fields are required. Submit response continues this request; Cancel declines it."));
                                 }
                                 for (name, schema) in fields {
                                     let key = (id.clone(), name.clone());
@@ -840,7 +840,7 @@ impl chat::ChatPane {
         }
         if user_questions {
             if let Some(error) = &self.error {
-                panel = panel.child(div().text_color(rgb(0xdc6262)).child(error.clone()));
+                panel = panel.child(div().text_color(rgb(palette.err())).child(error.clone()));
             }
             return panel.into_any_element();
         }

@@ -15,3 +15,8 @@ pub(crate) mod globals;
 pub(crate) mod layers;
 pub(crate) mod pass_state;
 pub(crate) mod rounded_clip;
+
+pub(crate) mod alpha_fade;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod backdrop_blur;

@@ -4,7 +4,7 @@ use crate::design::ui_scaled_px as px;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     component::{
-        ActiveTheme, Icon, Selectable as _, Sizable as _,
+        ActiveTheme, Icon, Selectable as _, Sizable as _, ThemeStyled as _,
         button::*,
         input::{Enter as InputEnter, Escape as InputEscape, Input, InputEvent, InputState},
     },
@@ -15,6 +15,19 @@ use std::{collections::{HashMap, HashSet}, sync::Arc};
 #[path = "palette_search.rs"]
 mod palette_search;
 use palette_search::PaletteSearch;
+
+/// Fixed chrome around the result list (header, search, filters, footer and
+/// a small bottom margin), in design pixels.
+const PALETTE_CHROME_HEIGHT: f32 = 176.;
+/// Top inset of the palette overlay and the height of its result list for a
+/// window of `viewport_height`. Short windows shrink the inset first, then the
+/// list (to a 96 design-pixel floor) so the search field and footer stay visible.
+pub fn palette_layout(viewport_height: Pixels) -> (Pixels, Pixels) {
+    let viewport_height = viewport_height.max(Pixels::ZERO);
+    let top = px(80.).min(viewport_height * 0.08);
+    let list = px(348.).min((viewport_height - top - px(PALETTE_CHROME_HEIGHT)).max(px(96.)));
+    (top, list)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteMode {
@@ -571,11 +584,13 @@ impl CommandPalette {
     }
 }
 impl Render for CommandPalette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
             return div().into_any_element();
         }
         let weak = cx.weak_entity();
+        let viewport_height = window.viewport_size().height;
+        let (palette_top, list_height) = palette_layout(viewport_height);
         // Rows need presentation metadata only; content snapshots can be large.
         let entries: Vec<_> = self
             .entries
@@ -596,7 +611,6 @@ impl Render for CommandPalette {
         let snippets = self.search.snippets().clone();
         let visible = self.visible.clone();
         let selected = self.selected;
-        let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
@@ -715,7 +729,7 @@ impl Render for CommandPalette {
                 })
                 .collect::<Vec<_>>()
         })
-        .h(px(348.))
+        .h(list_height)
         .w_full()
         .track_scroll(&self.scroll);
         let items = ScrollEdgeFade::new(
@@ -771,15 +785,15 @@ impl Render for CommandPalette {
             .id("native-command-palette")
             .w(px(660.))
             .max_w_full()
+            // Never extend past the window bottom below the overlay inset.
+            .max_h((viewport_height - palette_top).max(Pixels::ZERO))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(13.))
-            .border_1()
-            .border_color(border)
-            .shadow_lg()
-            .bg(background)
-            .text_color(foreground)
+            // Same blurred menu surface, theme ring and elevation as every
+            // other popup; the window background token is clear in Omarchy mode.
+            .popover_style(cx)
+            .rounded(px(crate::design::radius::MODAL))
             .capture_action(cx.listener(|palette, _: &InputEscape, window, cx| {
                 // Bound input actions run before low-level key listeners.
                 // Stop Escape before it clears the input's marked text and
@@ -841,7 +855,7 @@ impl Render for CommandPalette {
             .when(self.visible.is_empty(), |panel| {
                 panel.child(
                     div()
-                        .h(px(348.))
+                        .h(list_height)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -889,6 +903,28 @@ mod tests {
             disabled,
             checked: None,
             keyboard_hint: None,
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn palette_layout_keeps_search_and_footer_inside_short_windows() {
+        use super::{PALETTE_CHROME_HEIGHT, palette_layout, px};
+        let (top, list) = palette_layout(px(1000.));
+        assert_eq!((top, list), (px(80.), px(348.)), "tall windows keep the original geometry");
+        for height in [480., 320.] {
+            let viewport = px(height);
+            let (top, list) = palette_layout(viewport);
+            assert!(top <= px(80.) && top >= gpui_kit::Pixels::ZERO);
+            assert!(list >= px(96.) && list <= px(348.));
+            assert!(
+                top + list + px(PALETTE_CHROME_HEIGHT) <= viewport + gpui_kit::px(0.5),
+                "palette must fit a {height}px window"
+            );
+        }
+        // Degenerate windows never produce negative sizes.
+        for height in [0., 50., f32::from(px(96.))] {
+            let (top, list) = palette_layout(px(height));
+            assert!(top >= gpui_kit::Pixels::ZERO);
+            assert_eq!(list, px(96.));
         }
     }
     #[::core::prelude::v1::test]

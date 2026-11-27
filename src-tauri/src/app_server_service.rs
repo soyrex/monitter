@@ -394,11 +394,12 @@ impl Service {
         let subagent_updates = parsed
             .event
             .as_ref()
-            .filter(|(kind, _, _)| kind == "subagent")
+            .filter(|(kind, _, _)| kind == "subagent" || kind == "claude_result")
             .and_then(|(_, _, detail)| serde_json::from_str(detail).ok())
             .map(|value: Value| {
                 let mut updates = crate::runner::parse_codex_subagent_updates(&value, task_id);
                 updates.extend(crate::runner::parse_acp_subagent_updates(&value, task_id));
+                updates.extend(crate::runner::parse_claude_subagent_updates(&value, task_id));
                 updates
             })
             .unwrap_or_default();
@@ -443,11 +444,13 @@ impl Service {
             };
             let mut assigned = false;
             for update in subagent_updates {
+                if parsed.event.as_ref().is_some_and(|(kind, _, _)| kind == "claude_result")
+                    && !data.snapshot.subagent_sessions.iter().any(|row| row.id == update.id && row.parent_task_id == task_id) { continue; }
                 assigned |= upsert_task_subagent_session(
                     &mut data.snapshot, update, observed_at,
                 );
             }
-            if let Some((kind, title, detail)) = parsed.event {
+            if let Some((kind, title, detail)) = parsed.event.filter(|(kind, _, _)| kind != "claude_result") {
                 if kind == "computer_image" {
                     match attachments::generated_image(&detail) {
                         Ok(image) => {

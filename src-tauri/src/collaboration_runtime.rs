@@ -95,9 +95,11 @@ impl Service {
             .iter()
             .find(|agent| agent.id == task.agent_id)
             .ok_or("Agent was not found.")?;
-        if !agent.collaboration_enabled {
-            return Ok(None);
-        }
+        let enabled_tools: Vec<String> = if agent.collaboration_enabled {
+            crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect()
+        } else {
+            ["interface_settings_get", "interface_settings_update"].into_iter().chain(crate::interface_themes::TOOLS.iter().copied()).map(str::to_owned).collect()
+        };
         if task.status != "running" || self.stopping.load(Ordering::Acquire) {
             return Err("The turn ended before collaboration tools could start.".into());
         }
@@ -107,16 +109,15 @@ impl Service {
             .lock()
             .map_err(|_| "Collaboration grant lock failed.")?;
         if let Some(grant) = grants.get(task_id) {
-            return Ok(Some(grant.clone()));
+            if grant.enabled_tools == enabled_tools { return Ok(Some(grant.clone())); }
         }
         let broker = self
             .collaboration
             .lock()
             .map_err(|_| "Collaboration broker lock failed.")?;
-        let grant = broker
-            .as_ref()
-            .ok_or("Collaboration broker is unavailable.")?
-            .session(task_id);
+        let broker = broker.as_ref().ok_or("Collaboration broker is unavailable.")?;
+        if let Some(old) = grants.remove(task_id) { broker.revoke(&old.token); }
+        let grant = broker.session(task_id, enabled_tools);
         grants.insert(task_id.into(), grant.clone());
         Ok(Some(grant))
     }
@@ -218,7 +219,7 @@ impl Service {
         let grant = broker
             .as_ref()
             .ok_or("System One Decisions broker is unavailable.")?
-            .session(task_id);
+            .session(task_id, crate::jev_decisions_mcp::TOOL_NAMES.iter().map(|name| (*name).to_string()).collect());
         grants.insert(task_id.into(), grant.clone());
         Ok(Some(grant))
     }

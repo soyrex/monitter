@@ -1,11 +1,8 @@
 //! Redacted metadata and explicit writes for the owner-local secret vault.
 use crate::design::{Palette, ui_scaled_px as px};
+use crate::settings::settings_design as ui;
 use futures::channel::oneshot;
-use gpui_kit::component::{
-    Disableable,
-    button::*,
-    input::{Input, InputState},
-};
+use gpui_kit::component::{Disableable, button::*, input::InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use monitter_lib::experimental_desktop::DesktopService;
@@ -173,19 +170,25 @@ impl SecretsPane {
             self.clear_after_save = false;
         }
         let mut panel = super::card("Shared agent environment secrets", palette)
-            .child(super::note("Values stay in the native Keychain. Only names and descriptions are listed; values are write-only and are injected only into eligible local agents at launch.", palette));
+            .child(super::note("Values stay in the system secret store. Only names and descriptions are listed; values are write-only and are injected only into eligible local agents at launch.", palette));
         if let Some(error) = &self.error {
-            panel = panel.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            panel = panel.child(ui::error(error.clone(), palette));
         }
         if let Some(notice) = &self.notice {
             panel = panel.child(div().text_color(rgb(palette.accent)).child(notice.clone()));
         }
         if self.config.is_none() {
             if self.busy {
-                panel = panel.child("Loading secret metadata…");
+                panel = panel.child(
+                    div()
+                        .p(px(crate::design::space::INSET))
+                        .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                        .text_color(rgb(palette.muted))
+                        .child("Loading secret metadata…"),
+                );
             } else {
                 panel = panel.child(
-                    Button::new("settings-secrets-load")
+                    ui::button("settings-secrets-load")
                         .label("Load secret metadata")
                         .on_click(cx.listener(|pane, _, _, cx| pane.load(cx))),
                 );
@@ -194,14 +197,20 @@ impl SecretsPane {
         }
         let config = self.config.clone().unwrap_or(Value::Null);
         panel = panel.child(
-            Button::new("settings-secrets-refresh")
+            ui::button("settings-secrets-refresh")
                 .label("Refresh metadata")
                 .disabled(self.busy)
                 .on_click(cx.listener(|pane, _, _, cx| pane.load(cx))),
         );
         if let Some(entries) = config.get("entries").and_then(Value::as_array) {
             if entries.is_empty() {
-                panel = panel.child("No environment secrets are configured.");
+                panel = panel.child(
+                    div()
+                        .p(px(crate::design::space::INSET))
+                        .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                        .text_color(rgb(palette.muted))
+                        .child("No environment secrets are configured."),
+                );
             }
             for entry in entries {
                 let name = text(entry, "name");
@@ -215,9 +224,9 @@ impl SecretsPane {
                         .items_center()
                         .justify_between()
                         .gap(px(crate::design::space::TIGHT))
-                        .p(px(crate::design::space::INSET))
-                        .rounded(px(crate::design::radius::CONTROL))
-                        .bg(crate::design::surface_color(palette.paper))
+                        .py(px(14.))
+                        .border_b_1()
+                        .border_color(rgb(palette.hairline(0)))
                         .child(
                             div()
                                 .flex_1()
@@ -234,7 +243,7 @@ impl SecretsPane {
                                 ),
                         )
                         .child(
-                            Button::new(format!("secret-replace-{name}"))
+                            ui::button(format!("secret-replace-{name}"))
                                 .label("Replace value")
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |pane, _, window, cx| {
@@ -242,7 +251,7 @@ impl SecretsPane {
                                 })),
                         )
                         .child(
-                            Button::new(format!("secret-delete-{name}"))
+                            ui::button(format!("secret-delete-{name}"))
                                 .label("Delete")
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |pane, _, _, cx| {
@@ -256,25 +265,38 @@ impl SecretsPane {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(crate::design::space::TIGHT))
+                .gap(px(ui::FIELD_GAP))
                 .pt(px(crate::design::space::INSET))
                 .child(if self.replacing.is_some() {
                     "Replace secret value"
                 } else {
                     "Add a secret"
                 })
-                .child(super::field("Variable name", "Letters, numbers and underscores; reserved runtime variables cannot be replaced.", Input::new(&self.name).text_size(crate::settings::settings_text_size(0.86)).aria_label("Environment variable name").disabled(self.busy || self.replacing.is_some()), palette))
-                .child(super::field("Secret value", "Write-only value stored in the native Keychain.", Input::new(&self.value).text_size(crate::settings::settings_text_size(0.86)).aria_label("Secret value").disabled(self.busy), palette))
-                .child(super::field("Description", "Optional note explaining what this variable is used for.", Input::new(&self.description).text_size(crate::settings::settings_text_size(0.86)).aria_label("Secret description").disabled(self.busy), palette))
+                .child(super::field("Variable name", "Letters, numbers and underscores; reserved runtime variables cannot be replaced.", ui::input(&self.name, palette).aria_label("Environment variable name").disabled(self.busy || self.replacing.is_some()), palette))
+                .child(super::field("Secret value", "Write-only value stored in the system secret store.", ui::input(&self.value, palette).aria_label("Secret value").disabled(self.busy), palette))
+                .child(super::field("Description", "Optional note explaining what this variable is used for.", ui::input(&self.description, palette).aria_label("Secret description").disabled(self.busy), palette))
                 .child(
-                    Button::new("settings-secret-save")
+                    div().flex().justify_end().gap(px(8.))
+                    .when(self.replacing.is_some(), |actions| actions.child(
+                        ui::button("settings-secret-cancel").label("Cancel").disabled(self.busy)
+                            .on_click(cx.listener(|pane, _, window, cx| {
+                                pane.replacing = None;
+                                pane.name.update(cx, |input, cx| input.set_value("", window, cx));
+                                pane.value.update(cx, |input, cx| input.set_value("", window, cx));
+                                pane.description.update(cx, |input, cx| input.set_value("", window, cx));
+                                pane.notice = None;
+                                pane.error = None;
+                                cx.notify();
+                            }))
+                    ))
+                    .child(ui::button("settings-secret-save")
                         .label(if self.busy {
                             "Saving…"
                         } else {
                             "Save secret"
                         })
                         .disabled(self.busy)
-                        .on_click(cx.listener(|pane, _, _, cx| pane.save(cx))),
+                        .on_click(cx.listener(|pane, _, _, cx| pane.save(cx)))),
                 ),
         );
         panel.into_any_element()

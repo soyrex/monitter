@@ -11,6 +11,7 @@ pub(super) struct Category {
 
 pub(super) const CATEGORIES: &[Category] = &[
     Category { id: "profile", label: "Profile", description: "How agents address you in new chats.", group: "Workspace", icon: IconName::CircleUser },
+    Category { id: "projects", label: "Projects", description: "Project details, folders and agent coordination.", group: "Workspace", icon: IconName::Folder },
     Category { id: "appearance", label: "Appearance", description: "Theme, colours and window surfaces.", group: "Workspace", icon: IconName::Palette },
     Category { id: "interface", label: "Layout & panes", description: "Workspace style, sizing and pane controls.", group: "Workspace", icon: IconName::PanelsTopLeft },
     Category { id: "typography", label: "Fonts & text", description: "Readable text across the interface, chats and terminals.", group: "Workspace", icon: IconName::ALargeSmall },
@@ -27,8 +28,8 @@ pub(super) const CATEGORIES: &[Category] = &[
     Category { id: "security", label: "Session lock", description: "Protect this desktop with a PIN while agents keep running.", group: "Security & access", icon: IconName::ShieldCheck },
     Category { id: "approvals", label: "Approval rules", description: "Review and revoke saved always-approve rules.", group: "Security & access", icon: IconName::BadgeCheck },
     Category { id: "secrets", label: "Environment & secrets", description: "Manage shared environment variables for local agents.", group: "Security & access", icon: IconName::KeyRound },
-    Category { id: "pairing", label: "Pair a phone", description: "Pair an iPhone or secure browser with this desktop.", group: "Security & access", icon: IconName::Wifi },
-    Category { id: "lan", label: "LAN access", description: "Connect to this desktop from a browser on your network.", group: "Security & access", icon: IconName::Wifi },
+    Category { id: "pairing", label: "Pair a phone", description: "Pair an iPhone or secure browser with this desktop.", group: "Security & access", icon: IconName::Monitor },
+    Category { id: "lan", label: "LAN access", description: "Connect from a browser on your LAN or Tailscale network.", group: "Security & access", icon: IconName::Globe },
 ];
 
 pub(super) fn category(id: &str) -> &'static Category {
@@ -41,6 +42,14 @@ pub(super) fn category(id: &str) -> &'static Category {
 mod tests {
     use super::*;
     use gpui_kit::AssetSource;
+    #[test]
+    fn projects_settings_is_a_visible_workspace_destination() {
+        assert_eq!(category("projects").id, "projects");
+        assert_eq!(category("projects").group, "Workspace");
+        let path = category("projects").icon.path();
+        assert!(CATEGORIES.iter().filter(|item| item.id != "projects").all(|item| item.icon.path() != path));
+        assert!(crate::native_icons::DesktopIcons.load(&path).unwrap().is_some());
+    }
 
     #[test]
     fn every_preferences_destination_has_a_bundled_distinct_icon() {

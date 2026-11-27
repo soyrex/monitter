@@ -3,13 +3,10 @@
 //! This pane deliberately uses only the private GPUI service facade. Secrets,
 //! extension payloads and mail credentials never come from or enter Snapshot.
 use crate::design::{Palette, ui_scaled_px as px};
+use crate::settings::settings_design as ui;
 use futures::channel::oneshot;
 use gpui_kit::{
-    component::{
-        Disableable,
-        button::*,
-        input::{Input, InputState},
-    },
+    component::{Disableable, button::*, input::InputState},
     prelude::*,
     *,
 };
@@ -39,47 +36,13 @@ fn rows(value: &Value, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 fn card(title: &str, palette: Palette) -> Div {
-    div()
-        .w_full().min_w_0().flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(16.))
-        .p(px(18.))
-        .rounded(px(10.))
-        .text_size(crate::settings::settings_text_size(0.86))
-        .border_1()
-        .border_color(rgb(palette.line))
-        .bg(crate::design::surface_color(palette.panel))
-        .child(
-            div()
-                .text_size(crate::settings::settings_text_size(1.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.ink))
-                .child(title.to_owned()),
-        )
+    ui::card(title, "", palette)
 }
 fn note(value: impl Into<SharedString>, palette: Palette) -> Div {
-    div()
-        .min_w_0().whitespace_normal().line_height(gpui_kit::relative(1.5))
-        .text_size(crate::settings::settings_text_size(0.8))
-        .text_color(rgb(palette.muted))
-        .child(value.into())
+    ui::hint(value, palette)
 }
-
 fn field(label: &str, detail: &str, control: impl IntoElement, palette: Palette) -> Div {
-    div()
-        .w_full().min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .child(
-            div()
-                .text_size(crate::settings::settings_text_size(0.86))
-                .text_color(rgb(palette.muted))
-                .child(label.to_owned()),
-        )
-        .child(control)
-        .child(note(detail.to_owned(), palette))
+    ui::field(label, detail, control, palette)
 }
 
 /// Retained owner-only integration settings. Network/auth/config operations
@@ -318,7 +281,7 @@ impl ServicePreferencesPane {
     fn render_accounts(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = card("Local Codex accounts", palette)
             .child(note("Load the accounts available on this desktop. Choose an account for each agent in Configure agents.", palette))
-            .child(Button::new("settings-accounts-load").label("Load local accounts").disabled(self.busy.contains("accounts"))
+            .child(ui::button("settings-accounts-load").label("Load local accounts").disabled(self.busy.contains("accounts"))
                 .on_click(cx.listener(|pane, _, _, cx| pane.invoke("accounts", "list_codex_accounts", json!({}), cx))));
         if let Some(accounts) = &self.accounts {
             let list = accounts.as_array().cloned().unwrap_or_default();
@@ -348,7 +311,7 @@ impl ServicePreferencesPane {
             }
         }
         if let Some(error) = self.errors.get("accounts") {
-            panel = panel.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            panel = panel.child(ui::error(error.clone(), palette));
         }
         panel.into_any_element()
     }
@@ -493,17 +456,17 @@ impl ServicePreferencesPane {
     fn render_mail(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = card("Private Gmail integration", palette)
             .child(note("Gmail credentials are held by the native owner service. Sign-in starts only after you press Connect; configured account access remains explicit per agent.", palette))
-            .child(Button::new("settings-mail-load").label("Load Mail settings").disabled(self.busy.contains("mail"))
+            .child(ui::button("settings-mail-load").label("Load Mail settings").disabled(self.busy.contains("mail"))
                 .on_click(cx.listener(|pane, _, _, cx| pane.invoke("mail", "mail_get_config", json!({}), cx))));
         if let Some(error) = self.errors.get("mail") {
-            panel = panel.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            panel = panel.child(ui::error(error.clone(), palette));
         }
         if let Some(config) = self.mail.clone() {
             panel = panel.child(div().text_size(crate::settings::settings_text_size(0.8)).child(format!("Google client ID: {}", text(&config, "clientId"))))
                 .child(note(format!("Client secret configured: {}", config["clientSecretConfigured"].as_bool().unwrap_or(false)), palette))
-                .child(field("OAuth client ID", "Google application client ID", Input::new(&self.mail_client_id).text_size(crate::settings::settings_text_size(0.86)).aria_label("Google OAuth client ID"), palette))
-                .child(field("OAuth client secret", "Leave blank to keep the saved secret. Stored securely and never shown again.", Input::new(&self.mail_client_secret).text_size(crate::settings::settings_text_size(0.86)).aria_label("Google OAuth client secret"), palette))
-                .child(Button::new("settings-mail-save").label("Save Google app settings").disabled(self.busy.contains("mail"))
+                .child(field("OAuth client ID", "Google application client ID", ui::input(&self.mail_client_id, palette).aria_label("Google OAuth client ID"), palette))
+                .child(field("OAuth client secret", "Leave blank to keep the saved secret. Stored securely and never shown again.", ui::input(&self.mail_client_secret, palette).aria_label("Google OAuth client secret"), palette))
+                .child(ui::button("settings-mail-save").label("Save Google app settings").disabled(self.busy.contains("mail"))
                     .on_click(cx.listener(|pane, _, _, cx| {
                         let draft_id = pane.mail_client_id.read(cx).value().to_string();
                         let current_id = pane.mail.as_ref().map(|value| text(value, "clientId")).unwrap_or_default();
@@ -514,7 +477,7 @@ impl ServicePreferencesPane {
                         pane.invoke("mail", "mail_configure_gmail", json!({"revision":revision,"clientId":id.trim(),"clientSecret":secret}), cx);
                     })));
             panel = panel.child(
-                Button::new("settings-mail-connect")
+                ui::button("settings-mail-connect")
                     .label(if rows(&config, "accounts").is_empty() {
                         "Connect Gmail in system browser"
                     } else {
@@ -540,7 +503,7 @@ impl ServicePreferencesPane {
                         palette,
                     ))
                     .child(
-                        Button::new("settings-mail-status")
+                        ui::button("settings-mail-status")
                             .label("Check sign-in status")
                             .disabled(self.busy.contains("mail"))
                             .on_click(cx.listener(|pane, _, _, cx| {
@@ -558,7 +521,7 @@ impl ServicePreferencesPane {
                             })),
                     )
                     .child(
-                        Button::new("settings-mail-cancel")
+                        ui::button("settings-mail-cancel")
                             .label("Cancel sign-in")
                             .disabled(self.busy.contains("mail"))
                             .on_click(cx.listener(|pane, _, _, cx| {
@@ -620,7 +583,7 @@ impl ServicePreferencesPane {
                         text(&agent, "id")
                     );
                     row = row.child(
-                        Button::new(SharedString::from(key))
+                        ui::button(SharedString::from(key))
                             .label(label)
                             .disabled(self.busy.contains("mail"))
                             .on_click(cx.listener(move |pane, _, _, cx| {
@@ -634,7 +597,7 @@ impl ServicePreferencesPane {
                     );
                 }
                 row = row.child(
-                    Button::new(SharedString::from(format!(
+                    ui::button(SharedString::from(format!(
                         "settings-mail-disconnect-{account_id}"
                     )))
                     .label("Disconnect account")
@@ -685,7 +648,7 @@ impl ServicePreferencesPane {
                     .bg(crate::design::surface_color(palette.paper))
                     .child(label)
                     .child(
-                        Button::new(SharedString::from(format!("settings-revoke-{id}")))
+                        ui::button(SharedString::from(format!("settings-revoke-{id}")))
                             .label("Revoke")
                             .on_click(cx.listener(move |pane, _, _, cx| {
                                 pane.invoke(
@@ -699,7 +662,7 @@ impl ServicePreferencesPane {
             );
         }
         if let Some(error) = self.errors.get("approvals") {
-            panel = panel.child(div().text_color(rgb(0xd65b5b)).child(error.clone()));
+            panel = panel.child(ui::error(error.clone(), palette));
         }
         panel.into_any_element()
     }

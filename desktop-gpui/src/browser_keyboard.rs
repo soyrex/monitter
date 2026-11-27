@@ -28,7 +28,7 @@ mod native {
         }
     }
     pub(super) fn install(
-        view: &wry::WebView,
+        view: &gpui_wry::NativeWebView,
         cancel_pending_hold: Option<Box<dyn Fn()>>,
     ) -> (Option<Monitor>, UnboundedReceiver<Shortcut>) {
         let (sender, receiver) = mpsc::unbounded();
@@ -173,7 +173,7 @@ pub(super) struct AddressShortcut {
 }
 impl AddressShortcut {
     pub(super) fn install(
-        view: &wry::WebView,
+        view: &gpui_wry::NativeWebView,
         cancel_pending_hold: Option<Box<dyn Fn()>>,
     ) -> (Self, futures::channel::mpsc::UnboundedReceiver<Shortcut>) {
         #[cfg(target_os = "macos")]

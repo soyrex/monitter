@@ -75,6 +75,7 @@ pub(crate) struct StateInner {
     pub(crate) pending_scroll: Option<PendingScroll>,
     pub(crate) follow_state: FollowState,
     pub(crate) version: crate::fast::dependencies::StateVersion,
+    pub(crate) fast_momentum: crate::fast::scroll_momentum::Momentum,
 }
 
 /// Deferred scroll adjustment applied after the scroll-top item has been remeasured.
@@ -328,6 +329,7 @@ impl ListState {
             pending_scroll: None,
             follow_state: FollowState::default(),
             version: crate::fast::dependencies::StateVersion::default(),
+            fast_momentum: crate::fast::scroll_momentum::Momentum::default(),
         })));
         this.splice(0..0, item_count);
         this
@@ -356,6 +358,7 @@ impl ListState {
     ///
     /// Note that this will cause scroll events to be dropped until the next paint.
     pub fn reset(&self, element_count: usize) {
+        crate::fast::scroll_momentum::cancel(&self.0);
         let old_count = {
             let state = &mut *self.0.borrow_mut();
             crate::fast::dependencies::StateVersion::bump(&state.version);
@@ -572,6 +575,7 @@ impl ListState {
 
     /// Scroll the list by the given offset
     pub fn scroll_by(&self, distance: Pixels) {
+        crate::fast::scroll_momentum::cancel(&self.0);
         if distance == px(0.) {
             return;
         }
@@ -611,6 +615,7 @@ impl ListState {
     /// always show the bottom of the last item — even when that item is still
     /// growing (e.g. during streaming).
     pub fn scroll_to_end(&self) {
+        crate::fast::scroll_momentum::cancel(&self.0);
         let state = &mut *self.0.borrow_mut();
         crate::fast::layers::lists::note_scrolled_to_end(state);
         let item_count = state.items.summary().count;
@@ -671,6 +676,7 @@ impl ListState {
 
     /// Scroll the list to the given offset
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
+        crate::fast::scroll_momentum::cancel(&self.0);
         let state = &mut *self.0.borrow_mut();
         let scroll_start = crate::fast::dependencies::ListScrollStart::of(state);
         let item_count = state.items.summary().count;
@@ -690,6 +696,7 @@ impl ListState {
 
     /// Scroll the list to the given item, such that the item is fully visible.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
+        crate::fast::scroll_momentum::cancel(&self.0);
         let state = &mut *self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
 
@@ -916,7 +923,7 @@ impl StateInner {
         scroll_top.item_ix..cursor.start().count + 1
     }
 
-    fn scroll(
+    pub(crate) fn scroll(
         &mut self,
         scroll_top: &ListOffset,
         height: Pixels,
@@ -1682,9 +1689,11 @@ impl Element for List {
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
+        crate::fast::scroll_momentum::painted(&self.state, hitbox_id);
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                crate::fast::scroll_momentum::input(&list_state, event, current_view, hitbox_id, window, cx);
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(

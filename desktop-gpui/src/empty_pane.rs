@@ -19,6 +19,30 @@ use monitter_gpui_desktop::session_picker::{PickerGroups, SessionEntry, matches_
 use serde_json::Value;
 
 const DEFAULT_FONT_RATIO: f32 = 1.0;
+/// Below this pane width (design pixels) four labelled cards no longer fit in
+/// one row at the default 14px interface font, so the actions become a 2×2 grid.
+const ACTION_GRID_BREAKPOINT: f32 = 520.;
+/// Below this pane width the grid cards keep only their icons; the accessible
+/// name and tooltip still carry the action label.
+const ACTION_ICON_BREAKPOINT: f32 = 200.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionLayout {
+    /// One row of four icon-and-label cards.
+    Row,
+    /// Two rows of two cards, each with its icon above the label.
+    Grid,
+    /// Two rows of two icon-only cards.
+    Icons,
+}
+
+fn action_layout(width_design: Option<f32>) -> ActionLayout {
+    match width_design {
+        Some(width) if width.is_finite() && width < ACTION_ICON_BREAKPOINT => ActionLayout::Icons,
+        Some(width) if width.is_finite() && width < ACTION_GRID_BREAKPOINT => ActionLayout::Grid,
+        _ => ActionLayout::Row,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyPaneAction {
@@ -55,6 +79,8 @@ pub struct EmptyPane {
     rows: Vec<PickerRow>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
+    /// Last measured pane width in design pixels; `None` until first paint.
+    width_design: Option<f32>,
 }
 
 impl EmptyPane {
@@ -95,6 +121,7 @@ impl EmptyPane {
             rows: vec![],
             selected: None,
             scroll: UniformListScrollHandle::default(),
+            width_design: None,
         }
     }
     pub fn set_sessions(&mut self, sessions: &PickerGroups, cx: &mut Context<Self>) {
@@ -337,11 +364,79 @@ impl Render for EmptyPane {
             Axis::Vertical,
             gpui_kit::px(20.),
         );
+        let layout = action_layout(self.width_design);
+        let inset = if layout == ActionLayout::Row { 20.0 } else { 10.0 };
+        let owner = cx.weak_entity();
+        // Measure the pane itself, not the window: split panes are narrower.
+        let measurement = canvas(
+            move |bounds, window, cx| {
+                let width = bounds.size.width / px(1.);
+                let owner = owner.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = owner.update(cx, |pane, cx| {
+                        if !width.is_finite() || width <= 0. { return; }
+                        let changed = pane.width_design.is_none_or(|previous| {
+                            action_layout(Some(previous)) != action_layout(Some(width))
+                        });
+                        pane.width_design = Some(width);
+                        if changed { cx.notify(); }
+                    });
+                });
+            },
+            |_, _, _, _| (),
+        )
+        .absolute()
+        .size_full();
+        let cards: Vec<AnyElement> = [
+            ("new-chat", "New chat", IconName::MessageSquare, busy, EmptyPaneAction::Chat),
+            ("new-terminal", "Terminal", IconName::SquareTerminal, busy, EmptyPaneAction::Terminal),
+            ("new-neovim", "Neovim", IconName::SquareTerminal, busy, EmptyPaneAction::Neovim),
+            ("new-browser", "Browser", IconName::Globe, !browser_available, EmptyPaneAction::Browser),
+        ]
+        .into_iter()
+        .map(|(suffix, label, icon, disabled, action)| {
+            action_card(
+                format!("{}-{suffix}", self.id),
+                label,
+                icon,
+                disabled,
+                palette,
+                card_style,
+                font_size,
+                (action == EmptyPaneAction::Chat).then_some(&self.focus),
+                layout,
+                cx.listener(move |_, _, _, cx| {
+                    cx.emit(EmptyPaneEvent::Action(action));
+                }),
+            )
+        })
+        .collect();
+        let actions = if layout == ActionLayout::Row {
+            div()
+                .w_full()
+                .flex()
+                .flex_shrink_0()
+                .gap(px(10.0))
+                .children(cards)
+        } else {
+            let mut cards = cards.into_iter();
+            let mut grid = div().w_full().flex().flex_col().flex_shrink_0().gap(px(10.0));
+            for _ in 0..2 {
+                grid = grid.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(10.0))
+                        .children(cards.by_ref().take(2)),
+                );
+            }
+            grid
+        };
         let picker = div()
             .w_full()
             .flex_1()
             .min_h_0()
-            .mt(px(20.))
+            .mt(px(inset))
             .flex()
             .flex_col()
             .gap_2()
@@ -361,7 +456,8 @@ impl Render for EmptyPane {
             )
             .child(list);
 
-        div()
+        // The unpadded wrapper lets the canvas measure the whole pane width.
+        div().size_full().min_size_0().relative().child(measurement).child(div()
             .id(SharedString::from(format!("native-empty-pane-{}", self.id)))
             .debug_selector({ let id = self.id.clone(); move || format!("native-empty-pane-{id}").into() })
             .size_full()
@@ -371,7 +467,7 @@ impl Render for EmptyPane {
             .flex()
             .flex_col()
             .items_center()
-            .p(px(20.0))
+            .p(px(inset))
             .relative()
             .pt(px(36.))
             .child(Button::new("empty-pane-close").icon(IconName::X).small().ghost()
@@ -409,67 +505,9 @@ impl Render for EmptyPane {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_shrink_0()
-                            .gap(px(10.0))
-                            .child(action_card(
-                                format!("{}-new-chat", self.id),
-                                "New chat",
-                                IconName::MessageSquare,
-                                busy,
-                                palette,
-                                card_style,
-                                font_size,
-                                Some(&self.focus),
-                                cx.listener(|_, _, _, cx| {
-                                    cx.emit(EmptyPaneEvent::Action(EmptyPaneAction::Chat));
-                                }),
-                            ))
-                            .child(action_card(
-                                format!("{}-new-terminal", self.id),
-                                "Terminal",
-                                IconName::SquareTerminal,
-                                busy,
-                                palette,
-                                card_style,
-                                font_size,
-                                None,
-                                cx.listener(|_, _, _, cx| {
-                                    cx.emit(EmptyPaneEvent::Action(EmptyPaneAction::Terminal));
-                                }),
-                            ))
-                            .child(action_card(
-                                format!("{}-new-neovim", self.id),
-                                "Neovim",
-                                IconName::SquareTerminal,
-                                busy,
-                                palette,
-                                card_style,
-                                font_size,
-                                None,
-                                cx.listener(|_, _, _, cx| {
-                                    cx.emit(EmptyPaneEvent::Action(EmptyPaneAction::Neovim));
-                                }),
-                            ))
-                            .child(action_card(
-                                format!("{}-new-browser", self.id),
-                                "Browser",
-                                IconName::Globe,
-                                !browser_available,
-                                palette,
-                                card_style,
-                                font_size,
-                                None,
-                                cx.listener(|_, _, _, cx| {
-                                    cx.emit(EmptyPaneEvent::Action(EmptyPaneAction::Browser));
-                                }),
-                            )),
-                    )
+                    .child(actions)
                     .child(picker),
-            )
+            ))
     }
 }
 
@@ -490,8 +528,10 @@ fn action_card(
     button_style: ButtonCustomVariant,
     font_size: Pixels,
     focus_handle: Option<&FocusHandle>,
+    layout: ActionLayout,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label_selector = format!("empty-pane-label-{id}");
     let group = SharedString::from(format!("empty-pane-card-{id}"));
     let selector = format!("empty-pane-action-{id}");
     Button::new(id)
@@ -521,31 +561,60 @@ fn action_card(
         .when_some(focus_handle, |button, focus| button.track_focus(focus))
         .custom(button_style)
         .accessibility_label(label)
+        .when(layout == ActionLayout::Icons, |button| button.tooltip(label))
         .disabled(disabled)
         .on_click(on_click)
         .child(
             div()
+                .w_full()
                 .flex()
                 .min_w_0()
                 .items_center()
                 .justify_center()
                 .rounded(px(10.0))
-                .py(px(14.0))
-                .px(px(10.0))
-                .gap(px(8.0))
+                .map(|content| match layout {
+                    ActionLayout::Row => content.py(px(14.0)).px(px(10.0)).gap(px(8.0)),
+                    ActionLayout::Grid | ActionLayout::Icons => {
+                        content.flex_col().py(px(10.0)).px(px(5.0)).gap(px(5.0))
+                    }
+                })
                 .child(Icon::new(icon).size(px(22.0)).flex_shrink_0())
-                .child(div().min_w_0().truncate().text_size(font_size).child(label)),
+                .when(layout != ActionLayout::Icons, |content| {
+                    content.child(
+                        div()
+                            .debug_selector(move || label_selector.clone())
+                            .max_w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(font_size)
+                            .child(label),
+                    )
+                }),
         )
         .into_any_element()
 }
 
 #[cfg(test)]
 mod layout_tests {
-    use super::{EmptyPane, PickerGroups, SessionEntry};
-    use gpui_kit::{AppContext as _, TestAppContext, px, size};
+    use super::{ActionLayout, EmptyPane, PickerGroups, SessionEntry, action_layout};
+    use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
+
+    #[::core::prelude::v1::test]
+    fn action_layout_breakpoints_use_design_pixels() {
+        assert_eq!(action_layout(None), ActionLayout::Row);
+        assert_eq!(action_layout(Some(f32::NAN)), ActionLayout::Row);
+        assert_eq!(action_layout(Some(640.)), ActionLayout::Row);
+        assert_eq!(action_layout(Some(520.)), ActionLayout::Row);
+        assert_eq!(action_layout(Some(519.)), ActionLayout::Grid);
+        assert_eq!(action_layout(Some(240.)), ActionLayout::Grid);
+        assert_eq!(action_layout(Some(199.)), ActionLayout::Icons);
+        assert_eq!(action_layout(Some(0.)), ActionLayout::Icons);
+    }
 
     #[gpui_kit::test]
-    fn empty_pane_actions_stay_in_three_columns_and_results_fill_height(cx: &mut TestAppContext) {
+    fn empty_pane_actions_adapt_to_pane_width_and_results_fill_height(cx: &mut TestAppContext) {
+        // Widths below are logical points; at 100% they equal design pixels.
+        crate::design::set_interface_scale(100);
         cx.update(gpui_kit::init);
         let mut pane = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -560,28 +629,71 @@ mod layout_tests {
             updated_at: 1_791_831_000_000 - i * 86_400_000, status: "idle".into(),
         }).collect() };
         cx.update(|_, cx| pane.update(cx, |pane, cx| pane.set_sessions(&sessions, cx)));
-        let mut short_height = None;
-        for (width, height) in [(320., 500.), (640., 800.)] {
+        let selectors = [
+            "empty-pane-action-layout-new-chat",
+            "empty-pane-action-layout-new-terminal",
+            "empty-pane-action-layout-new-neovim",
+            "empty-pane-action-layout-new-browser",
+        ];
+        let close = |a: Pixels, b: Pixels| (a - b).abs() < px(1.);
+        for (width, height) in [(240., 400.), (320., 500.), (420., 560.), (640., 800.)] {
             cx.simulate_resize(size(px(width), px(height)));
-            cx.run_until_parked(); cx.update(|window, cx| window.draw(cx).clear(cx));
-            let actions: Vec<_> = ["empty-pane-action-layout-new-chat", "empty-pane-action-layout-new-terminal", "empty-pane-action-layout-new-browser"].into_iter()
+            // The first frame measures the pane; the second applies its layout.
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let root = cx.debug_bounds("native-empty-pane-layout").unwrap();
+            let actions: Vec<Bounds<Pixels>> = selectors.into_iter()
                 .map(|selector| cx.debug_bounds(selector)
                     .expect("action has native layout bounds")).collect();
-            assert!((actions[0].top() - actions[2].top()).abs() < px(1.));
-            assert!((actions[0].size.width - actions[2].size.width).abs() < px(1.));
-            assert!(actions[0].right() < actions[1].left() && actions[1].right() < actions[2].left());
+            for action in &actions {
+                assert!(action.left() >= root.left() && action.right() <= root.right(),
+                    "{width}px: every action stays inside the pane");
+                assert!(action.size.width > px(40.) && action.size.height > px(30.),
+                    "{width}px: actions keep a usable hit target");
+            }
+            let grid = width < 520.;
+            if grid {
+                // Two rows of two equal cards.
+                assert!(close(actions[0].top(), actions[1].top()));
+                assert!(close(actions[2].top(), actions[3].top()));
+                assert!(actions[2].top() > actions[0].bottom(), "{width}px: second row sits below the first");
+                assert!(close(actions[0].left(), actions[2].left()));
+                assert!(actions[0].right() < actions[1].left() && actions[2].right() < actions[3].left());
+                assert!(close(actions[0].size.width, actions[1].size.width));
+            } else {
+                for pair in actions.windows(2) {
+                    assert!(close(pair[0].top(), pair[1].top()));
+                    assert!(pair[0].right() < pair[1].left());
+                    assert!(close(pair[0].size.width, pair[1].size.width));
+                }
+            }
+            // Labels stay inside their cards with room for the whole word.
+            let labels = [
+                "empty-pane-label-layout-new-chat",
+                "empty-pane-label-layout-new-terminal",
+                "empty-pane-label-layout-new-neovim",
+                "empty-pane-label-layout-new-browser",
+            ];
+            for (selector, action) in labels.into_iter().zip(&actions) {
+                let label = cx.debug_bounds(selector)
+                    .expect("labelled cards render their label");
+                assert!(label.left() >= action.left() && label.right() <= action.right());
+                assert!(label.size.width > px(30.), "{width}px: label {selector} is not crushed");
+            }
+            let inset = if grid { super::px(10.) } else { super::px(20.) };
             let results = cx.debug_bounds("empty-pane-results-layout").unwrap();
-            let root = cx.debug_bounds("native-empty-pane-layout").unwrap();
-            assert!((results.bottom() - (root.bottom() - super::px(20.))).abs() < px(1.));
+            assert!((results.bottom() - (root.bottom() - inset)).abs() < px(1.));
+            assert!(results.size.height > px(48.), "{width}px: results remain visible");
             let first_date = cx.debug_bounds("empty-pane-date-session-0").unwrap();
             let second_date = cx.debug_bounds("empty-pane-date-session-1").unwrap();
             assert!((first_date.right() - second_date.right()).abs() < px(1.));
             assert!(first_date.right() <= results.right());
-            if let Some(previous) = short_height { assert!(results.size.height > previous + px(200.)); }
-            else { short_height = Some(results.size.height); }
             // The list remains a scroll surface instead of growing the whole pane.
             let offset = cx.update(|_, cx| pane.read(cx).scroll.0.borrow().base_handle.max_offset().y);
             assert!(offset > px(0.));
         }
+        crate::design::set_interface_scale(crate::design::INTERFACE_SCALE_DEFAULT);
     }
 }

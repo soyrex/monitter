@@ -76,7 +76,7 @@ pub(crate) fn render(
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     let hide_status = status_selector.starts_with("exchange-group-status-");
-    let blue = rgb(0x6594db);
+    let blue = rgb(crate::custom_theme_render::ui(palette.dark, "info").unwrap_or(0x6594db));
     let failed = matches!(
         exchange.status.as_str(),
         "error" | "failed" | "interrupted" | "Collaboration error"
@@ -86,7 +86,7 @@ pub(crate) fn render(
         exchange.status.as_str(),
         "completed" | "succeeded" | "Collaboration completed"
     );
-    let ink = if failed { rgb(0xd35e5e) } else { blue };
+    let ink = if failed { rgb(palette.err()) } else { blue };
     let first_dot_selector = format!("exchange-leading-dot-{id}");
     let endpoint = |filled: bool| {
         div()
@@ -250,7 +250,7 @@ pub(crate) fn render(
             let node = if last && failed {
                 ink
             } else if last && completed {
-                rgb(if palette.dark { 0x34d399 } else { 0x147d59 })
+                rgb(palette.ok())
             } else {
                 blue
             };
@@ -397,6 +397,8 @@ pub(crate) fn timeline_ending_at(
     id: &str,
     endpoint: Option<crate::activity_sparkles::PaintBounds>,
 ) -> Div {
+    let blue = crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "info")
+        .unwrap_or(0x6594db);
     let timeline_selector = format!("exchange-timeline-{id}");
     let rail_selector = format!("exchange-rail-{id}");
     div()
@@ -425,7 +427,7 @@ pub(crate) fn timeline_ending_at(
                                     point(bounds.left() + px(5.5), top),
                                     size(px(1.), bottom - top),
                                 ),
-                                rgb(0x6594db).opacity(0.25),
+                                rgb(blue).opacity(0.25),
                             ));
                         }
                     },
@@ -442,7 +444,7 @@ pub(crate) fn timeline_ending_at(
                     .top(px(9.))
                     .bottom(px(0.))
                     .w(px(1.))
-                    .bg(rgb(0x6594db).opacity(0.25))
+                    .bg(rgb(blue).opacity(0.25))
                     .debug_selector(move || rail_selector.clone()),
             )
         })
@@ -480,7 +482,9 @@ pub(crate) fn render_step(
                     .top(px(6.))
                     .size(px(6.))
                     .rounded_full()
-                    .bg(rgb(0x6594db))
+                    .bg(rgb(
+                        crate::custom_theme_render::ui(palette.dark, "info").unwrap_or(0x6594db)
+                    ))
                     .debug_selector(move || dot_selector.clone()),
             ),
         )

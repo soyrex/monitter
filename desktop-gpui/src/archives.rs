@@ -73,7 +73,7 @@ impl ArchivedChatsPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search chat, agent, or host"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search chat, agent, or host…"));
         let query_change = cx.subscribe(&query, |pane, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 pane.rebuild_rows(cx);
@@ -390,7 +390,7 @@ impl Render for ArchivedChatsPane {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .px(px(13.))
+                    .px(px(crate::design::space::GROUP))
                     .border_b_1()
                     .border_color(rgb(palette.line))
                     .border_blend_mode(crate::surface_blend::separator_mode())
@@ -408,15 +408,15 @@ impl Render for ArchivedChatsPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(13.))
-                    .py(px(10.))
+                    .px(px(crate::design::space::GROUP))
+                    .py(px(crate::design::space::INSET))
                     .border_b_1()
                     .border_color(rgb(palette.line))
                     .border_blend_mode(crate::surface_blend::separator_mode())
                     .child(Input::new(&self.query)),
             );
         if let Some(error) = &self.error {
-            root = root.child(div().px(px(13.)).py(px(8.)).text_color(rgb(0xdc2626)).child(error.clone()));
+            root = root.child(div().px(px(13.)).py(px(8.)).text_color(rgb(palette.err())).child(error.clone()));
         }
         if let Some(task) = &self.pending_delete {
             let title = field(task, "title");
@@ -561,8 +561,8 @@ impl Render for ArchivedChatsPane {
                 .w_full()
                 .flex()
                 .flex_col()
-                .px(px(13.))
-                .py(px(12.))
+                .px(px(crate::design::space::GROUP))
+                .py(px(crate::design::space::INSET))
                 .when(index + 1 < tasks.len(), |row| row.border_b_1().border_color(rgb(palette.line))
                     .border_blend_mode(crate::surface_blend::separator_mode()))
                 .child(div().w_full().flex().items_center().justify_between().gap(px(12.))

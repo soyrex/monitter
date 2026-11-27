@@ -70,7 +70,7 @@ function safeProject(project: Project): Project {
 function safeTask(task: Task): Task {
   return {
     id: task.id, agentId: task.agentId, title: task.title,
-    archived: task.archived, status: task.status, createdAt: task.createdAt,
+    archived: task.archived, pinned: false, status: task.status, createdAt: task.createdAt,
     updatedAt: task.updatedAt, parentTaskId: null,
     channelId: null, projectId: task.projectId,
     provider: task.provider, model: task.model,

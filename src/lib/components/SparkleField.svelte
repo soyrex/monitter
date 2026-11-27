@@ -8,6 +8,7 @@
     compact = false,
     pane = false,
     animation = 'sparkles',
+    extent = 20,
   }: {
     active?: boolean;
     mirror?: boolean;
@@ -15,7 +16,27 @@
     compact?: boolean;
     pane?: boolean;
     animation?: ActivityAnimation;
+    extent?: number;
   } = $props();
+
+  /** Smallest share of the pane the animation may occupy. */
+  const MIN_EXTENT = 20;
+  /** Largest share of the pane the animation may occupy. */
+  const MAX_EXTENT = 90;
+  /** Tallest pane star offset, used to spread stars across the animation area. */
+  const PANE_STAR_SPAN = 215;
+
+  const paneExtent = $derived(
+    Math.min(MAX_EXTENT, Math.max(MIN_EXTENT, Math.round(extent) || MIN_EXTENT)),
+  );
+
+  /** Pane stars are anchored to the bottom of the animation area, so their
+   * pixel offsets scale with the area instead of being clipped by it. */
+  function starBottom(y: number): string {
+    if (compact) return `${y}%`;
+    if (pane) return `${((y / PANE_STAR_SPAN) * 100).toFixed(3)}%`;
+    return `${y}px`;
+  }
 
   const sparkles = [
     { x: 6, y: 40, size: '11px', delay: 0 },
@@ -69,10 +90,10 @@
   });
 </script>
 
-{#if active}<div class="sparkle-field" class:mirror class:contained class:compact class:pane data-effect={animation} aria-hidden="true">
+{#if active}<div class="sparkle-field" class:mirror class:contained class:compact class:pane data-effect={animation} style:--pane-extent={`${paneExtent}%`} aria-hidden="true">
   {#if animation === 'sparkles'}
     <div class="sparkle-glow"></div>
-    {#each compact ? compactSparkles : sparkles as sparkle}<span class="sparkle" style:left={`${sparkle.x}%`} style:bottom={compact ? `${sparkle.y}%` : `${sparkle.y}px`} style:font-size={sparkle.size} style:animation-delay={`${sparkle.delay}s`}>✦</span>{/each}
+    {#each compact ? compactSparkles : sparkles as sparkle}<span class="sparkle" style:left={`${sparkle.x}%`} style:bottom={starBottom(sparkle.y)} style:font-size={sparkle.size} style:animation-delay={`${sparkle.delay}s`}>✦</span>{/each}
   {:else if animation === 'liquid'}
     <div class="liquid-field"><div class="liquid-wave"></div><div class="liquid-wave"></div><div class="liquid-wave"></div></div>
   {:else if animation === 'grid'}
@@ -93,7 +114,7 @@
   .sparkle-field.contained { inset:0; }
   .sparkle-field.compact { opacity:.65; }
   .sparkle-field.compact .sparkle-glow { background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--accent) 12%,transparent),transparent); }
-  .sparkle-field.pane { top:auto; height:40%; }
+  .sparkle-field.pane { top:auto; height:var(--pane-extent, 40%); }
   .sparkle-field.mirror { transform:scaleY(-1); transform-origin:center; }
   :global([data-theme="dark"]) .sparkle-field { opacity:1; }
   @media (prefers-color-scheme:dark) { :global([data-theme="system"]) .sparkle-field { opacity:1; } }

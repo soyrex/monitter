@@ -1150,7 +1150,6 @@ mod unix {
             let lease = Lease::acquire(&profile).unwrap();
             let backend = BackendService(Arc::new(Session {
                 lan_control: Mutex::new(()),
-                preferences: NativePreferenceStore::new(profile.clone()),
                 service: Service::open(None, profile.clone()).unwrap(),
             }));
             (root, DesktopServer::bind(profile, lease, backend).unwrap())
@@ -1452,7 +1451,11 @@ pub(super) fn dispatch(backend: &BackendService, method: &str, args: Value) -> R
         "read_channel_messages" => encode(backend.read_channel_messages(&arg::<String>(&args, "channelId")?, optional::<String>(&args, "beforeId")?.as_deref(), optional(&args, "limit")?)?),
         "read_attachment_file" => encode(backend.read_attachment_file(&arg::<String>(&args, "sourcePath")?)?),
         "store_selected_attachment" => encode(backend.store_selected_attachment(&arg::<String>(&args, "taskId")?, &arg::<String>(&args, "expectedHostId")?, &arg::<String>(&args, "expectedCwd")?, arg(&args, "file")?, optional(&args, "previewDataUrl")?)?),
+        "store_selected_draft_attachment" => encode(backend.store_selected_draft_attachment(&arg::<String>(&args, "agentId")?, optional::<String>(&args, "projectId")?.as_deref(), &arg::<String>(&args, "expectedHostId")?, &arg::<String>(&args, "expectedCwd")?, arg(&args, "file")?, optional(&args, "previewDataUrl")?)?),
         "write_terminal_input" => { backend.write_terminal_input(&arg::<String>(&args, "id")?, &arg::<Vec<u8>>(&args, "bytes")?)?; Ok(Value::Null) },
+        "device_preferences_pending" => encode(backend.device_preferences_pending()?),
+        "device_preferences_claim" => encode(backend.device_preferences_claim(&arg::<String>(&args, "id")?)?),
+        "device_preferences_complete" => { backend.device_preferences_complete(&arg::<String>(&args, "id")?, arg(&args, "value")?, arg(&args, "error")?)?; Ok(Value::Null) },
         "load_native_preferences" => encode(backend.load_native_preferences()?),
         "import_project_history" => encode(backend.import_project_history(arg(&args, "input")?)?),
         "validate_project_history" => { backend.validate_project_history(arg(&args, "input")?)?; Ok(Value::Null) },
@@ -1463,6 +1466,9 @@ pub(super) fn dispatch(backend: &BackendService, method: &str, args: Value) -> R
             )?;
             encode(NativePreferenceReceipt { revision: saved.revision })
         }
+        "get_project_orchestrator" => encode(backend.get_project_orchestrator(arg(&args, "projectId")?)?),
+        "configure_project_orchestrator" => encode(backend.configure_project_orchestrator(arg(&args, "input")?)?),
+        "control_project_orchestrator" => encode(backend.control_project_orchestrator(arg(&args, "projectId")?, arg(&args, "action")?)?),
         "save_schedule" => encode(backend.save_schedule(arg(&args, "input")?)?),
         "schedule_action" => encode(backend.schedule_action(arg(&args, "id")?, arg(&args, "action")?)?),
         "pairing_host_invoke" => backend.pairing_host_invoke(

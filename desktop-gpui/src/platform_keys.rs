@@ -12,6 +12,52 @@ pub fn new<A: Action>(keystrokes: &str, action: A, context: Option<&str>) -> Key
     KeyBinding::new(&translate(keystrokes), action, context)
 }
 
+/// Register the existing platform shortcut and its macOS-shaped Super alias on Linux.
+pub fn with_super<A: Action + Clone>(keystrokes: &str, action: A, context: Option<&str>) -> Vec<KeyBinding> {
+    bindings_for_platform(keystrokes, action, context, cfg!(all(target_os = "linux", not(test))))
+}
+
+fn bindings_for_platform<A: Action + Clone>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+    linux: bool,
+) -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    if linux {
+        if let Some(alias) = super_alias(keystrokes) {
+            bindings.push(KeyBinding::new(&alias, action.clone(), context));
+        }
+        let translated = keystrokes.split(' ').map(to_ctrl).collect::<Vec<_>>().join(" ");
+        bindings.push(KeyBinding::new(&translated, action, context));
+    } else {
+        bindings.push(new(keystrokes, action, context));
+    }
+    bindings
+}
+
+/// `cmd` already means Super in GPUI. `secondary` means Ctrl on Linux.
+fn super_alias(keystrokes: &str) -> Option<String> {
+    let mut changed = false;
+    let alias = keystrokes.split(' ').map(|stroke| {
+        let mut parts = stroke.split('-').collect::<Vec<_>>();
+        // Do not inspect the final key, which can itself be punctuation.
+        let end = parts.len().saturating_sub(1);
+        let modifiers = &mut parts[..end];
+        if modifiers.contains(&"cmd") && !modifiers.contains(&"ctrl") {
+            changed = true;
+        }
+        for modifier in modifiers.iter_mut() {
+            if *modifier == "secondary" {
+                *modifier = "cmd";
+                changed = true;
+            }
+        }
+        parts.join("-")
+    }).collect::<Vec<_>>().join(" ");
+    changed.then_some(alias)
+}
+
 /// macOS keeps `cmd`. Tests keep it on every platform so they exercise the same bindings.
 fn translate(keystrokes: &str) -> String {
     if cfg!(any(target_os = "macos", test)) {
@@ -45,7 +91,50 @@ fn to_ctrl(keystroke: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::to_ctrl;
+    use super::{bindings_for_platform, super_alias, to_ctrl};
+    use gpui_kit::{Keystroke, KeyBinding};
+    use crate::native_navigation::OpenVerticalSplit;
+
+    fn matches(binding: &KeyBinding, keys: &str) -> bool {
+        let keys = keys.split_whitespace().map(|key| Keystroke::parse(key).unwrap()).collect::<Vec<_>>();
+        binding.match_keystrokes(&keys) == Some(false)
+    }
+
+    #[test]
+    fn linux_registers_super_and_ctrl_with_same_action_and_context() {
+        let context = Some("MonitterNativeBrowser");
+        let bindings = bindings_for_platform("cmd-shift-t", OpenVerticalSplit, context, true);
+        assert_eq!(bindings.len(), 2);
+        assert!(matches(&bindings[0], "cmd-shift-t"));
+        assert!(matches(&bindings[1], "ctrl-shift-t"));
+        assert!(!matches(&bindings[0], "ctrl-shift-t"));
+        let expected = KeyBinding::new("cmd-shift-t", OpenVerticalSplit, context);
+        for binding in &bindings {
+            assert_eq!(binding.action().name(), expected.action().name());
+            assert_eq!(format!("{:?}", binding.predicate()), format!("{:?}", expected.predicate()));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_secondary_split_and_ctrl_cmd_register_without_duplicates() {
+        let split = bindings_for_platform("secondary-shift-d", OpenVerticalSplit, None, true);
+        assert_eq!(split.len(), 2);
+        assert!(matches(&split[0], "cmd-shift-d"));
+        assert!(matches(&split[1], "ctrl-shift-d"));
+        let chord = bindings_for_platform("cmd-ctrl-left", OpenVerticalSplit, None, true);
+        assert_eq!(chord.len(), 1);
+        assert!(matches(&chord[0], "cmd-ctrl-left"));
+    }
+
+    #[test]
+    fn super_alias_preserves_mac_structure_without_duplicating_ctrl_cmd() {
+        assert_eq!(super_alias("cmd-shift-t"), Some("cmd-shift-t".into()));
+        assert_eq!(super_alias("secondary-shift-d"), Some("cmd-shift-d".into()));
+        assert_eq!(super_alias("cmd--"), Some("cmd--".into()));
+        assert_eq!(super_alias("cmd-ctrl-left"), None);
+        assert_eq!(super_alias("ctrl-shift-k"), None);
+    }
 
     #[test]
     fn plain_cmd_becomes_ctrl() {

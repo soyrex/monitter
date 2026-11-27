@@ -2,9 +2,9 @@
 use super::ChatPane;
 use crate::native_motion::{self, MotionPreference};
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    ScrollDelta, ScrollWheelEvent, StyleRefinement, Styled as _, TestAppContext, VisualTestContext,
-    Window, div, point, px, size,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollDelta, ScrollWheelEvent, StyleRefinement, Styled as _,
+    TestAppContext, VisualTestContext, Window, div, point, px, size,
 };
 use serde_json::json;
 use std::rc::Rc;
@@ -45,16 +45,34 @@ impl Render for HoverScrollHarness {
         let tracked = focus.clone();
         let other = self.other.clone();
         // Match NativePanel's focus-follows-mouse listener around its cached chat.
-        div().size_full().flex()
-            .child(div().flex_1().min_w_0().h_full().track_focus(&tracked)
-                .on_mouse_move(move |event, window, cx| {
-                    if event.pressed_button.is_none() && !focus.contains_focused(window, cx) {
-                        focus.focus(window, cx);
-                    }
-                })
-                .child(self.pane.clone().cached(StyleRefinement::default().size_full())))
-            .child(div().id("other-pane").w(px(80.)).h_full().track_focus(&self.other)
-                .on_mouse_move(move |_, window, cx| other.focus(window, cx)))
+        div()
+            .size_full()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .track_focus(&tracked)
+                    .on_mouse_move(move |event, window, cx| {
+                        if event.pressed_button.is_none() && !focus.contains_focused(window, cx) {
+                            focus.focus(window, cx);
+                        }
+                    })
+                    .child(
+                        self.pane
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("other-pane")
+                    .w(px(80.))
+                    .h_full()
+                    .track_focus(&self.other)
+                    .on_mouse_move(move |_, window, cx| other.focus(window, cx)),
+            )
     }
 }
 
@@ -77,10 +95,17 @@ fn scrolled_composer_stays_hidden_through_pane_hover_and_draft(cx: &mut TestAppC
     }));
     let mut retained = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let pane = cx.new(|cx| ChatPane::performance_fixture("hover-scroll".into(), source, window, cx));
-        pane.read(cx).transcripts["hover-scroll"].list.clone().measure_all();
+        let pane =
+            cx.new(|cx| ChatPane::performance_fixture("hover-scroll".into(), source, window, cx));
+        pane.read(cx).transcripts["hover-scroll"]
+            .list
+            .clone()
+            .measure_all();
         retained = Some(pane.clone());
-        let harness = cx.new(|cx| HoverScrollHarness { pane, other: cx.focus_handle() });
+        let harness = cx.new(|cx| HoverScrollHarness {
+            pane,
+            other: cx.focus_handle(),
+        });
         gpui_kit::component::Root::new(harness, window, cx)
     });
     visual.simulate_resize(size(px(780.), px(800.)));
@@ -89,31 +114,63 @@ fn scrolled_composer_stays_hidden_through_pane_hover_and_draft(cx: &mut TestAppC
     for draft in ["", "Keep this unsent draft"] {
         visual.update(|window, cx| {
             pane.update(cx, |pane, cx| pane.finish_bottom_jump(cx));
-            pane.read(cx).composer.read(cx).focus_handle(cx).focus(window, cx);
+            pane.read(cx)
+                .composer
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
         });
         draw(visual);
-        if !draft.is_empty() { visual.simulate_input(draft); }
+        if !draft.is_empty() {
+            visual.simulate_input(draft);
+        }
         draw(visual);
         let position = point(px(300.), px(250.));
-        for _ in 0..3 { wheel(visual, position, 600.); }
+        for _ in 0..3 {
+            wheel(visual, position, 600.);
+        }
         let (offset, distance) = pane.read_with(visual, |pane, _| {
-            (pane.transcripts["hover-scroll"].list.logical_scroll_top(), pane.composer_scroll_distance)
+            (
+                pane.transcripts["hover-scroll"].list.logical_scroll_top(),
+                pane.composer_scroll_distance,
+            )
         });
         for hovered in [false, true, false, true] {
-            visual.simulate_mouse_move(if hovered { position } else { point(px(740.), px(250.)) }, None, Default::default());
+            visual.simulate_mouse_move(
+                if hovered {
+                    position
+                } else {
+                    point(px(740.), px(250.))
+                },
+                None,
+                Default::default(),
+            );
             for _ in 0..24 {
-                visual.executor().advance_clock(std::time::Duration::from_millis(25));
-                visual.update(|window, cx| { window.simulate_next_frame(cx); window.draw(cx).clear(cx); });
+                visual
+                    .executor()
+                    .advance_clock(std::time::Duration::from_millis(25));
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
             }
-            let composer = visual.debug_bounds("normal-chat-composer").expect("retained composer");
-            let bounds = pane.read_with(visual, |pane, _| pane.decoration_bounds.pane.get().unwrap());
-            assert!(composer.top() >= bounds.bottom() - px(1.),
-                "scrolled composer must remain outside pane on hover, hovered={hovered}, draft={draft:?}: {composer:?}, pane={bounds:?}");
+            let composer = visual
+                .debug_bounds("normal-chat-composer")
+                .expect("retained composer");
+            let bounds =
+                pane.read_with(visual, |pane, _| pane.decoration_bounds.pane.get().unwrap());
+            assert!(
+                composer.top() >= bounds.bottom() - px(1.),
+                "scrolled composer must remain outside pane on hover, hovered={hovered}, draft={draft:?}: {composer:?}, pane={bounds:?}"
+            );
             pane.read_with(visual, |pane, cx| {
                 assert!(!pane.transcripts["hover-scroll"].list.is_following_tail());
                 let after = pane.transcripts["hover-scroll"].list.logical_scroll_top();
-                assert_eq!((after.item_ix, after.offset_in_item), (offset.item_ix, offset.offset_in_item),
-                    "pane hover must preserve the reading position");
+                assert_eq!(
+                    (after.item_ix, after.offset_in_item),
+                    (offset.item_ix, offset.offset_in_item),
+                    "pane hover must preserve the reading position"
+                );
                 assert_eq!(pane.composer_scroll_distance, distance);
                 assert!(distance > px(0.));
                 assert_eq!(pane.composer.read(cx).value().as_ref(), draft);
@@ -123,7 +180,10 @@ fn scrolled_composer_stays_hidden_through_pane_hover_and_draft(cx: &mut TestAppC
         draw(visual);
         draw(visual);
         let composer = visual.debug_bounds("normal-chat-composer").unwrap();
-        assert!(composer.top() < px(800.), "return to bottom restores composer");
+        assert!(
+            composer.top() < px(800.),
+            "return to bottom restores composer"
+        );
     }
 }
 
@@ -334,9 +394,9 @@ fn project_status_bar_stays_within_chat_pane(cx: &mut TestAppContext) {
     }));
     let mut retained = None;
     let (_, mut visual) = cx.add_window_view(|window, cx| {
-        let pane = cx.new(|cx| ChatPane::performance_fixture(
-            "project-chat".into(), snapshot.clone(), window, cx,
-        ));
+        let pane = cx.new(|cx| {
+            ChatPane::performance_fixture("project-chat".into(), snapshot.clone(), window, cx)
+        });
         retained = Some(pane.clone());
         let harness = cx.new(|_| ScrollHarness { pane });
         gpui_kit::component::Root::new(harness, window, cx)
@@ -346,57 +406,99 @@ fn project_status_bar_stays_within_chat_pane(cx: &mut TestAppContext) {
     draw(&mut visual);
     let pane = retained.expect("chat pane mounted");
     let viewport = visual.update(|_, cx| {
-        pane.read(cx).decoration_bounds.pane.get().expect("pane measured")
+        pane.read(cx)
+            .decoration_bounds
+            .pane
+            .get()
+            .expect("pane measured")
     });
-    let header = visual.debug_bounds("chat-pane-header").expect("chat header mounted");
-    let bar = visual.debug_bounds("pane-drawer-toolbar").expect("project bar mounted");
+    let header = visual
+        .debug_bounds("chat-pane-header")
+        .expect("chat header mounted");
+    let bar = visual
+        .debug_bounds("pane-drawer-toolbar")
+        .expect("project bar mounted");
     let composer = visual.debug_bounds("normal-chat-composer");
     let transcript = visual.debug_bounds("retained-transcript-viewport");
-    assert!(bar.top() >= header.bottom(), "project bar follows chat header: {bar:?}, {header:?}");
-    assert!(bar.bottom() <= viewport.bottom() + px(1.),
-        "project bar must remain inside the visible chat pane: {bar:?}, {viewport:?}, header={header:?}, composer={composer:?}, transcript={transcript:?}");
-    assert!(bar.bottom() >= viewport.bottom() - px(100.),
-        "project bar must stay near the bottom of the chat pane: {bar:?}, {viewport:?}");
+    assert!(
+        bar.top() >= header.bottom(),
+        "project bar follows chat header: {bar:?}, {header:?}"
+    );
+    assert!(
+        bar.bottom() <= viewport.bottom() + px(1.),
+        "project bar must remain inside the visible chat pane: {bar:?}, {viewport:?}, header={header:?}, composer={composer:?}, transcript={transcript:?}"
+    );
+    assert!(
+        bar.bottom() >= viewport.bottom() - px(100.),
+        "project bar must stay near the bottom of the chat pane: {bar:?}, {viewport:?}"
+    );
     let before_open = visual.update(|_, cx| pane.read(cx).chrome_render_count);
     let position = bar.origin + point(bar.size.width - px(25.), bar.size.height / 2.);
     visual.simulate_mouse_down(position, gpui_kit::MouseButton::Left, Default::default());
     draw(&mut visual);
     visual.simulate_mouse_up(position, gpui_kit::MouseButton::Left, Default::default());
     for _ in 0..4 {
-        visual.executor().advance_clock(std::time::Duration::from_millis(100));
-        visual.update(|window, cx| { window.simulate_next_frame(cx); window.draw(cx).clear(cx); });
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
     }
-    assert!(visual.update(|_, cx| pane.read(cx).companion.read(cx).visor_open()),
-        "Build Queue button opens its drawer");
-    assert!(visual.update(|_, cx| pane.read(cx).chrome_render_count) > before_open,
-        "drawer animation must invalidate its cached parent layout");
-    let drawer = visual.debug_bounds("build-queue-drawer").expect("build queue drawer rendered");
-    assert!(drawer.size.height > px(50.) && drawer.bottom() <= viewport.bottom() + px(1.),
-        "opened drawer must be visible inside the pane: {drawer:?}, {viewport:?}");
+    assert!(
+        visual.update(|_, cx| pane.read(cx).companion.read(cx).visor_open()),
+        "Build Queue button opens its drawer"
+    );
+    assert!(
+        visual.update(|_, cx| pane.read(cx).chrome_render_count) > before_open,
+        "drawer animation must invalidate its cached parent layout"
+    );
+    let drawer = visual
+        .debug_bounds("build-queue-drawer")
+        .expect("build queue drawer rendered");
+    assert!(
+        drawer.size.height > px(50.) && drawer.bottom() <= viewport.bottom() + px(1.),
+        "opened drawer must be visible inside the pane: {drawer:?}, {viewport:?}"
+    );
     let notifications = Rc::new(std::cell::Cell::new(0));
     let observed = notifications.clone();
-    let _parent_changed = visual.update(|_, cx| cx.observe(&pane, move |_, cx| {
-        observed.set(observed.get() + 1);
-        let _ = cx;
-    }));
+    let _parent_changed = visual.update(|_, cx| {
+        cx.observe(&pane, move |_, cx| {
+            observed.set(observed.get() + 1);
+            let _ = cx;
+        })
+    });
     visual.update(|_, cx| {
         let child = pane.read(cx).companion.clone();
         child.update(cx, |_, cx| cx.notify());
     });
     visual.run_until_parked();
-    assert!(notifications.get() > 0, "open drawer invalidation must reach the cached parent");
+    assert!(
+        notifications.get() > 0,
+        "open drawer invalidation must reach the cached parent"
+    );
     let bar = visual.debug_bounds("pane-drawer-toolbar").unwrap();
     let position = bar.origin + point(px(25.), bar.size.height / 2.);
     visual.simulate_mouse_down(position, gpui_kit::MouseButton::Left, Default::default());
     draw(&mut visual);
     visual.simulate_mouse_up(position, gpui_kit::MouseButton::Left, Default::default());
     for _ in 0..4 {
-        visual.executor().advance_clock(std::time::Duration::from_millis(100));
-        visual.update(|window, cx| { window.simulate_next_frame(cx); window.draw(cx).clear(cx); });
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
     }
-    let drawer = visual.debug_bounds("subagent-drawer-list").expect("Subagents button switches drawer");
-    assert!(drawer.size.height > px(50.) && drawer.bottom() <= viewport.bottom() + px(1.),
-        "subagent drawer must be visible inside the pane: {drawer:?}, {viewport:?}");
+    let drawer = visual
+        .debug_bounds("subagent-drawer-list")
+        .expect("Subagents button switches drawer");
+    assert!(
+        drawer.size.height > px(50.) && drawer.bottom() <= viewport.bottom() + px(1.),
+        "subagent drawer must be visible inside the pane: {drawer:?}, {viewport:?}"
+    );
     let bar = visual.debug_bounds("pane-drawer-toolbar").unwrap();
     let position = bar.origin + point(px(25.), bar.size.height / 2.);
     visual.simulate_mouse_down(position, gpui_kit::MouseButton::Left, Default::default());
@@ -404,6 +506,198 @@ fn project_status_bar_stays_within_chat_pane(cx: &mut TestAppContext) {
     visual.simulate_mouse_up(position, gpui_kit::MouseButton::Left, Default::default());
     draw(&mut visual);
     draw(&mut visual);
-    assert!(!visual.update(|_, cx| pane.read(cx).companion.read(cx).visor_open()),
-        "second Subagents click closes the drawer");
+    assert!(
+        !visual.update(|_, cx| pane.read(cx).companion.read(cx).visor_open()),
+        "second Subagents click closes the drawer"
+    );
+
+    visual.simulate_resize(size(px(1100.), px(600.)));
+    draw(&mut visual);
+    pane.update(visual, |pane, cx| {
+        pane.companion_visible = true;
+        pane.companion_saved_visible = true;
+        pane.settle_secondary_sidebar_motion();
+        cx.notify();
+    });
+    draw(&mut visual);
+    draw(&mut visual);
+    let assert_surface = |visual: &mut VisualTestContext| {
+        let bar = visual.debug_bounds("pane-drawer-toolbar").unwrap();
+        let viewport = visual.update(|_, cx| pane.read(cx).decoration_bounds.pane.get().unwrap());
+        assert!(
+            bar.right() < viewport.right() - px(100.),
+            "toolbar controls remain displaced by the sidebar: {bar:?}, {viewport:?}"
+        );
+        visual.update(|window, cx| {
+            let scale = window.scale_factor();
+            let geometry = pane.read(cx).companion.read(cx).status_bar_bounds.get();
+            let column = pane.read(cx).decoration_bounds.chat_column.get();
+            let right_quads: Vec<_> = window.painted_scene().quads.iter().filter(|quad| quad.bounds.left().0 / scale >= f32::from(bar.right()) - 1.).map(|quad| quad.bounds).collect();
+            assert!(window.painted_scene().quads.iter().any(|quad| {
+                let b = quad.bounds;
+                (b.left().0 / scale - f32::from(bar.right())).abs() < 1.
+                    && (b.right().0 / scale - f32::from(viewport.right())).abs() < 1.
+                    && (b.top().0 / scale - f32::from(bar.top())).abs() < 1.
+                    && (b.size.height.0 / scale - f32::from(bar.size.height)).abs() < 1.
+            }), "toolbar surface continues underneath the sidebar: bar={bar:?}, viewport={viewport:?}, geometry={geometry:?}, column={column:?}, quads={right_quads:?}");
+        });
+    };
+    assert_surface(visual);
+    for _ in 0..2 {
+        let bar = visual.debug_bounds("pane-drawer-toolbar").unwrap();
+        let position = bar.origin + point(px(25.), bar.size.height / 2.);
+        visual.simulate_click(position, Default::default());
+        for _ in 0..8 {
+            visual
+                .executor()
+                .advance_clock(std::time::Duration::from_millis(50));
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            visual.run_until_parked();
+            assert_surface(visual);
+        }
+    }
+}
+
+
+fn assert_keyboard_scroll_keys(cx: &mut TestAppContext, motion: MotionPreference) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        native_motion::initialize_for_ui_fixture(cx);
+        native_motion::set_preference_for_ui_fixture(motion, cx);
+    });
+    let source = Rc::new(json!({
+        "settings":{"theme":"dark","interfaceFontSize":14},
+        "tasks":[{"id":"keys","agentId":"agent","provider":"codex","status":"idle","queue":[]}],
+        "agents":[{"id":"agent","provider":"codex","name":"Codex"}],
+        "messages":(0..80).map(|index| json!({"id":format!("row-{index}"),
+            "taskId":"keys","role":"user","text":format!("Keyboard history row {index}."),
+            "createdAt":1_700_000_000_000_i64 + index})).collect::<Vec<_>>(),
+        "events":[],"approvalRequests":[],"hosts":[],"channels":[]
+    }));
+    let mut retained = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let pane = cx.new(|cx| ChatPane::performance_fixture("keys".into(), source, window, cx));
+        pane.read(cx).transcripts["keys"].list.clone().measure_all();
+        retained = Some(pane.clone());
+        let harness = cx.new(|_| ScrollHarness { pane });
+        gpui_kit::component::Root::new(harness, window, cx)
+    });
+    visual.simulate_resize(size(px(1100.), px(800.)));
+    let pane = retained.unwrap();
+    visual.update(|window, cx| {
+        window.activate_window();
+        pane.read(cx).composer.read(cx).focus_handle(cx).focus(window, cx);
+    });
+    draw(visual);
+    draw(visual);
+    let offset = |visual: &mut VisualTestContext| pane.read_with(visual, |pane, _| {
+        -pane.transcripts["keys"].list.scroll_px_offset_for_scrollbar().y.as_f32()
+    });
+    pane.read_with(visual, |pane, _| {
+        assert!(pane.transcripts["keys"].list.viewport_bounds().size.height > px(100.), "visible transcript viewport: {:?}", pane.transcripts["keys"].list.viewport_bounds());
+    });
+    let bottom = offset(visual);
+    visual.simulate_keystrokes("up");
+    draw(visual);
+    assert!(offset(visual) < bottom, "Up enters reading from an empty composer: before={bottom} after={}", offset(visual));
+    pane.read_with(visual, |pane, cx| {
+        assert!(!pane.transcripts["keys"].list.is_following_tail());
+        assert!(pane.composer.read(cx).value().is_empty());
+    });
+    visual.update(|window, cx| {
+        assert!(pane.read(cx).focus.is_focused(window), "reading owns pane focus");
+    });
+    let before = offset(visual);
+    visual.simulate_keystrokes("pageup");
+    draw(visual);
+    let page_top = offset(visual);
+    assert!(before - page_top > 100., "PageUp moves a viewport fraction: before={before} after={page_top}");
+    visual.simulate_keystrokes("down");
+    draw(visual);
+    assert!(offset(visual) > page_top, "Down scrolls toward the tail");
+    visual.simulate_keystrokes("pageup");
+    draw(visual);
+    // Production virtual history often has unknown offscreen heights.
+    pane.read_with(visual, |pane, _| {
+        pane.transcripts["keys"].list.splice(0..1, 1);
+        assert_eq!(pane.transcripts["keys"].list.is_scrolled_to_end(), None);
+    });
+    let before_space = offset(visual);
+    visual.simulate_keystrokes("space");
+    draw(visual);
+    assert!(offset(visual) > before_space + 100., "Space pages down while scrolled");
+    pane.read_with(visual, |pane, cx| assert!(pane.composer.read(cx).value().is_empty()));
+    for _ in 0..20 {
+        visual.simulate_keystrokes("pagedown");
+        draw(visual);
+    }
+    pane.read_with(visual, |pane, _| {
+        assert!(pane.transcripts["keys"].list.is_following_tail());
+        assert_eq!(pane.composer_scroll_distance, px(0.));
+    });
+    visual.simulate_keystrokes("pageup");
+    draw(visual);
+    let before_return = offset(visual);
+    visual.simulate_keystrokes("enter");
+    visual.update(|window, cx| {
+        let chat = pane.read(cx);
+        assert!(chat.composer.read(cx).focus_handle(cx).is_focused(window));
+        assert!(chat.composer.read(cx).value().is_empty());
+        assert_eq!(chat.bottom_jump.is_some(), motion == MotionPreference::On);
+    });
+    if motion == MotionPreference::On {
+        pane.update(visual, |pane, cx| {
+            pane.advance_bottom_jump(
+                std::time::Instant::now() + std::time::Duration::from_millis(300),
+                cx,
+            );
+        });
+    }
+    draw(visual);
+    assert!(offset(visual) > before_return, "Enter returns to the latest message");
+    pane.read_with(visual, |pane, _| {
+        assert!(pane.transcripts["keys"].list.is_following_tail());
+        assert_eq!(pane.composer_scroll_distance, px(0.));
+    });
+    visual.simulate_keystrokes("space");
+    draw(visual);
+    pane.read_with(visual, |pane, cx| assert_eq!(pane.composer.read(cx).value().as_ref(), " "));
+    visual.simulate_input("draft");
+    draw(visual);
+    let before = offset(visual);
+    for key in ["up", "down", "pageup", "pagedown", "space"] {
+        visual.simulate_keystrokes(key);
+        draw(visual);
+    }
+    assert_eq!(offset(visual), before, "An editable draft retains navigation keys");
+    let draft = pane.read_with(visual, |pane, cx| pane.composer.read(cx).value());
+    assert!(draft.contains("draft"));
+    for (key, picker) in [
+        ("alt-m", "composer-model-picker"),
+        ("alt-p", "composer-permission-picker"),
+    ] {
+        visual.simulate_keystrokes(key);
+        draw(visual);
+        assert!(visual.debug_bounds(picker).is_some(), "{key} opens {picker}");
+        visual.simulate_keystrokes("escape");
+        draw(visual);
+        assert!(visual.debug_bounds(picker).is_none(), "Escape dismisses {picker}");
+        pane.read_with(visual, |pane, cx| {
+            assert_eq!(pane.composer.read(cx).value(), draft);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn keyboard_scroll_keys_page_and_preserve_editor(cx: &mut TestAppContext) {
+    assert_keyboard_scroll_keys(cx, MotionPreference::Off);
+}
+
+#[gpui_kit::test]
+fn keyboard_scroll_keys_with_motion(cx: &mut TestAppContext) {
+    assert_keyboard_scroll_keys(cx, MotionPreference::On);
 }

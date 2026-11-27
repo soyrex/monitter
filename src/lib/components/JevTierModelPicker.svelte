@@ -49,7 +49,7 @@
     loading = true;
     error = '';
     try {
-      const result = await bridge.getModelCatalog({ agentId: draft.id, ...(force ? { refresh: true } : {}) });
+      const result = await bridge.getModelCatalog({ agentId: draft.id, includeHidden: true, ...(force ? { refresh: true } : {}) });
       if (version === revision && expectedKey === configurationKey) catalog = result;
     } catch (reason) {
       if (version === revision && expectedKey === configurationKey) error = reason instanceof Error ? reason.message : String(reason);

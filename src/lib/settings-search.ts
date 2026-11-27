@@ -100,7 +100,7 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     "id": "activity-animation",
     "category": "appearance",
     "label": "Working animation",
-    "description": "Choose the accent effect shown while an agent is working.",
+    "description": "Choose the accent effect shown while an agent is working, and how much of the pane it fills.",
     "target": "activity-animation-heading"
   },
   {

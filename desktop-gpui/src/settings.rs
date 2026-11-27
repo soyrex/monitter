@@ -22,6 +22,10 @@ mod settings_general;
 mod settings_services;
 #[path = "settings_navigation.rs"]
 mod settings_navigation;
+#[path = "settings_shell.rs"]
+mod settings_shell;
+#[path = "settings_design.rs"]
+pub(crate) mod settings_design;
 #[path = "settings_work_history.rs"]
 mod settings_work_history;
 #[path = "settings_search.rs"]
@@ -33,24 +37,13 @@ pub(crate) fn settings_text_size(ratio: f32) -> Pixels {
     gpui_kit::px(f32::from_bits(SETTINGS_FONT_BITS.load(std::sync::atomic::Ordering::Relaxed)) * ratio)
 }
 pub(super) fn settings_hint(text: impl Into<SharedString>, palette: Palette) -> Div {
-    div().min_w_0().whitespace_normal().text_size(crate::settings::settings_text_size(0.8)).line_height(gpui_kit::relative(1.5))
-        .text_color(rgb(palette.muted)).child(text.into())
+    settings_design::hint(text, palette)
 }
 pub(super) fn settings_card(title: &str, description: &str, palette: Palette) -> Div {
-    let selector = format!("settings-card-{title}");
-    div().debug_selector(move || selector).w_full().min_w_0().flex_shrink_0().flex().flex_col().gap(design::ui_scaled_px(14.))
-        .p(design::ui_scaled_px(18.)).border_1().border_color(rgb(palette.line))
-        .rounded(design::ui_scaled_px(design::radius::CARD)).bg(design::surface_color(palette.panel))
-        .child(div().flex().flex_col().gap(design::ui_scaled_px(4.))
-            .child(div().text_size(crate::settings::settings_text_size(1.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
-            .child(settings_hint(description.to_owned(), palette)))
+    settings_design::card(title, description, palette)
 }
 pub(super) fn settings_toggle(label: &str, detail: &str, _: bool, palette: Palette) -> Div {
-    div().w_full().min_w_0().flex().items_center().justify_between().gap(design::ui_scaled_px(16.))
-        .py(design::ui_scaled_px(5.))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap(design::ui_scaled_px(3.))
-            .child(div().text_size(crate::settings::settings_text_size(0.86)).font_weight(FontWeight::SEMIBOLD).child(label.to_owned()))
-            .child(settings_hint(detail.to_owned(), palette)))
+    settings_design::row(label, detail, palette)
 }
 
 const TYPOGRAPHY: [(&str, &str, &str, &str, u64); 3] = [
@@ -151,7 +144,7 @@ fn font_number(value: &str, min: f64, max: f64, label: &str) -> Result<f64, Stri
     }
     Ok(number)
 }
-fn blend_line(paper: u32, line: u32, opacity: u16) -> u32 {
+pub(super) fn blend_line(paper: u32, line: u32, opacity: u16) -> u32 {
     let alpha = opacity.min(100) as u32;
     let component = |shift: u32| {
         let background = (paper >> shift) & 0xff;
@@ -179,6 +172,10 @@ impl SearchCardPresentation {
 }
 pub(super) struct NativeSettings {
     category: String,
+    shared_settings_baseline: Value,
+    saved_feedback: Option<(String, std::time::Instant)>,
+    pending_shared_save: Option<String>,
+    pending_private_save: Option<(String, Value)>,
     search: Entity<InputState>,
     search_selected: usize,
     search_results: Vec<&'static settings_search::Entry>,
@@ -198,9 +195,13 @@ pub(super) struct NativeSettings {
     terminal_line_height: Entity<SliderState>,
     window_transparency: Entity<SliderState>,
     wallpaper_strength: Entity<SliderState>,
+    wallpaper_strength_baseline: u16,
+    pane_opacity_baseline: u16,
     interface_density: Entity<SliderState>,
     active_pane_border_width: Entity<SliderState>,
+    active_pane_border_opacity: Entity<SliderState>,
     inactive_pane_opacity: Entity<SliderState>,
+    activity_animation_extent: Entity<SliderState>,
     _slider_subscriptions: Vec<Subscription>,
     board_guidance: Entity<TextareaState>,
     appearance: Option<NativeAppearanceControls>,
@@ -209,6 +210,34 @@ pub(super) struct NativeSettings {
     loading: HashSet<String>,
     errors: HashMap<String, String>,
 }
+impl Desktop {
+    pub(super) fn appearance_controls_can_refresh(&self, old: &NativeAppearance, cx: &App) -> bool {
+        std::iter::once(&self.window).chain(self.parked_window_views.values()).chain(self.workspace_view_cache.values()).all(|view| {
+            view.native_settings.as_ref().and_then(|settings| settings.appearance.as_ref()).is_none_or(|controls| {
+                controls.accent.read(cx).value().trim() == old.custom_accent.as_deref().unwrap_or("")
+            })
+        })
+    }
+
+    pub(super) fn refresh_appearance_controls(&mut self) {
+        for view in std::iter::once(&mut self.window).chain(self.parked_window_views.values_mut()).chain(self.workspace_view_cache.values_mut()) {
+            view.applied_style = None;
+            if let Some(settings) = &mut view.native_settings { settings.appearance = None; }
+        }
+    }
+}
+
+fn sync_shared_slider(slider: &Entity<SliderState>, baseline: &mut Value, settings: &Value, key: &str, default: f64, factor: f64, window: &mut Window, cx: &mut Context<Desktop>) {
+    if baseline[key] == settings[key] { return; }
+    let prior = (baseline[key].as_f64().unwrap_or(default) * factor) as f32;
+    let next = (settings[key].as_f64().unwrap_or(default) * factor) as f32;
+    let value = slider.read(cx).value().end();
+    if (value - prior).abs() < 0.001 || (value - next).abs() < 0.001 {
+        slider.update(cx, |slider, cx| slider.set_value(next, window, cx));
+        baseline[key] = settings[key].clone();
+    }
+}
+
 impl NativeSettings {
     /// Carry retained form controls with their workspace. Composite widgets
     /// repair private input hosts when rendered; explicitly pin their roots
@@ -218,7 +247,8 @@ impl NativeSettings {
             self.chat_line_height.entity_id(), self.terminal_line_height.entity_id(),
             self.window_transparency.entity_id(), self.wallpaper_strength.entity_id(),
             self.interface_density.entity_id(), self.active_pane_border_width.entity_id(),
-            self.inactive_pane_opacity.entity_id(),
+            self.inactive_pane_opacity.entity_id(), self.active_pane_border_opacity.entity_id(),
+            self.activity_animation_extent.entity_id(),
         ];
         for font in &self.fonts { ids.extend([font.family.entity_id(), font.weight.entity_id()]); }
         ids.extend(self.lan.iter().map(Entity::entity_id));
@@ -243,6 +273,52 @@ impl NativeSettings {
             appearance.accent.update(cx, |input, cx| input.rehost_to_window(window, cx))?;
         }
         Ok(())
+    }
+
+    // Synchronize individual controls only when they still match their last
+    // published value. An in-progress edit remains owned by the user.
+    fn sync_shared_appearance(&mut self, settings: &Value, window: &mut Window, cx: &mut Context<Desktop>) {
+        let old = self.shared_settings_baseline.clone();
+        for ((family_key, size_key, weight_key, _, default_size), controls) in TYPOGRAPHY.iter().zip(&self.fonts) {
+            let fallback = if *family_key == "terminalFont" { "IBM Plex Mono" } else { "IBM Plex Sans" };
+            let family = |data: &Value| { let value = field(data, family_key); if value.is_empty() { fallback.to_owned() } else { value } };
+            if old[*family_key] != settings[*family_key] {
+                let selected = controls.family.read(cx).selected_value().map(|value| value.to_string()).unwrap_or_default();
+                if selected == family(&old) || selected == family(settings) {
+                    let value: SharedString = family(settings).into();
+                    controls.family.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
+                    self.shared_settings_baseline[*family_key] = settings[*family_key].clone();
+                }
+            }
+            if old[*size_key] != settings[*size_key] {
+                let prior = old[*size_key].as_u64().unwrap_or(*default_size).to_string();
+                let next = settings[*size_key].as_u64().unwrap_or(*default_size).to_string();
+                let value = controls.size.read(cx).value().to_string();
+                if value == prior || value == next {
+                    controls.size.update(cx, |input, cx| input.set_value(next, window, cx));
+                    self.shared_settings_baseline[*size_key] = settings[*size_key].clone();
+                }
+            }
+            sync_shared_slider(&controls.weight, &mut self.shared_settings_baseline, settings, weight_key, 400., 1., window, cx);
+        }
+        for (slider, key, default, factor) in [
+            (&self.chat_line_height, "chatLineHeight", 1.65, 1.),
+            (&self.terminal_line_height, "terminalLineHeight", 1., 1.),
+            (&self.window_transparency, "windowTransparency", 18., 1.),
+            (&self.active_pane_border_width, "activePaneBorderWidth", 1., 1.),
+            (&self.inactive_pane_opacity, "inactivePaneOpacity", 0.6, 100.),
+            (&self.activity_animation_extent, "activityAnimationExtent", 20., 1.),
+        ] { sync_shared_slider(slider, &mut self.shared_settings_baseline, settings, key, default, factor, window, cx); }
+        if old["interfaceDensity"] != settings["interfaceDensity"] {
+            let density = |v: &Value| match v.as_str() { Some("tight") => 0., Some("spacious") => 2., _ => 1. };
+            let prior = density(&old["interfaceDensity"]);
+            let next = density(&settings["interfaceDensity"]);
+            let value = self.interface_density.read(cx).value().end();
+            if value == prior || value == next {
+                self.interface_density.update(cx, |slider, cx| slider.set_value(next, window, cx));
+                self.shared_settings_baseline["interfaceDensity"] = settings["interfaceDensity"].clone();
+            }
+        }
     }
 
     pub(super) fn select_category(&mut self, category: &str) { self.category = settings_navigation::category(category).id.into(); self.page_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.))); }
@@ -288,6 +364,10 @@ impl NativeSettings {
         let target_anchor = ScrollAnchor::for_handle(page_scroll.clone());
         let mut state = Self {
             category: "profile".into(),
+            shared_settings_baseline: settings.clone(),
+            saved_feedback: None,
+            pending_shared_save: None,
+            pending_private_save: None,
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search preferences…")),
             search_selected: 0,
             search_results: Vec::new(),
@@ -315,6 +395,9 @@ impl NativeSettings {
                     .step(0.05)
                     .default_value(settings["terminalLineHeight"].as_f64().unwrap_or(1.) as f32)
             }),
+            wallpaper_strength_baseline: wallpaper_theme::strength(),
+            pane_opacity_baseline: crate::pane_border_opacity::get(),
+            active_pane_border_opacity: cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(crate::pane_border_opacity::get() as f32)),
             wallpaper_strength: cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(wallpaper_theme::strength() as f32)),
             window_transparency: cx.new(|_| {
                 SliderState::new()
@@ -341,6 +424,18 @@ impl NativeSettings {
                 SliderState::new().min(10.).max(90.).step(5.).default_value(
                     (settings["inactivePaneOpacity"].as_f64().unwrap_or(0.6) * 100.) as f32,
                 )
+            }),
+            activity_animation_extent: cx.new(|_| {
+                SliderState::new()
+                    .min(crate::native_motion::ActivityExtent::MIN as f32)
+                    .max(crate::native_motion::ActivityExtent::MAX as f32)
+                    .step(1.)
+                    .default_value(
+                        crate::native_motion::ActivityExtent::new(
+                            settings["activityAnimationExtent"].as_i64(),
+                        )
+                        .percent() as f32,
+                    )
             }),
             _slider_subscriptions: Vec::new(),
             board_guidance: {
@@ -418,9 +513,26 @@ impl NativeSettings {
                 if matches!(event, SliderEvent::Release(_)) { view.save_typography(cx); } else { cx.notify(); }
             }));
         }
+        state._slider_subscriptions.push(cx.subscribe_workspace(&state.active_pane_border_opacity, window, |view, _, event: &SliderEvent, window, cx| {
+            let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+            let opacity = value.end().round() as u16;
+            crate::pane_border_opacity::preview(opacity);
+            if matches!(event, SliderEvent::Release(_)) {
+                match crate::pane_border_opacity::save(opacity) {
+                    Ok(()) => if let Some(state) = &mut view.native_settings { state.pane_opacity_baseline = opacity; },
+                    Err(error) => view.error = Some(error),
+                }
+            }
+            view.apply_native_theme(window, cx);
+            cx.notify();
+        }));
         state._slider_subscriptions.push(cx.subscribe_workspace(&state.wallpaper_strength, window, |view, _, event: &SliderEvent, _, cx| {
             if let SliderEvent::Release(value) = event {
-                if let Err(error) = wallpaper_theme::set_strength(value.end().round() as u16) { view.error = Some(error); }
+                let strength = value.end().round() as u16;
+                match wallpaper_theme::set_strength(strength) {
+                    Ok(()) => if let Some(state) = &mut view.native_settings { state.wallpaper_strength_baseline = strength; },
+                    Err(error) => view.error = Some(error),
+                }
                 view.applied_style = None;
                 view.invalidate_surface_blends(cx);
             } else { cx.notify(); }
@@ -476,6 +588,20 @@ impl NativeSettings {
                 }
             },
         ));
+        state._slider_subscriptions.push(cx.subscribe_workspace(
+            &state.activity_animation_extent, window,
+            |view, _, event: &SliderEvent, _, cx| {
+                if let SliderEvent::Release(value) = event {
+                    let extent = crate::native_motion::ActivityExtent::new(
+                        Some(value.end().round() as i64),
+                    )
+                    .percent() as u16;
+                    view.patch_settings(json!({"activityAnimationExtent": extent}), cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        ));
         state
     }
 }
@@ -515,12 +641,18 @@ impl Desktop {
             .as_ref()
             .map(|preferences| preferences.data.appearance.clone())
             .unwrap_or_default();
+        let stored_appearance = crate::custom_theme_live::effective_appearance(&stored_appearance);
         let is_dark = design::palette(settings, window.appearance()).dark;
+        crate::custom_theme_render::set_dark(is_dark, cx);
         let interface_scale = design::normalize_interface_scale(stored_appearance.interface_scale);
         design::set_interface_scale(interface_scale);
         design::set_tile_theme(stored_appearance.tile_theme);
         design::set_border_opacity(stored_appearance.border_opacity);
-        let mut palette = if self.native_theme_preset == "reference" {
+        let mut palette = if let Some(custom) = crate::custom_theme_render::palette(is_dark) {
+            custom
+        } else if crate::omarchy_theme::enabled() {
+            native_appearance::monarchy_palette(is_dark, crate::omarchy_theme::current())
+        } else if self.native_theme_preset == "reference" {
             design::palette_for(settings, window.appearance(), "reference")
         } else {
             let preset = if is_dark {
@@ -535,7 +667,12 @@ impl Desktop {
                 stored_appearance.contrast,
                 stored_appearance.surface_tint,
             );
-            if preset == "monitter" && wallpaper_theme::mode() != wallpaper_theme::Mode::Manual {
+            if wallpaper_theme::mode() == wallpaper_theme::Mode::Omarchy {
+                if let Some(color) = crate::omarchy_theme::active_border() {
+                    let accent = format!("#{color:06x}");
+                    native_appearance::palette(preset, is_dark, Some(&accent), stored_appearance.contrast, stored_appearance.surface_tint)
+                } else { base }
+            } else if preset == "monitter" && wallpaper_theme::mode().uses_wallpaper() {
                 if let Some(accents) = self.wallpaper_accent.read(cx).accents() {
                     let sampled = if wallpaper_theme::mode() == wallpaper_theme::Mode::Mood { accents.mood } else { accents.highlight };
                     let accent = format!("#{:06x}", wallpaper_theme::mix(base.accent, sampled, wallpaper_theme::strength()));
@@ -544,11 +681,7 @@ impl Desktop {
             } else { base }
         };
         crate::surface_blend::set_theme_dark(palette.dark);
-        palette.line = blend_line(
-            palette.paper,
-            palette.line,
-            stored_appearance.border_opacity,
-        );
+        palette.line = blend_line(palette.paper, palette.line, stored_appearance.border_opacity);
         let signature = format!(
             "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}",
             palette.dark,
@@ -572,7 +705,8 @@ impl Desktop {
             settings["windowTransparency"],
             stored_appearance.tile_theme,
         );
-        let signature = format!("{signature}:{}", monitter_gpui_desktop::fonts::catalog_revision(cx));
+        let signature = format!("{signature}:custom={:?}", self.presented_theme.as_ref().map(|p| &p.revision));
+        let signature = format!("{signature}:{}:omarchy={}:monarchy={}:{:?}", monitter_gpui_desktop::fonts::catalog_revision(cx), crate::omarchy_mode::enabled(), crate::omarchy_theme::enabled(), crate::omarchy_theme::current());
         if self.window.applied_style.as_ref() != Some(&signature) {
             Theme::change(
                 if palette.dark {
@@ -610,12 +744,20 @@ impl Desktop {
                 theme.mono_font_size = design::ui_px(13., interface_scale);
                 // Text fields, selects, buttons and their native focus rings
                 // share a control radius; larger cards share the card radius.
-                theme.radius = design::ui_px(design::radius::CONTROL, interface_scale);
-                theme.radius_lg = design::ui_px(design::radius::CARD, interface_scale);
+                crate::custom_theme_render::apply_radii(theme, is_dark, interface_scale);
                 theme.colors.primary = rgb(palette.accent).into();
                 theme.colors.primary_hover = rgb(palette.accent).into();
                 theme.colors.primary_active = rgb(palette.accent).into();
-                theme.colors.background = design::surface_color(palette.paper).into();
+                // GPUI's Root plugin paints this token across the entire window.
+                // Clear it in Omarchy mode; individual panes own their fills.
+                theme.colors.background = if crate::omarchy_mode::enabled() {
+                    rgba(0x00000000).into()
+                } else {
+                    design::surface_color(palette.paper).into()
+                };
+                // Root uses the resolved token directly, including its background.
+                // Set both representations even if the color was already clear.
+                theme.tokens.background = theme.colors.background.into();
                 theme.colors.foreground = rgb(palette.ink).into();
                 // Shared by native Input/Textarea and selectable transcript TextViews.
                 theme.colors.selection = design::text_selection_color(palette).into();
@@ -686,10 +828,16 @@ impl Desktop {
                         surface.a = alpha;
                     }
                 }
+                if let Some(colors) = crate::custom_theme_render::widget_colors(is_dark) {
+                    crate::omarchy_widgets::apply_custom(theme, colors, palette);
+                } else if let Some(colors) = design::monarchy_colors() {
+                    crate::omarchy_widgets::apply(theme, colors);
+                }
             });
             self.window.dock.update(cx, |dock, cx| {
                 dock.set_tab_appearance(settings, interface_scale, cx);
             });
+            self.window.dock.update(cx, |dock, cx| dock.refresh_theme_contents(cx));
             self.window.applied_style = Some(signature);
         }
         self.window.dock.update(cx, |dock, cx| {
@@ -698,22 +846,70 @@ impl Desktop {
         if crate::activity_effects::sync_cached(&self.snapshot, palette, cx) {
             self.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
         }
+        // Embedded editors share the active interface type even before Preferences opens.
+        SETTINGS_FONT_BITS.store(f32::from(cx.theme().font_size).to_bits(), std::sync::atomic::Ordering::Relaxed);
         self.publish_report_theme(palette, cx);
         palette
     }
+    fn note_settings_saved(&mut self, category: String, cx: &mut Context<Self>) {
+        let Some(state) = self.window.native_settings.as_mut() else { return; };
+        let completed = std::time::Instant::now();
+        state.saved_feedback = Some((category, completed));
+        let source = self.workspace_weak_desktop(cx);
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
+            let _ = source.update(cx, |view, _, cx| {
+                if let Some(state) = view.window.native_settings.as_mut() {
+                    if state.saved_feedback.as_ref().is_some_and(|(_, at)| *at == completed) {
+                        state.saved_feedback = None;
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+    pub(super) fn note_settings_saved_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(category) = self.window.native_settings.as_ref().map(|state| state.category.clone()) {
+            self.note_settings_saved(category, cx);
+        }
+    }
+    pub(super) fn complete_shared_settings_save(&mut self, succeeded: bool, cx: &mut Context<Self>) {
+        let category = self.window.native_settings.as_mut().and_then(|state| state.pending_shared_save.take());
+        if succeeded {
+            if let Some(category) = category { self.note_settings_saved(category, cx); }
+        }
+    }
+    fn remember_private_settings_save(&mut self) {
+        let appearance = self.preferences.as_ref().and_then(|preferences| serde_json::to_value(&preferences.data.appearance).ok());
+        if let (Some(state), Some(appearance)) = (self.window.native_settings.as_mut(), appearance) {
+            state.saved_feedback = None;
+            state.pending_private_save = Some((state.category.clone(), appearance));
+        }
+    }
+    pub(super) fn complete_private_settings_save(&mut self, saved: &NativeAppearance, cx: &mut Context<Self>) {
+        let Ok(saved) = serde_json::to_value(saved) else { return; };
+        let category = self.window.native_settings.as_mut().and_then(|state| {
+            if state.pending_private_save.as_ref().is_some_and(|(_, expected)| *expected == saved) {
+                state.pending_private_save.take().map(|(category, _)| category)
+            } else { None }
+        });
+        if let Some(category) = category { self.note_settings_saved(category, cx); }
+    }
     pub(super) fn patch_settings(&mut self, patch: Value, cx: &mut Context<Self>) {
-        let Some(mut settings) = self
-            .snapshot
-            .get("settings")
-            .filter(|v| v.is_object())
-            .cloned()
-        else {
+        if self.startup_pending || self.window.busy || self.service.is_none() { return; }
+        let mut settings = self.base_shared_settings();
+        if !settings.is_object() {
             self.window.error = Some("Settings have not loaded yet.".into());
             cx.notify();
             return;
-        };
+        }
         for (key, value) in patch.as_object().into_iter().flatten() {
             settings[key] = value.clone();
+        }
+        if let Some(state) = self.window.native_settings.as_mut() {
+            state.saved_feedback = None;
+            state.pending_shared_save = Some(state.category.clone());
         }
         self.command("save_settings", json!({"settings":settings}), cx);
     }
@@ -780,6 +976,7 @@ impl Desktop {
         preferences.data.appearance.tile_theme = theme;
         self.workspaces_dirty = true;
         design::set_tile_theme(theme);
+        self.remember_private_settings_save();
         self.window.applied_style = None;
         self.preferences_error = None;
         self.queue_preferences_save(cx);
@@ -849,6 +1046,7 @@ impl Desktop {
         preferences.data.appearance.border_opacity = border_opacity;
         preferences.data.appearance.interface_scale = interface_scale;
         preferences.data.appearance.warm_paper = self.native_theme_preset == "reference";
+        self.remember_private_settings_save();
         self.window.applied_style = None;
         self.preferences_error = None;
         self.queue_preferences_save(cx);
@@ -943,7 +1141,7 @@ impl Desktop {
         {
             panel = panel.child(
                 div()
-                    .text_color(rgb(0xbd655b))
+                    .text_color(rgb(palette.err()))
                     .child(format!("Catalog error: {error}")),
             );
         }
@@ -970,7 +1168,10 @@ impl Desktop {
                 let effort = model["defaultEffort"].clone();
                 let selected = field(&choice, "model") == model_id;
                 panel = panel.child(Button::new(SharedString::from(format!("model-{model_id}")))
-                    .label(format!("{}{} · {}", if selected { "✓ " } else { "" }, field(model, "name"), field(model, "description")))
+                    .label(format!("{}{}{} · {}", if selected { "✓ " } else { "" }, field(model, "name"),
+                        catalog["curation"]["entries"].as_array().and_then(|entries| entries.iter().find(|entry| field(entry, "modelId") == model_id))
+                            .map(|entry| field(entry, "note")).filter(|note| !note.trim().is_empty()).map(|note| format!(" ({note})")).unwrap_or_default(),
+                        field(model, "description")))
                     .on_click(cx.workspace_listener(move |view, _, _, cx| {
                         if let Some(state) = &mut view.window.native_settings {
                             state.choices.insert(target.clone(), json!({"model":model_id,"reasoningEffort":effort,"fastMode":null}));
@@ -1044,380 +1245,6 @@ impl Desktop {
             );
         }
         panel.into_any_element()
-    }
-
-    pub(super) fn render_preferences_content(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.window.native_settings.is_none() {
-            self.window.native_settings =
-                Some(NativeSettings::new(&self.snapshot["settings"], window, cx));
-        }
-        if self.window.native_settings
-            .as_ref()
-            .is_some_and(|state| state.lan.is_none())
-        {
-            if let Some(service) = self.service.clone() {
-                let lan = cx.new(|cx| lan_settings::LanSettingsPane::new(service, window, cx));
-                self.window.native_settings.as_mut().unwrap().lan = Some(lan);
-            }
-        }
-        if self.window.native_settings
-            .as_ref()
-            .is_some_and(|state| state.services.is_none())
-        {
-            if let Some(service) = self.service.clone() {
-                let snapshot = self.snapshot.as_ref().clone();
-                let services = cx.new(|cx| {
-                    settings_services::ServicePreferencesPane::new(service, &snapshot, window, cx)
-                });
-                self.window.native_settings.as_mut().unwrap().services = Some(services);
-            }
-        }
-        if self.window.native_settings
-            .as_ref()
-            .is_some_and(|state| state.appearance.is_none())
-        {
-            if let Some(appearance) = self
-                .preferences
-                .as_ref()
-                .map(|preferences| preferences.data.appearance.clone())
-            {
-                let controls = NativeAppearanceControls::new(&appearance, window, cx);
-                let state = self.window.native_settings.as_mut().unwrap();
-                for slider in [
-                    &controls.contrast,
-                    &controls.tint,
-                    &controls.border_opacity,
-                    &controls.interface_scale,
-                ] {
-                    state
-                        ._slider_subscriptions
-                        .push(cx.observe(slider, |_, _, cx| cx.notify()));
-                }
-                for select in [&controls.light, &controls.dark] {
-                    state._slider_subscriptions.push(cx.subscribe_workspace(select, window, |view, _, _: &SelectEvent<Vec<settings_appearance::PaletteChoice>>, _, cx| view.save_native_appearance(cx)));
-                }
-                for slider in [&controls.contrast, &controls.tint, &controls.border_opacity, &controls.interface_scale] {
-                    state._slider_subscriptions.push(cx.subscribe_workspace(slider, window, |view, _, event: &SliderEvent, _, cx| {
-                        if matches!(event, SliderEvent::Release(_)) { view.save_native_appearance(cx); } else { cx.notify(); }
-                    }));
-                }
-                state._slider_subscriptions.push(cx.subscribe_workspace(&controls.accent_picker, window, |view, _, event: &ColorPickerEvent, window, cx| {
-                    let ColorPickerEvent::Change(Some(color)) = event else { return };
-                    let rgba: gpui_kit::Rgba = (*color).into();
-                    let hex = format!("#{:06X}", u32::from(rgba) >> 8);
-                    if let Some(native) = view.window.native_settings.as_ref().and_then(|s| s.appearance.as_ref()) {
-                        native.accent.update(cx, |input, cx| input.set_value(hex, window, cx));
-                    }
-                    view.save_native_appearance(cx);
-                }));
-                state._slider_subscriptions.push(cx.subscribe_workspace(&controls.accent, window, |view, input, event: &gpui_kit::component::input::InputEvent, window, cx| {
-                    let text=input.read(cx).value().to_string();
-                    if let Some(color)=native_appearance::parse_accent(&text) {
-                        if let Some(native)=view.window.native_settings.as_ref().and_then(|s|s.appearance.as_ref()) {
-                            native.accent_picker.update(cx, |picker,cx| picker.set_value(rgb(color),window,cx));
-                        }
-                    }
-                    if matches!(event,gpui_kit::component::input::InputEvent::Blur | gpui_kit::component::input::InputEvent::PressEnter { .. }) { view.save_native_appearance(cx); }
-                }));
-                state.appearance = Some(controls);
-            }
-        }
-        let snapshot = self.snapshot.as_ref().clone();
-        let revision = self.revision.clone();
-        let service_pane = self.window.native_settings
-            .as_ref()
-            .and_then(|state| state.services.clone());
-        let update_service_snapshot = self.window.native_settings
-            .as_ref()
-            .is_some_and(|state| state.service_revision != revision);
-        if update_service_snapshot {
-            if let Some(service_pane) = &service_pane {
-                service_pane.update(cx, |pane, cx| pane.set_snapshot(&snapshot, cx));
-            }
-            if let Some(state) = &mut self.window.native_settings {
-                state.service_revision = revision;
-            }
-        }
-        let palette = self.apply_native_theme(window, cx);
-        SETTINGS_FONT_BITS.store(f32::from(cx.theme().font_size).to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let category = self.window.native_settings.as_ref().unwrap().category.clone();
-        let destination = settings_navigation::category(&category);
-        let title = destination.label;
-        // Owner-private history is loaded only when this dedicated category is opened.
-        if category == "work-history" && self.window.native_settings.as_ref().is_some_and(|state| state.work_history.is_none()) {
-            if let Some(service) = self.service.clone() {
-                let pane = cx.new(|cx| settings_work_history::WorkHistoryPane::new(service, window, cx));
-                self.window.native_settings.as_mut().unwrap().work_history = Some(pane);
-            }
-        }
-        let mut body = match category.as_str() {
-            "general" | "profile" => settings_general::render_profile(self, window, cx, palette),
-            "security" => settings_general::render_security(self, window, cx, palette),
-            "work-history" => {
-                if let Some(pane) = self.window.native_settings.as_ref().and_then(|state| state.work_history.clone()) {
-                    let presentation = SearchCardPresentation::new(self);
-                    pane.update(cx, |pane, cx| pane.render(palette, window, cx, &presentation))
-                } else {
-                    div().child("Local Work History service is unavailable.").into_any_element()
-                }
-            }
-            "behaviour" => settings_general::render_behavior(self, cx, palette),
-            "conversation" => settings_general::render_conversation(self, cx, palette),
-            "system-one" => settings_general::render_system_one(self, cx, palette),
-            "appearance" | "interface" | "typography" | "terminal" => {
-                settings_appearance::render(self, window, cx, palette, &category)
-            }
-            "agents" => {
-                if self.window.agent_editor.is_none() {
-                    if let Some(service) = self.service.clone() {
-                        self.window.agent_editor = Some(cx.new(|cx| {
-                            agents::AgentHostPane::new(
-                                service,
-                                self.snapshot.as_ref().clone(),
-                                window,
-                                cx,
-                            )
-                        }));
-                    }
-                }
-                if let Some(editor) = &self.window.agent_editor {
-                    if self.window.agent_editor_revision != self.revision {
-                        editor.update(cx, |editor, cx| {
-                            editor.set_snapshot(&self.snapshot, window, cx)
-                        });
-                        self.window.agent_editor_revision = self.revision.clone();
-                    }
-                    div()
-                        .h_full()
-                        .min_h(px(500.))
-                        .child(editor.clone())
-                        .into_any_element()
-                } else {
-                    div().child("Opening agent settings…").into_any_element()
-                }
-            }
-            "pairing" => self.pairing_host.as_ref()
-                .map(|host| host.clone().into_any_element())
-                .unwrap_or_else(|| div().child("Pairing host is waiting for the desktop backend.").into_any_element()),
-            "lan" => self.window.native_settings
-                .as_ref()
-                .and_then(|state| state.lan.clone())
-                .map(|pane| pane.into_any_element())
-                .unwrap_or_else(|| {
-                    div()
-                        .child("LAN settings are unavailable.")
-                        .into_any_element()
-                }),
-            "accounts" | "providers" | "extensions" | "secrets" | "mail" | "approvals"
-            | "collaboration" => {
-                if let Some(service_pane) = service_pane {
-                    service_pane.update(cx, |pane, cx| {
-                        pane.render_section(&category, palette, window, cx)
-                    })
-                } else {
-                    div()
-                        .child("Native settings service is unavailable.")
-                        .into_any_element()
-                }
-            }
-            _ => div()
-                .child("Choose a settings category.")
-                .into_any_element(),
-        };
-        if category == "providers" {
-            let catalog = self.render_model_catalog_content(palette, cx);
-            body = div()
-                .flex()
-                .flex_col()
-                .gap(px(design::space::SECTION))
-                .child(body)
-                .child(catalog)
-                .into_any_element();
-        }
-        if category == "collaboration" {
-            let boards = settings_general::render_boards(self, cx, palette);
-            body = div().w_full().flex().flex_col().gap(design::ui_scaled_px(16.))
-                .child(body).child(boards).into_any_element();
-        }
-        if matches!(category.as_str(), "providers" | "accounts" | "collaboration") {
-            body = div().w_full().min_w_0().flex().flex_col().gap(design::ui_scaled_px(16.))
-                .child(div().flex().items_center().justify_between().flex_wrap().gap(design::ui_scaled_px(8.))
-                    .child(settings_hint("Configure these choices for each agent.", palette))
-                    .child(Button::new("preferences-open-agents").compact().label("Configure agents")
-                        .on_click(cx.workspace_listener(|view, _, _, cx| {
-                            if let Some(state) = &mut view.window.native_settings { state.select_category("agents"); }
-                            cx.notify();
-                        }))))
-                .child(body).into_any_element();
-        }
-        let state = self.window.native_settings.as_ref().unwrap();
-        let search = state.search.clone();
-        let query = search.read(cx).value().to_string();
-        let searching = !query.trim().is_empty();
-        let results = state.search_results.clone();
-        let search_selected = state.search_selected;
-        let search_target = state.search_target;
-        let page_scroll = state.page_scroll.clone();
-        let search_scroll = state.search_scroll.clone();
-        if searching {
-            let mut list = div().id("preferences-search-results").max_h(window.viewport_size().height * 0.55).overflow_y_scroll().track_scroll(&search_scroll).debug_selector(|| "preferences-search-results".into()).flex().flex_col().gap(design::ui_scaled_px(6.));
-            if results.is_empty() { list = list.child(settings_hint("No preferences found. Try a setting name or another keyword.", palette)); }
-            for (index, entry) in results.iter().enumerate() {
-                let entry = *entry;
-                list = list.child(Button::new(SharedString::from(format!("preferences-search-result-{index}"))).ghost().selected(index == search_selected)
-                    .w_full().h_auto().justify_start().py(design::ui_scaled_px(10.))
-                    .accessibility_label(format!("{} — {}", entry.label, settings_navigation::category(entry.category).label))
-                    .child(div().debug_selector(move || format!("preferences-search-result-{index}")).min_w_0().flex().flex_col().gap(design::ui_scaled_px(3.))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(entry.label))
-                        .child(settings_hint(format!("{} · {}", settings_navigation::category(entry.category).label, entry.description), palette)))
-                    .on_click(cx.workspace_listener(move |view, _, window, cx| {
-                        if let Some(state) = &mut view.window.native_settings { state.search_selected = index; }
-                        view.open_preferences_search_result(window, cx);
-                    })));
-            }
-            body = list.into_any_element();
-        }
-        // At large interface scales, the icon rail also preserves room for forms.
-        let compact = window.viewport_size().width * 0.9 < design::ui_scaled_px(740.);
-        let mut rows = Vec::<AnyElement>::new();
-        let mut previous_group = "";
-        for item in settings_navigation::CATEGORIES {
-            if item.group != previous_group {
-                rows.push(div().mt(design::ui_scaled_px(if previous_group.is_empty() { 0. } else { 10. }))
-                    .when(!compact, |this| this.px(design::ui_scaled_px(9.)).pb(design::ui_scaled_px(6.))
-                        .text_size(settings_text_size(0.71)).font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.muted)).child(item.group))
-                    .when(compact && !previous_group.is_empty(), |this| this.border_t_1().border_color(rgb(palette.line)).pt(design::ui_scaled_px(8.)))
-                    .into_any_element());
-                previous_group = item.group;
-            }
-            let id = item.id;
-            let selected = destination.id == id;
-            rows.push(Button::new(SharedString::from(format!("settings-category-{id}"))).ghost()
-                .selected(selected)
-                .w_full().h_auto().compact().justify_start().py(design::ui_scaled_px(5.)).px(design::ui_scaled_px(8.))
-                .bg(if selected { rgba((palette.accent << 8) | 0x21) } else { rgba(0) })
-                .text_color(rgb(if selected { palette.accent } else { palette.ink }))
-                .accessibility_label(item.label).tooltip(format!("{} — {}", item.label, item.description))
-                .child(div().debug_selector(move || format!("settings-nav-{id}")).w_full().min_w_0().flex().items_center().gap(design::ui_scaled_px(9.))
-                    .child(div().flex_shrink_0().size(design::ui_scaled_px(18.)).flex().items_center().justify_center()
-                        .child(gpui_kit::component::Icon::new(item.icon.clone()).size(design::ui_scaled_px(16.))))
-                    .when(!compact, |this| this.child(div().flex_1().min_w_0().whitespace_normal()
-                        .text_size(settings_text_size(0.86)).font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .child(item.label))))
-                .on_click(cx.workspace_listener(move |view, _, window, cx| {
-                    view.clear_preferences_search(window, cx);
-                    if let Some(state) = &mut view.window.native_settings { state.select_category(id); state.search_target = None; }
-                    view.window.error = None;
-                    cx.notify();
-                })).into_any_element());
-        }
-        let navigation = div().id("preferences-navigation").min_h_0().overflow_y_scroll()
-            .w(design::ui_scaled_px(if compact { 58. } else { 224. })).flex_shrink_0().h_full()
-            .flex().flex_col().gap(design::ui_scaled_px(2.)).py(design::ui_scaled_px(14.)).px(design::ui_scaled_px(if compact { 8. } else { 12. }))
-            .border_r_1().border_color(rgb(palette.line)).bg(design::surface_color(palette.paper))
-            .children(rows);
-        let status = if self.preferences_busy {
-            "Saving private preferences…"
-        } else if self.window.busy {
-            "Saving settings…"
-        } else {
-            ""
-        };
-        div()
-            .id("native-preferences-content")
-            .size_full()
-            .flex()
-            .flex_col()
-            .capture_key_down(cx.workspace_listener(|view, event: &KeyDownEvent, window, cx| {
-                let Some(state) = &mut view.window.native_settings else { return; };
-                if !state.search.read(cx).focus_handle(cx).contains_focused(window, cx) { return; }
-                if state.search.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) { return; }
-                let count = state.search_results.len();
-                if count > 0 && matches!(event.keystroke.key.as_str(), "up" | "down") {
-                    state.search_selected = if event.keystroke.key == "down" { (state.search_selected + 1) % count } else { (state.search_selected + count - 1) % count };
-                    state.search_scroll.scroll_to_item(state.search_selected);
-                    cx.stop_propagation(); cx.notify();
-                }
-            }))
-            .bg(crate::design::surface_color(palette.paper))
-            .font_family(cx.theme().font_family.clone()).text_size(crate::settings::settings_text_size(0.86)).text_color(rgb(palette.ink))
-            .child(div().flex_shrink_0().p(design::ui_scaled_px(12.)).border_b_1().border_color(rgb(palette.line))
-                .child(Input::new(&search).cleanable(true).aria_label("Search preferences").text_size(settings_text_size(0.86))))
-            .child(div().flex_1().min_h_0().flex().flex_row().child(navigation)
-            .child(
-                div()
-                    .id(SharedString::from(format!("native-preferences-page-scroll-{}", destination.id)))
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(design::space::SECTION))
-                    .p(design::ui_scaled_px(if compact { 16. } else { 28. }))
-                    .overflow_y_scroll().track_scroll(&page_scroll)
-                    .child(div().w_full().flex_shrink_0().max_w(design::ui_scaled_px(760.)).mx_auto().flex().flex_col().gap(design::ui_scaled_px(8.))
-                        .child(div().flex().items_center().flex_wrap().justify_between().gap(design::ui_scaled_px(8.))
-                            .child(div().text_size(settings_text_size(1.5)).font_weight(FontWeight::SEMIBOLD).child(if searching { "Search results" } else { title }))
-                            .when(!status.is_empty(), |this| this.child(settings_hint(status, palette))))
-                        .child(settings_hint(if searching { "Select a setting to open its category." } else { destination.description }, palette))
-                        .when(!searching, |this| this.when_some(search_target, |this, target| this.child(settings_hint(format!("Selected setting: {target}"), palette)))))
-                    .child(div().w_full().min_w_0().flex_shrink_0().max_w(design::ui_scaled_px(760.)).mx_auto().child(body))
-                    .when_some(self.window.error.clone(), |this, error| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(design::space::TIGHT))
-                                .child(div().flex_1().text_color(rgb(0xbd655b)).child(error))
-                                .child(
-                                    Button::new("dismiss-settings-error")
-                                        .compact()
-                                        .label("Dismiss")
-                                        .on_click(cx.workspace_listener(|view, _, _, cx| {
-                                            view.window.error = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .when_some(
-                        if category == "interface" {
-                            self.preferences_error.clone()
-                        } else {
-                            None
-                        },
-                        |this, error| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(design::space::TIGHT))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_color(rgb(0xbd655b))
-                                            .child(format!("Workspace layout: {error}")),
-                                    )
-                                    .child(
-                                        Button::new("dismiss-layout-settings-error")
-                                            .compact()
-                                            .label("Dismiss")
-                                            .on_click(cx.workspace_listener(|view, _, _, cx| {
-                                                view.preferences_error = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                        },
-                    ),
-            )
-            )
-            .into_any_element()
     }
 
     pub(super) fn preferences_search_composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1676,5 +1503,52 @@ mod modal_layout_tests {
         assert_eq!(card.center().x,gpui_kit::px(900.));
         visual.simulate_click(gpui_kit::point(gpui_kit::px(20.),gpui_kit::px(450.)),Default::default());
         visual.read(|cx| assert!(!desktop.read(cx).preferences_open,"outside click dismisses the modal"));
+    }
+}
+
+fn device_slider_update(baseline: u16, current: u16, incoming: u16) -> Option<u16> {
+    (current == baseline && incoming != baseline).then_some(incoming)
+}
+
+impl NativeSettings {
+    fn sync_device_sliders(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        let incoming = wallpaper_theme::strength();
+        let current = self.wallpaper_strength.read(cx).value().end().round() as u16;
+        if let Some(value) = device_slider_update(self.wallpaper_strength_baseline, current, incoming) {
+            self.wallpaper_strength.update(cx, |slider, cx| slider.set_value(value as f32, window, cx));
+            self.wallpaper_strength_baseline = value;
+        }
+        let incoming = crate::pane_border_opacity::get();
+        let current = self.active_pane_border_opacity.read(cx).value().end().round() as u16;
+        if let Some(value) = device_slider_update(self.pane_opacity_baseline, current, incoming) {
+            self.active_pane_border_opacity.update(cx, |slider, cx| slider.set_value(value as f32, window, cx));
+            self.pane_opacity_baseline = value;
+        }
+    }
+}
+
+#[cfg(test)]
+mod interface_settings_device_slider_sync_tests {
+    use super::device_slider_update;
+    #[test]
+    fn only_replaces_unchanged_sliders() {
+        assert_eq!(device_slider_update(50, 50, 70), Some(70));
+        assert_eq!(device_slider_update(50, 60, 70), None);
+        assert_eq!(device_slider_update(50, 60, 60), None);
+        assert_eq!(device_slider_update(50, 50, 50), None);
+    }
+}
+
+#[cfg(test)]
+mod custom_theme_border_tests {
+    use super::blend_line;
+
+    #[test]
+    fn custom_line_and_border_opacity_compose_once() {
+        let paper = 0x102030;
+        let raw_line = 0x90a0b0;
+        assert_eq!(blend_line(paper, raw_line, 0), paper);
+        assert_eq!(blend_line(paper, raw_line, 50), 0x506070);
+        assert_eq!(blend_line(paper, raw_line, 100), raw_line);
     }
 }

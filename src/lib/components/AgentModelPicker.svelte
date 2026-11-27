@@ -61,7 +61,7 @@
     loading = true;
     error = '';
     try {
-      const result = await bridge.getModelCatalog({ agentId: draft.id, ...(force ? { refresh: true } : {}) });
+      const result = await bridge.getModelCatalog({ agentId: draft.id, includeHidden: true, ...(force ? { refresh: true } : {}) });
       if (version === revision && expectedKey === configurationKey) catalog = result;
     } catch (reason) {
       if (version === revision && expectedKey === configurationKey) error = reason instanceof Error ? reason.message : String(reason);
@@ -103,7 +103,7 @@
       <div class="model-list" role="radiogroup" aria-label="Available models">
         <button class:chosen={!draft.model} role="radio" aria-checked={!draft.model} disabled={disabled} onclick={() => choose(null)}><span><b>Harness default</b><small>Let this harness choose its configured default model.</small></span>{#if !draft.model}<Check size={14}/>{/if}</button>
         {#if draft.model && !selected}<button class="chosen" role="radio" aria-checked="true" disabled={disabled} onclick={() => { customModel = draft.model; }}><span><b>Current saved model</b><code>{draft.model}</code><small>This ID is not in the harness catalog.</small></span><Check size={14}/></button>{/if}
-        {#each visibleModels as model (model.id)}<button class:chosen={draft.model === model.id} role="radio" aria-checked={draft.model === model.id} disabled={disabled} onclick={() => choose(model)}><span><b>{model.name}</b><code>{model.id}</code>{#if model.description}<small>{model.description}</small>{/if}</span>{#if draft.model === model.id}<Check size={14}/>{/if}</button>{/each}
+        {#each visibleModels as model (model.id)}<button class:chosen={draft.model === model.id} role="radio" aria-checked={draft.model === model.id} disabled={disabled} onclick={() => choose(model)}><span><b>{model.name}</b>{#if catalog.curation?.entries.find(entry => entry.modelId === model.id)?.note}<small>Specialty: {catalog.curation.entries.find(entry => entry.modelId === model.id)?.note}</small>{/if}<code>{model.id}</code>{#if model.description}<small>{model.description}</small>{/if}</span>{#if draft.model === model.id}<Check size={14}/>{/if}</button>{/each}
       </div>
       {#if !catalog.models.length}<p class="status">This harness does not provide a discoverable model catalog. You can keep its default or enter the exact model ID it documents.</p>{:else if !visibleModels.length}<p class="status">No models match that search.</p>{/if}
       {#if !catalog.models.length}<form class="custom-model" onsubmit={event => { event.preventDefault(); chooseCustom(); }}><label for="custom-model">Exact model ID</label><div><input id="custom-model" aria-label="Exact model ID" bind:value={customModel} placeholder="provider/model"/><button type="submit" disabled={disabled || !customModel.trim()}>Use ID</button></div></form>{/if}

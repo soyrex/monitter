@@ -33,14 +33,14 @@ impl PaneAppearance {
             tile_backdrop_color: tile_backdrop(palette),
             paper_color: palette.paper,
             dark: palette.dark,
-            border_opacity: crate::design::border_opacity(),
+            border_opacity: crate::pane_border_opacity::get(),
             show_active_border: settings["showActivePaneBorder"].as_bool().unwrap_or(true),
             active_border_width: if configured_border_width.is_finite() {
                 configured_border_width.clamp(1., 8.)
             } else {
                 1.
             },
-            active_border_color: palette.accent,
+            active_border_color: crate::design::monarchy_colors().map(|c| c.focus).unwrap_or(palette.accent),
             dim_inactive: settings["dimInactivePanes"].as_bool().unwrap_or(true),
             inactive_opacity: if configured_opacity.is_finite() {
                 configured_opacity.clamp(0.1, 0.9)
@@ -58,9 +58,7 @@ impl PaneAppearance {
         let mut panel = div().size_full().relative().child(content);
         if active && self.show_active_border {
             let mut color = rgb(self.active_border_color);
-            if self.tile_theme == NativeTileTheme::Tern {
-                color.a = self.resolved_active_border_opacity();
-            }
+            color.a = self.resolved_active_border_opacity();
             panel = panel.child(div().absolute().inset_0().border_1()
                 .border_color(color));
         } else if !active && self.dim_inactive {
@@ -71,16 +69,25 @@ impl PaneAppearance {
 
     /// Color used by the active pane outline and its matching header divider.
     pub(crate) fn resolved_active_border_color(&self) -> u32 {
-        if self.tile_theme == NativeTileTheme::Tern {
+        // Omarchy supplies the exact window focus color. Its strength is
+        // controlled by the independent opacity slider, not a backdrop mix.
+        let exact_focus = if crate::custom_theme_render::active() {
+            true
+        } else if crate::omarchy_theme::enabled() {
+            crate::omarchy_theme::current().is_some()
+        } else {
+            crate::wallpaper_theme::mode() == crate::wallpaper_theme::Mode::Omarchy && crate::omarchy_theme::active_border().is_some()
+        };
+        if self.tile_theme == NativeTileTheme::Tern && !exact_focus {
             quiet_active_color(self.active_border_color, self.tile_backdrop_color)
         } else {
             self.active_border_color
         }
     }
 
-    /// Keep the active-pane highlight legible when regular border opacity is low.
+    /// Independent user-selected opacity for the focus highlight.
     pub(crate) fn resolved_active_border_opacity(&self) -> f32 {
-        (self.border_opacity as f32 / 100.).max(0.5)
+        self.border_opacity.min(100) as f32 / 100.
     }
 }
 

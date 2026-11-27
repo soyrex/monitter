@@ -12,6 +12,7 @@ pub const APP_ID: &str = "com.monitter.gpui.experimental";
 pub use crate::attachments::Attachment;
 pub use crate::attachments::ReadAttachmentFile;
 pub use crate::scheduler::ScheduleInput;
+pub use crate::project_orchestrator::{ProjectOrchestrator, ProjectOrchestratorInput, ProjectOrchestratorAction};
 
 /// Small acknowledgement; the authoritative UI feed supplies schedule data.
 #[derive(Serialize, Deserialize)]
@@ -124,6 +125,8 @@ fn is_default_activity_grouping(grouping: &NativeActivityGrouping) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeAppearance {
+    #[serde(default, skip_serializing_if = "crate::custom_themes::CustomThemeState::is_empty")]
+    pub custom_themes: crate::custom_themes::CustomThemeState,
     #[serde(default, skip_serializing_if = "is_default_tile_theme")]
     pub tile_theme: NativeTileTheme,
     #[serde(default)]
@@ -165,6 +168,7 @@ fn default_interface_scale() -> u16 {
 impl Default for NativeAppearance {
     fn default() -> Self {
         Self {
+            custom_themes: crate::custom_themes::CustomThemeState::default(),
             tile_theme: NativeTileTheme::default(),
             sidebar_width: None,
             warm_paper: false,
@@ -359,6 +363,7 @@ fn validate_native_data(data: &NativePreferenceData) -> Result<(), String> {
         "xterm",
     ];
     let appearance = &data.appearance;
+    appearance.custom_themes.validate()?;
     if !PALETTES.contains(&appearance.light_palette.as_str())
         || !PALETTES.contains(&appearance.dark_palette.as_str())
         || appearance.contrast > 100
@@ -623,25 +628,54 @@ fn validate_preference_pane(
     }
     Ok(())
 }
-struct NativePreferenceStore {
+pub(crate) struct NativePreferenceStore {
     dir: PathBuf,
     writes: std::sync::Mutex<()>,
 }
 impl NativePreferenceStore {
-    fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(dir: PathBuf) -> Self {
         Self {
             dir,
             writes: std::sync::Mutex::new(()),
         }
     }
-    fn load(&self) -> Result<NativePreferences, String> {
+    pub(crate) fn load(&self) -> Result<NativePreferences, String> {
         let _guard = self
             .writes
             .lock()
             .map_err(|_| "Native preference lock failed.")?;
         native_preferences_read(&self.dir)
     }
-    fn save(
+    pub(crate) fn update_custom_themes(&self, expected_revision: &str, mutate: impl FnOnce(&mut crate::custom_themes::CustomThemeState) -> Result<(), String>) -> Result<NativePreferences, String> {
+        let _guard = self.writes.lock().map_err(|_| "Native preference lock failed.")?;
+        let mut next = native_preferences_read(&self.dir)?;
+        if expected_revision != next.revision { return Err("Native preferences changed; reload before saving.".into()); }
+        mutate(&mut next.data.appearance.custom_themes)?;
+        validate_native_data(&next.data)?;
+        next.revision = uuid::Uuid::new_v4().to_string();
+        let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_NATIVE_PREFERENCE_BYTES { return Err("Native preferences exceed 512 KiB.".into()); }
+        native_preferences_write(&self.dir, &bytes)?;
+        Ok(next)
+    }
+    pub(crate) fn update_appearance(&self, revision: Option<&str>, patch: &serde_json::Map<String, Value>) -> Result<NativePreferences, String> {
+        let _guard = self.writes.lock().map_err(|_| "Native preference lock failed.")?;
+        let mut next = native_preferences_read(&self.dir)?;
+        if revision.is_some_and(|revision| revision != next.revision) {
+            return Err("Native preferences changed; reload before saving.".into());
+        }
+        let mut appearance = serde_json::to_value(&next.data.appearance).map_err(|e| e.to_string())?;
+        let object = appearance.as_object_mut().ok_or("Invalid native appearance.")?;
+        for (key, value) in patch { object.insert(key.clone(), value.clone()); }
+        next.data.appearance = serde_json::from_value(appearance).map_err(|e| e.to_string())?;
+        validate_native_data(&next.data)?;
+        next.revision = uuid::Uuid::new_v4().to_string();
+        let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_NATIVE_PREFERENCE_BYTES { return Err("Native preferences exceed 512 KiB.".into()); }
+        native_preferences_write(&self.dir, &bytes)?;
+        Ok(next)
+    }
+    pub(crate) fn save(
         &self,
         revision: &str,
         data: NativePreferenceData,
@@ -789,8 +823,9 @@ fn native_preferences_write(_: &std::path::Path, _: &[u8]) -> Result<(), String>
 }
 
 const LOCAL: &[&str] = &[
+    "change_task_provider",
     "get_task_captured_events",
-    "summarize_notification", "summarize_archived_task", "rename_all", "read_admin_activity",
+    "summarize_notification", "summarize_archived_task", "summarize_orchestrator_cycle", "rename_all", "read_admin_activity",
     "read_project_build_queue", "recover_project_build",
     "get_command_capabilities",
     "merge_task_worktree",
@@ -869,7 +904,6 @@ fn lan_asset_roots(
 
 struct Session {
     lan_control: std::sync::Mutex<()>,
-    preferences: NativePreferenceStore,
     service: Arc<Service>,
 }
 
@@ -922,6 +956,35 @@ impl BackendService {
         )
     }
 
+    /// Unsent native draft variant of `store_selected_attachment`. The backend
+    /// derives the destination from the agent and optional project, exactly as
+    /// `store_attachment`'s draft target does, then checks it against the
+    /// destination the picker captured. Owner-native private IPC only.
+    pub fn store_selected_draft_attachment(
+        &self,
+        agent_id: &str,
+        project_id: Option<&str>,
+        expected_host_id: &str,
+        expected_cwd: &str,
+        file: ReadAttachmentFile,
+        preview_data_url: Option<String>,
+    ) -> Result<Attachment, String> {
+        self.ensure_running()?;
+        self.0.service.store_attachment_checked(
+            crate::attachments::AttachmentTarget {
+                task_id: None,
+                agent_id: Some(agent_id.to_owned()),
+                project_id: project_id.map(str::to_owned),
+            },
+            file.filename,
+            file.mime_type,
+            file.data_base64,
+            preview_data_url,
+            None,
+            Some((expected_host_id, expected_cwd)),
+        )
+    }
+
     /// Explicit owner-native listener controls; never dispatched via LAN/relay.
     /// All three methods can perform I/O and belong on a background worker.
     /// Approved pairing host forwarding; intentionally excludes native-only commands
@@ -957,7 +1020,7 @@ impl BackendService {
     pub fn set_lan_access_code(&self, code: String) -> Result<NativeLanStatus, String> {
         crate::lan::validate_access_code(&code)?;
         let _control = self.0.lan_control.lock().map_err(|_| "LAN control lock failed.")?;
-        let path = self.0.preferences.dir.join("lan-access-code");
+        let path = self.0.service.native_preferences.dir.join("lan-access-code");
         {
             let mut slot = self.0.service.lan.lock().map_err(|_| "LAN server lock failed.")?;
             if let Some(server) = slot.as_mut() {
@@ -991,11 +1054,11 @@ impl BackendService {
         if slot.is_none() {
             let result = (|| {
                 let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-                let roots = lan_asset_roots(&self.0.preferences.dir, &executable)?;
+                let roots = lan_asset_roots(&self.0.service.native_preferences.dir, &executable)?;
                 crate::lan::Server::start_authenticated(
                     Arc::clone(&self.0.service),
                     roots,
-                    self.0.preferences.dir.join("lan-tls.json"),
+                    self.0.service.native_preferences.dir.join("lan-tls.json"),
                 )
             })();
             match result {
@@ -1059,7 +1122,6 @@ impl BackendService {
         {
             let dir = profile_dir()?;
             validate_profile(&dir)?;
-            let preferences = NativePreferenceStore::new(dir.clone());
             let service = Service::open(None, dir)?;
             if let Err(error) = service.initialize_collaboration() {
                 service.cleanup();
@@ -1075,7 +1137,6 @@ impl BackendService {
             let backend = Self(Arc::new(Session {
                 lan_control: std::sync::Mutex::new(()),
                 service,
-                preferences,
             }));
             // Serve browsers on LAN and Tailscale whenever the backend starts.
             // start_lan retains errors for the owner UI; web startup failure must
@@ -1085,10 +1146,20 @@ impl BackendService {
         }
     }
 
+    pub fn device_preferences_pending(&self) -> Result<Value, String> { self.ensure_running()?; self.0.service.device_preferences.pending() }
+    pub fn device_preferences_claim(&self, id: &str) -> Result<bool, String> {
+        self.ensure_running()?;
+        self.0.service.claim_device_request(id)
+    }
+    pub fn device_preferences_complete(&self, id: &str, value: Option<Value>, error: Option<String>) -> Result<(), String> {
+        self.ensure_running()?;
+        let result = match (value, error) { (Some(value), None) => Ok(value), (None, Some(error)) if !error.is_empty() && error.len() <= 4096 => Err(error), _ => return Err("Supply exactly one result value or error.".into()) };
+        self.0.service.device_preferences.complete(id, result)
+    }
     /// Private native layout/preferences only. Run these filesystem calls off UI.
     pub fn load_native_preferences(&self) -> Result<NativePreferences, String> {
         self.ensure_running()?;
-        self.0.preferences.load()
+        self.0.service.native_preferences.load()
     }
     pub(crate) fn import_project_history(
         &self,
@@ -1117,7 +1188,7 @@ impl BackendService {
         {
             return Err("The experimental desktop is shutting down.".into());
         }
-        self.0.preferences.save(expected_revision, data)
+        self.0.service.native_preferences.save(expected_revision, data)
     }
     pub(crate) fn prepare_replacement(&self) -> Result<(), String> { self.0.service.prepare_replacement() }
     pub(crate) fn begin_restart(&self, mode: crate::server_restart::RestartMode) -> Result<crate::server_restart::RestartStatus, String> { self.0.service.begin_restart(mode) }
@@ -1128,6 +1199,15 @@ impl BackendService {
         self.0.service.cleanup();
     }
 
+    pub fn get_project_orchestrator(&self, project_id: String) -> Result<Option<ProjectOrchestrator>, String> {
+        self.0.service.project_orchestrator_get(&project_id)
+    }
+    pub fn configure_project_orchestrator(&self, input: ProjectOrchestratorInput) -> Result<ProjectOrchestrator, String> {
+        self.0.service.project_orchestrator_configure(input)
+    }
+    pub fn control_project_orchestrator(&self, project_id: String, action: ProjectOrchestratorAction) -> Result<ProjectOrchestrator, String> {
+        self.0.service.project_orchestrator_control(&project_id, action)
+    }
     pub fn save_schedule(&self, input: ScheduleInput) -> Result<NativeScheduleMutation, String> {
         self.ensure_running()?;
         let saved_id = self.0.service.save_schedule_native(input)?;
@@ -1370,6 +1450,10 @@ impl BackendService {
         }
         let service = &self.0.service;
         match command {
+            "change_task_provider" => serde_json::to_value(service.change_task_provider(
+                args["taskId"].as_str().ok_or("taskId is required.")?,
+                args["agentId"].as_str().ok_or("agentId is required.")?,
+            )?).map_err(|e| e.to_string()),
             name if crate::neovim::COMMANDS.contains(&name) => crate::neovim::invoke(name, args),
             "get_command_capabilities" => {
                 let mut capabilities = command_capabilities("lan")?;
@@ -1393,6 +1477,7 @@ impl BackendService {
             }
             "summarize_notification" => service.summarize_notification(&arg::<String>(&args, "taskId")?, &arg::<String>(&args, "messageId")?),
             "summarize_archived_task" => service.summarize_archived_task(&arg::<String>(&args, "taskId")?),
+            "summarize_orchestrator_cycle" => service.summarize_orchestrator_cycle(&arg::<String>(&args, "taskId")?, &arg::<String>(&args, "messageId")?),
             "read_project_build_queue" => service.read_project_build_queue(&arg::<String>(&args, "projectId")?),
             "merge_task_worktree" => {
                 service.merge_task_worktree(&arg::<String>(&args, "taskId")?)?;
@@ -1422,10 +1507,8 @@ impl BackendService {
                 let start = service.mail.start_connect()?;
                 // The callback/token handling remains in MailService. Opening
                 // its generated Google URL is an explicit local UI action.
-                let opened = std::process::Command::new("/usr/bin/open")
-                    .arg(&start.authorization_url)
-                    .status();
-                if !opened.is_ok_and(|status| status.success()) {
+                let opened = tauri_plugin_opener::open_url(&start.authorization_url, None::<&str>);
+                if opened.is_err() {
                     let _ = service.mail.cancel_connect(&start.attempt_id);
                     return Err(
                         "Could not open the system browser for Gmail sign-in. Try again.".into(),
@@ -1771,12 +1854,26 @@ impl DesktopService {
     ) -> Result<Attachment, String> {
         self.0.call("store_selected_attachment", serde_json::json!({"taskId":task_id,"expectedHostId":expected_host_id,"expectedCwd":expected_cwd,"file":file,"previewDataUrl":preview_data_url}))
     }
+    pub fn store_selected_draft_attachment(
+        &self,
+        agent_id: &str,
+        project_id: Option<&str>,
+        expected_host_id: &str,
+        expected_cwd: &str,
+        file: ReadAttachmentFile,
+        preview_data_url: Option<String>,
+    ) -> Result<Attachment, String> {
+        self.0.call("store_selected_draft_attachment", serde_json::json!({"agentId":agent_id,"projectId":project_id,"expectedHostId":expected_host_id,"expectedCwd":expected_cwd,"file":file,"previewDataUrl":preview_data_url}))
+    }
     pub fn write_terminal_input(&self, id: &str, bytes: &[u8]) -> Result<(), String> {
         self.0.call(
             "write_terminal_input",
             serde_json::json!({"id":id,"bytes":bytes}),
         )
     }
+    pub fn device_preferences_pending(&self) -> Result<Value, String> { self.0.call("device_preferences_pending", Value::Null) }
+    pub fn device_preferences_claim(&self, id: &str) -> Result<bool, String> { self.0.call("device_preferences_claim", serde_json::json!({"id":id})) }
+    pub fn device_preferences_complete(&self, id: &str, value: Option<Value>, error: Option<String>) -> Result<(), String> { self.0.call("device_preferences_complete", serde_json::json!({"id":id,"value":value,"error":error})) }
     pub fn load_native_preferences(&self) -> Result<NativePreferences, String> {
         self.0.call("load_native_preferences", Value::Null)
     }
@@ -1795,6 +1892,15 @@ impl DesktopService {
                 self.0.call("save_native_preferences", args),
             Err(error) => Err(error),
         }
+    }
+    pub fn get_project_orchestrator(&self, project_id: String) -> Result<Option<ProjectOrchestrator>, String> {
+        self.0.call("get_project_orchestrator", serde_json::json!({"projectId":project_id}))
+    }
+    pub fn configure_project_orchestrator(&self, input: ProjectOrchestratorInput) -> Result<ProjectOrchestrator, String> {
+        self.0.call("configure_project_orchestrator", serde_json::json!({"input":input}))
+    }
+    pub fn control_project_orchestrator(&self, project_id: String, action: ProjectOrchestratorAction) -> Result<ProjectOrchestrator, String> {
+        self.0.call("control_project_orchestrator", serde_json::json!({"projectId":project_id,"action":action}))
     }
     pub fn save_schedule(&self, input: ScheduleInput) -> Result<NativeScheduleMutation, String> {
         self.0
@@ -1891,6 +1997,21 @@ fn validate_profile(dir: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_theme_store_checks_revision_and_preserves_state() {
+        let dir = std::env::temp_dir().join(format!("theme-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = super::NativePreferenceStore::new(dir.clone());
+        let before = store.load().unwrap();
+        let changed = store.update_custom_themes(&before.revision, |s| s.update_active(serde_json::json!({"light":{"ui":{"paper":"#123456"}}}).as_object().unwrap())).unwrap();
+        assert_eq!(changed.data.appearance.border_opacity, before.data.appearance.border_opacity);
+        assert!(store.update_custom_themes(&before.revision, |s| {s.disable(); Ok(())}).is_err());
+        assert!(store.update_custom_themes(&changed.revision, |s| {s.active.as_mut().unwrap().light.ui.paper = "invalid".into(); Ok(())}).is_err());
+        let read = store.load().unwrap();
+        assert_eq!(read.revision, changed.revision);
+        assert_eq!(read.data.appearance.custom_themes, changed.data.appearance.custom_themes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
     use super::*;
     use serde_json::json;
 
@@ -1995,7 +2116,6 @@ mod tests {
         }).unwrap();
         let desktop = BackendService(Arc::new(Session {
             lan_control: std::sync::Mutex::new(()), service,
-            preferences: NativePreferenceStore::new(dir.clone()),
         }));
         let args = json!({"projectId":"native-ideas", "ideas":[{"id":"one", "title":"Manual capture", "markdown":"", "createdAt":0, "updatedAt":0}], "expectedRevision":0});
         // Exercise the exact private dispatcher used by the retained Ideas pane.
@@ -2019,7 +2139,6 @@ mod tests {
         let service = Service::open(None, dir.clone()).unwrap();
         let desktop = BackendService(Arc::new(Session {
             lan_control: std::sync::Mutex::new(()), service,
-            preferences: NativePreferenceStore::new(dir.clone()),
         }));
         let snapshot = desktop.invoke("get_ui_snapshot", json!({})).unwrap();
         let created = desktop.invoke("create_task", json!({"input":{
@@ -2056,7 +2175,6 @@ mod tests {
         let desktop = BackendService(Arc::new(Session {
             lan_control: std::sync::Mutex::new(()),
             service,
-            preferences: NativePreferenceStore::new(dir.clone()),
         }));
         let attachment = dir.join("selected.txt");
         std::fs::write(&attachment, b"selected fixture").unwrap();
@@ -2153,7 +2271,7 @@ mod tests {
             .unwrap();
         let commands = capabilities["commands"].as_array().unwrap();
         assert!(commands.iter().any(|command| command == "save_settings"));
-        for command in ["read_admin_activity", "summarize_notification", "summarize_archived_task", "get_extension_config", "save_extension_config", "list_environment_secrets", "set_environment_secret", "delete_environment_secret"] {
+        for command in ["read_admin_activity", "summarize_notification", "summarize_archived_task", "summarize_orchestrator_cycle", "get_extension_config", "save_extension_config", "list_environment_secrets", "set_environment_secret", "delete_environment_secret"] {
             assert!(commands.iter().any(|value| value == command), "owner capability missing: {command}");
             let error = desktop.0.service.lan_invoke(command, json!({})).unwrap_err();
             assert!(error.contains("not available"), "owner settings escaped into LAN: {command}: {error}");

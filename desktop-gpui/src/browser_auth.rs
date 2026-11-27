@@ -247,7 +247,7 @@ mod native {
     }
 
     impl Guard {
-        pub(super) fn install(view: &wry::WebView) -> Result<Self, String> {
+        pub(super) fn install(view: &gpui_wry::NativeWebView) -> Result<Self, String> {
             let mtm = MainThreadMarker::new()
                 .ok_or("Browser authentication requires the main thread.")?;
             unsafe {
@@ -301,7 +301,7 @@ pub(super) struct BrowserAuth {
 }
 
 impl BrowserAuth {
-    pub(super) fn install(view: &wry::WebView) -> Result<Self, String> {
+    pub(super) fn install(view: &gpui_wry::NativeWebView) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
             Ok(Self {

@@ -61,7 +61,7 @@ pub(super) fn render(
                 .min_w_0()
                 .max_w(relative(0.85))
                 .truncate()
-                .text_size(px(9. * ratio))
+                .text_size(px(10. * ratio))
                 .font_family(design::FONT_MONO)
                 .text_color(rgb(palette.muted))
                 .child(visible.to_uppercase()),

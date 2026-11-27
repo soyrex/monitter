@@ -650,7 +650,7 @@ impl Render for GitPane {
                 .child(fixture_bounds(
                     div().w_full().min_w_0().px(px(8.)).py(px(4.))
                         .flex().flex_wrap().items_center().gap(px(6.))
-                        .text_size(px(9. * ratio))
+                        .text_size(px(10. * ratio))
                         .child(div().flex_1().min_w(px(60.)).truncate()
                             .font_family(design::FONT_MONO).text_color(rgb(p.muted))
                             .child(branch.clone()))
@@ -794,7 +794,7 @@ impl Render for GitPane {
                 )
                 .child(
                     div()
-                        .text_size(px(9. * ratio))
+                        .text_size(px(10. * ratio))
                         .text_color(rgb(p.muted))
                         .child(if scope == "staged" {
                             "staged"

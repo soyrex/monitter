@@ -1,6 +1,6 @@
 //! Desktop-only environment vault.
 //!
-//! The encrypted payload lives in one macOS Keychain item.  This module only
+//! The payload lives in one native credential-store item.  This module only
 //! returns redacted metadata to the renderer and only releases values directly
 //! into a local child process environment at launch time.
 
@@ -21,8 +21,8 @@ const KEYCHAIN_SERVICE: &str = "com.monitter.gpui.experimental.environment-secre
 const KEYCHAIN_ACCOUNT: &str = "default";
 const JEV_API_KEY_NAMES: [&str; 2] = ["TYPESAFE_API_KEY", "JEV_API_KEY"];
 static JEV_API_KEY_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-#[cfg(not(target_os = "macos"))]
-const UNSUPPORTED: &str = "Environment & Secrets is supported only on macOS.";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const UNSUPPORTED: &str = "Environment & Secrets is supported only on macOS and Linux.";
 
 pub(crate) fn should_inject_into_local_user_command(host_kind: &str, internal: bool) -> bool {
     host_kind == "local" && !internal
@@ -150,7 +150,7 @@ impl EnvironmentSecretsStore {
     /// shell text, or diagnostics from a secret value.
     pub(crate) fn apply_to_command(&self, command: &mut Command) -> Result<(), String> {
         let vault = load_vault()?;
-        // A harness launch already paid the Keychain cost. Reuse only the
+        // A harness launch already accessed the credential store. Reuse only the
         // allowlisted Jev key for native classifier calls rather than opening
         // the vault a second time moments later.
         refresh_jev_api_key_cache(&vault);
@@ -186,7 +186,7 @@ pub(crate) fn laya_api_key_for_internal_service() -> Result<Option<String>, Stri
             return Ok(Some(value));
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let vault = load_vault()?;
         Ok(vault
@@ -195,7 +195,7 @@ pub(crate) fn laya_api_key_for_internal_service() -> Result<Option<String>, Stri
             .find(|entry| entry.name == "LAYA_API_KEY")
             .map(|entry| entry.value.clone()))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Ok(None)
     }
@@ -311,18 +311,34 @@ fn environment_pairs(vault: &Vault) -> Vec<(String, String)> {
 }
 
 #[cfg(target_os = "macos")]
+fn vault_access_error() -> &'static str {
+    "Cannot access the macOS Keychain for Environment & Secrets. Unlock the Keychain and try again."
+}
+
+#[cfg(target_os = "linux")]
+fn vault_access_error() -> &'static str {
+    "Cannot access the Secret Service for Environment & Secrets. Install libsecret (secret-tool), start and unlock GNOME Keyring or another Secret Service provider, then try again."
+}
+
+#[cfg(target_os = "macos")]
+fn vault_save_error() -> &'static str {
+    "Cannot save Environment & Secrets to the macOS Keychain. Unlock the Keychain and try again."
+}
+
+#[cfg(target_os = "linux")]
+fn vault_save_error() -> &'static str {
+    "Cannot save Environment & Secrets to the Secret Service. Install libsecret (secret-tool), start and unlock GNOME Keyring or another Secret Service provider, then try again."
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn load_vault() -> Result<Vault, String> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        .map_err(|_| "Cannot access the macOS Keychain for Environment & Secrets.".to_string())?;
-    let raw = match entry.get_password() {
-        Ok(raw) => raw,
-        Err(keyring::Error::NoEntry) => return Ok(Vault::default()),
-        Err(_) => return Err("Cannot access the macOS Keychain for Environment & Secrets.".into()),
+    let Some(raw) = read_vault_item(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)? else {
+        return Ok(Vault::default());
     };
     if raw.len() > MAX_PAYLOAD_BYTES {
         return Err("Stored Environment & Secrets data is invalid. It was not changed.".into());
     }
-    let mut vault = serde_json::from_str::<Vault>(&raw).map_err(|_| {
+    let mut vault = serde_json::from_slice::<Vault>(&raw).map_err(|_| {
         "Stored Environment & Secrets data is invalid. It was not changed.".to_string()
     })?;
     normalize_vault(&mut vault).map_err(|_| {
@@ -331,23 +347,194 @@ fn load_vault() -> Result<Vault, String> {
     Ok(vault)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn save_vault(vault: &Vault) -> Result<(), String> {
     let raw = serde_json::to_string(vault)
         .map_err(|_| "Cannot prepare Environment & Secrets for storage.".to_string())?;
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        .map_err(|_| "Cannot access the macOS Keychain for Environment & Secrets.".to_string())?;
-    entry
-        .set_password(&raw)
-        .map_err(|_| "Cannot save Environment & Secrets to the macOS Keychain.".to_string())
+    write_vault_item(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &raw)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "macos")]
+fn read_vault_item(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+    let entry =
+        keyring::Entry::new(service, account).map_err(|_| vault_access_error().to_string())?;
+    match entry.get_password() {
+        Ok(raw) => Ok(Some(raw.into_bytes())),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(vault_access_error().into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_vault_item(service: &str, account: &str, raw: &str) -> Result<(), String> {
+    let entry =
+        keyring::Entry::new(service, account).map_err(|_| vault_access_error().to_string())?;
+    entry
+        .set_password(raw)
+        .map_err(|_| vault_save_error().to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_secret_service {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+    use std::ptr;
+    #[link(name = "secret-1")]
+    extern "C" {
+        fn secret_password_lookupv_sync(
+            schema: *const c_void,
+            attrs: *mut c_void,
+            cancellable: *mut c_void,
+            error: *mut *mut c_void,
+        ) -> *mut c_char;
+        fn secret_password_storev_sync(
+            schema: *const c_void,
+            attrs: *mut c_void,
+            collection: *const c_char,
+            label: *const c_char,
+            password: *const c_char,
+            cancellable: *mut c_void,
+            error: *mut *mut c_void,
+        ) -> c_int;
+        fn secret_password_free(password: *mut c_char);
+        #[cfg(test)]
+        fn secret_password_clearv_sync(
+            schema: *const c_void,
+            attrs: *mut c_void,
+            cancellable: *mut c_void,
+            error: *mut *mut c_void,
+        ) -> c_int;
+    }
+    #[link(name = "glib-2.0")]
+    extern "C" {
+        fn g_error_free(error: *mut c_void);
+        fn g_str_hash(value: *const c_void) -> c_uint;
+        fn g_str_equal(a: *const c_void, b: *const c_void) -> c_int;
+        fn g_hash_table_new(
+            hash: unsafe extern "C" fn(*const c_void) -> c_uint,
+            equal: unsafe extern "C" fn(*const c_void, *const c_void) -> c_int,
+        ) -> *mut c_void;
+        fn g_hash_table_insert(table: *mut c_void, key: *mut c_void, value: *mut c_void) -> c_int;
+        fn g_hash_table_unref(table: *mut c_void);
+    }
+    struct Attributes {
+        table: *mut c_void,
+        _service: CString,
+        _account: CString,
+    }
+    impl Attributes {
+        fn new(service: &str, account: &str) -> Result<Self, ()> {
+            let service = CString::new(service).map_err(|_| ())?;
+            let account = CString::new(account).map_err(|_| ())?;
+            unsafe {
+                let table = g_hash_table_new(g_str_hash, g_str_equal);
+                if table.is_null() {
+                    return Err(());
+                }
+                g_hash_table_insert(
+                    table,
+                    c"service".as_ptr() as *mut c_void,
+                    service.as_ptr() as *mut c_void,
+                );
+                g_hash_table_insert(
+                    table,
+                    c"username".as_ptr() as *mut c_void,
+                    account.as_ptr() as *mut c_void,
+                );
+                Ok(Self {
+                    table,
+                    _service: service,
+                    _account: account,
+                })
+            }
+        }
+    }
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            unsafe { g_hash_table_unref(self.table) }
+        }
+    }
+
+    pub(crate) fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, ()> {
+        let attrs = Attributes::new(service, account)?;
+        let mut error = ptr::null_mut();
+        // libsecret owns the returned password and GLib owns the error.
+        unsafe {
+            let password =
+                secret_password_lookupv_sync(ptr::null(), attrs.table, ptr::null_mut(), &mut error);
+            if !error.is_null() {
+                g_error_free(error);
+                if !password.is_null() {
+                    secret_password_free(password);
+                }
+                return Err(());
+            }
+            if password.is_null() {
+                return Ok(None);
+            }
+            let value = CStr::from_ptr(password).to_bytes().to_vec();
+            secret_password_free(password);
+            Ok(Some(value))
+        }
+    }
+    pub(crate) fn write(service: &str, account: &str, raw: &str) -> Result<(), ()> {
+        let attrs = Attributes::new(service, account)?;
+        let raw = CString::new(raw).map_err(|_| ())?;
+        let mut error = ptr::null_mut();
+        unsafe {
+            let success = secret_password_storev_sync(
+                ptr::null(),
+                attrs.table,
+                ptr::null(),
+                c"Monitter private credentials".as_ptr(),
+                raw.as_ptr(),
+                ptr::null_mut(),
+                &mut error,
+            );
+            if !error.is_null() {
+                g_error_free(error);
+                return Err(());
+            }
+            if success == 0 {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn clear(service: &str, account: &str) -> Result<(), ()> {
+        let attrs = Attributes::new(service, account)?;
+        let mut error = ptr::null_mut();
+        unsafe {
+            let success =
+                secret_password_clearv_sync(ptr::null(), attrs.table, ptr::null_mut(), &mut error);
+            if !error.is_null() {
+                g_error_free(error);
+                return Err(());
+            }
+            if success == 0 {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_vault_item(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+    linux_secret_service::read(service, account).map_err(|_| vault_access_error().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn write_vault_item(service: &str, account: &str, raw: &str) -> Result<(), String> {
+    linux_secret_service::write(service, account, raw).map_err(|_| vault_save_error().to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn load_vault() -> Result<Vault, String> {
     Err(UNSUPPORTED.into())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn save_vault(_: &Vault) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }
@@ -355,6 +542,27 @@ fn save_vault(_: &Vault) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Opt in only when a functioning user Secret Service session is available.
+    // A unique item keeps this check separate from the user's real vault.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an unlocked Secret Service session"]
+    fn secret_service_round_trip_uses_isolated_item() {
+        let service = format!(
+            "com.monitter.environment-secrets.test.{}",
+            uuid::Uuid::new_v4()
+        );
+        let fixture = "secret-雪\n".repeat(2_000);
+        write_vault_item(&service, "test", &fixture).expect("write isolated entry");
+        let result = read_vault_item(&service, "test");
+        let cleanup = linux_secret_service::clear(&service, "test");
+        assert_eq!(
+            result.expect("read isolated entry").as_deref(),
+            Some(fixture.as_bytes())
+        );
+        cleanup.expect("delete isolated entry");
+    }
 
     #[test]
     fn normalization_rejects_reserved_and_invalid_names_without_values() {

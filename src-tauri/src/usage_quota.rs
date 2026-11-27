@@ -373,6 +373,7 @@ fn resolve_minimax() -> Result<PathBuf, ()> {
     candidates
         .into_iter()
         .find_map(|candidate| resolve_local(&candidate.to_string_lossy()).ok())
+        .or_else(|| crate::runner::find_on_path("mmx"))
         .ok_or(())
 }
 
@@ -692,7 +693,7 @@ fn normalize_agy_gemini_usage(output: &str) -> Result<Vec<AllowanceWindow>, ()> 
 fn claude_line_regex(slot: &'static OnceLock<Regex>, heading: &str) -> &'static Regex {
     slot.get_or_init(|| {
         Regex::new(&format!(
-            r"(?im)^\s*(?:[-*#>]+\s*)?{heading}\s*(?:[:*_-]+\s*)*(?<percent>\d{{1,3}}(?:\.\d+)?)\s*%\s*used\b(?:.*?\bresets?\s+(?<month>[A-Za-z]{{3,9}})\s+(?<day>\d{{1,2}})(?:\s*,?\s*(?<year>\d{{4}}))?\s+at\s+(?<hour>\d{{1,2}})(?::(?<minute>\d{{2}}))?\s*(?<meridiem>am|pm)\s*\(\s*(?<zone>[A-Za-z0-9_+\-/]+)\s*\))?\s*$"
+            r"(?im)^\s*(?:[-*#>]+\s*)?{heading}\s*(?:[:*_-]+\s*)*(?<percent>\d{{1,3}}(?:\.\d+)?)\s*%\s*used\b(?:.*?\bresets?\s+(?<month>[A-Za-z]{{3,9}})\s+(?<day>\d{{1,2}})(?:\s*,?\s*(?<year>\d{{4}}))?\s*(?:,|at)\s*(?<hour>\d{{1,2}})(?::(?<minute>\d{{2}}))?\s*(?<meridiem>am|pm)\s*\(\s*(?<zone>[A-Za-z0-9_+\-/]+)\s*\))?\s*$"
         ))
         .expect("constant Claude usage regex is valid")
     })
@@ -1134,6 +1135,86 @@ fn canonical_provider(provider: &str) -> &str {
     }
 }
 
+/// Allowance sources in display order. Codex leads because its meters are
+/// per-account; the remaining providers keep one stable position each.
+const ALLOWANCE_ORDER: [&str; 5] = ["codex", "claude", "gemini", "minimax", "opencode-go"];
+
+pub(crate) fn allowance_order(provider: &str) -> usize {
+    ALLOWANCE_ORDER
+        .iter()
+        .position(|known| *known == provider)
+        .unwrap_or(ALLOWANCE_ORDER.len())
+}
+
+/// Resolve only known ACP launchers; this does not depend on quota tooling.
+pub(crate) fn recorded_usage_provider<'a>(provider: &'a str, command: Option<&str>) -> &'a str {
+    if provider != "acp" { return provider; }
+    match command.map(acp_executable_name).as_deref() {
+        Some("codex") => "codex",
+        Some("claude" | "claude-code") => "claude",
+        Some("gemini" | "agy" | "antigravity" | "antigravity-cli") => "gemini",
+        Some("mcode" | "mmx" | "minimax" | "minimax-code") => "minimax",
+        Some("opencode" | "opencode2") => "opencode-go",
+        _ => provider,
+    }
+}
+
+/// Map the harness selected for an agent or chat to the subscription allowance
+/// client that can read it. ACP launchers are identified by their executable,
+/// because every ACP harness reports the same `acp` provider.
+pub(crate) fn allowance_provider(
+    provider: &str,
+    acp_command: Option<&str>,
+) -> Option<&'static str> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let recorded = recorded_usage_provider(&provider, acp_command);
+    let mapped = match recorded {
+        "codex" => "codex",
+        "claude" => "claude",
+        "gemini" | "agy" | "antigravity" => "gemini",
+        "minimax" | "mmx" => "minimax",
+        "opencode" | "opencode-go" => "opencode-go",
+        _ => return None,
+    };
+    // OpenCode itself has no allowance command; its subscription quota is only
+    // readable through the optional router control client.
+    if mapped == "opencode-go" && resolve_router_control().is_err() {
+        return None;
+    }
+    Some(mapped)
+}
+
+/// Collect the allowance sources for the harnesses this workspace actually
+/// uses. Unused harnesses are never probed, each source appears once, and the
+/// order stays stable so meters do not jump between refreshes.
+pub(crate) fn active_allowance_providers<'a, I>(harnesses: I) -> Vec<&'static str>
+where
+    I: IntoIterator<Item = (&'a str, Option<&'a str>)>,
+{
+    let mut providers: Vec<&'static str> = Vec::new();
+    for (provider, acp_command) in harnesses {
+        let Some(mapped) = allowance_provider(provider, acp_command) else {
+            continue;
+        };
+        if !providers.contains(&mapped) {
+            providers.push(mapped);
+        }
+    }
+    providers.sort_by_key(|provider| allowance_order(provider));
+    providers
+}
+
+fn acp_executable_name(command: &str) -> String {
+    command
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(command)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .to_ascii_lowercase()
+}
+
 fn stop_child(child: &mut Child) {
     if child.try_wait().ok().flatten().is_some() {
         return;
@@ -1348,6 +1429,77 @@ printf '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":%s,"windowDurat
         assert!(windows
             .iter()
             .all(|window| window.metric == "combined" && window.unit == "unknown"));
+    }
+
+    #[test]
+    fn claude_parses_the_current_comma_reset_format_without_at() {
+        // Claude 2.1.x prints `resets Nov 21, 12am (Zone)`: a comma separator
+        // and no `at`, which the older expression rejected entirely.
+        let windows = normalize_claude_usage(json!({
+            "local_command":"usage", "is_error":false,
+            "result":"Current session: 0% used\nCurrent week (all models): 9% used · resets Nov 21, 12am (Europe/Madrid)"
+        }), 1_794_700_000_000).unwrap();
+        assert_eq!(windows[0].key, "session");
+        assert_eq!(windows[0].used_percent, Some(0.0));
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(windows[1].key, "week_all_models");
+        assert_eq!(windows[1].used_percent, Some(9.0));
+        assert_eq!(windows[1].resets_at, Some(1_795_215_600_000));
+    }
+
+    #[test]
+    fn recorded_usage_labels_known_acp_launchers_and_preserves_unknowns() {
+        for (launcher, expected) in [("codex", "codex"), ("claude-code", "claude"), ("gemini", "gemini"), ("agy", "gemini"), ("mcode", "minimax"), ("/usr/bin/opencode", "opencode-go")] {
+            assert_eq!(recorded_usage_provider("acp", Some(launcher)), expected);
+        }
+        assert_eq!(recorded_usage_provider("acp", Some("unknown")), "acp");
+        assert_eq!(recorded_usage_provider("acp", None), "acp");
+        assert_eq!(recorded_usage_provider("claude", Some("codex")), "claude");
+    }
+
+    #[test]
+    fn allowance_provider_maps_each_harness_to_its_reading_client() {
+        assert_eq!(allowance_provider("codex", None), Some("codex"));
+        assert_eq!(allowance_provider("claude", None), Some("claude"));
+        assert_eq!(allowance_provider("gemini", None), Some("gemini"));
+        assert_eq!(allowance_provider("minimax", None), Some("minimax"));
+        assert_eq!(allowance_provider("acp", Some("mcode")), Some("minimax"));
+        assert_eq!(allowance_provider("acp", Some("claude")), Some("claude"));
+        assert_eq!(allowance_provider("acp", Some("agy")), Some("gemini"));
+        assert_eq!(allowance_provider("acp", Some("codex")), Some("codex"));
+        assert_eq!(
+            allowance_provider("acp", Some("/usr/local/bin/mcode")),
+            Some("minimax")
+        );
+        // An ACP harness with no reviewed allowance client stays unprobed.
+        assert_eq!(allowance_provider("acp", Some("mona")), None);
+        assert_eq!(allowance_provider("acp", None), None);
+        assert_eq!(allowance_provider("hermes", None), None);
+        // OpenCode has no allowance command of its own: it is only readable
+        // when the optional router control client is installed.
+        assert_eq!(
+            allowance_provider("opencode", None).is_some(),
+            resolve_router_control().is_ok()
+        );
+        assert_eq!(
+            allowance_order("codex") < allowance_order("claude"),
+            true
+        );
+        assert_eq!(allowance_order("claude") < allowance_order("minimax"), true);
+    }
+
+    #[test]
+    fn only_harnesses_with_an_agent_are_probed() {
+        let providers = active_allowance_providers([
+            ("codex", None),
+            ("claude", None),
+            ("acp", Some("mcode")),
+            ("acp", Some("mcode")),
+            ("acp", Some("mona")),
+            ("hermes", None),
+        ]);
+        assert_eq!(providers, vec!["codex", "claude", "minimax"]);
+        assert!(active_allowance_providers(Vec::<(&str, Option<&str>)>::new()).is_empty());
     }
 
     #[test]

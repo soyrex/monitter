@@ -124,6 +124,7 @@ fn removes_live_assistant_message(seen: &HashSet<String>, removed: &HashSet<Stri
 
 #[cfg(test)]
 mod refresh_tests {
+    use ::core::prelude::v1::test;
     use super::*;
 
     #[test]
@@ -1431,7 +1432,7 @@ impl ChatConversation {
                             .w(px(44.))
                             .h(px(44.))
                             .rounded_full()
-                            .bg(rgb(if muted { 0xcc3d46 } else { palette.soft }))
+                            .bg(rgb(if muted { palette.err() } else { palette.soft }))
                             .icon(if muted {
                                 IconName::MicOff
                             } else {

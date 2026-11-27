@@ -70,6 +70,64 @@ struct Palette {
     cursor: u32,
     ansi: [u32; 16],
 }
+#[derive(Clone, Copy)]
+struct TerminalColors {
+    background: u32,
+    foreground: u32,
+    selection: u32,
+    cursor: u32,
+    ansi: [u32; 16],
+}
+
+// Keep the chosen palette intact so disabling inheritance restores it immediately.
+fn resolve_palette(selected: Palette, enabled: bool, inherited: Option<TerminalColors>) -> (Palette, u32) {
+    let selected = if enabled { PALETTES[0] } else { selected };
+    match inherited.filter(|_| enabled) {
+        Some(colors) => (Palette {
+            background: colors.background,
+            foreground: colors.foreground,
+            cursor: colors.cursor,
+            ansi: colors.ansi,
+            ..selected
+        }, colors.selection),
+        None => (selected, selected.ansi[8]),
+    }
+}
+
+// The terminal base is a native surface. Per-cell ANSI colors remain opaque.
+fn inherited_background(color: u32) -> Rgba {
+    crate::design::surface_color(color)
+}
+
+fn inherited_terminal_colors() -> (bool, Option<TerminalColors>) {
+    if crate::custom_theme_render::active() {
+        let dark = crate::custom_theme_render::dark();
+        let c = |field| crate::custom_theme_render::color(dark, "terminal", field, None);
+        let colors = (|| {
+            let mut ansi = [0; 16];
+            for (index, slot) in ansi.iter_mut().enumerate() {
+                *slot = crate::custom_theme_render::color(dark, "terminal", "ansi", Some(index))?;
+            }
+            Some(TerminalColors { background: c("background")?, foreground: c("foreground")?,
+                selection: c("selection")?, cursor: c("cursor")?, ansi })
+        })();
+        return (true, colors);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::omarchy_theme::enabled() {
+            return (true, crate::omarchy_theme::current().map(|theme| TerminalColors {
+                background: theme.background,
+                foreground: theme.foreground,
+                selection: theme.selection,
+                cursor: theme.foreground,
+                ansi: theme.ansi,
+            }));
+        }
+    }
+    (false, None)
+}
+
 // Shared product color data, painted natively; no DOM or frontend runtime.
 const PALETTES: &[Palette] = &[
     Palette {
@@ -707,7 +765,8 @@ impl TerminalPane {
     }
 
     pub(crate) fn foreground_surface(&self) -> Rgba {
-        rgb(PALETTES[self.palette].foreground)
+        let (enabled, inherited) = inherited_terminal_colors();
+        rgb(resolve_palette(PALETTES[self.palette], enabled, inherited).0.foreground)
     }
 
     pub fn new(
@@ -859,6 +918,7 @@ impl TerminalPane {
             None
         };
         let queue = initial_operations(&mode);
+        cx.observe_global::<crate::custom_theme_render::Selection>(|_, cx| cx.notify()).detach();
         cx.observe_global::<crate::terminal_theme::Selection>(|pane, cx| {
             let index = cx.global::<crate::terminal_theme::Selection>().0;
             if pane.palette != index { pane.palette = index; cx.notify(); }
@@ -1819,7 +1879,8 @@ impl Element for TerminalGrid {
         self.pane.update(cx, |pane, cx| {
             let focus = pane.focus.clone();
             let appearance = &pane.appearance;
-            let palette = PALETTES[pane.palette];
+            let (enabled, inherited) = inherited_terminal_colors();
+            let (palette, selection_color) = resolve_palette(PALETTES[pane.palette], enabled, inherited);
             let cell_height = appearance.cell_height();
             window.handle_input(
                 &focus,
@@ -1827,8 +1888,11 @@ impl Element for TerminalGrid {
                 cx,
             );
             window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
-                // The pane supplies the shared translucent surface. Default
-                // terminal cells leave it visible; ANSI backgrounds still paint.
+                // Follow the inherited terminal background when available; otherwise
+                // retain the shared translucent pane surface.
+                if inherited.is_some() {
+                    window.paint_quad(fill(bounds, inherited_background(palette.background)));
+                }
                 if let Some(model) = pane.selected.as_ref().and_then(|id| pane.models.get(id)) {
                     let screen = model.parser.screen();
                     let (rows, cols) = screen.size();
@@ -1907,7 +1971,7 @@ impl Element for TerminalGrid {
                                             origin,
                                             size: size(*width, px(cell_height)),
                                         },
-                                        rgba((palette.ansi[8] << 8) | 0x99),
+                                        rgba((selection_color << 8) | 0x99),
                                     ));
                                 }
                             }
@@ -2044,7 +2108,7 @@ impl Render for TerminalPane {
                         .bg(crate::design::surface_color(palette.soft))
                         .text_size(px(11. * interface_font_ratio))
                         .line_height(relative(1.2))
-                        .text_color(rgb(if error { 0xdd6666 } else { palette.muted }))
+                        .text_color(rgb(if error { palette.err() } else { palette.muted }))
                         .child(message),
                 );
             }
@@ -2143,7 +2207,7 @@ impl Render for TerminalPane {
                     .flex_none()
                     .text_size(px(10. * interface_font_ratio))
                     .line_height(relative(1.25))
-                    .text_color(rgb(0xd66b70))
+                    .text_color(rgb(palette.err()))
                     .child(error.clone()),
             );
         }
@@ -2173,7 +2237,7 @@ impl Render for TerminalPane {
                 pane = pane.child(
                     div()
                         .flex_none()
-                        .text_size(px(9. * interface_font_ratio))
+                        .text_size(px(10. * interface_font_ratio))
                         .line_height(relative(1.2))
                         .text_color(rgb(if model.status == "running" {
                             palette.muted
@@ -3048,6 +3112,41 @@ mod native_terminal_tests {
         );
     }
     #[::core::prelude::v1::test]
+    fn custom_theme_terminal_background_tracks_native_surface_opacity() {
+        crate::design::set_surface(&serde_json::json!({"windowSurface":"opaque"}));
+        assert_eq!(u32::from(inherited_background(0x123456)), 0x123456ff);
+        crate::design::set_surface(&serde_json::json!({"windowSurface":"translucent", "windowTransparency":50}));
+        assert_eq!(u32::from(inherited_background(0x123456)), 0x12345680);
+        crate::design::set_surface(&serde_json::json!({"windowSurface":"opaque"}));
+    }
+
+    #[::core::prelude::v1::test]
+    fn monarchy_inherited_palette_restores_saved_selection_and_falls_back_to_monitter() {
+        let selected = PALETTES[1];
+        let inherited = TerminalColors {
+            background: 0x010203, foreground: 0x040506, selection: 0x070809,
+            cursor: 0x0a0b0c, ansi: [0x123456; 16],
+        };
+        let (palette, selection) = resolve_palette(selected, true, Some(inherited));
+        assert_eq!((palette.background, palette.foreground, palette.cursor, selection),
+                   (0x010203, 0x040506, 0x0a0b0c, 0x070809));
+        assert_eq!(color(vt100::Color::Idx(0), 0, &palette), 0x123456);
+        assert_eq!(color(vt100::Color::Idx(15), 0, &palette), 0x123456);
+        assert_eq!(color(vt100::Color::Idx(196), 0, &palette), 0xff0000);
+        assert_eq!(color(vt100::Color::Idx(255), 0, &palette), 0xeeeeee);
+        let (missing, selection) = resolve_palette(selected, true, None);
+        assert_eq!(missing.foreground, PALETTES[0].foreground);
+        assert_eq!(missing.background, PALETTES[0].background);
+        assert_eq!(missing.ansi, PALETTES[0].ansi);
+        assert_eq!(selection, PALETTES[0].ansi[8]);
+        let (fallback, selection) = resolve_palette(selected, false, Some(inherited));
+        assert_eq!(fallback.foreground, selected.foreground);
+        assert_eq!(fallback.background, selected.background);
+        assert_eq!(fallback.ansi, selected.ansi);
+        assert_eq!(selection, selected.ansi[8]);
+    }
+
+    #[::core::prelude::v1::test]
     fn display_settings_and_palette_colors_are_native_inputs() {
         let appearance = Appearance::from_snapshot(
             &json!({"settings":{"terminalFont":"Test Mono","terminalFontSize":18,"terminalFontWeight":500,"terminalLineHeight":1.5}}),
@@ -3072,3 +3171,14 @@ mod native_terminal_tests {
 #[cfg(all(test,feature="visual-export"))]
 #[path="terminal_exit_tests.rs"]
 mod terminal_exit_tests;
+
+/// Snapshot the selected terminal's native colors for a custom theme.
+pub(crate) fn capture_theme_colors() -> monitter_lib::custom_themes::ThemeTerminal {
+    let (enabled, inherited) = inherited_terminal_colors();
+    let (p, selection) = resolve_palette(PALETTES[crate::terminal_theme::current().palette_index], enabled, inherited);
+    let hex = |value| format!("#{value:06x}");
+    monitter_lib::custom_themes::ThemeTerminal {
+        background: hex(p.background), foreground: hex(p.foreground), cursor: hex(p.cursor),
+        selection: hex(selection), ansi: p.ansi.map(hex),
+    }
+}

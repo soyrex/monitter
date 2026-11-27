@@ -93,7 +93,12 @@ const INITIALIZE_ID: i64 = 1;
 const THREAD_ID: i64 = 2;
 const FIRST_TURN_ID: i64 = 3;
 const MAX_SERVER_REQUESTS: usize = 16;
-const MAX_RPC_LINE: usize = 2 * 1024 * 1024;
+// A JSON-RPC notification can contain whole base64 images (including several
+// tool-result images), not just streamed prose. Allow large image workloads
+// without treating an ordinary image response as a broken provider session.
+// Keep a last-resort bound and backpressure below so a stalled consumer cannot
+// accumulate dozens of these frames in memory.
+const MAX_RPC_LINE: usize = 256 * 1024 * 1024;
 const MAX_DELTA_TEXT: usize = 2 * 1024 * 1024;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 // Resuming a thread can require every configured MCP server to initialize.
@@ -636,7 +641,7 @@ fn run(service: Arc<Service>, task_id: String, prompt: String, control: Arc<RunC
     let seen_server_requests = Arc::new(Mutex::new(HashSet::<String>::new()));
     let turn_items = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
     let request_lifecycle = Arc::new(Mutex::new(RequestLifecycle::default()));
-    let (output_tx, output_rx) = mpsc::sync_channel(64);
+    let (output_tx, output_rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -1051,6 +1056,7 @@ fn run(service: Arc<Service>, task_id: String, prompt: String, control: Arc<RunC
                     collaboration_endpoint.as_deref(),
                     jev_decisions_endpoint.as_deref(),
                     &extensions,
+                    grant.as_ref().map(|grant| grant.enabled_tools.as_slice()).unwrap_or(&[]),
                 );
                 let method = if request["method"] == "thread/resume" {
                     "thread/resume"
@@ -2600,6 +2606,7 @@ fn thread_request(
     collaboration_endpoint: Option<&str>,
     jev_decisions_endpoint: Option<&str>,
     extensions: &crate::extensions_runtime::RuntimeExtensions,
+    enabled_tools: &[String],
 ) -> Value {
     let sandbox = if task.sandbox == "yolo" {
         "danger-full-access"
@@ -2631,7 +2638,7 @@ fn thread_request(
                 "mcp_servers.monitter.bearer_token_env_var":"MONITTER_TOKEN",
                 "mcp_servers.monitter.required":true,
                 "mcp_servers.monitter.default_tools_approval_mode": if extensions.auto_approve_monitter_mcp { "approve" } else { "prompt" },
-                "mcp_servers.monitter.enabled_tools": crate::collaboration_mcp::tool_names(),
+                "mcp_servers.monitter.enabled_tools": enabled_tools,
                 "mcp_servers.monitter.tools.install_shared_skill.approval_mode":"prompt"
             })
             .as_object()
@@ -2691,7 +2698,8 @@ mod tests {
             let mut extensions = crate::extensions_runtime::RuntimeExtensions::default();
             extensions.auto_approve_monitter_mcp = enabled;
             let request = thread_request(&task, Some("http://127.0.0.1:4444/mcp"),
-                Some("http://127.0.0.1:4555/mcp"), &extensions);
+                Some("http://127.0.0.1:4555/mcp"), &extensions,
+                &crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect::<Vec<_>>());
             assert_eq!(request["method"], "thread/resume");
             assert_eq!(request["params"]["approvalPolicy"], "on-request");
             assert_eq!(request["params"]["sandbox"], "workspace-write");
@@ -2701,7 +2709,7 @@ mod tests {
             assert_eq!(config["mcp_servers.monitter.tools.install_shared_skill.approval_mode"], "prompt");
             assert!(config.keys().filter(|key| key.contains("approval_mode"))
                 .all(|key| key.starts_with("mcp_servers.monitter.")));
-            let no_grant = thread_request(&task, None, None, &extensions);
+            let no_grant = thread_request(&task, None, None, &extensions, &[]);
             assert!(no_grant["params"]["config"].as_object().is_none_or(|config|
                 config.keys().all(|key| !key.starts_with("mcp_servers.monitter."))));
         }
@@ -3360,6 +3368,39 @@ mod tests {
     }
 
     #[test]
+    fn bounded_line_accepts_large_image_rpc_and_preserves_following_frame() {
+        // An 8 MiB base64 payload is a plausible tool image and exceeds the
+        // former 2 MiB transport ceiling by itself. Exercise the actual budget
+        // with small pipe-like reads, then check framing and JSON integrity.
+        let image = "A".repeat(8 * 1024 * 1024);
+        let event = json!({
+            "method":"item/completed",
+            "params":{"threadId":"thread","turnId":"turn","item":{
+                "type":"mcpToolCall","id":"image-tool",
+                "result":{"content":[{"type":"image","mimeType":"image/png","data":image}]}
+            }}
+        });
+        let input = format!("{}\r\n{{\"method\":\"turn/completed\"}}\n", event);
+        let mut reader = BufReader::with_capacity(8192, Cursor::new(input));
+        let line = read_bounded_line(&mut reader, MAX_RPC_LINE).unwrap().unwrap();
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed, event);
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_RPC_LINE).unwrap().as_deref(),
+            Some(r#"{"method":"turn/completed"}"#)
+        );
+        assert!(read_bounded_line(&mut reader, MAX_RPC_LINE).unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_line_accepts_exact_budget_and_rejects_one_more_byte() {
+        let mut exact = BufReader::with_capacity(7, Cursor::new(b"123456789012345\n"));
+        assert_eq!(read_bounded_line(&mut exact, 16).unwrap().as_deref(), Some("123456789012345"));
+        let mut oversized = BufReader::with_capacity(7, Cursor::new(b"1234567890123456\n"));
+        assert!(read_bounded_line(&mut oversized, 16).unwrap_err().contains("larger than 16 bytes"));
+    }
+
+    #[test]
     fn bounded_line_accepts_eof_terminated_json() {
         let mut reader = BufReader::new(Cursor::new(br#"{"id":1}"#.to_vec()));
         assert_eq!(
@@ -3480,6 +3521,7 @@ mod tests {
             None,
             None,
             &crate::extensions_runtime::RuntimeExtensions::default(),
+            &[],
         );
         assert_eq!(request["method"], "thread/resume");
         assert_eq!(request["params"]["excludeTurns"], Value::Bool(true));
@@ -3488,6 +3530,7 @@ mod tests {
             Some("http://127.0.0.1:4444/mcp"),
             Some("http://127.0.0.1:4555/mcp"),
             &crate::extensions_runtime::RuntimeExtensions::default(),
+            &crate::collaboration_mcp::tool_names().iter().map(|name| (*name).to_string()).collect::<Vec<_>>(),
         );
         let config = &with_mcp["params"]["config"];
         assert_eq!(

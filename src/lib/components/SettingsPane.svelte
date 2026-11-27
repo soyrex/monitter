@@ -161,6 +161,7 @@
   const density = $derived(settings.interfaceDensity ?? 'normal');
   const windowSurface = $derived(settings.windowSurface ?? 'opaque');
   const windowTransparency = $derived(settings.windowTransparency ?? 18);
+  const activityAnimationExtent = $derived(Math.min(90, Math.max(20, Math.round(settings.activityAnimationExtent ?? 20))));
   const displayedInterfaceScale = $derived(interfaceScale ?? settings.interfaceScale ?? 125);
   const selectedTerminalTheme = $derived(terminalThemes.find(option=>option.id === $terminalTheme) ?? terminalThemes[0]);
   const selectedLightTheme = $derived(appThemePreset($appTheme.light));
@@ -548,7 +549,11 @@
                 onclick={() => void save({ activityAnimation: option.id as NonNullable<Settings['activityAnimation']> })}>{option.label}</button>
             {/each}
           </div>
-          <p class="hint">Letter stream uses changing glyphs in a Matrix-style cascade. The Motion setting in Layout & panes can still reduce or turn off all movement.</p>
+          <label class="range-setting">Animation height <strong>{activityAnimationExtent}%</strong>
+            <input class="range" type="range" use:rangeFill={activityAnimationExtent} aria-label="Animation height" aria-valuetext={`${activityAnimationExtent}% of the pane`} min="20" max="90" step="1" value={activityAnimationExtent} onchange={(event) => void save({ activityAnimationExtent: Number(event.currentTarget.value) })} />
+          </label>
+          <div class="range-footer"><span>20%</span><button type="button" onclick={() => void save({ activityAnimationExtent: 20 })}>Reset to default · 20%</button><span>90%</span></div>
+          <p class="hint">How much of the pane the animation fills before it fades away. Letter stream uses changing glyphs in a Matrix-style cascade. The Motion setting in Layout & panes can still reduce or turn off all movement.</p>
         </section>
 
 
