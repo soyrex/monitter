@@ -2,7 +2,6 @@
 //! clock, visibility and cadence; these canvases never schedule a frame.
 use crate::{activity_sparkles::PaintBounds, design::Palette};
 use gpui_kit::*;
-use std::f32::consts::TAU;
 
 #[path = "activity_pattern_geometry.rs"]
 mod geometry;
@@ -72,106 +71,68 @@ fn rect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, rgb: u32, alpha: f3
     ));
 }
 
-/// Baselines of the three contours as a fraction of the animation area, front
-/// to back. The crest of the back contour reaches the top of the area, so the
-/// wave body fills the area exactly and the owner sees the effect occupy the
-/// share of the pane they chose.
-const WAVE_BASELINES: [f32; 3] = [0.40, 0.65, 0.90];
-
-/// Peak displacement of a contour as a fraction of the animation area.
-const WAVE_AMPLITUDE: f32 = 0.10;
-
-/// Combined amplitude of the two harmonics. Normalising by it keeps the wave
-/// inside `[-1, 1]`, so a crest never rises past its baseline plus amplitude.
-const WAVE_HARMONICS: f32 = 1.35;
-
-/// Alpha of the crest contour in 0-255. The feather steps fall off from it and
-/// the twelve overlapping fills add up to a soft wash. At the old value of 3.5
-/// the wave measured a peak contrast of 9/255 over the pane background, which
-/// is too little to read as motion. Filled downward, as the painter fills it,
-/// the same alpha measures 17.49 over the dark pane and this one 46.57.
-const WAVE_ALPHA: f32 = 7.0;
-
-/// Alpha falloff between two feather steps.
-const WAVE_FEATHER_FALLOFF: f32 = 1.3;
-
-/// Distance in pixels between two feather steps of a wave contour.
-const WAVE_FEATHER_STEP: f32 = 4.;
-
-/// Feather steps painted per wave contour.
-const WAVE_FEATHERS: usize = 4;
-
-/// Samples per wave contour. The painted contour is the polyline through them.
-const WAVE_SAMPLES: usize = 48;
-
-/// Distance from the bottom of the animation area to the crest of the back
-/// contour, which is the visible height of the wave form.
-fn wave_form_extent(area_height: f32) -> f32 {
-    area_height * (WAVE_BASELINES[WAVE_BASELINES.len() - 1] + WAVE_AMPLITUDE)
-}
-
-/// Height of a wave contour above the bottom of the animation area, for the
-/// sample at `u` across the pane width.
-fn wave_line_offset(area_height: f32, layer: usize, u: f32, phase: f32) -> f32 {
-    let wave = ((u * TAU * 1.4 + phase * TAU + layer as f32 * 1.9).sin()
-        + 0.35 * (u * TAU * 2.8 - phase * TAU).sin())
-        / WAVE_HARMONICS;
-    area_height * WAVE_BASELINES[layer] - wave * area_height * WAVE_AMPLITUDE
-}
-
-/// Alpha of one wave fill, before the 8-bit quantisation the painter applies.
-/// The painter and the contrast measurement share this so a measured contrast
-/// always describes the paint that ships.
-fn wave_fill_alpha(feather: usize, strength: f32) -> f32 {
-    (WAVE_ALPHA - feather as f32 * WAVE_FEATHER_FALLOFF) * strength
-}
-
-/// The wave contour as the painter draws it: one height above the bottom of
-/// the animation area per sample, from left to right.
-fn wave_line_samples(area_height: f32, layer: usize, phase: f32) -> [f32; WAVE_SAMPLES + 1] {
-    let mut samples = [0f32; WAVE_SAMPLES + 1];
-    for (index, sample) in samples.iter_mut().enumerate() {
-        let u = index as f32 / WAVE_SAMPLES as f32;
-        *sample = wave_line_offset(area_height, layer, u, phase);
-    }
-    samples
-}
-
 fn liquid(window: &mut Window, bounds: Bounds<Pixels>, rgb: u32, phase: f32, strength: f32) {
-    let x = f32::from(bounds.origin.x);
-    let bottom = f32::from(bounds.bottom());
-    let width = f32::from(bounds.size.width);
-    // The wave body fills the animation area, so the area height is the band.
-    let band = f32::from(bounds.size.height);
-    // Twelve overlapping low-alpha contours feather the wave edge without an
-    // offscreen blur texture, backdrop capture, or pane-sized raster allocation.
-    for layer in 0..WAVE_BASELINES.len() {
-        let samples = wave_line_samples(band, layer, phase);
-        for feather in 0..WAVE_FEATHERS {
+    // Twelve overlapping low-alpha contours feather the wave edge.
+    geometry::liquid(
+        |points, alpha| {
             let mut path = PathBuilder::fill();
-            path.move_to(point(px(x), px(bottom)));
-            for (index, offset) in samples.iter().enumerate() {
-                let u = index as f32 / WAVE_SAMPLES as f32;
-                let y = bottom - offset - feather as f32 * WAVE_FEATHER_STEP;
-                path.line_to(point(px(x + u * width), px(y)));
+            path.move_to(point(px(points[0].0), bounds.bottom()));
+            for &(x, y) in points {
+                path.line_to(point(px(x), px(y)));
             }
-            path.line_to(point(px(x + width), px(bottom)));
+            path.line_to(point(px(points[geometry::WAVE_SAMPLES].0), bounds.bottom()));
             path.close();
             if let Ok(path) = path.build() {
-                window.paint_path(path, color(rgb, wave_fill_alpha(feather, strength)));
+                window.paint_path(path, color(rgb, alpha));
             }
-        }
-    }
+        },
+        bounds.origin.x.into(),
+        bounds.bottom().into(),
+        bounds.size.width.into(),
+        bounds.size.height.into(),
+        phase,
+        strength,
+    );
 }
 
-fn matrix(window: &mut Window, bounds: Bounds<Pixels>, rgb: u32, phase: f32, strength: f32, unit: f32) {
-    geometry::matrix(|x, y, w, h, alpha| rect(window, x, y, w, h, rgb, alpha),
-        bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into(), phase, strength, unit);
+fn matrix(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    rgb: u32,
+    phase: f32,
+    strength: f32,
+    unit: f32,
+) {
+    geometry::matrix(
+        |x, y, w, h, alpha| rect(window, x, y, w, h, rgb, alpha),
+        bounds.origin.x.into(),
+        bounds.origin.y.into(),
+        bounds.size.width.into(),
+        bounds.size.height.into(),
+        phase,
+        strength,
+        unit,
+    );
 }
 
-fn grid(window: &mut Window, bounds: Bounds<Pixels>, rgb: u32, phase: f32, strength: f32, unit: f32) {
-    geometry::grid(|x, y, w, h, alpha| rect(window, x, y, w, h, rgb, alpha),
-        bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into(), phase, strength, unit);
+fn grid(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    rgb: u32,
+    phase: f32,
+    strength: f32,
+    unit: f32,
+) {
+    geometry::grid(
+        |x, y, w, h, alpha| rect(window, x, y, w, h, rgb, alpha),
+        bounds.origin.x.into(),
+        bounds.origin.y.into(),
+        bounds.size.width.into(),
+        bounds.size.height.into(),
+        phase,
+        strength,
+        unit,
+    );
 }
 
 // --- Contrast measurement -------------------------------------------------
@@ -306,79 +267,36 @@ fn square_coverage(x: f32, y: f32, size: f32) -> f32 {
     best
 }
 
-/// Height of a sampled contour at `u`, matching the polyline the painter draws.
-fn interpolate_samples(samples: &[f32; WAVE_SAMPLES + 1], u: f32) -> f32 {
-    let scaled = u.clamp(0., 1.) * WAVE_SAMPLES as f32;
-    let index = scaled.floor().clamp(0., (WAVE_SAMPLES - 1) as f32) as usize;
-    let fraction = scaled - index as f32;
-    samples[index] + (samples[index + 1] - samples[index]) * fraction
-}
-
-/// Combined alpha of the wave fill at a height above the bottom of the area.
-///
-/// Every fill shares the accent colour, so the painted result only depends on
-/// how many fills cover a pixel.
-fn liquid_alpha_at(lines: &[f32; WAVE_BASELINES.len()], height: f32, fills: &[f32]) -> f32 {
-    let mut remaining = 1f32;
-    for line in lines {
-        for (feather, fill) in fills.iter().enumerate() {
-            if *line - feather as f32 * WAVE_FEATHER_STEP >= height {
-                remaining *= 1. - fill;
-            }
-        }
-    }
-    1. - remaining
-}
-
-/// Peak combined alpha of the wave across the animation area.
+/// All contours use the same accent and fill downwards. The bottommost
+/// sample row therefore bounds the contrast for each column.
 fn liquid_peak_alpha(width: f32, height: f32, phase: f32, strength: f32) -> f32 {
-    let fills: [f32; WAVE_FEATHERS] = std::array::from_fn(|feather| {
-        quantised_alpha(wave_fill_alpha(feather, strength))
-    });
-    let samples: [[f32; WAVE_SAMPLES + 1]; WAVE_BASELINES.len()] =
-        std::array::from_fn(|layer| wave_line_samples(height, layer, phase));
-    let columns = width.ceil().max(1.) as usize;
-    let mut peak = 0f32;
-    let mut lines = [0f32; WAVE_BASELINES.len()];
-    for column in 0..columns {
-        let u = (column as f32 + 0.5) / width;
-        for (layer, sample) in samples.iter().enumerate() {
-            lines[layer] = interpolate_samples(sample, u);
-        }
-        // A feather covers every pixel below its contour, so the number of
-        // covering feathers only changes at a contour height.
-        let mut thresholds = [0f32; WAVE_BASELINES.len() * WAVE_FEATHERS];
-        for layer in 0..WAVE_BASELINES.len() {
-            for feather in 0..WAVE_FEATHERS {
-                thresholds[layer * WAVE_FEATHERS + feather] =
-                    lines[layer] - feather as f32 * WAVE_FEATHER_STEP;
-            }
-        }
-        thresholds.sort_by(|first, second| {
-            first
-                .partial_cmp(second)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let mut previous = 0f32;
-        for threshold in thresholds {
-            if threshold <= previous {
-                continue;
-            }
-            let end = threshold.min(height);
-            if end <= previous {
-                continue;
-            }
-            peak = peak.max(liquid_alpha_at(&lines, end, &fills));
-            previous = end;
-            if previous >= height {
-                break;
-            }
-        }
-        if previous < height {
-            peak = peak.max(liquid_alpha_at(&lines, height, &fills));
-        }
+    if width <= 0. || height <= 0. {
+        return 0.;
     }
-    peak
+    let columns = width.ceil() as usize;
+    let mut remaining = vec![1f32; columns];
+    let sample_y = (height - 0.5).max(0.);
+    geometry::liquid(
+        |points, alpha| {
+            let alpha = quantised_alpha(alpha);
+            for (column, remaining) in remaining.iter_mut().enumerate() {
+                let u = ((column as f32 + 0.5) / width).min(1.);
+                let scaled = u * geometry::WAVE_SAMPLES as f32;
+                let i = (scaled as usize).min(geometry::WAVE_SAMPLES - 1);
+                let y = points[i].1 + (points[i + 1].1 - points[i].1) * (scaled - i as f32);
+                if sample_y >= y {
+                    *remaining *= 1. - alpha;
+                }
+            }
+        },
+        0.,
+        height,
+        width,
+        height,
+        phase,
+        strength,
+    );
+    1. - remaining.into_iter().fold(1., f32::min)
 }
 
 /// Peak combined alpha of the grid across the animation area.
@@ -520,6 +438,12 @@ fn contrast_ratio(background: [f32; 3], painted: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use geometry::{WAVE_AMPLITUDE, WAVE_BASELINES, WAVE_HARMONICS, wave_line_offset};
+    use std::f32::consts::TAU;
+
+    fn wave_form_extent(area_height: f32) -> f32 {
+        area_height * (WAVE_BASELINES[WAVE_BASELINES.len() - 1] + WAVE_AMPLITUDE)
+    }
 
     /// The dark pane background of the app, as measured on screen.
     const DARK_PANE: u32 = 0x121214;

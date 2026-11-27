@@ -1,5 +1,86 @@
-//! Rectangle geometry shared by the GPUI painter and CPU measurement.
+//! Pattern geometry shared by the GPUI painter and CPU measurement.
 use std::f32::consts::TAU;
+
+/// Baselines of the three contours as a fraction of the animation area, front
+/// to back. The crest of the back contour reaches the top of the area, so the
+/// wave body fills the area exactly and the owner sees the effect occupy the
+/// share of the pane they chose.
+pub(crate) const WAVE_BASELINES: [f32; 3] = [0.40, 0.65, 0.90];
+
+/// Peak displacement of a contour as a fraction of the animation area.
+pub(crate) const WAVE_AMPLITUDE: f32 = 0.10;
+
+/// Combined amplitude of the two harmonics. Normalising by it keeps the wave
+/// inside `[-1, 1]`, so a crest never rises past its baseline plus amplitude.
+pub(crate) const WAVE_HARMONICS: f32 = 1.35;
+
+/// Alpha of the crest contour in 0-255. The feather steps fall off from it and
+/// the twelve overlapping fills add up to a soft wash. At the old value of 3.5
+/// the wave measured a peak contrast of 9/255 over the pane background, which
+/// is too little to read as motion. Filled downward, as the painter fills it,
+/// the same alpha measures 17.49 over the dark pane and this one 46.57.
+const WAVE_ALPHA: f32 = 7.0;
+
+/// Alpha falloff between two feather steps.
+const WAVE_FEATHER_FALLOFF: f32 = 1.3;
+
+/// Distance in pixels between two feather steps of a wave contour.
+const WAVE_FEATHER_STEP: f32 = 4.;
+
+/// Feather steps painted per wave contour.
+const WAVE_FEATHERS: usize = 4;
+
+/// Samples per wave contour. The painted contour is the polyline through them.
+pub(crate) const WAVE_SAMPLES: usize = 48;
+
+/// Height of a wave contour above the bottom of the animation area, for the
+/// sample at `u` across the pane width.
+pub(crate) fn wave_line_offset(area_height: f32, layer: usize, u: f32, phase: f32) -> f32 {
+    let wave = ((u * TAU * 1.4 + phase * TAU + layer as f32 * 1.9).sin()
+        + 0.35 * (u * TAU * 2.8 - phase * TAU).sin())
+        / WAVE_HARMONICS;
+    area_height * WAVE_BASELINES[layer] - wave * area_height * WAVE_AMPLITUDE
+}
+
+/// Alpha of one wave fill, before the 8-bit quantisation the painter applies.
+/// The painter and the contrast measurement share this so a measured contrast
+/// always describes the paint that ships.
+fn wave_fill_alpha(feather: usize, strength: f32) -> f32 {
+    (WAVE_ALPHA - feather as f32 * WAVE_FEATHER_FALLOFF) * strength
+}
+
+/// The wave contour as the painter draws it: one height above the bottom of
+/// the animation area per sample, from left to right.
+fn wave_line_samples(area_height: f32, layer: usize, phase: f32) -> [f32; WAVE_SAMPLES + 1] {
+    let mut samples = [0f32; WAVE_SAMPLES + 1];
+    for (index, sample) in samples.iter_mut().enumerate() {
+        let u = index as f32 / WAVE_SAMPLES as f32;
+        *sample = wave_line_offset(area_height, layer, u, phase);
+    }
+    samples
+}
+
+/// Each contour is a polyline closed down to the pane bottom, in paint order.
+pub(crate) fn liquid(
+    mut contour: impl FnMut(&[(f32, f32); WAVE_SAMPLES + 1], f32),
+    x: f32,
+    bottom: f32,
+    width: f32,
+    height: f32,
+    phase: f32,
+    strength: f32,
+) {
+    for layer in 0..WAVE_BASELINES.len() {
+        let samples = wave_line_samples(height, layer, phase);
+        for feather in 0..WAVE_FEATHERS {
+            let points = std::array::from_fn(|i| {
+                let u = i as f32 / WAVE_SAMPLES as f32;
+                (x + u * width, bottom - samples[i] - feather as f32 * WAVE_FEATHER_STEP)
+            });
+            contour(&points, wave_fill_alpha(feather, strength));
+        }
+    }
+}
 
 // Small vector bitmap letters avoid per-frame font shaping or glyph-cache work.
 // Glyphs: M, O, N, I, T, R, A, X, 0, 1. Each row contains five pixels.
