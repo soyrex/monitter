@@ -1975,7 +1975,7 @@ mod native_model_popup_tests {
             .expect("full retained popover opened");
         assert!(panel.size.height >= px(300.), "popup collapsed: {panel:?}");
         assert!(panel.top() >= px(0.) && panel.bottom() <= px(800.));
-        assert_eq!(panel.size.width, px(550.), "wide layout retains its original width");
+        assert_eq!(panel.size.width, super::popup_px(550.), "wide layout retains its original width");
         visual.simulate_resize(size(px(480.), px(800.)));
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));

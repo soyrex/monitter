@@ -26,8 +26,8 @@ pub struct AcpCandidate {
     pub detected: bool,
 }
 
-/// Label only launch snapshots matching a reviewed catalog entry. Custom
-/// launchers and arguments remain generic; model names do not identify a harness.
+/// Keep canonical labels for known allowance harnesses and use exact catalog
+/// launches for remaining ACP attribution.
 pub(crate) fn recorded_usage_provider(provider: &str, launch: Option<&AcpLaunch>) -> String {
     let recorded = crate::usage_quota::recorded_usage_provider(
         provider,
@@ -550,6 +550,14 @@ mod tests {
         };
         assert_eq!(usage_provider(Some(&wrapper)), "acp");
         assert_eq!(usage_provider(None), "acp");
+        assert_eq!(recorded_usage_provider("acp", Some(&known)), "goose (ACP)");
+        assert_eq!(recorded_usage_provider("acp", Some(&custom)), "acp");
+        assert_eq!(recorded_usage_provider("claude", Some(&known)), "claude");
+        let native_agy = AcpLaunch {
+            command: "agy".into(),
+            args: vec!["acp".into()],
+        };
+        assert_eq!(recorded_usage_provider("acp", Some(&native_agy)), "gemini");
     }
 
     #[test]

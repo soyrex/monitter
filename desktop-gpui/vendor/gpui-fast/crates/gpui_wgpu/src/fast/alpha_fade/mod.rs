@@ -73,5 +73,5 @@ pub(crate) fn check_record_sizes() {
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), if cfg!(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32")) { 42 * 4 } else { 34 * 4 });
         assert_eq!(std::mem::offset_of!(PolychromeSprite, transformation), if cfg!(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32")) { 128 } else { 96 });
         assert_eq!(std::mem::offset_of!(PolychromeSprite, transformed_bounds), if cfg!(any(target_os = "linux", target_os = "freebsd", target_arch = "wasm32")) { 152 } else { 120 });
-    
+
 }

@@ -434,9 +434,10 @@ reconnection and a new authoritative snapshot.
   Owner desktop/LAN only. It combines the durable, locally observed per-run usage ledger with
   cached subscription allowance sources. A refresh may perform bounded, read-only local CLI
   probes, never sends a model prompt, changes authentication, or exposes account identifiers.
-  New ACP usage samples identify the configured harness as `<catalog-id> (ACP)` only when the
-  immutable task launch executable basename and arguments match a reviewed ACP catalog entry.
-  Unknown launches and existing generic records retain `acp`; history is not reattributed.
+  New ACP usage samples use the canonical provider label for recognized allowance harnesses.
+  Other ACP launches use `<catalog-id> (ACP)` when the recorded executable basename and
+  arguments match a reviewed catalog entry. Unknown launches and existing generic records
+  retain `acp`; history is not reattributed.
   Codex uses app-server account rate limits; MiniMax uses `mmx quota show --output json
   --non-interactive`, with `current_interval` represented as its five-hour rolling window;
   OpenCode Go asks the local Codex Router credential broker to query its
