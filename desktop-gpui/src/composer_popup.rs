@@ -1000,7 +1000,11 @@ impl Render for ModelPopupState {
             _ => 5,
         }, id.clone()));
         columns.dedup();
-        let matrix_width = columns.len().clamp(2, 5) as f32 * 60.;
+        // Reserve the existing model and action gutters while fitting the window.
+        // All matrix elements share this width, keeping headers, rails and hitboxes aligned.
+        let available_width = (window.viewport_size().width / popup_px(1.) - 32.).max(250.);
+        let matrix_width = (columns.len().clamp(2, 5) as f32 * 60.)
+            .min((available_width - 250.).max(0.));
         let cell_width = matrix_width / columns.len().max(1) as f32;
         let effort_color = |index: usize| [0x38d39f, 0xe3d147, 0xf4a340, 0xef5a68, 0xd85be8][match columns.get(index).map(String::as_str).unwrap_or("low") {
             "normal" | "minimal" | "low" => 0, "medium" => 1, "thinking" | "high" => 2,
@@ -1097,6 +1101,7 @@ impl Render for ModelPopupState {
                             }),
                     )
                     .child(
+                        div().debug_selector(|| "model-picker-close-control".into()).child(
                         Button::new("model-picker-close")
                             .compact()
                             .ghost()
@@ -1107,7 +1112,7 @@ impl Render for ModelPopupState {
                                 move |_, _, cx| {
                                     popup_state.update(cx, |state, cx| state.close(cx));
                                 }
-                            }),
+                            })),
                     ),
             );
 
@@ -1327,7 +1332,7 @@ impl Render for ModelPopupState {
                 .unwrap_or(if fast_on { 0. } else { travel });
             let thumb_y = gpui_kit::base::spring("fast-toggle-thumb", target,
                 cx.theme().motion_tokens().spring_control.with_damping(0.72), window, cx);
-            let fast_button = v_flex().w(popup_px(50.)).gap_y(popup_px(6.)).items_center()
+            let fast_button = v_flex().debug_selector(|| "model-picker-fast".into()).w(popup_px(50.)).gap_y(popup_px(6.)).items_center()
                 .opacity(if supports_fast { 1. } else { 0.4 })
                 .child(div().text_size(popup_px(9. * font_ratio)).text_color(secondary).child("FAST"))
                 .child(div().id("fast-mode-drag").w(popup_px(50.)).h(popup_px(fast_rail_height))
@@ -1638,7 +1643,7 @@ mod native_model_popup_tests {
                 service: DesktopService::disconnected_for_ui_fixture(),
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"popup-task","provider":"codex","status":"idle","archived":false,"model":"model-0"}],"agents":[]}).into(),
                 task_id: "popup-task".into(), context_cleared_at: None,
-                catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"high","name":"High","description":"More reasoning for difficult tasks."}]})).collect::<Vec<_>>()})),
+                catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"medium","name":"Medium"},{"id":"high","name":"High","description":"More reasoning for difficult tasks."},{"id":"xhigh","name":"Extra high"},{"id":"max","name":"Max"}]})).collect::<Vec<_>>()})),
                 usage_overview: None, catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
                 catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
@@ -1660,6 +1665,21 @@ mod native_model_popup_tests {
             .expect("full retained popover opened");
         assert!(panel.size.height >= px(300.), "popup collapsed: {panel:?}");
         assert!(panel.top() >= px(0.) && panel.bottom() <= px(800.));
+        assert_eq!(panel.size.width, px(550.), "wide layout retains its original width");
+        visual.simulate_resize(size(px(480.), px(800.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let narrow = visual.debug_bounds("composer-model-picker").unwrap();
+        let fast = visual.debug_bounds("model-picker-fast").unwrap();
+        let toolbar = visual.debug_bounds("model-picker-toolbar").unwrap();
+        let close = visual.debug_bounds("model-picker-close-control").unwrap();
+        assert!(close.left() >= narrow.left() && close.right() <= narrow.right(), "{close:?}");
+        assert!(narrow.left() >= px(0.) && narrow.right() <= px(480.), "{narrow:?}");
+        assert!(fast.left() >= narrow.left() && fast.right() <= narrow.right(), "{fast:?}");
+        assert_eq!(toolbar.size.width, narrow.size.width);
+        visual.simulate_resize(size(px(1000.), px(800.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
             visual.debug_bounds("model-picker-header").is_none(),
             "redundant title block removed"
