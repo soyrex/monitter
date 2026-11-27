@@ -672,13 +672,9 @@ impl PaneDetails {
             .flex_col()
             .gap(px(0.))
             .child(
-                div()
+                crate::design::section_label("TRACKED PROCESSES", font_px(&self.snapshot, 10.), palette)
                     .mt(px(2.))
-                    .mb(px(7.))
-                    .text_size(font_px(&self.snapshot, 10.))
-                    .font_family(crate::design::FONT_MONO)
-                    .text_color(rgb(palette.muted))
-                    .child("TRACKED PROCESSES"),
+                    .mb(px(7.)),
             );
         for label in tasks {
             section = section.child(
@@ -848,11 +844,7 @@ impl PaneDetails {
                     .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .text_size(font_px(&self.snapshot, 10.))
-                            .font_family(crate::design::FONT_MONO)
-                            .text_color(rgb(palette.muted))
-                            .child("WORK PLAN"),
+                        crate::design::section_label("WORK PLAN", font_px(&self.snapshot, 10.), palette),
                     )
                     .child(
                         div()

@@ -10,9 +10,19 @@
 //! modules that pre-date the rename still resolve.
 use super::field;
 use gpui_kit::{Pixels, Rgba, WindowAppearance, px, rgba};
+use gpui_kit::{Div, div, prelude::*, rgb};
 use monitter_lib::experimental_desktop::NativeTileTheme;
 use serde_json::Value;
 use std::cell::Cell;
+
+/// Compact, non-interactive subsection caption. The caller supplies its scaled size.
+pub fn section_label(label: &'static str, size: Pixels, palette: Palette) -> Div {
+    div()
+        .text_size(size)
+        .font_family(FONT_MONO)
+        .text_color(rgb(palette.muted))
+        .child(label)
+}
 
 /// Shared layout rhythm in design pixels. Scale at the rendering boundary with
 /// `ui_scaled_px`; GPUI's rem-based `_1` / `_2` helpers are not these tokens.
