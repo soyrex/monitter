@@ -24,6 +24,20 @@ pub fn section_label(label: &'static str, size: Pixels, palette: Palette) -> Div
         .child(label)
 }
 
+/// A non-interactive inline error with a stable accessibility identity.
+pub fn inline_error(id: &'static str, message: String) -> impl gpui_kit::IntoElement {
+    use gpui_kit::{div, rgb, InteractiveElement, ParentElement, Role, StatefulInteractiveElement, Styled};
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .px(ui_scaled_px(10.))
+        .py(ui_scaled_px(8.))
+        .rounded(ui_scaled_px(radius::CONTROL))
+        .bg(rgb(0xbd655b).opacity(0.12))
+        .text_color(rgb(0xbd655b))
+        .child(message)
+}
+
 /// Shared layout rhythm in design pixels. Scale at the rendering boundary with
 /// `ui_scaled_px`; GPUI's rem-based `_1` / `_2` helpers are not these tokens.
 /// See `desktop-gpui/UX_STYLE_GUIDE.md` for roles and deliberate exceptions.

@@ -887,10 +887,10 @@ pub(super) fn render(
     }
 
     if let Some(error) = &desktop.preferences_error {
-        content = content.child(div().text_color(rgb(0xbd655b)).child(error.clone()));
+        content = content.child(crate::design::inline_error("appearance-preferences-error", error.clone()));
     }
     if let Some(error) = &desktop.error {
-        content = content.child(div().text_color(rgb(0xbd655b)).child(error.clone()));
+        content = content.child(crate::design::inline_error("appearance-desktop-error", error.clone()));
     }
     let _ = window;
     content.into_any_element()
