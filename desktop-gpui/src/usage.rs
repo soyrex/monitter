@@ -585,7 +585,7 @@ impl Render for AppResourcePane {
                 .px(px(crate::design::space::GROUP)).border_b_1().border_color(rgb(palette.line)).border_blend_mode(crate::surface_blend::separator_mode())
                 .font_family(cx.theme().font_family.clone())
                 .child(Icon::new(IconName::Activity).with_size(px(20.)))
-                .child(div().min_w_0().truncate().text_size(px(13.2)).font_weight(FontWeight::BOLD)
+                .child(div().min_w_0().truncate().text_size(px(13.2)).font_weight(FontWeight::SEMIBOLD)
                     .child("App resource usage")))
             .child(div().id("app-resource-usage-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll()
                 .track_scroll(&self.scroll)

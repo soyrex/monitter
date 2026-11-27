@@ -7349,7 +7349,7 @@ impl ChatPane {
                         .font_weight(if tern_tiles {
                             FontWeight::MEDIUM
                         } else {
-                            FontWeight::BOLD
+                            FontWeight::SEMIBOLD
                         })
                         .truncate()
                         .child(title),
