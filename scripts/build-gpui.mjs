@@ -49,7 +49,11 @@ const serverBinary = join(targetDir, profile, 'monitter-gpui-server');
 const manifest = join(root, 'desktop-gpui', 'Cargo.toml');
 const icon = join(root, 'src-tauri', 'icons', 'icon.icns');
 const version = '0.1.0';
-checkBuildSpace(targetDir, { warmDebug: !release && existsSync(binary) && existsSync(serverBinary) });
+const warmTarget = existsSync(binary) && existsSync(serverBinary);
+checkBuildSpace(targetDir, {
+  warmDebug: !release && warmTarget,
+  warmRelease: release && warmTarget && process.env.MONITTER_GPUI_SUPERVISED_WARM_RELEASE === '1',
+});
 process.on('exit', () => {
   try { recordDisk('after-build', targetDir); }
   catch (error) { console.error(`Could not record build disk usage: ${error.message}`); }

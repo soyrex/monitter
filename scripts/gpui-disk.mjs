@@ -28,11 +28,12 @@ export function recordDisk(phase, target = process.env.CARGO_TARGET_DIR || defau
   console.log(`GPUI disk (${phase}): ${(record.availableBytes / GiB).toFixed(1)} GiB free; ${(record.targetBytes / GiB).toFixed(1)} GiB build cache.`);
   return record;
 }
-export function checkBuildSpace(target, { warmDebug = false } = {}) {
+export function checkBuildSpace(target, { warmDebug = false, warmRelease = false } = {}) {
   const record = recordDisk('before-build', target);
   // A warm debug rebuild reuses dependency outputs; retain 6 GiB for linking
-  // and immutable packaging. Cold/release builds keep the larger reserve.
-  const minimumGiB = warmDebug ? 6 : 10;
+  // and immutable packaging. The lower warm release floor is opt-in for
+  // supervised builds with a populated isolated cache and live disk monitoring.
+  const minimumGiB = warmRelease ? 5 : warmDebug ? 6 : 10;
   if (record.availableBytes < minimumGiB * GiB) {
     throw new Error(`Less than ${minimumGiB} GiB free: inspect artifacts/gpui/disk-usage.jsonl and reclaim only idle, regenerable GPUI fork caches before building. Preserve production/shared caches, running builds, app bundles, data and backups.`);
   }
