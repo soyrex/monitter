@@ -679,18 +679,16 @@ impl Render for AgentHostPane {
         for record in records {
             let id = text(&record, "id");
             let mode = self.mode;
+            let label = format!(
+                "{}{}",
+                text(&record, "name"),
+                if record["internal"] == true { " · internal" } else { "" }
+            );
             nav = nav.child(
                 Button::new(SharedString::from(format!("record-{id}")))
                     .compact()
-                    .label(format!(
-                        "{}{}",
-                        text(&record, "name"),
-                        if record["internal"] == true {
-                            " · internal"
-                        } else {
-                            ""
-                        }
-                    ))
+                    .accessibility_label(label.clone())
+                    .child(div().w_full().min_w_0().whitespace_nowrap().text_ellipsis().child(label))
                     .disabled(self.busy)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         if mode == Mode::Agents {
