@@ -1159,7 +1159,7 @@ pub(crate) fn stored_permission_for(provider: &str, level: &str) -> String {
 /// The composer's access-permission trigger. `full_width` is `None` when the
 /// label must collapse to an icon-only control.
 pub(crate) fn permission_trigger(
-    selected: &'static str,
+    selected: &str,
     provider: &str,
     acp: &Value,
     pending: bool,

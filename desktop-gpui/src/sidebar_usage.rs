@@ -129,7 +129,7 @@ use gpui_kit::{
     Image, ImageFormat,
     assets::__private as icons_assets,
     component::{
-        Icon, Sizable,
+        Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         popover::Popover,
         tooltip::Tooltip,
