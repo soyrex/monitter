@@ -1720,6 +1720,8 @@ impl SidebarUsageWidget {
         }
         let menu_ring = ring.clone();
         let menu_provider = provider;
+        let retry_owner = cx.weak_entity();
+        let retry_busy = self.usage_busy;
         let face_content = div()
             .w(px(ring_size))
             .h(px(ring_size))
@@ -1781,6 +1783,10 @@ impl SidebarUsageWidget {
             .trigger(ring_face)
             .header(menu_title, "Allowance and reset windows")
             .content(move |_, _, _| {
+                let retry_owner = retry_owner.clone();
+                let show_retry = quota_failure_without_windows(
+                    menu_ring.status, menu_ring.active.is_some(), menu_ring.weekly.is_some(),
+                );
                 div()
                     .id(SharedString::from(format!(
                         "sidebar-usage-menu-content-{}",
@@ -1798,6 +1804,16 @@ impl SidebarUsageWidget {
                         &menu_ring,
                         None,
                         palette,
+                    ))
+                    .when(show_retry, |content| content.child(
+                        div().px_3().pb_3().child(
+                            Button::new("sidebar-usage-retry")
+                                .label(if retry_busy { "Retrying…" } else { "Retry" })
+                                .disabled(retry_busy)
+                                .on_click(move |_, _, cx| {
+                                    let _ = retry_owner.update(cx, |widget, cx| widget.refresh_quota_force(cx));
+                                }),
+                        ),
                     ))
             }),
         );
@@ -2136,6 +2152,10 @@ fn merge_rings(cached: SidebarUsageRing, next: SidebarUsageRing) -> SidebarUsage
     }
 }
 
+fn quota_failure_without_windows(status: SidebarUsageStatus, has_active: bool, has_weekly: bool) -> bool {
+    status == SidebarUsageStatus::Error && !has_active && !has_weekly
+}
+
 fn provider_usage_menu_content(
     provider: SidebarUsageProvider,
     ring: &SidebarUsageRing,
@@ -2233,13 +2253,24 @@ fn provider_usage_menu_content(
         );
     }
     if active.is_none() && weekly.is_none() {
-        body = body.child(div().p(px(crate::design::space::INSET)).text_size(px(crate::design::SECONDARY_TEXT_SIZE)).text_color(rgb(palette.muted)).child("No allowance windows reported."));
+        let message = if ring.status == SidebarUsageStatus::Error {
+            "Quota is unavailable because the latest refresh failed. The remaining amount is unknown."
+        } else {
+            "No allowance windows reported."
+        };
+        body = body.child(
+            div()
+                .p(px(crate::design::space::INSET))
+                .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                .text_color(rgb(palette.muted))
+                .child(message),
+        );
     }
     if let Some(message) = account
         .and_then(|account| account.message.as_ref())
         .or(ring.message.as_ref())
     {
-        if !message.is_empty() {
+        if !message.is_empty() && ring.status != SidebarUsageStatus::Error {
             body = body.child(message.clone());
         }
     }
