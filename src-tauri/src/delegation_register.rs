@@ -215,11 +215,17 @@ fn recipient_allowance(
 fn account_status(source: &SubscriptionUsageSource, at: i64) -> (AllowanceStatus, &'static str) {
     // `additional-*` buckets are limited to a named model or feature. No
     // verified mapping to catalogue IDs exists, so they never affect ranking.
-    let highest = source
+    let applicable: Vec<_> = source
         .windows
         .iter()
         .filter(|window| !window.key.starts_with("additional-"))
         .filter(|window| window.resets_at.is_none_or(|reset| reset > at))
+        .collect();
+    let incomplete = applicable
+        .iter()
+        .any(|window| window.used_percent.is_none_or(|used| !used.is_finite()));
+    let highest = applicable
+        .iter()
         .filter_map(|window| window.used_percent)
         .filter(|used| used.is_finite())
         .reduce(f64::max);
@@ -257,6 +263,10 @@ fn account_status(source: &SubscriptionUsageSource, at: i64) -> (AllowanceStatus
         Some(used) if used >= LOW_USED_PERCENT => (
             AllowanceStatus::Low,
             "An account window is at least 90% used.",
+        ),
+        Some(_) if incomplete => (
+            AllowanceStatus::Unknown,
+            "A current account-wide usage window has no finite usage reading.",
         ),
         Some(_) => (
             AllowanceStatus::Available,
@@ -993,6 +1003,28 @@ mod tests {
         ] {
             assert_eq!(unrelated, AllowanceStatus::Unknown);
         }
+    }
+
+    #[test]
+    fn incomplete_account_windows_preserve_binding_evidence() {
+        let mut missing = window("weekly", 0.0);
+        missing.used_percent = None;
+        let status = |used| {
+            recipient_allowance(
+                "codex",
+                true,
+                Some("/a"),
+                &[source(
+                    "/a",
+                    vec![window("five_hour", used), missing.clone()],
+                )],
+                NOW,
+            )
+            .status
+        };
+        assert_eq!(status(20.0), AllowanceStatus::Unknown);
+        assert_eq!(status(90.0), AllowanceStatus::Low);
+        assert_eq!(status(100.0), AllowanceStatus::Exhausted);
     }
 
     #[test]
