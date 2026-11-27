@@ -485,6 +485,33 @@ pub fn mix_rgb(under: u32, over: u32, t: f32) -> u32 {
     channel(16) << 16 | channel(8) << 8 | channel(0)
 }
 
+/// Choose the higher-contrast black or white foreground for an opaque RGB fill.
+pub fn avatar_foreground(fill: u32) -> u32 {
+    let linear = |shift: u32| {
+        let channel = ((fill >> shift) & 0xff) as f32 / 255.;
+        if channel <= 0.04045 { channel / 12.92 }
+        else { ((channel + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+    if luminance > 0.1791288 { 0x000000 } else { 0xffffff }
+}
+
+#[cfg(test)]
+mod avatar_foreground_tests {
+    use super::avatar_foreground;
+
+    #[test]
+    fn picks_readable_foreground_for_light_dark_and_midrange_fills() {
+        for (fill, expected) in [
+            (0xffffff, 0x000000), (0x000000, 0xffffff),
+            (0xffff00, 0x000000), (0x0000ff, 0xffffff),
+            (0x777777, 0x000000), (0x757575, 0xffffff),
+        ] {
+            assert_eq!(avatar_foreground(fill), expected, "fill {fill:06x}");
+        }
+    }
+}
+
 /// Selected text shares the resolved theme accent, including custom and
 /// wallpaper accents. Keep the text's own foreground visible through the fill.
 /// This opacity is independent of window surface transparency.

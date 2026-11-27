@@ -2050,7 +2050,7 @@ impl Render for SubagentPane {
                                 .text_size(px(9.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .font_family(crate::design::FONT_MONO)
-                                .text_color(rgb(0xffffff))
+                                .text_color(rgb(crate::design::avatar_foreground(palette.accent)))
                                 .child(initials),
                         )
                         .child(

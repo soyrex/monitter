@@ -531,7 +531,7 @@ impl Desktop {
                         .h(px(design::AGENT_AVATAR_SIZE))
                         .rounded_md()
                         .bg(rgb(color))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(design::avatar_foreground(color)))
                         .flex()
                         .items_center()
                         .justify_center()
