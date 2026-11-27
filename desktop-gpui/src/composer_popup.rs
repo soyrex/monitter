@@ -133,8 +133,15 @@ impl PermissionPopupState {
         if self.props.disabled {
             return;
         }
-        self.draft = Some(choice.level);
+        self.draft = Some(choice.level.clone());
         self.hovered_level = None;
+        let task_id = self.props.task_id.clone();
+        self.pane.update(cx, |pane, cx| {
+            if pane.task_id == task_id {
+                pane.permission_display_draft = Some((task_id, choice.level));
+                cx.notify();
+            }
+        });
         cx.notify();
     }
 
@@ -498,7 +505,7 @@ pub(crate) fn permission_picker_preview(window: &mut Window, cx: &mut App) -> An
         snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"permission-picker-preview","provider":"codex","status":"idle","archived":false,"sandbox":"workspace-write"}],"agents":[]}).into(),
         task_id: task_id.clone(), context_cleared_at: None, catalog: None, usage_overview: None,
         catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-        catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+        catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, model_menu_open_generation: 0,
         catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
         observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
     });
@@ -623,7 +630,16 @@ pub(super) fn permissions_menu(
         move |open, _, cx| {
             if !*open {
                 if let Some(panel) = panel_slot.borrow().clone() {
-                    panel.update(cx, |state, cx| state.apply_draft(cx));
+                    panel.update(cx, |state, cx| {
+                        state.apply_draft(cx);
+                        let task_id = state.props.task_id.clone();
+                        state.pane.update(cx, |pane, cx| {
+                            if pane.permission_display_draft.as_ref().is_some_and(|(id, _)| id == &task_id) {
+                                pane.permission_display_draft = None;
+                                cx.notify();
+                            }
+                        });
+                    });
                 }
             }
         }
@@ -1442,7 +1458,7 @@ pub(crate) fn model_picker_preview(window: &mut Window, cx: &mut App) -> AnyView
         snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"model-picker-preview","provider":"codex","status":"idle","archived":false,"modelSettings":{"model":"gpt-6-sol","reasoningEffort":"high","fastMode":false}}],"agents":[]}).into(),
         task_id: task_id.clone(), context_cleared_at: None, catalog: Some(catalog.clone()), usage_overview: None,
         catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-        catalog_error: None, usage_error: None, save_error: None, model_menu_open: true, model_menu_open_generation: 0,
+        catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: true, model_menu_open_generation: 0,
         catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
         observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
     });
@@ -1647,7 +1663,7 @@ mod native_model_popup_tests {
                 task_id: "popup-task".into(), context_cleared_at: None,
                 catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"medium","name":"Medium"},{"id":"high","name":"High","description":"More reasoning for difficult tasks."},{"id":"xhigh","name":"Extra high"},{"id":"max","name":"Max"}]})).collect::<Vec<_>>()})),
                 usage_overview: None, catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });
@@ -1871,7 +1887,7 @@ mod native_model_popup_tests {
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"permission-task","provider":"codex","status":"running","archived":false,"sandbox":"read-only"}],"agents":[]}).into(),
                 task_id: "permission-task".into(), context_cleared_at: None, catalog: None, usage_overview: None,
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });

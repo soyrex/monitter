@@ -108,6 +108,7 @@ pub struct ComposerFooterPane {
     catalog_error: Option<String>,
     usage_error: Option<String>,
     save_error: Option<String>,
+    permission_display_draft: Option<(String, String)>,
     model_menu_open: bool,
     model_menu_open_generation: u64,
     catalog_generation: u64,
@@ -146,6 +147,7 @@ impl ComposerFooterPane {
             catalog_error: None,
             usage_error: None,
             save_error: None,
+            permission_display_draft: None,
             model_menu_open: false,
             model_menu_open_generation: 0,
             catalog_generation: 0,
@@ -195,6 +197,7 @@ impl ComposerFooterPane {
         let snapshot_changed = !footer_dependencies_equal(&self.snapshot, &snapshot, &task_id);
         self.snapshot = snapshot;
         if changed_task {
+            self.permission_display_draft = None;
             self.model_menu_open = false;
             let next_queue = self.model_save_queues.remove(&task_id).unwrap_or_default();
             let previous_queue = std::mem::replace(&mut self.model_save, next_queue);
@@ -931,7 +934,10 @@ impl ComposerFooterPane {
             .filter(|value| !value.is_null())
             .or_else(|| agent.as_ref().and_then(|value| value.get("acp")))
             .unwrap_or(&Value::Null);
-        let selected = normalized_permission(provider, acp, sandbox);
+        let selected = self.permission_display_draft.as_ref()
+            .filter(|(task_id, _)| task_id == &self.task_id)
+            .map(|(_, level)| level.as_str())
+            .unwrap_or_else(|| normalized_permission(provider, acp, sandbox));
         let jev_mode = agent
             .as_ref()
             .and_then(|a| a.get("jevRouting"))
@@ -1652,7 +1658,7 @@ mod permission_label_layout_tests {
                 snapshot: Rc::new(json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"label-task","provider":"codex","status":"idle","archived":false,"sandbox":"read-only","model":"fixture-model"}],"agents":[]})),
                 task_id: "label-task".into(), context_cleared_at: None, catalog: None, usage_overview: None,
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
-                catalog_error: None, usage_error: None, save_error: None, model_menu_open: false, model_menu_open_generation: 0,
+                catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
             });
