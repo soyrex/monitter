@@ -1,7 +1,33 @@
 use crate::{
     model::{self, AcpLaunch, CreateTaskInput},
-    upgrade_local_gemini_agent_profiles, Service,
+    upgrade_incompatible_agy_bridge_profiles, upgrade_local_gemini_agent_profiles, Service,
 };
+
+#[test]
+fn incompatible_bridge_profile_moves_to_native_without_retargeting_tasks() {
+    let mut snapshot = model::default_snapshot();
+    let mut agent = snapshot.agents[0].clone();
+    agent.provider = "acp".into();
+    agent.collaboration_enabled = true;
+    agent.jev_decisions_enabled = true;
+    agent.acp = Some(AcpLaunch { command: "monitter-agy-acp".into(), args: vec![] });
+    let task = model::task_from_agent(&agent, &CreateTaskInput {
+        agent_id: agent.id.clone(), title: "Existing".into(), native_session_id: Some("old".into()),
+        parent_task_id: None, channel_id: None, project_id: None, cwd: None,
+        model_settings: None, sandbox: None,
+    });
+    snapshot.agents[0] = agent.clone();
+    snapshot.tasks.push(task.clone());
+    assert!(upgrade_incompatible_agy_bridge_profiles(&mut snapshot));
+    assert_eq!(snapshot.agents[0].acp, Some(AcpLaunch { command: "agy".into(), args: vec!["acp".into()] }));
+    assert!(snapshot.agents[0].collaboration_enabled && snapshot.agents[0].jev_decisions_enabled);
+    assert_eq!(snapshot.tasks[0], task);
+    assert!(!upgrade_incompatible_agy_bridge_profiles(&mut snapshot));
+    agent.collaboration_enabled = false;
+    agent.jev_decisions_enabled = false;
+    snapshot.agents[0] = agent;
+    assert!(!upgrade_incompatible_agy_bridge_profiles(&mut snapshot));
+}
 use std::{
     fs, thread,
     time::{Duration, Instant},
@@ -164,6 +190,36 @@ fn live_agy_bridge_runs_chat_and_file_tool() {
             .trim(),
         "AGY_TOOL_OK"
     );
+    service.cleanup();
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+#[ignore = "Requires authenticated local AGY and makes a live model turn"]
+fn live_native_agy_with_collaboration_completes_turn() {
+    let root = std::env::temp_dir().join(format!("monitter-native-agy-{}", model::id()));
+    fs::create_dir_all(&root).unwrap();
+    let service = Service::open(None, root.join("state")).unwrap();
+    service.mutate(None, |snapshot| {
+        let agent = &mut snapshot.agents[0];
+        agent.provider = "acp".into();
+        agent.cwd = root.to_string_lossy().into_owned();
+        agent.model.clear();
+        agent.sandbox = "harness-configured".into();
+        agent.collaboration_enabled = true;
+        agent.jev_decisions_enabled = false;
+        agent.acp = Some(AcpLaunch { command: "agy".into(), args: vec!["acp".into()] });
+        Ok(())
+    }).unwrap();
+    let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+    let task = service.create_task(CreateTaskInput {
+        agent_id, title: "ACP smoke".into(), native_session_id: None,
+        parent_task_id: None, channel_id: None, project_id: None,
+        cwd: Some(root.to_string_lossy().into_owned()), model_settings: None, sandbox: None,
+    }).unwrap();
+    service.send_fast(task.id.clone(), "Reply exactly OK. Do not use tools.".into(), vec![]).unwrap();
+    let snapshot = wait_for_agy_turn(&service, &task.id, 1);
+    assert!(snapshot.messages.iter().any(|m| m.task_id == task.id && m.role == "assistant" && m.text.contains("OK")));
     service.cleanup();
     let _ = fs::remove_dir_all(root);
 }

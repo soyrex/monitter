@@ -836,6 +836,26 @@ fn upgrade_local_gemini_agent_profiles(snapshot: &mut Snapshot) -> bool {
     changed
 }
 
+// A bridge profile with collaboration or Jev enabled cannot attach the HTTP MCP
+// server. Move only that incompatible profile to native ACP; tasks retain
+// their pinned transport and session IDs.
+fn upgrade_incompatible_agy_bridge_profiles(snapshot: &mut Snapshot) -> bool {
+    let local_hosts: HashSet<_> = snapshot.hosts.iter().filter(|h| h.kind == "local")
+        .map(|h| h.id.as_str()).collect();
+    let mut changed = false;
+    for agent in &mut snapshot.agents {
+        if !agent.internal && agent.provider == "acp"
+            && local_hosts.contains(agent.host_id.as_str())
+            && (agent.collaboration_enabled || agent.jev_decisions_enabled)
+            && agent.acp.as_ref().is_some_and(acp_discovery::is_managed_agy_bridge)
+        {
+            agent.acp = Some(AcpLaunch { command: "agy".into(), args: vec!["acp".into()] });
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CommandCapabilities {
@@ -892,12 +912,15 @@ impl Service {
         let internal_admin_state = ensure_internal_admin(&mut snapshot);
         let upgraded_gemini_profiles = acp_discovery::resolve_command("monitter-agy-acp")
             .is_ok() && upgrade_local_gemini_agent_profiles(&mut snapshot);
+        let upgraded_agy_profiles = acp_discovery::resolve_command("agy")
+            .is_ok() && upgrade_incompatible_agy_bridge_profiles(&mut snapshot);
         // The bootstrap may have appended the resident Monitter Admin agent.
         // Persist that change so the next launch sees it as a normal agent.
         if internal_admin_state == InternalAdminState::Created
             || pinned_legacy_codex_homes
             || recovered_mail_batches
             || upgraded_gemini_profiles
+            || upgraded_agy_profiles
         {
             store.save(&snapshot, &task_hosts, &attachments)?;
         }
