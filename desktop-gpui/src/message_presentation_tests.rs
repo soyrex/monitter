@@ -996,3 +996,34 @@ fn exchange_group_activity_terminal_rail_dark(cx: &mut TestAppContext) {
 fn exchange_group_activity_terminal_rail_light(cx: &mut TestAppContext) {
     assert_terminal_activity_rail(cx, "light");
 }
+
+#[gpui_kit::test]
+fn ordinary_message_runs_render_distinct_tightly_spaced_bubbles(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        crate::native_motion::initialize_for_ui_fixture(cx);
+    });
+    let snapshot = Rc::new(json!({"settings":{"theme":"dark"},
+        "tasks":[{"id":"run-task","agentId":"main","provider":"codex","status":"idle","queue":[]}],
+        "agents":[{"id":"main","name":"Codex","provider":"codex"}],
+        "messages":[
+          {"id":"one","taskId":"run-task","role":"user","text":"one","createdAt":1000},
+          {"id":"two","taskId":"run-task","role":"user","text":"two","createdAt":2000},
+          {"id":"three","taskId":"run-task","role":"user","text":"three","createdAt":3000}],
+        "events":[],"collaborations":[],"approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]}));
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let pane = cx.new(|cx| ChatPane::performance_fixture("run-task".into(), snapshot, window, cx));
+        gpui_kit::component::Root::new(pane, window, cx)
+    });
+    visual.simulate_resize(size(px(700.), px(1000.)));
+    draw(visual);
+    let one = visual.debug_bounds("message-bubble-one").unwrap();
+    let two = visual.debug_bounds("message-bubble-two").unwrap();
+    let three = visual.debug_bounds("message-bubble-three").unwrap();
+    assert!(((two.top() - one.bottom()) - px(2.)).abs() < px(0.1));
+    assert!(((three.top() - two.bottom()) - px(2.)).abs() < px(0.1));
+    assert!(visual.debug_bounds("message-origin-one-You").is_some());
+    assert!(visual.debug_bounds("message-origin-two-You").is_none());
+    assert!(visual.debug_bounds("message-origin-three-You").is_none());
+}

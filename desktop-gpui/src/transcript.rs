@@ -242,6 +242,8 @@ impl TranscriptState {
             );
             // The preceding row's activity gap depends on its next neighbour.
             if prefix > 0 { self.list.remeasure_items(prefix - 1..prefix); }
+            let after = next.len() - suffix;
+            if after < next.len() { self.list.remeasure_items(after..after + 1); }
         }
         let old: HashMap<String, &ConversationItem> = previous
             .iter()
@@ -254,6 +256,7 @@ impl TranscriptState {
             {
                 self.list.splice(index..index + 1, 1);
                 if index > 0 { self.list.remeasure_items(index - 1..index); }
+                if index + 1 < next.len() { self.list.remeasure_items(index + 1..index + 2); }
             }
         }
         self.projection = Rc::new(next.into_iter().collect());

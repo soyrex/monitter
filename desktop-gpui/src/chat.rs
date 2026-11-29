@@ -195,6 +195,23 @@ fn split_operator_message(text: &str) -> (Option<String>, String) {
     (Some(name.to_owned()), tail.to_owned())
 }
 
+// Only adjacent ordinary messages with a known matching sender and valid nearby
+// timestamps form a visual run. The projection includes non-message boundaries.
+fn ordinary_message_run_pair(a: &transcript::ConversationItem, b: &transcript::ConversationItem, default_agent: &str, primary_user: &str) -> bool {
+    let (transcript::ConversationItem::Message(a), transcript::ConversationItem::Message(b)) = (a, b) else { return false; };
+    let sender = |m: &Value| -> Option<(String, String)> {
+        let role = field(m, "role");
+        if !field(m, "collaborationId").is_empty() || field(m, "phase") == "orchestrator_cycle" { return None; }
+        match role.as_str() {
+            "user" if field(m, "senderAgentId").is_empty() => Some((role, split_operator_message(&field(m, "text")).0.unwrap_or_else(|| primary_user.to_owned()))),
+            "assistant" => { let id = field(m, "senderAgentId"); let id = if id.is_empty() { default_agent.to_owned() } else { id }; (!id.is_empty()).then_some((role, id)) },
+            _ => None,
+        }
+    };
+    let (Some(sa), Some(sb), Some(at), Some(bt)) = (sender(a), sender(b), a["createdAt"].as_i64(), b["createdAt"].as_i64()) else { return false; };
+    sa == sb && at > 0 && bt >= at && bt.saturating_sub(at) <= 60_000
+}
+
 /// Resolve reply content when clicked, after any transcript reset or stream update.
 pub(crate) fn composer_enter_sends(send_with_enter: bool, secondary: bool, shift: bool) -> bool {
     !shift && (send_with_enter || secondary)
@@ -268,6 +285,28 @@ pub(crate) fn message_stream_presentation(
 mod message_stream_tests {
     use super::*;
     use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn ordinary_message_run_respects_sender_time_and_intervening_rows() {
+        let msg = |id: &str, role: &str, time: i64, text: &str, agent: &str| {
+            transcript::ConversationItem::Message(Rc::new(json!({"id": id, "role": role, "createdAt": time, "text": text, "senderAgentId": agent})))
+        };
+        let a = msg("a", "user", 1_000, "@(Alex): one", "");
+        let b = msg("b", "user", 61_000, "@(Alex): two", "");
+        let c = msg("c", "user", 62_000, "@(Alex): three", "");
+        assert!(ordinary_message_run_pair(&a, &b, "agent-a", "Alex"));
+        assert!(ordinary_message_run_pair(&b, &c, "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&a, &c, "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&b, &msg("d", "user", 62_000, "@(Other): hi", ""), "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&b, &msg("d", "assistant", 62_000, "hi", ""), "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&b, &msg("d", "user", 0, "@(Alex): hi", ""), "agent-a", "Alex"));
+        let activity = transcript::ConversationItem::Activity(Rc::new(json!({"kind":"tool"})));
+        assert!(!ordinary_message_run_pair(&b, &activity, "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&activity, &c, "agent-a", "Alex"));
+        let agent = msg("e", "assistant", 63_000, "one", "agent-a");
+        assert!(ordinary_message_run_pair(&agent, &msg("f", "assistant", 64_000, "two", "agent-a"), "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&agent, &msg("f", "assistant", 64_000, "two", "agent-b"), "agent-a", "Alex"));
+    }
 
     #[::core::prelude::v1::test]
     fn ux_sweep_document_links_survive_live_and_restored_presentations() {
@@ -4537,7 +4576,11 @@ impl ChatPane {
                             }
                             _ => false,
                         };
-                        let transcript_gap = if compact_activity(projected_row)
+                        let joins_previous = index > 0 && !date_breaks.contains_key(&index)
+                            && timeline_rows.get(index - 1).is_some_and(|previous| ordinary_message_run_pair(previous, projected_row, &field(&task_snapshot, "agentId"), &sharing_primary));
+                        let joins_next = !date_breaks.contains_key(&(index + 1))
+                            && timeline_rows.get(index + 1).is_some_and(|next| ordinary_message_run_pair(projected_row, next, &field(&task_snapshot, "agentId"), &sharing_primary));
+                        let transcript_gap = if joins_next { 2. } else if compact_activity(projected_row)
                             && timeline_rows.get(index + 1).is_some_and(compact_activity)
                             && !date_breaks.contains_key(&(index + 1))
                         {
@@ -4758,7 +4801,7 @@ impl ChatPane {
                                                 let id = event_id.clone();
                                                 move || format!("collaboration-event-{id}")
                                             });
-                                            let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                            let mut wrapped = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                             if let Some(label) = date_break.as_deref() {
                                                 wrapped =
                                                     wrapped.child(date_separator(label, palette));
@@ -4778,7 +4821,7 @@ impl ChatPane {
                                         // List measures each top-level item as a root; keep
                                         // its trailing separator in the measured height so
                                         // the next virtualized entry starts after the gap.
-                                        let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                        let mut wrapped = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                         if let Some(label) = date_break.as_deref() {
                                             wrapped = wrapped.child(date_separator(label, palette));
                                         }
@@ -4797,7 +4840,7 @@ impl ChatPane {
                                                 div().w_full().child(row.clone()).into_any_element()
                                             })
                                             .unwrap_or_else(|| div().into_any_element());
-                                        let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                        let mut wrapped = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                         if let Some(label) = date_break.as_deref() {
                                             wrapped = wrapped.child(date_separator(label, palette));
                                         }
@@ -4847,7 +4890,7 @@ impl ChatPane {
                                                     ),
                                             );
                                         }
-                                        let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                        let mut wrapped = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                         if let Some(label) = date_break.as_deref() {
                                             wrapped = wrapped.child(date_separator(label, palette));
                                         }
@@ -4877,14 +4920,14 @@ impl ChatPane {
                                         let text = match summary { None => "Summarizing…".to_owned(), Some(Ok(text)) => text, Some(Err(error)) => format!("Could not summarize: {error}") };
                                         bubble = bubble.child(div().text_color(rgb(palette.ink)).child(text));
                                     }
-                                    let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                    let mut wrapped = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                     if let Some(label) = date_break.as_deref() { wrapped = wrapped.child(date_separator(label, palette)); }
                                     return transcript_column(wrapped.child(bubble));
                                 }
                                 if let Some(divider) =
                                     system_divider::render(message, &message_settings, palette)
                                 {
-                                    let mut wrapper = div().w_full().pb(px(transcript_gap));
+                                    let mut wrapper = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                     if let Some(label) = date_break.as_deref() {
                                         wrapper = wrapper.child(date_separator(label, palette));
                                     }
@@ -4974,7 +5017,7 @@ impl ChatPane {
                                     .text_size(px(11. * interface_font_ratio))
                                     .line_height(px(14.3 * interface_font_ratio))
                                     .font_weight(FontWeight::SEMIBOLD);
-                                if user {
+                                if !joins_previous && user {
                                     if participant_name.is_some() {
                                         let fill = mix_rgb(
                                             palette.panel,
@@ -5003,7 +5046,7 @@ impl ChatPane {
                                                 ),
                                         );
                                     }
-                                } else if let Some(agent) = message_agent.filter(|_| !auxiliary) {
+                                } else if let Some(agent) = message_agent.filter(|_| !auxiliary && !joins_previous && !user) {
                                     let avatar = agent_images.get(&field(agent, "id")).cloned();
                                     if let Some(avatar) = avatar {
                                         metadata = metadata
@@ -5076,7 +5119,7 @@ impl ChatPane {
                                         format!("message-origin-{id}-{label}")
                                     })
                                 };
-                                metadata = metadata.child(origin_label);
+                                if !joins_previous { metadata = metadata.child(origin_label); }
                                 #[cfg(test)]
                                 {
                                     let id = field(message, "id");
@@ -5198,7 +5241,7 @@ impl ChatPane {
                                     );
                                 }
                                 let (bubble_metadata, full_width_metadata) =
-                                    if user || auxiliary || final_answer {
+                                    if user || auxiliary || final_answer || joins_previous || joins_next {
                                         (Some(metadata), None)
                                     } else {
                                         (None, Some(metadata))
@@ -5335,10 +5378,10 @@ impl ChatPane {
                                     bubble = bubble
                                         .border(gpui_kit::px(scale))
                                         .border_color(design::surface_color(user_border))
-                                        .rounded_tl(px(radius::CARD))
-                                        .rounded_tr(px(radius::CARD))
-                                        .rounded_bl(px(radius::CARD))
-                                        .rounded_br(px(3.))
+                                        .rounded_tl(px(if joins_previous { 0. } else { radius::CARD }))
+                                        .rounded_tr(px(if joins_previous { 0. } else { radius::CARD }))
+                                        .rounded_bl(px(if joins_next { 0. } else { radius::CARD }))
+                                        .rounded_br(px(if joins_next { 0. } else { 3. }))
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
                                             user_background,
@@ -5353,10 +5396,10 @@ impl ChatPane {
                                                 .unwrap_or(FINAL_ANSWER_GREEN),
                                             0.18,
                                         )))
-                                        .rounded_tl(px(radius::CARD))
-                                        .rounded_tr(px(radius::CARD))
-                                        .rounded_bl(px(3.))
-                                        .rounded_br(px(radius::CARD))
+                                        .rounded_tl(px(if joins_previous { 0. } else { radius::CARD }))
+                                        .rounded_tr(px(if joins_previous { 0. } else { radius::CARD }))
+                                        .rounded_bl(px(if joins_next { 0. } else { 3. }))
+                                        .rounded_br(px(if joins_next { 0. } else { radius::CARD }))
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
                                             mix_rgb(
@@ -5369,6 +5412,16 @@ impl ChatPane {
                                                 0.07,
                                             ),
                                         ));
+                                }
+                                if !auxiliary && !user && !final_answer && (joins_previous || joins_next) {
+                                    body = body.p(px(space::INSET));
+                                    bubble = bubble.border(gpui_kit::px(scale))
+                                        .border_color(design::surface_color(palette.line))
+                                        .rounded_tl(px(if joins_previous { 0. } else { radius::CARD }))
+                                        .rounded_tr(px(if joins_previous { 0. } else { radius::CARD }))
+                                        .rounded_bl(px(if joins_next { 0. } else { 3. }))
+                                        .rounded_br(px(if joins_next { 0. } else { radius::CARD }))
+                                        .bg(crate::surface_blend::raised_background(crate::surface_blend::Area::Bubbles, palette.panel));
                                 }
                                 let attachments = message_attachment_rows
                                     .get(&message_id)
@@ -5614,7 +5667,7 @@ impl ChatPane {
                                         let id = message_id.clone();
                                         move || format!("peer-message-{id}")
                                     });
-                                    let mut wrapped = div().w_full().pb(px(transcript_gap));
+                                    let mut wrapped = div().w_full().pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                     if let Some(label) = date_break.as_deref() {
                                         wrapped = wrapped.child(date_separator(label, palette));
                                     }
@@ -5629,16 +5682,14 @@ impl ChatPane {
                                     .min_w_0()
                                     .max_w_full()
                                     .group(group)
-                                    .pb(px(transcript_gap));
+                                    .pb(if joins_next { gpui_kit::px(2. * scale) } else { px(transcript_gap) });
                                 if let Some(label) = date_break.as_deref() {
                                     wrapper = wrapper.child(date_separator(label, palette));
                                 }
                                 // Keep messages inside the same reading-width constraint as
                                 // the composer and activity rows. Bubbles fill their share
                                 // of that column, aligned to the speaker's side.
-                                wrapper = wrapper
-                                    .children(full_width_metadata)
-                                    .child(row.child(bubble));
+                                let mut response_metadata = None;
                                 if !preview
                                     && field(message, "role") == "assistant"
                                     && message["responseMetadata"]
@@ -5647,7 +5698,7 @@ impl ChatPane {
                                 {
                                     let toggle_pane = pane.clone();
                                     let toggle_id = message_id.clone();
-                                    wrapper = wrapper.child(crate::response_metadata::render(
+                                    response_metadata = Some(crate::response_metadata::render(
                             &message["responseMetadata"], &message_id, &message_settings, message_appearance,
                             response_details_expanded.borrow().contains(&message_id),
                             move |_, cx| {
@@ -5675,6 +5726,13 @@ impl ChatPane {
                             },
                         ));
                                 }
+                                if joins_previous || joins_next {
+                                    bubble = bubble.children(response_metadata.take());
+                                }
+                                wrapper = wrapper
+                                    .children(full_width_metadata)
+                                    .child(row.child(bubble))
+                                    .children(response_metadata);
                                 if !auxiliary && !user {
                                     agent_transcript_column(wrapper)
                                 } else {
