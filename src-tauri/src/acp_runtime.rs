@@ -381,6 +381,9 @@ pub(crate) fn send_turn(
     control.send_acp_turn(prompt, task)
 }
 
+pub(crate) const HTTP_MCP_UNSUPPORTED: &str =
+    "This ACP agent does not advertise HTTP MCP support; Monitter could not attach its collaboration server and did not silently ignore it.";
+
 fn fail(
     service: &Arc<Service>,
     task_id: &str,
@@ -1901,7 +1904,7 @@ fn run(
                         &service,
                         &task_id,
                         &control,
-                        "This ACP agent does not advertise HTTP MCP support; Monitter could not attach its collaboration server and did not silently ignore it.",
+                        HTTP_MCP_UNSUPPORTED,
                     );
                     return;
                 }

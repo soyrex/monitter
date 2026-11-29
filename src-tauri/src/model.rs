@@ -390,8 +390,8 @@ pub struct Task {
     pub sandbox: String,
     #[serde(default)]
     pub project_id: Option<String>,
-    /// Immutable ACP launch snapshot. Editing an agent must not alter an
-    /// existing native ACP session or its resumed transport.
+    /// Pinned ACP launcher. Explicit recovery of a managed bridge failure
+    /// before session creation may repin it; existing sessions retain it.
     #[serde(default)]
     pub acp: Option<AcpLaunch>,
     /// Display name of the agent that owned this task at the moment it was

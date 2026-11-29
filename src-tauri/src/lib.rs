@@ -837,8 +837,8 @@ fn upgrade_local_gemini_agent_profiles(snapshot: &mut Snapshot) -> bool {
 }
 
 // A bridge profile with collaboration or Jev enabled cannot attach the HTTP MCP
-// server. Move only that incompatible profile to native ACP; tasks retain
-// their pinned transport and session IDs.
+// server. Move only that incompatible profile to native ACP; this startup
+// migration leaves every task untouched.
 fn upgrade_incompatible_agy_bridge_profiles(snapshot: &mut Snapshot) -> bool {
     let local_hosts: HashSet<_> = snapshot.hosts.iter().filter(|h| h.kind == "local")
         .map(|h| h.id.as_str()).collect();
@@ -6186,6 +6186,58 @@ impl Service {
         )
     }
 
+    /// Recover only the managed bridge failure emitted before session/new.
+    /// Called under the state writer, before persisting the new turn.
+    fn agy_retry_launch(
+        &self,
+        data: &ServiceData,
+        task: &Task,
+    ) -> Result<Option<AcpLaunch>, String> {
+        if task.status != "error"
+            || task.native_session_id.is_some()
+            || task.provider != "acp"
+            || !task.acp.as_ref().is_some_and(acp_discovery::is_managed_agy_bridge)
+            || !data.task_hosts.get(&task.id).is_some_and(|host| host.kind == "local")
+        {
+            return Ok(None);
+        }
+        let snapshot = &data.snapshot;
+        let Some(launch) = snapshot.agents.iter()
+            .find(|agent| {
+                agent.id == task.agent_id && agent.host_id == task.host_id
+                    && agent.provider == "acp" && !agent.internal
+            })
+            .and_then(|agent| agent.acp.as_ref())
+            .filter(|launch| launch.command == "agy" && launch.args == ["acp"])
+        else {
+            return Ok(None);
+        };
+        let events = &snapshot.events;
+        let Some(failure) = events.scope_indices(&task.id).iter().rev()
+            .map(|&index| &events[index])
+            .find(|event| event.kind == "error")
+        else {
+            return Ok(None);
+        };
+        if failure.title != "Resident transport turn failed" {
+            return Ok(None);
+        }
+        let detail = if events.payload_is_cold(&failure.id) {
+            self.store.task_event(&task.id, &failure.id)?.detail
+        } else {
+            failure.detail.clone()
+        };
+        if detail.as_ref() != acp_runtime::HTTP_MCP_UNSUPPORTED {
+            return Ok(None);
+        }
+        if self.runs.lock().map_err(|_| "Monitter run registry lock failed.")?
+            .tasks.contains_key(&task.id)
+        {
+            return Err("The previous AGY process is still stopping. Retry once it has stopped.".into());
+        }
+        Ok(Some(launch.clone()))
+    }
+
     fn accept_send_inner(
         self: &Arc<Self>,
         task_id: String,
@@ -6230,15 +6282,22 @@ impl Service {
                 let queued = data.snapshot.queued_messages.iter().find(|row| row.id == queued_id && row.task_id == task_id && row.status == "sending" && row.channel_id.is_none()).ok_or("Queued message is no longer available.")?;
                 if queued.text != user_text || queued.attachment_ids != attachment_ids { return Err("Queued message changed before dispatch.".into()); }
             }
-            let state = &mut data.snapshot;
-            let ix = state
-                .tasks
-                .iter()
-                .position(|task| task.id == task_id)
-                .ok_or_else(|| "Task was not found.".to_string())?;
-            if state.tasks[ix].archived {
+            let ix = data.snapshot.tasks.iter().position(|task| task.id == task_id)
+                .ok_or("Task was not found.")?;
+            let task = &data.snapshot.tasks[ix];
+            if task.archived {
                 return Err("Restore this archived task before sending a message.".into());
             }
+            let retry_launch = if slash_command.is_none()
+                && queued_identity.is_none()
+                && voice_identity.is_none()
+                && delivery_mode != Some("orchestrator_idle")
+            {
+                self.agy_retry_launch(data, task)?
+            } else {
+                None
+            };
+            let state = &mut data.snapshot;
             if !known_provider(&state.tasks[ix].provider)
                 || !valid_sandbox_for_provider(&state.tasks[ix].provider, &state.tasks[ix].sandbox)
             {
@@ -6328,6 +6387,9 @@ impl Service {
                 created_at: now(),
                 attachments: attachments.clone(),
             });
+            if let Some(launch) = retry_launch {
+                state.tasks[ix].acp = Some(launch);
+            }
             state.tasks[ix].status = "running".into();
             state.tasks[ix].updated_at = now();
             let prompt = if slash_command.is_some() {

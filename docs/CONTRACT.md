@@ -694,6 +694,11 @@ reconnection and a new authoritative snapshot.
   `deliveryMode` overrides `Settings.busyMessageMode` for this send only. `steer` attempts live
   Codex/ACP steering while a supported turn is active and retains the existing durable FIFO
   fallback when the turn is stale, rejected or unavailable. It never changes the saved default.
+  An explicit send can recover a local managed AGY bridge chat whose last failure
+  was the pre-session HTTP MCP capability check. Once its profile uses native
+  `agy acp` and the previous runtime has stopped, acceptance saves the native
+  launcher on that same sessionless task. The send retains the existing transcript
+  and submits the new message once. Established sessions keep their pinned launcher.
 - `clear_task_context { taskId: string }` -> Snapshot (idle, unarchived tasks with no queued messages or pending requests only; preserves visible history, clears the native provider session, and appends a `Context Cleared` system boundary)
 - `send_message_fast { taskId: string, text: string, attachmentIds?: string[], deliveryMode?: "queue" | "steer" }` -> `{ accepted: true }`
   Same durable acceptance and execution semantics, without a full-history acknowledgement payload.
