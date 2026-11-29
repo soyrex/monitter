@@ -1009,8 +1009,8 @@ fn ordinary_message_runs_render_distinct_tightly_spaced_bubbles(cx: &mut TestApp
         "agents":[{"id":"main","name":"Codex","provider":"codex"}],
         "messages":[
           {"id":"one","taskId":"run-task","role":"user","text":"one","createdAt":1000},
-          {"id":"two","taskId":"run-task","role":"user","text":"two","createdAt":2000},
-          {"id":"three","taskId":"run-task","role":"user","text":"three","createdAt":3000}],
+          {"id":"two","taskId":"run-task","role":"user","text":"two","createdAt":121000},
+          {"id":"three","taskId":"run-task","role":"user","text":"three","createdAt":241000}],
         "events":[],"collaborations":[],"approvalRequests":[],"queuedMessages":[],"hosts":[],"channels":[]}));
     let (_, visual) = cx.add_window_view(|window, cx| {
         let pane = cx.new(|cx| ChatPane::performance_fixture("run-task".into(), snapshot, window, cx));
@@ -1024,6 +1024,17 @@ fn ordinary_message_runs_render_distinct_tightly_spaced_bubbles(cx: &mut TestApp
     assert!(((two.top() - one.bottom()) - px(2.)).abs() < px(0.1));
     assert!(((three.top() - two.bottom()) - px(2.)).abs() < px(0.1));
     assert!(visual.debug_bounds("message-origin-one-You").is_some());
-    assert!(visual.debug_bounds("message-origin-two-You").is_none());
-    assert!(visual.debug_bounds("message-origin-three-You").is_none());
+    assert!(visual.debug_bounds("message-time-one").is_some());
+    for selector in [
+        "message-origin-two-You",
+        "message-origin-three-You",
+        "message-time-two",
+        "message-time-three",
+        "message-identity-two",
+        "message-identity-three",
+    ] {
+        assert!(visual.debug_bounds(selector).is_none(), "{selector}");
+    }
+    assert!(visual.debug_bounds("message-actions-two").is_some());
+    assert!(visual.debug_bounds("message-actions-three").is_some());
 }

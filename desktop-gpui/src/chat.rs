@@ -209,7 +209,7 @@ fn ordinary_message_run_pair(a: &transcript::ConversationItem, b: &transcript::C
         }
     };
     let (Some(sa), Some(sb), Some(at), Some(bt)) = (sender(a), sender(b), a["createdAt"].as_i64(), b["createdAt"].as_i64()) else { return false; };
-    sa == sb && at > 0 && bt >= at && bt.saturating_sub(at) <= 60_000
+    sa == sb && at > 0 && bt >= at && bt.saturating_sub(at) <= 120_000
 }
 
 /// Resolve reply content when clicked, after any transcript reset or stream update.
@@ -292,13 +292,13 @@ mod message_stream_tests {
             transcript::ConversationItem::Message(Rc::new(json!({"id": id, "role": role, "createdAt": time, "text": text, "senderAgentId": agent})))
         };
         let a = msg("a", "user", 1_000, "@(Alex): one", "");
-        let b = msg("b", "user", 61_000, "@(Alex): two", "");
-        let c = msg("c", "user", 62_000, "@(Alex): three", "");
+        let b = msg("b", "user", 121_000, "@(Alex): two", "");
+        let c = msg("c", "user", 121_001, "@(Alex): three", "");
         assert!(ordinary_message_run_pair(&a, &b, "agent-a", "Alex"));
         assert!(ordinary_message_run_pair(&b, &c, "agent-a", "Alex"));
         assert!(!ordinary_message_run_pair(&a, &c, "agent-a", "Alex"));
-        assert!(!ordinary_message_run_pair(&b, &msg("d", "user", 62_000, "@(Other): hi", ""), "agent-a", "Alex"));
-        assert!(!ordinary_message_run_pair(&b, &msg("d", "assistant", 62_000, "hi", ""), "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&b, &msg("d", "user", 121_001, "@(Other): hi", ""), "agent-a", "Alex"));
+        assert!(!ordinary_message_run_pair(&b, &msg("d", "assistant", 121_001, "hi", ""), "agent-a", "Alex"));
         assert!(!ordinary_message_run_pair(&b, &msg("d", "user", 0, "@(Alex): hi", ""), "agent-a", "Alex"));
         let activity = transcript::ConversationItem::Activity(Rc::new(json!({"kind":"tool"})));
         assert!(!ordinary_message_run_pair(&b, &activity, "agent-a", "Alex"));
@@ -5131,6 +5131,7 @@ impl ChatPane {
                                     peer_details_expanded.borrow().contains(&message_id);
                                 let group: SharedString =
                                     format!("message-actions-{message_id}").into();
+                                let mut continuation_actions = None;
                                 if !preview && message_action_focus.contains_key(&message_id) {
                                     let reply_message = message_id.clone();
                                     let reply_author = label.clone();
@@ -5224,11 +5225,19 @@ impl ChatPane {
                                                 });
                                             }),
                                         );
-                                    metadata = metadata.child(actions);
+                                    #[cfg(test)]
+                                    let actions = {
+                                        let id = message_id.clone();
+                                        actions.debug_selector(move || format!("message-actions-{id}"))
+                                    };
+                                    if joins_previous {
+                                        continuation_actions = Some(actions.absolute().top_0().right_0());
+                                    } else {
+                                        metadata = metadata.child(actions);
+                                    }
                                 }
-                                if crate::timestamps::local_datetime(timestamp).is_some() {
-                                    metadata = metadata.child(
-                                        div()
+                                if !joins_previous && crate::timestamps::local_datetime(timestamp).is_some() {
+                                    let timestamp_label = div()
                                             .ml_auto()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
@@ -5237,11 +5246,18 @@ impl ChatPane {
                                             .text_size(px(10. * interface_font_ratio))
                                             .line_height(px(13. * interface_font_ratio))
                                             .text_color(rgb(palette.muted))
-                                            .child(chat_time_label(timestamp, now_ms)),
-                                    );
+                                            .child(chat_time_label(timestamp, now_ms));
+                                    #[cfg(test)]
+                                    let timestamp_label = {
+                                        let id = message_id.clone();
+                                        timestamp_label.debug_selector(move || format!("message-time-{id}"))
+                                    };
+                                    metadata = metadata.child(timestamp_label);
                                 }
                                 let (bubble_metadata, full_width_metadata) =
-                                    if user || auxiliary || final_answer || joins_previous || joins_next {
+                                    if joins_previous {
+                                        (None, None)
+                                    } else if user || auxiliary || final_answer || joins_next {
                                         (Some(metadata), None)
                                     } else {
                                         (None, Some(metadata))
@@ -5731,7 +5747,7 @@ impl ChatPane {
                                 }
                                 wrapper = wrapper
                                     .children(full_width_metadata)
-                                    .child(row.child(bubble))
+                                    .child(row.child(bubble.relative().children(continuation_actions)))
                                     .children(response_metadata);
                                 if !auxiliary && !user {
                                     agent_transcript_column(wrapper)
