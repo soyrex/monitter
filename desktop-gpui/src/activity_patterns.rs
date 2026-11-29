@@ -5,7 +5,7 @@ use gpui_kit::*;
 
 #[path = "activity_pattern_geometry.rs"]
 mod geometry;
-use geometry::{GLYPHS, MATRIX_TRAIL, grid_line_alpha, grid_pulse, grid_spacing, matrix_columns, matrix_glyph_alpha, matrix_pixel};
+use geometry::{GLYPHS, MATRIX_TRAIL, grid_line_alpha, grid_pulse, grid_spacing, matrix_columns, matrix_head, matrix_glyph_alpha, matrix_pixel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanePattern {
@@ -372,9 +372,7 @@ fn matrix_peak_alpha(width: f32, height: f32, phase: f32, strength: f32, unit: f
     let columns = matrix_columns(width, unit);
     let mut peak = 0f32;
     for column in 0..columns {
-        let seed = ((column * 37 + 11) % 101) as f32 / 101.;
-        let head = ((phase + seed).fract() * (height + row_height * MATRIX_TRAIL as f32))
-            - row_height;
+        let head = matrix_head(column, phase, height, row_height);
         for trail in 0..MATRIX_TRAIL {
             let y = head - trail as f32 * row_height;
             if y + pixel * 7. < 0. || y > height {

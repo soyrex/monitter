@@ -136,7 +136,14 @@ pub(crate) fn matrix_pixel(unit: f32) -> f32 {
 
 /// Matrix columns across the pane width.
 pub(crate) fn matrix_columns(width: f32, unit: f32) -> usize {
-    ((width / (12. * unit)).ceil() as usize).clamp(1, 72)
+    ((width / (8. * unit)).ceil() as usize).clamp(1, 160)
+}
+
+/// Whole-cycle rates preserve continuity at the animation reset.
+pub(crate) fn matrix_head(column: usize, phase: f32, height: f32, row_height: f32) -> f32 {
+    let seed = ((column * 37 + 11) % 101) as f32 / 101.;
+    let speed = 1 + (column * 7 % 3);
+    ((phase * speed as f32 + seed).fract() * (height + row_height * MATRIX_TRAIL as f32)) - row_height
 }
 
 pub(crate) fn matrix(
@@ -153,8 +160,7 @@ pub(crate) fn matrix(
     let row_height = pixel * 11.;
     let columns = matrix_columns(width, unit);
     for col in 0..columns {
-        let seed = ((col * 37 + 11) % 101) as f32 / 101.;
-        let head = ((phase + seed).fract() * (height + row_height * MATRIX_TRAIL as f32)) - row_height;
+        let head = matrix_head(col, phase, height, row_height);
         for trail in 0..MATRIX_TRAIL {
             let y = head - trail as f32 * row_height;
             if y + pixel * 7. < 0. || y > height {
