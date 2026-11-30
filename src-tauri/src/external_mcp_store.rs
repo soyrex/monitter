@@ -465,6 +465,33 @@ impl ExternalMcpStore {
         }
         result
     }
+    /// Serializes a bounded admission transaction with grant updates and
+    /// revocation. The closure must not re-enter this store, wait for user
+    /// input, perform network I/O, or launch a process. It may persist the
+    /// accepted operation while the grant is locked. Callers must take any
+    /// admission/quota lock before this guard and use the same order on every
+    /// path; a returned grant snapshot alone is not an admission fence.
+    pub(crate) fn with_active_client<R>(
+        &self,
+        id: &str,
+        now: i64,
+        admit: impl FnOnce(&ExternalMcpClient) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "External MCP grant lock failed.".to_string())?;
+        if !state.settings.enabled || state.settings.paused_all {
+            return Err("Client disabled or External MCP paused.".into());
+        }
+        let client = state
+            .clients
+            .iter()
+            .find(|c| c.id == id && c.enabled && c.expires_at.map_or(true, |expiry| now < expiry))
+            .ok_or("Client disabled or External MCP paused.")?;
+        admit(client)
+    }
+
     /// Returns the current grant, never a previously captured authorization snapshot.
     pub fn revalidate_client(
         &self,
@@ -835,6 +862,51 @@ mod tests {
             .save_settings(&paused.revision, paused.clone())
             .unwrap();
         assert!(store.revalidate_client(&id, 3).unwrap().is_none());
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn admission_serializes_with_revocation() {
+        use std::{
+            sync::{mpsc, Arc},
+            thread,
+            time::Duration,
+        };
+        let (path, store) = fixture();
+        let store = Arc::new(store);
+        let revision = store.projection().unwrap().settings.revision;
+        let created = store.create_client(&revision, input(), 1).unwrap();
+        let id = created.config.clients[0].id.clone();
+        let mut settings = created.config.settings;
+        settings.enabled = true;
+        let config = store
+            .save_settings(&settings.revision, settings.clone())
+            .unwrap();
+        let revision = config.settings.revision;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let admission_store = Arc::clone(&store);
+        let admission_id = id.clone();
+        let admission = thread::spawn(move || {
+            admission_store.with_active_client(&admission_id, 2, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        entered_rx.recv().unwrap();
+        let revoke_store = Arc::clone(&store);
+        let revoke_id = id.clone();
+        let revoke = thread::spawn(move || {
+            let result = revoke_store.delete_client(&revision, &revoke_id);
+            done_tx.send(()).unwrap();
+            result
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        release_tx.send(()).unwrap();
+        admission.join().unwrap().unwrap();
+        revoke.join().unwrap().unwrap();
+        assert!(store.with_active_client(&id, 3, |_| Ok(())).is_err());
         fs::remove_dir_all(path).unwrap();
     }
     #[test]
