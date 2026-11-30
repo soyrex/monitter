@@ -63,6 +63,7 @@ mod delegation_register;
 mod collaboration_client_tests;
 mod collaboration_mcp;
 mod external_mcp;
+mod external_mcp_http;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_store;
 #[cfg(feature = "experimental-gpui")]
