@@ -175,6 +175,14 @@ pub(crate) fn dispatch_read(
                 .ok_or("Idea not found.")?;
             Ok(json!({"idea":idea}))
         }
+        "monitter_orchestrator_get" => {
+            if client.preset != ExternalMcpPreset::Orchestrator {
+                return Err("Orchestrator capability required.".into());
+            }
+            let id = required(args, "project_id")?;
+            project(&snapshot, client, id)?;
+            Ok(json!({"orchestrator": service.project_orchestrator_get(id)?}))
+        }
         "monitter_build_queue_list" => {
             require_runner(client)?;
             let id = required(args, "project_id")?;
