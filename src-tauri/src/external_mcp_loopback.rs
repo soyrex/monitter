@@ -508,6 +508,7 @@ impl LoopbackServer {
                                             request.clone(),
                                             cfg!(unix),
                                             disconnect,
+                                            Some(live.clone()),
                                         );
                                     let audit = ExternalMcpAuditEntry {
                                         ts: now,
