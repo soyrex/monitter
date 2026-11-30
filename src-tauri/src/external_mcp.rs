@@ -537,7 +537,7 @@ pub(crate) fn handle_authenticated_with_wait(
 #[cfg(feature = "experimental-gpui")]
 fn rpc_wait_key(id: &serde_json::Value) -> Option<String> {
     if let Some(value) = id.as_str() {
-        if value.is_empty() || value.len() > 120 {
+        if value.is_empty() || value.len() > 128 {
             return None;
         }
         return Some(format!("s:{value}"));

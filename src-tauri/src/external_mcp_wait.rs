@@ -14,6 +14,7 @@ use std::{
 struct State {
     generation: u64,
     waits: HashMap<(String, String), Arc<AtomicBool>>,
+    early_cancellations: HashMap<(String, String), Instant>,
 }
 #[derive(Default)]
 pub(crate) struct WaitRegistry {
@@ -76,8 +77,25 @@ impl WaitRegistry {
     }
     pub(crate) fn cancel(&self, client: &str, request: &str) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(cancelled) = state.waits.get(&(client.to_owned(), request.to_owned())) {
+            let key = (client.to_owned(), request.to_owned());
+            if let Some(cancelled) = state.waits.get(&key) {
                 cancelled.store(true, Ordering::Release);
+            } else {
+                let now = Instant::now();
+                state
+                    .early_cancellations
+                    .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+                if state.early_cancellations.len() >= 2048 {
+                    if let Some(oldest) = state
+                        .early_cancellations
+                        .iter()
+                        .min_by_key(|(_, at)| *at)
+                        .map(|(key, _)| key.clone())
+                    {
+                        state.early_cancellations.remove(&oldest);
+                    }
+                }
+                state.early_cancellations.insert(key, now);
             }
             state.generation = state.generation.wrapping_add(1);
             self.changed.notify_all();
@@ -112,7 +130,7 @@ impl WaitRegistry {
     where
         F: Fn() -> Result<Option<Value>, String>,
     {
-        if client.is_empty() || request.is_empty() || request.len() > 128 {
+        if client.is_empty() || request.is_empty() || request.len() > 130 {
             return Err("Invalid wait identifier".into());
         }
         let key = (client.to_owned(), request.to_owned());
@@ -120,6 +138,13 @@ impl WaitRegistry {
             let mut state = self.state.lock().map_err(|_| "Wait state unavailable")?;
             if state.waits.contains_key(&key) {
                 return Err("Wait already active".into());
+            }
+            let now = Instant::now();
+            state
+                .early_cancellations
+                .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
+            if state.early_cancellations.remove(&key).is_some() {
+                cancelled.store(true, Ordering::Release);
             }
             state.waits.insert(key.clone(), cancelled.clone());
             #[cfg(test)]
@@ -164,6 +189,15 @@ impl WaitRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_before_registration_is_not_lost() {
+        let registry = WaitRegistry::default();
+        registry.cancel("client", "request");
+        let result = registry.wait("client", "request", Duration::from_secs(1), || {
+            panic!("cancelled wait must not inspect")
+        });
+        assert_eq!(result.unwrap_err(), "Wait cancelled");
+    }
     #[test]
     fn waits_wake_for_change_and_cancel_without_polling() {
         let registry = Arc::new(WaitRegistry::default());
