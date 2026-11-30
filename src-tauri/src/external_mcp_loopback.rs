@@ -10,9 +10,17 @@ const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_RESPONSE: usize = 1024 * 1024;
 
-fn read_until(stream: &mut TcpStream, dest: &mut [u8], deadline: Instant) -> Result<usize, (u16, &'static str)> {
-    let remaining = deadline.checked_duration_since(Instant::now()).ok_or((408, "Request timed out"))?;
-    stream.set_read_timeout(Some(remaining)).map_err(|_| (400, "Read error"))?;
+fn read_until(
+    stream: &mut TcpStream,
+    dest: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, (u16, &'static str)> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or((408, "Request timed out"))?;
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|_| (400, "Read error"))?;
     stream.read(dest).map_err(|e| match e.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => (408, "Request timed out"),
         _ => (400, "Read error"),
@@ -20,37 +28,68 @@ fn read_until(stream: &mut TcpStream, dest: &mut [u8], deadline: Instant) -> Res
 }
 
 /// Reads exactly one request. No authentication token or request content is logged.
-pub(crate) fn read_request(stream: &mut TcpStream, port: u16) -> Result<(String, Option<String>, Value), (u16, &'static str)> {
+pub(crate) fn read_request(
+    stream: &mut TcpStream,
+    port: u16,
+) -> Result<(String, Option<String>, Value), (u16, &'static str)> {
     let started = Instant::now();
     let mut head = Vec::new();
     let mut one = [0u8; 1];
     loop {
-        if head.len() >= MAX_HEADER { return Err((413, "Headers are too large")); }
-        if read_until(stream, &mut one, started + HEADER_DEADLINE)? == 0 { return Err((400, "Incomplete headers")); }
+        if head.len() >= MAX_HEADER {
+            return Err((413, "Headers are too large"));
+        }
+        if read_until(stream, &mut one, started + HEADER_DEADLINE)? == 0 {
+            return Err((400, "Incomplete headers"));
+        }
         head.push(one[0]);
-        if head.ends_with(b"\r\n\r\n") { break; }
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
     }
     let parsed = parse_head(&head, port)?;
     let mut body = vec![0u8; parsed.length];
     let mut pos = 0;
     while pos < body.len() {
         let count = read_until(stream, &mut body[pos..], started + REQUEST_DEADLINE)?;
-        if count == 0 { return Err((400, "Incomplete body")); }
+        if count == 0 {
+            return Err((400, "Incomplete body"));
+        }
         pos += count;
     }
     let value = serde_json::from_slice(&body).map_err(|_| (400, "Invalid JSON"))?;
     Ok((parsed.token, parsed.version, value))
 }
 
-pub(crate) fn write_response(stream: &mut TcpStream, status: u16, body: Option<Value>) -> std::io::Result<()> {
+pub(crate) fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: Option<Value>,
+) -> std::io::Result<()> {
     let mut bytes = body.map(|value| {
         let serialized = serde_json::to_vec(&value).unwrap_or_default();
         if serialized.len() <= MAX_RESPONSE { return serialized; }
         let id = value.get("id").cloned().unwrap_or(Value::Null);
         serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Response exceeds limit"}})).unwrap_or_default()
     }).unwrap_or_default();
-    if bytes.len() > MAX_RESPONSE { bytes.clear(); }
-    let reason = match status { 200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 411 => "Length Required", 413 => "Payload Too Large", 415 => "Unsupported Media Type", 429 => "Too Many Requests", _ => "Error" };
+    if bytes.len() > MAX_RESPONSE {
+        bytes.clear();
+    }
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
     stream.write_all(&bytes)
@@ -60,14 +99,28 @@ pub(crate) fn write_response(stream: &mut TcpStream, status: u16, body: Option<V
 /// authentication throttling, audit and lifecycle; this function is deliberately
 /// not a listener and does not expose itself over a network.
 pub(crate) fn serve_connection<F>(mut stream: TcpStream, port: u16, handler: F)
-where F: FnOnce(&str, Option<&str>, Value) -> Result<Option<Value>, String> {
+where
+    F: FnOnce(&str, Option<&str>, Value) -> Result<Option<Value>, String>,
+{
     match read_request(&mut stream, port) {
         Ok((token, version, request)) => match handler(&token, version.as_deref(), request) {
-            Ok(Some(response)) => { let _ = write_response(&mut stream, 200, Some(response)); }
-            Ok(None) => { let _ = write_response(&mut stream, 202, None); }
-            Err(_) => { let _ = write_response(&mut stream, 401, Some(json!({"error":"Authentication failed"}))); }
+            Ok(Some(response)) => {
+                let _ = write_response(&mut stream, 200, Some(response));
+            }
+            Ok(None) => {
+                let _ = write_response(&mut stream, 202, None);
+            }
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    401,
+                    Some(json!({"error":"Authentication failed"})),
+                );
+            }
         },
-        Err((status, message)) => { let _ = write_response(&mut stream, status, Some(json!({"error":message}))); }
+        Err((status, message)) => {
+            let _ = write_response(&mut stream, status, Some(json!({"error":message})));
+        }
     }
 }
 
@@ -83,15 +136,39 @@ mod tests {
         let store = &service.external_mcp_store;
         let mut settings = store.projection().unwrap().settings;
         settings.enabled = true;
-        let config = store.save_settings(&settings.revision.clone(), settings).unwrap();
-        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
-        let client = store.create_client(&config.settings.revision, input, crate::model::now()).unwrap();
+        let config = store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::ReadOnly,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let worker_service = service.clone();
         let worker = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            serve_connection(stream, addr.port(), |token, version, value| crate::external_mcp::handle_authenticated(&worker_service, token, version.unwrap_or("2025-03-26"), value));
+            serve_connection(stream, addr.port(), |token, version, value| {
+                crate::external_mcp::handle_authenticated(
+                    &worker_service,
+                    token,
+                    version.unwrap_or("2025-03-26"),
+                    value,
+                )
+            });
         });
         let mut socket = TcpStream::connect(addr).unwrap();
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitter_list_projects"}}).to_string();
@@ -99,7 +176,8 @@ mod tests {
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200"));
-        let payload: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let payload: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(payload["id"], 1);
         assert!(payload["result"]["content"].is_array());
         worker.join().unwrap();
