@@ -245,13 +245,17 @@ impl ExtensionsPane {
                 Checkbox::new(format!("external-{key}"))
                     .label(label)
                     .checked(checked)
-                    .disabled(self.external.busy)
+                    .disabled(
+                        self.external.busy
+                            || (key == "relayRendezvousEnabled"
+                                && !config["transport"].is_object()),
+                    )
                     .on_change(cx.listener(move |p, v, _, cx| {
                         p.ext_patch(json!({(key):*v}), cx);
                     })),
             );
         }
-        card = card.child(super::note(
+        card = card.child(super::super::note(
             format!(
                 "Loopback port: {} · Direct WebSocket port: {}",
                 settings["port"], settings["directWsPort"]
@@ -315,7 +319,7 @@ impl ExtensionsPane {
                     cx.listener(|p, _, _, cx| p.ext_call("external_mcp_get_config", json!({}), cx)),
                 ),
         );
-        card = card.child(super::note(
+        card = card.child(super::super::note(
             format!(
                 "Current SSH hint: {}",
                 settings["sshHint"].as_str().unwrap_or("None")
@@ -324,15 +328,18 @@ impl ExtensionsPane {
         ));
         let transport = &config["transport"];
         if let Some(pin) = transport["pin"].as_str() {
-            card = card.child(super::note(format!("Rendezvous PIN: {pin}"), palette));
+            card = card.child(super::super::note(
+                format!("Rendezvous PIN: {pin}"),
+                palette,
+            ));
         }
         if let Some(urls) = transport["directUrls"].as_array() {
             for url in urls.iter().filter_map(Value::as_str) {
-                card = card.child(super::note(format!("Direct: {url}"), palette));
+                card = card.child(super::super::note(format!("Direct: {url}"), palette));
             }
         }
         if transport.is_object() {
-            card = card.child(super::note(
+            card = card.child(super::super::note(
                 if transport["connected"] == true {
                     "Rendezvous connected"
                 } else {
@@ -409,7 +416,7 @@ impl ExtensionsPane {
                 );
             }
         } else {
-            card = card.child(super::note(
+            card = card.child(super::super::note(
                 "Remote rendezvous status is unavailable.",
                 palette,
             ));
@@ -423,7 +430,7 @@ impl ExtensionsPane {
                 })),
         );
         for entry in &self.external.audit {
-            card = card.child(super::note(
+            card = card.child(super::super::note(
                 format!(
                     "{} · {} · {}",
                     text(entry, "clientName"),
@@ -440,12 +447,12 @@ impl ExtensionsPane {
             let copy_http = http.clone();
             let copy_stdio = stdio.clone();
             card = card
-                .child(super::note(
+                .child(super::super::note(
                     "Copy this token now. It will not be shown again.",
                     palette,
                 ))
                 .child(div().child(token.clone()))
-                .child(super::note("HTTP configuration", palette))
+                .child(super::super::note("HTTP configuration", palette))
                 .child(div().child(http))
                 .child(
                     ui::button("external-copy-http")
@@ -454,7 +461,7 @@ impl ExtensionsPane {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_http.clone()))
                         })),
                 )
-                .child(super::note("Local stdio configuration", palette))
+                .child(super::super::note("Local stdio configuration", palette))
                 .child(div().child(stdio))
                 .child(
                     ui::button("external-copy-stdio")
@@ -486,7 +493,7 @@ impl ExtensionsPane {
                     text(&client, "tokenPrefix"),
                     text(&client, "preset")
                 ))
-                .child(super::note(
+                .child(super::super::note(
                     format!(
                         "Scope: {} · {}{}{}{} · Last used: {} · {}",
                         text(&client["projectScope"], "mode"),
