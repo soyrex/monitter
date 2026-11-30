@@ -520,6 +520,9 @@ impl ExtensionsPane {
         for client in list(&config, "clients") {
             let id = text(&client, "id");
             let enabled = client["enabled"] == true;
+            let connected = config["remote"]["connectedClientIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|online| online.as_str() == Some(&id)));
             let mut row = div()
                 .flex()
                 .flex_wrap()
@@ -532,13 +535,14 @@ impl ExtensionsPane {
                 ))
                 .child(super::super::note(
                     format!(
-                        "Scope: {} · {}{}{}{} · Last used: {} · {}",
+                        "Scope: {} · {}{}{}{}{} · Last used: {} · {}",
                         text(&client["projectScope"], "mode"),
                         if client["publicKey"].is_string() {
                             "E2EE paired "
                         } else {
                             ""
                         },
+                        if connected { "Connected " } else { "" },
                         if client["canAnswerQuestions"] == true {
                             "Questions "
                         } else {
