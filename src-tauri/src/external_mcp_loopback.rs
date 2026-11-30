@@ -401,6 +401,8 @@ impl LoopbackServer {
                                 limits.clone(),
                             );
                             std::thread::spawn(move || {
+                                #[cfg(unix)]
+                                let watch_socket = stream.try_clone().ok();
                                 serve_connection(stream, port, |token, version, request| {
                                     if !live.load(Ordering::Acquire) {
                                         return Err((503, "Server stopping"));
@@ -444,6 +446,40 @@ impl LoopbackServer {
                                         .admit(&client.id, client.max_concurrent_tasks.unwrap_or(8))
                                         .ok_or((503, "Client busy"))?;
                                     let started = Instant::now();
+                                    #[cfg(unix)]
+                                    let (disconnect, _watch) = if request
+                                        .get("method")
+                                        .and_then(Value::as_str)
+                                        == Some("tools/call")
+                                        && request.pointer("/params/name").and_then(Value::as_str)
+                                            == Some("monitter_wait_for_task")
+                                    {
+                                        let cancelled = std::sync::Arc::new(
+                                            std::sync::atomic::AtomicBool::new(false),
+                                        );
+                                        let flag = cancelled.clone();
+                                        let notify = weak.clone();
+                                        let socket = watch_socket
+                                            .ok_or((503, "Disconnect monitoring unavailable"))?;
+                                        let watcher =
+                                            crate::external_mcp_disconnect::DisconnectWatch::start(
+                                                socket,
+                                                move || {
+                                                    flag.store(true, Ordering::Release);
+                                                    if let Some(svc) = notify.upgrade() {
+                                                        svc.external_mcp_wait.notify();
+                                                    }
+                                                },
+                                            )
+                                            .map_err(
+                                                |_| (503, "Disconnect monitoring unavailable"),
+                                            )?;
+                                        (Some(cancelled), Some(watcher))
+                                    } else {
+                                        (None, None)
+                                    };
+                                    #[cfg(not(unix))]
+                                    let disconnect = None;
                                     let tool = request
                                         .pointer("/params/name")
                                         .and_then(Value::as_str)
@@ -453,12 +489,15 @@ impl LoopbackServer {
                                                 .any(|t| t.name == *name)
                                         })
                                         .unwrap_or("protocol");
-                                    let outcome = crate::external_mcp::handle_authenticated(
-                                        &svc,
-                                        token,
-                                        version.unwrap_or("2025-03-26"),
-                                        request.clone(),
-                                    );
+                                    let outcome =
+                                        crate::external_mcp::handle_authenticated_with_wait(
+                                            &svc,
+                                            token,
+                                            version.unwrap_or("2025-03-26"),
+                                            request.clone(),
+                                            cfg!(unix),
+                                            disconnect,
+                                        );
                                     let audit = ExternalMcpAuditEntry {
                                         ts: now,
                                         client_id: Some(client.id),
