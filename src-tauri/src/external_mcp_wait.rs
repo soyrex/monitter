@@ -89,7 +89,7 @@ impl WaitRegistry {
                     if let Some(oldest) = state
                         .early_cancellations
                         .iter()
-                        .min_by_key(|(_, at)| *at)
+                        .min_by_key(|(_, at)| **at)
                         .map(|(key, _)| key.clone())
                     {
                         state.early_cancellations.remove(&oldest);
