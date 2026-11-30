@@ -56,6 +56,21 @@ pub(crate) fn write_response(stream: &mut TcpStream, status: u16, body: Option<V
     stream.write_all(&bytes)
 }
 
+/// Serve one already-admitted connection. The caller owns connection limits,
+/// authentication throttling, audit and lifecycle; this function is deliberately
+/// not a listener and does not expose itself over a network.
+pub(crate) fn serve_connection<F>(mut stream: TcpStream, port: u16, handler: F)
+where F: FnOnce(&str, Option<&str>, Value) -> Result<Option<Value>, String> {
+    match read_request(&mut stream, port) {
+        Ok((token, version, request)) => match handler(&token, version.as_deref(), request) {
+            Ok(Some(response)) => { let _ = write_response(&mut stream, 200, Some(response)); }
+            Ok(None) => { let _ = write_response(&mut stream, 202, None); }
+            Err(_) => { let _ = write_response(&mut stream, 401, Some(json!({"error":"Authentication failed"}))); }
+        },
+        Err((status, message)) => { let _ = write_response(&mut stream, status, Some(json!({"error":message}))); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
