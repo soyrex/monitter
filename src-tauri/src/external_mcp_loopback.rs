@@ -332,6 +332,84 @@ mod tests {
         drop(service);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn long_poll_cancels_on_notification_disconnect_and_stop() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-wait-http-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        service.mutate(None, |s| {
+            s.projects.push(serde_json::from_value(json!({"id":"p","name":"P","description":""})).unwrap());
+            s.tasks.push(serde_json::from_value(json!({"id":"t","agentId":agent,"title":"T","nativeSessionId":null,"status":"running","createdAt":0,"updatedAt":0,"parentTaskId":null,"channelId":null,"hostId":"h","cwd":"/tmp","provider":"codex","model":"","sandbox":"read-only","projectId":"p"})).unwrap());
+            Ok(())
+        }).unwrap();
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = service
+            .external_mcp_store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::TaskRunner,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = service
+            .external_mcp_store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let id = &client.config.clients[0].id;
+        let listener = LoopbackServer::start(&service, 0).unwrap();
+        let send = |body: Value| {
+            let body = body.to_string();
+            let mut socket = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(socket, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\n\r\n{}", listener.port, body.len(), client.token, body).unwrap();
+            socket
+        };
+        let wait = |id: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"monitter_wait_for_task","arguments":{"task_id":"t","timeout_seconds":60}}});
+        let mut first = send(wait("w"));
+        assert!(service.external_mcp_wait.wait_until_registered(id, "s:w"));
+        let mut cancellation = send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"w"}}),
+        );
+        let mut reply = String::new();
+        cancellation.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 202"));
+        reply.clear();
+        first.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        assert!(service.external_mcp_wait.wait_until_removed(id, "s:w"));
+        let second = send(wait("d"));
+        assert!(service.external_mcp_wait.wait_until_registered(id, "s:d"));
+        drop(second);
+        assert!(service.external_mcp_wait.wait_until_removed(id, "s:d"));
+        let mut third = send(wait("stop"));
+        assert!(service
+            .external_mcp_wait
+            .wait_until_registered(id, "s:stop"));
+        drop(send);
+        drop(listener);
+        reply.clear();
+        third.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"));
+        assert!(service.external_mcp_wait.wait_until_removed(id, "s:stop"));
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn parses_disposable_loopback_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
