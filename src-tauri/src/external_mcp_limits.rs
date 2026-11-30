@@ -17,7 +17,7 @@ impl Limits {
     pub(crate) fn is_blocked(&self, peer: &str, now: Instant) -> bool {
         let Ok(mut state) = self.0.lock() else { return true; };
         state.failures.retain(|_, (_, at)| now.saturating_duration_since(*at) < COOLDOWN);
-        state.failures.get(peer).is_some_and(|(count, _)| *count >= MAX_FAILURES)
+        state.failures.get(peer).map_or(state.failures.len() >= MAX_PEERS, |(count, _)| *count >= MAX_FAILURES)
     }
     pub(crate) fn record_failure(&self, peer: &str, now: Instant) {
         let Ok(mut state) = self.0.lock() else { return; };
