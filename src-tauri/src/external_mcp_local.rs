@@ -36,7 +36,7 @@ impl LocalTransport {
 
     pub(crate) fn augment_config(&self, value: &mut serde_json::Value) {
         if let Ok(error) = self.error.lock() {
-            value["localError"] = serde_json::json!(*error);
+            value["transport"]["loopbackError"] = serde_json::json!(*error);
         }
     }
 
@@ -66,7 +66,7 @@ mod tests {
         assert!(transport.reconcile(&service).is_err());
         let mut config = serde_json::json!({});
         transport.augment_config(&mut config);
-        assert!(config["localError"].is_string());
+        assert!(config["transport"]["loopbackError"].is_string());
         drop(reservation);
         transport.reconcile(&service).unwrap();
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
