@@ -4,6 +4,12 @@
   "mobilePolicy": "unchanged",
   "features": [
     {
+      "id": "external_mcp_orchestration_20261130",
+      "sourcePaths": ["src-tauri/src/external_mcp.rs", "src-tauri/src/external_mcp_store.rs", "src-tauri/src/external_mcp_ops.rs", "desktop-gpui/src/settings_extensions/external_mcp.rs", "desktop-gpui/src/bin/monitter-mcp.rs"],
+      "status": "implemented_partial",
+      "evidence": "Partial integration only: owner grant storage and IPC, scoped read handlers, protocol and loopback framing foundations, and a stdio bridge are present. A backend cargo check passed at an earlier integration commit; newer code and end-to-end paths are not yet verified. Listener activation and remote rendezvous are blocked. Lifecycle, audited authenticated transport, mutation replay wiring, task operations, remote E2EE, packaging and full acceptance remain incomplete. Not shipped or platform-verified."
+    },
+    {
       "id": "project_orchestrator_20261114",
       "sourcePaths": [
         "src-tauri/src/project_orchestrator.rs",
