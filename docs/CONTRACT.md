@@ -3754,3 +3754,23 @@ dispatch until the owner saves a valid configuration.
 The private GPUI desktop command `change_task_provider({taskId, agentId})` returns the existing `Task`. Here `agentId` selects a saved provider configuration on the same host; it does not replace the chat's logical agent identity. The chat ID, pane, folder/worktree, project, channels, collaboration links, plans and message history remain intact. The provider, model, ACP launcher and Codex account home are copied from that configuration. A replacement Codex session starts read-only; other providers use their harness-configured policy. Existing logical-agent instructions and extension assignments remain in force.
 
 Changing requires an idle chat with no pending approvals, queued messages or active native child sessions. A safely idle resident transport is retired before another provider can run. Its old native session ID is retained in the CLI's own storage but removed from the chat's active transport. A durable system boundary supplies a bounded recent visible-text handoff on the next turn; hidden session state, attachment capabilities and approvals are not transferred. No prompt is sent by the switch itself. Coordinator conversations retain their assignment when the chat's execution configuration changes. This command is not exposed over LAN or shared clients.
+
+### External MCP grant preparation (incomplete)
+
+The GPUI owner-local private `invoke` path supports `external_mcp_get_config`,
+`external_mcp_save_settings`, `external_mcp_create_client`,
+`external_mcp_update_client`, `external_mcp_rotate_token`,
+`external_mcp_delete_client`, and `external_mcp_read_audit`. These commands are
+not available through LAN, shared clients, or the internal agent MCP broker.
+Mutations require `expectedRevision`; stale revisions fail. Create and rotate
+return a bearer token once with the updated sanitized config. Ordinary config
+projections omit token hashes and bearer tokens. Audit reads return bounded
+metadata entries, not prompts, transcripts, or credentials.
+
+This integration is incomplete: enabling the listener or remote rendezvous is
+rejected, and the tested loopback and encrypted-session code is only available
+to disposable fixtures. No external transport, task launch, or interaction
+resolution is advertised as operational. The finalized intended protocol and
+remaining acceptance work are recorded in
+`docs/EXTERNAL-MCP-ORCHESTRATION-SPEC-2026-11-30.md` and
+`docs/EXTERNAL-MCP-IMPLEMENTATION-PLAN.md`.
