@@ -203,6 +203,17 @@ mod rpc_tests {
         assert_eq!(response["error"]["code"], -32602);
     }
     #[test]
+    fn resource_routes_preserve_scope_checks() {
+        let req = json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"monitter://tasks/task-1/summary"}});
+        let denied = handle_rpc(&grant(), "2025-06-18", &["monitter_get_task"], req, |name, args| {
+            assert_eq!(name, "monitter_get_task");
+            assert_eq!(args["task_id"], "task-1");
+            Err("outside scope".into())
+        }).unwrap();
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(resource_route("monitter://tasks/a/b/summary").is_none());
+    }
+    #[test]
     fn structured_content_only_for_new_protocol() {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitter_list_projects"}});
         for version in ["2025-03-26", "2025-06-18"] {
