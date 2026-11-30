@@ -588,7 +588,7 @@ impl LoopbackServer {
                                             disconnect,
                                             Some(live.clone()),
                                         );
-                                    let audit = ExternalMcpAuditEntry {
+                                    let mut audit = ExternalMcpAuditEntry {
                                         ts: now,
                                         client_id: Some(client.id),
                                         client_name: Some(client.name),
@@ -605,6 +605,12 @@ impl LoopbackServer {
                                             .min(u64::MAX as u128)
                                             as u64,
                                     };
+                                    if crate::external_mcp_interactions::is_resolution(tool) {
+                                        crate::external_mcp_interactions::audit_resolution(
+                                            &svc, &request, outcome.as_ref().ok().and_then(Option::as_ref),
+                                            &mut audit,
+                                        );
+                                    }
                                     // Audit failure keeps the request from being reported as successful.
                                     svc.external_mcp_audit
                                         .append(&audit)

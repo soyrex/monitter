@@ -307,7 +307,7 @@ impl Service {
         self.ask_user_with_wait(task_id, args, WAIT)
     }
 
-    fn ask_user_with_wait(
+    pub(crate) fn ask_user_with_wait(
         &self,
         task_id: &str,
         args: Value,
@@ -432,9 +432,16 @@ impl Service {
                 return Err(error);
             }
             let result = match current.status.as_str() {
-                "approved" => Some(
-                    json!({"status":"answered","request_id":request_key,"approvalRequestId":current.id,"response":current.response}),
-                ),
+                "approved" => {
+                    let mut answer = json!({"status":"answered","request_id":request_key,"approvalRequestId":current.id,"response":current.response});
+                    #[cfg(feature = "experimental-gpui")]
+                    if let Some(source) = crate::external_mcp_interactions::answer_source(
+                        &data.snapshot, task_id, &current.id,
+                    ) {
+                        answer["responseSource"] = source;
+                    }
+                    Some(answer)
+                }
                 "denied" => Some(
                     json!({"status":"cancelled","request_id":request_key,"approvalRequestId":current.id}),
                 ),

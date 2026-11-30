@@ -3761,6 +3761,36 @@ The private GPUI desktop command `change_task_provider({taskId, agentId})` retur
 
 Changing requires an idle chat with no pending approvals, queued messages or active native child sessions. A safely idle resident transport is retired before another provider can run. Its old native session ID is retained in the CLI's own storage but removed from the chat's active transport. A durable system boundary supplies a bounded recent visible-text handoff on the next turn; hidden session state, attachment capabilities and approvals are not transferred. No prompt is sent by the switch itself. Coordinator conversations retain their assignment when the chat's execution configuration changes. This command is not exposed over LAN or shared clients.
 
+### External MCP interaction resolution
+
+External MCP pending interaction projections cover tasks in the client's allowed
+projects. They include non-secret question fields and a fixed harness approval
+summary. Secret input and opaque forms or URLs expose a task-level owner-input
+indicator. Native details, answer values and approval scope fingerprints stay on
+the existing owner surfaces.
+
+`monitter_answer_question({task_id, question_id, response, request_id})` uses the
+native question response format. `monitter_resolve_approval({task_id, approval_id,
+decision, request_id})` takes a native approval decision. Both require the
+corresponding client opt-in and an exact owner grant. Saving a permanent rule
+also requires the separate permanent-rule opt-in and native exact-action scope.
+The owner-local GPUI command
+`external_mcp_set_interaction_grant({clientId, taskId, interactionId,
+expectedRevision, resolution})` accepts the exact question response or approval
+decision. A null resolution revokes the grant. Grants bind the authenticated
+client, project, task, request and live run and expire within five minutes.
+Owner grant changes and server restart invalidate outstanding grants. The
+command is available through private native IPC. Purchase approval and
+credential disclosure remain owner-only. Client claims and prompt content
+cannot confer owner authority.
+
+The same client may replay the exact operation key and arguments to retrieve
+the prior receipt. The receipt contains resolution status, task and interaction
+IDs. The resolution and its External MCP attribution event commit together.
+The transport audit records a digest of the operation key and scoped identifiers.
+The collaboration `ask_user` answer includes `responseSource` with
+`kind: "externalMcp"` and `clientName` when an external client delivered it.
+
 ### External MCP grant preparation (incomplete)
 
 The GPUI owner-local private `invoke` path supports `external_mcp_get_config`,

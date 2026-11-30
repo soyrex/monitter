@@ -79,6 +79,8 @@ mod external_mcp_owner;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_ops;
 #[cfg(feature = "experimental-gpui")]
+mod external_mcp_interactions;
+#[cfg(feature = "experimental-gpui")]
 #[path = "../../desktop-gpui/src/pairing_crypto.rs"]
 mod pairing_crypto;
 #[cfg(feature = "experimental-gpui")]
@@ -477,6 +479,8 @@ pub(crate) struct Service {
     external_mcp_wait: external_mcp_wait::WaitRegistry,
     #[cfg(feature = "experimental-gpui")]
     external_mcp_audit: external_mcp_store::ExternalMcpAudit,
+    #[cfg(feature = "experimental-gpui")]
+    external_mcp_interaction_grants: external_mcp_interactions::InteractionGrants,
     #[cfg(feature = "experimental-gpui")]
     native_preferences: experimental_desktop::NativePreferenceStore,
     #[cfg(feature = "experimental-gpui")]
@@ -989,6 +993,8 @@ impl Service {
             external_mcp_wait: external_mcp_wait::WaitRegistry::default(),
             #[cfg(feature = "experimental-gpui")]
             external_mcp_audit: external_mcp_store::ExternalMcpAudit::new(&dir),
+            #[cfg(feature = "experimental-gpui")]
+            external_mcp_interaction_grants: Default::default(),
             #[cfg(feature = "experimental-gpui")]
             native_preferences: experimental_desktop::NativePreferenceStore::new(dir.clone()),
             #[cfg(feature = "experimental-gpui")]
@@ -3125,6 +3131,15 @@ impl Service {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<Snapshot, String> {
+        self.resolve_approval_request_with(approval_id, decision, |_, _| Ok(()))
+    }
+
+    fn resolve_approval_request_with(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        authorize: impl FnOnce(&mut Snapshot, &ApprovalRequest) -> Result<(), String>,
+    ) -> Result<Snapshot, String> {
         let mut session_grant = None;
         let snapshot = self.mutate(None, |snapshot| {
             let candidate = snapshot
@@ -3242,6 +3257,7 @@ impl Service {
                     }
                 }
             }
+            authorize(snapshot, &request)?;
             let request = &mut snapshot.approval_requests[index];
             request.status = match decision {
                 ApprovalDecision::ApproveOnce => "approved",

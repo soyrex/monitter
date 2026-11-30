@@ -482,6 +482,15 @@ impl ExternalMcpStore {
         now: i64,
         admit: impl FnOnce(&ExternalMcpClient) -> Result<R, String>,
     ) -> Result<R, String> {
+        self.with_active_client_revision(id, now, |client, _| admit(client))
+    }
+
+    pub(crate) fn with_active_client_revision<R>(
+        &self,
+        id: &str,
+        now: i64,
+        admit: impl FnOnce(&ExternalMcpClient, &str) -> Result<R, String>,
+    ) -> Result<R, String> {
         let state = self
             .state
             .lock()
@@ -494,7 +503,7 @@ impl ExternalMcpStore {
             .iter()
             .find(|c| c.id == id && c.enabled && c.expires_at.map_or(true, |expiry| now < expiry))
             .ok_or("Client disabled or External MCP paused.")?;
-        admit(client)
+        admit(client, &state.settings.revision)
     }
 
     /// Returns the current grant, never a previously captured authorization snapshot.
