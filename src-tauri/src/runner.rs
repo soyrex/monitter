@@ -5717,8 +5717,25 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                                     raw_input: None,
                                                 },
                                             );
+                                            if let Ok(request) = &request {
+                                                if let Ok(mut owners) =
+                                                    service.app_server_approvals.lock()
+                                                {
+                                                    owners.insert(
+                                                        request.id.clone(),
+                                                        Arc::downgrade(&control),
+                                                    );
+                                                }
+                                            }
                                             match request.and_then(|request| {
-                                                approval_exit.wait(&service, &control, &request.id)
+                                                let decision =
+                                                    approval_exit.wait(&service, &control, &request.id);
+                                                if let Ok(mut owners) =
+                                                    service.app_server_approvals.lock()
+                                                {
+                                                    owners.remove(&request.id);
+                                                }
+                                                decision
                                             }) {
                                                 Ok(ApprovalDecision::ApproveOnce)
                                                 | Ok(ApprovalDecision::ApproveSession)

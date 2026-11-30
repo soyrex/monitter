@@ -3781,11 +3781,16 @@ answers and stages them for delivery. Purchase approval and other owner-only
 decisions belong in the native chat. The selected client discovers its opaque
 `grantId` in pending interactions and submits it as `grant_id` in place of the
 response or decision. Staging a replacement invalidates the previous ID. No
-answer value is returned to the external client. A separate, default-off
-`canDeclineFileChanges` client setting permits only denial of a live, typed
-Codex file-change approval without staging an exact grant. No standing
-decision can approve commands, grant permissions, answer questions, or create
-rules.
+answer value is returned to the external client. The default-off
+`canDeclineApprovals` client setting permits the native `deny` decision for
+pending tool approvals bound to a live response channel. The narrower
+`canDeclineFileChanges` setting continues to cover only Codex file changes.
+Either setting requires `canResolveApprovals`. When a standing denial is
+available, the pending approval has `standingDecisions: ["deny"]` and
+`requiresOwner: false`. The exact-grant requirement still applies to decisions
+outside that list. An exact grant staged for that client takes precedence.
+Positive approval decisions and question answers require exact owner review
+because native requests do not constrain what the harness can do with assent.
 The owner-local GPUI command
 `external_mcp_set_interaction_grant({clientId, taskId, interactionId,
 expectedRevision, resolution})` accepts the exact question response or approval

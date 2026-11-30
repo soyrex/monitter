@@ -274,15 +274,16 @@ pub(crate) fn authorize_replay(
     Ok(())
 }
 
-/// Standing authority is monotonic: a decline cannot grant execution or write
-/// permission. Classify the backend-issued Codex file permission, not text.
+/// Only the native negative decision is safe without knowing what an
+/// affirmative response would authorize. The caller must verify a live channel.
 fn standing_decline(client: &ExternalMcpClient, request: &ApprovalRequest) -> bool {
     client.can_resolve_approvals
-        && client.can_decline_file_changes
-        && request.provider == "codex"
         && request.input.is_none()
-        && request.session_scope.as_deref() == Some("file_changes")
-        && request.tool == "File change"
+        && (client.can_decline_approvals
+            || (client.can_decline_file_changes
+                && request.provider == "codex"
+                && request.session_scope.as_deref() == Some("file_changes")
+                && request.tool == "File change"))
 }
 
 pub(crate) fn project_for_client(
@@ -303,21 +304,34 @@ pub(crate) fn project_for_client(
             if !current.matches_token_hash(&client.token_hash) {
                 return Err(UNAVAILABLE.into());
             }
-            if standing_decline(current, request) {
-                row["standingDecisions"] = json!(["deny"]);
-            }
             let mut grants = service
                 .external_mcp_interaction_grants
                 .0
                 .lock()
                 .map_err(|_| "Interaction grant registry unavailable.")?;
             grants.retain(|_, grant| grant.revision == revision && grant.expires_at > now());
-            if let Some(grant) = grants.get(&(client.id.clone(), request.id.clone())) {
-                if grant.resolution.allowed(current) && grant.task_id == request.task_id {
+            let grant = grants
+                .get(&(client.id.clone(), request.id.clone()))
+                .filter(|grant| grant.task_id == request.task_id);
+            if grant.is_none() && !standing_decline(current, request) {
+                return Ok(());
+            }
+            let data = service.committed_data()?;
+            let project_id = task_project(&data.snapshot, current, &request.task_id)?;
+            let (live, runtime_id) =
+                live_request(service, &data.snapshot, &request.task_id, &request.id)?;
+            if let Some(grant) = grant {
+                if grant.resolution.allowed(current)
+                    && grant.project_id == project_id
+                    && grant.runtime_id == runtime_id
+                {
                     row["grantId"] = json!(grant.grant_id);
                     row["grantExpiresAt"] = json!(grant.expires_at);
                     row["requiresOwner"] = json!(false);
                 }
+            } else if standing_decline(current, live) {
+                row["standingDecisions"] = json!(["deny"]);
+                row["requiresOwner"] = json!(false);
             }
             Ok(())
         },
@@ -664,6 +678,7 @@ mod tests {
                         can_answer_questions: true,
                         can_resolve_approvals: true,
                         can_decline_file_changes: false,
+                        can_decline_approvals: false,
                         allow_permanent_rules: false,
                         allowed_agent_ids: None,
                         allowed_sandboxes: None,
@@ -1113,6 +1128,113 @@ mod tests {
                 .unwrap()
                 .status,
             "pending"
+        );
+        f.remove();
+    }
+    #[test]
+    fn standing_tool_decline_requires_live_ownership_and_preserves_exact_grants() {
+        let f = Fixture::new();
+        let config = f.service.external_mcp_store.projection().unwrap();
+        let mut grant = config.clients[0].grant.clone();
+        grant.can_decline_approvals = true;
+        f.service
+            .external_mcp_store
+            .update_client(&config.settings.revision, &f.client_id, grant, now())
+            .unwrap();
+
+        let turn = "standing-decline-turn";
+        f.control.set_app_server_turn(turn.into());
+        let command = |run_id: &str| {
+            f.service
+                .create_app_server_approval(
+                    &f.control,
+                    turn,
+                    crate::CreateApprovalRequest {
+                        task_id: f.task_id.clone(),
+                        provider: "codex".into(),
+                        run_id: run_id.into(),
+                        tool: "Command execution".into(),
+                        summary: "An opaque action".into(),
+                        detail: String::new(),
+                        risk: "high".into(),
+                        raw_input: None,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let call = |id: &str, decision: &str, request_id: &str| {
+            f.rpc(RESOLVE, json!({
+                "task_id":f.task_id, "approval_id":id, "request_id":request_id, "decision":decision
+            }))
+        };
+        let pending = || f.rpc("monitter_list_pending_interactions", json!({}));
+        let approval = command("regular");
+        let projection = pending();
+        let row = &projection["result"]["structuredContent"]["interactions"][0];
+        assert_eq!(row["standingDecisions"], json!(["deny"]));
+        assert_eq!(row["requiresOwner"], false);
+        assert_eq!(
+            call(&approval.id, "approve_once", "positive")["result"]["isError"],
+            true
+        );
+        let unanswered = f.ask(question(false));
+        let question_id = unanswered["approvalRequestId"].as_str().unwrap();
+        let answer = f.rpc(
+            ANSWER,
+            json!({
+                "task_id":f.task_id, "question_id":question_id, "request_id":"answer",
+                "response":{"answers":{"choice":{"answers":["First"]}}}
+            }),
+        );
+        assert_eq!(answer["result"]["isError"], true);
+        assert_eq!(
+            call(question_id, "deny", "not-an-approval")["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call(&approval.id, "deny", "negative")["result"]["structuredContent"]["resolved"],
+            true
+        );
+        assert_eq!(
+            f.service.wait_for_approval(&approval.id, || true).unwrap(),
+            ApprovalDecision::Deny
+        );
+
+        let staged = command("owner-staged");
+        f.grant(&staged.id, json!("approve_once")).unwrap();
+        let projection = pending();
+        let row = projection["result"]["structuredContent"]["interactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == staged.id)
+            .unwrap();
+        assert!(row["grantId"].is_string());
+        assert!(row["standingDecisions"].is_null());
+        assert_eq!(
+            call(&staged.id, "deny", "override")["result"]["isError"],
+            true
+        );
+
+        let stale = command("ownership-removed");
+        f.service
+            .app_server_approvals
+            .lock()
+            .unwrap()
+            .remove(&stale.id);
+        let projection = pending();
+        let row = projection["result"]["structuredContent"]["interactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == stale.id)
+            .unwrap();
+        assert!(row["standingDecisions"].is_null());
+        assert_eq!(row["requiresOwner"], true);
+        assert_eq!(
+            call(&stale.id, "deny", "stale")["result"]["isError"],
+            true
         );
         f.remove();
     }

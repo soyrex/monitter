@@ -561,7 +561,7 @@ impl ExtensionsPane {
                 }),
             ));
         }
-        card=card.child(ui::button("external-add").label("Add client").disabled(self.external.busy).on_click(cx.listener(|p,_,window,cx|p.ext_edit(json!({"name":"","preset":"read_only","projectScope":{"mode":"allow_list","project_ids":[]},"canAnswerQuestions":false,"canResolveApprovals":false,"canDeclineFileChanges":false,"allowPermanentRules":false,"enabled":true,"maxConcurrentTasks":8,"publicKey":null,"expiresAt":null,"allowedAgentIds":null,"allowedSandboxes":null}),window,cx))));
+        card=card.child(ui::button("external-add").label("Add client").disabled(self.external.busy).on_click(cx.listener(|p,_,window,cx|p.ext_edit(json!({"name":"","preset":"read_only","projectScope":{"mode":"allow_list","project_ids":[]},"canAnswerQuestions":false,"canResolveApprovals":false,"canDeclineFileChanges":false,"canDeclineApprovals":false,"allowPermanentRules":false,"enabled":true,"maxConcurrentTasks":8,"publicKey":null,"expiresAt":null,"allowedAgentIds":null,"allowedSandboxes":null}),window,cx))));
         for client in list(&config, "clients") {
             let id = text(&client, "id");
             let enabled = client["enabled"] == true;
@@ -781,6 +781,7 @@ impl ExtensionsPane {
                 ("canAnswerQuestions", "May submit owner-staged answers"),
                 ("canResolveApprovals", "May submit owner-staged approvals"),
                 ("canDeclineFileChanges", "May decline Codex file changes without review"),
+                ("canDeclineApprovals", "May decline any live tool approval without review"),
                 (
                     "allowPermanentRules",
                     "May create permanent approval rules — use with care",
@@ -790,12 +791,13 @@ impl ExtensionsPane {
                     Checkbox::new(format!("external-grant-{key}"))
                         .label(label)
                         .checked(draft[key] == true)
-                        .disabled(matches!(key, "canDeclineFileChanges" | "allowPermanentRules") && draft["canResolveApprovals"] != true)
+                        .disabled(matches!(key, "canDeclineFileChanges" | "canDeclineApprovals" | "allowPermanentRules") && draft["canResolveApprovals"] != true)
                         .on_change(cx.listener(move |p, v: &bool, _, cx| {
                             if let Some(d) = &mut p.external.draft {
                                 d[key] = json!(*v);
                                 if key == "canResolveApprovals" && !*v {
                                     d["canDeclineFileChanges"] = json!(false);
+                                    d["canDeclineApprovals"] = json!(false);
                                     d["allowPermanentRules"] = json!(false);
                                 }
                             }
