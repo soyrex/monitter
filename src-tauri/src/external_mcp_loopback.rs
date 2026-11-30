@@ -297,6 +297,37 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn gated_listener_throttles_and_audits_failed_auth() {
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-throttle-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.enabled = true;
+        service
+            .external_mcp_store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let listener = LoopbackServer::start(&service, 0).unwrap();
+        for attempt in 1..=5 {
+            let mut socket = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+            write!(socket, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAuthorization: Bearer invalid\r\n\r\n{{}}", listener.port).unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            if attempt < 5 {
+                assert!(response.starts_with("HTTP/1.1 401"));
+            } else {
+                assert!(response.starts_with("HTTP/1.1 429"));
+                assert!(response.contains("Retry-After: 300"));
+            }
+        }
+        let audit = service.external_mcp_audit.read_recent(10).unwrap();
+        assert_eq!(audit.len(), 5);
+        assert!(audit.iter().all(|entry| entry.outcome == "failed_auth"));
+        drop(listener);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn parses_disposable_loopback_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
