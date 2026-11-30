@@ -445,6 +445,7 @@ pub(crate) fn handle_authenticated_with_wait(
         .external_mcp_store
         .authenticate(token, crate::model::now())?
         .ok_or("External MCP client is unavailable")?;
+    let _ = service.external_mcp_store.record_use(&client.id, "Loopback", crate::model::now());
     dispatch_authenticated(service, client, version, request, supports_wait, disconnect, transport_running)
 }
 
@@ -469,6 +470,7 @@ pub(crate) fn handle_remote_authenticated(
     let now = crate::model::now();
     let client = service.external_mcp_store.authenticate_remote(client_id, peer_key, token, now)?
         .ok_or("External MCP client is unavailable")?;
+    let _ = service.external_mcp_store.record_use(&client.id, transport, now);
     let tool = request.pointer("/params/name").and_then(serde_json::Value::as_str)
         .filter(|name| TOOLS.iter().any(|tool| tool.name == *name)).unwrap_or("protocol");
     let mut audit = ExternalMcpAuditEntry {

@@ -215,21 +215,6 @@ impl ModeC {
                 value["remote"] = json!({"relayError":error});
             }
         }
-        if let Some(clients) = value["clients"].as_array_mut() {
-            let recent = service
-                .external_mcp_audit
-                .read_recent(50)
-                .unwrap_or_default();
-            for client in clients {
-                if let Some(activity) = recent
-                    .iter()
-                    .find(|entry| entry.client_id.as_deref() == client["id"].as_str())
-                {
-                    client["lastUsedAt"] = json!(activity.ts);
-                    client["lastTransport"] = json!(activity.transport);
-                }
-            }
-        }
         Ok(())
     }
 

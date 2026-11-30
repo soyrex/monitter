@@ -7922,6 +7922,7 @@ impl Service {
         {
             self.external_mcp_mode_c.stop();
             self.external_mcp_wait.notify();
+            let _ = self.external_mcp_store.flush_usage();
         }
         self.stop_work_log_exports();
         if let Ok(mut server) = self.lan.lock() {
