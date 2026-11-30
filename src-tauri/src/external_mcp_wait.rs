@@ -15,6 +15,7 @@ struct State {
     generation: u64,
     waits: HashMap<(String, String), Arc<AtomicBool>>,
     early_cancellations: HashMap<(String, String), Instant>,
+    saturation_until: Option<Instant>,
 }
 #[derive(Default)]
 pub(crate) struct WaitRegistry {
@@ -85,17 +86,15 @@ impl WaitRegistry {
                 state
                     .early_cancellations
                     .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
-                if state.early_cancellations.len() >= 2048 {
-                    if let Some(oldest) = state
-                        .early_cancellations
-                        .iter()
-                        .min_by_key(|(_, at)| **at)
-                        .map(|(key, _)| key.clone())
-                    {
-                        state.early_cancellations.remove(&oldest);
-                    }
+                if !state.early_cancellations.contains_key(&key)
+                    && state.early_cancellations.len() >= 2048
+                {
+                    // Do not silently drop a cancellation. New waits fail closed
+                    // until the bounded early-cancellation window expires.
+                    state.saturation_until = Some(now + Duration::from_secs(60));
+                } else {
+                    state.early_cancellations.insert(key, now);
                 }
-                state.early_cancellations.insert(key, now);
             }
             state.generation = state.generation.wrapping_add(1);
             self.changed.notify_all();
@@ -145,6 +144,11 @@ impl WaitRegistry {
                 .retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(60));
             if state.early_cancellations.remove(&key).is_some() {
                 cancelled.store(true, Ordering::Release);
+            } else if state.saturation_until.is_some_and(|until| until > now) {
+                return Err("Wait registration temporarily unavailable".into());
+            }
+            if state.saturation_until.is_some_and(|until| until <= now) {
+                state.saturation_until = None;
             }
             state.waits.insert(key.clone(), cancelled.clone());
             #[cfg(test)]
@@ -197,6 +201,20 @@ mod tests {
             panic!("cancelled wait must not inspect")
         });
         assert_eq!(result.unwrap_err(), "Wait cancelled");
+    }
+    #[test]
+    fn saturated_cancellation_tracking_fails_closed() {
+        let registry = WaitRegistry::default();
+        for n in 0..2049 {
+            registry.cancel("client", &format!("id-{n}"));
+        }
+        let result = registry.wait("client", "id-2048", Duration::from_secs(1), || {
+            panic!("untracked cancellation must not proceed")
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            "Wait registration temporarily unavailable"
+        );
     }
     #[test]
     fn waits_wake_for_change_and_cancel_without_polling() {
