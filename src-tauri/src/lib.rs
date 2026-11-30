@@ -64,6 +64,7 @@ mod collaboration_client_tests;
 mod collaboration_mcp;
 mod external_mcp;
 mod external_mcp_http;
+mod external_mcp_limits;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_loopback;
 #[cfg(feature = "experimental-gpui")]
