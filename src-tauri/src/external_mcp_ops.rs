@@ -53,10 +53,18 @@ fn limit(args: &Value, default: usize, maximum: usize) -> Result<usize, String> 
             .ok_or_else(|| "Invalid limit.".into()),
     }
 }
-fn task_summary(task: &Task) -> Value {
+fn task_summary(snapshot: &Snapshot, task: &Task) -> Value {
+    let pending = snapshot
+        .approval_requests
+        .iter()
+        .filter(|a| a.task_id == task.id && a.status == "pending");
+    let has_input = pending
+        .clone()
+        .any(|a| a.input.as_ref().is_some_and(|i| i.kind == "questions"));
+    let has_approval = pending.any(|a| a.input.as_ref().map_or(true, |i| i.kind != "questions"));
     json!({"id":task.id,"title":task.title,"agentId":task.agent_id,"status":task.status,
         "archived":task.archived,"pinned":task.pinned,"cwd":task.cwd,
-        "createdAt":task.created_at,"updatedAt":task.updated_at})
+        "createdAt":task.created_at,"updatedAt":task.updated_at, "hasPendingApproval":has_approval,"hasPendingInput":has_input})
 }
 fn require_runner(client: &ExternalMcpClient) -> Result<(), String> {
     if client.preset == ExternalMcpPreset::ReadOnly {
@@ -180,7 +188,7 @@ pub(crate) fn dispatch_read(
                 .iter()
                 .filter(|t| t.status == "running")
                 .chain(tasks.iter().filter(|t| t.status != "running").take(20))
-                .map(|t| task_summary(t))
+                .map(|t| task_summary(&snapshot, t))
                 .collect();
             Ok(
                 json!({"project":{"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}, "agents":agents,"tasks":selected,"pendingApprovals":approvals,"pendingInputs":inputs,"workPlans":work_plans,"recentBoardNotes":board,"ideasSummary":ideas,"buildQueue":builds,"orchestrator":service.project_orchestrator_get(id)?.map(|o| json!({"enabled":o.enabled,"pending":o.pending,"cyclesUsed":o.cycles_used,"maxCycles":o.max_cycles}))}),
@@ -218,7 +226,9 @@ pub(crate) fn dispatch_read(
                 })
                 .collect();
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-            Ok(json!({"tasks":tasks.into_iter().take(n).map(task_summary).collect::<Vec<_>>() }))
+            Ok(
+                json!({"tasks":tasks.into_iter().take(n).map(|task| task_summary(&snapshot, task)).collect::<Vec<_>>() }),
+            )
         }
         "monitter_list_pending_interactions" => {
             let visible: std::collections::HashSet<_> = snapshot
@@ -313,7 +323,7 @@ pub(crate) fn dispatch_read(
                     .max_by_key(|p| p.updated_at))
             };
             Ok(
-                json!({"task":task_summary(task),"pendingApprovals":approvals,"pendingInputs":inputs,"recentEvents":events,"queuedMessages":queued,"workPlan":plan}),
+                json!({"task":task_summary(&snapshot, task),"pendingApprovals":approvals,"pendingInputs":inputs,"recentEvents":events,"queuedMessages":queued,"workPlan":plan}),
             )
         }
         "monitter_project_board_post" => {
