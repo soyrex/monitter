@@ -138,6 +138,7 @@ fn forward(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut args = std::env::args().skip(1);
     let mut ssh_host = None;
     let ssh_env = std::env::var("MONITTER_MCP_ALLOW_SSH").unwrap_or_default();
@@ -258,6 +259,7 @@ mod tests {
     use super::{endpoint, forward, valid_ssh_host};
     #[test]
     fn forwards_json_and_bearer_to_loopback_fixture() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
