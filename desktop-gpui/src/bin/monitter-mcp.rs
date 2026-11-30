@@ -114,6 +114,29 @@ fn start_ssh(host: &str, token: &str) -> Result<(url::Url, Tunnel), Box<dyn std:
     Err("SSH tunnel timed out".into())
 }
 
+fn forward(
+    client: &reqwest::blocking::Client,
+    url: url::Url,
+    token: &str,
+    line: Vec<u8>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let response = client
+        .post(url)
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body(line)
+        .send()?
+        .error_for_status()?;
+    let mut body = Vec::new();
+    response
+        .take((MAX_RESPONSE + 1) as u64)
+        .read_to_end(&mut body)?;
+    if body.len() > MAX_RESPONSE {
+        return Err("response exceeds limit".into());
+    }
+    Ok(body)
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut ssh_host = None;
@@ -182,13 +205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let token = token.clone();
         let stdout = stdout.clone();
         workers.push(std::thread::spawn(move || {
-            let result = (|| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-                let response = client.post(url).bearer_auth(token).header("content-type", "application/json").body(line).send()?.error_for_status()?;
-                let mut body = Vec::new();
-                response.take((MAX_RESPONSE + 1) as u64).read_to_end(&mut body)?;
-                if body.len() > MAX_RESPONSE { return Err("response exceeds limit".into()); }
-                Ok(body)
-            })();
+            let result = forward(&client, url, &token, line);
             if let Some(id) = id {
                 let body = match result {
                     Ok(body) if serde_json::from_slice::<serde_json::Value>(&body).ok().is_some_and(|v| v.get("id") == Some(&id)) => serde_json::to_vec(&serde_json::from_slice::<serde_json::Value>(&body).unwrap()).unwrap(),
@@ -218,7 +235,48 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{endpoint, valid_ssh_host};
+    use super::{endpoint, forward, valid_ssh_host};
+    #[test]
+    fn forwards_json_and_bearer_to_loopback_fixture() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut input = [0; 4096];
+            let count = stream.read(&mut input).unwrap();
+            let request = String::from_utf8_lossy(&input[..count]);
+            assert!(request.starts_with("POST /mcp HTTP/1.1"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer mnt_ext_fixture")
+            );
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let url = endpoint(&format!("http://127.0.0.1:{port}/mcp")).unwrap();
+        let body = forward(&client, url, "mnt_ext_fixture", b"{}".to_vec()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"],
+            1
+        );
+        server.join().unwrap();
+    }
+
     #[test]
     fn rejects_unsafe_ssh_hosts() {
         for host in [
