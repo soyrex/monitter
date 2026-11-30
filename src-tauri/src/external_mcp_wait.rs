@@ -58,11 +58,29 @@ impl WaitRegistry {
     where
         F: Fn() -> Result<Option<Value>, String>,
     {
+        self.wait_with_cancel(
+            client,
+            request,
+            timeout,
+            Arc::new(AtomicBool::new(false)),
+            inspect,
+        )
+    }
+    pub(crate) fn wait_with_cancel<F>(
+        &self,
+        client: &str,
+        request: &str,
+        timeout: Duration,
+        cancelled: Arc<AtomicBool>,
+        inspect: F,
+    ) -> Result<Option<Value>, String>
+    where
+        F: Fn() -> Result<Option<Value>, String>,
+    {
         if client.is_empty() || request.is_empty() || request.len() > 128 {
             return Err("Invalid wait identifier".into());
         }
         let key = (client.to_owned(), request.to_owned());
-        let cancelled = Arc::new(AtomicBool::new(false));
         {
             let mut state = self.state.lock().map_err(|_| "Wait state unavailable")?;
             if state.waits.contains_key(&key) {
