@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const ANSWER: &str = "monitter_answer_question";
 pub(crate) const RESOLVE: &str = "monitter_resolve_approval";
+pub(crate) const OWNER_REVIEW_COMMAND: &str = "external_mcp_review_interactions";
 pub(crate) const OWNER_COMMAND: &str = "external_mcp_set_interaction_grant";
 const GRANT_LIFETIME_MS: i64 = 5 * 60 * 1000;
 const MAX_GRANTS: usize = 128;
@@ -26,7 +27,8 @@ struct ExactGrant {
     task_id: String,
     project_id: String,
     runtime_id: String,
-    fingerprint: [u8; 32],
+    grant_id: String,
+    resolution: Resolution,
     expires_at: i64,
 }
 
@@ -42,6 +44,7 @@ struct Answers {
     answers: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 enum Resolution {
     Answer(Value),
     Approval(ApprovalDecision),
@@ -71,10 +74,10 @@ impl Resolution {
         }
     }
 
-    fn fingerprint(&self) -> [u8; 32] {
+    fn tool(&self) -> &'static str {
         match self {
-            Self::Answer(value) => Sha256::digest(value.to_string().as_bytes()).into(),
-            Self::Approval(decision) => Sha256::digest(decision.stored().as_bytes()).into(),
+            Self::Answer(_) => ANSWER,
+            Self::Approval(_) => RESOLVE,
         }
     }
 
@@ -221,13 +224,21 @@ pub(crate) fn is_resolution(tool: &str) -> bool {
     matches!(tool, ANSWER | RESOLVE)
 }
 
-fn parse_call<'a>(tool: &str, args: &'a Value) -> Result<(&'a str, &'a str, Resolution), String> {
+enum Submitted<'a> {
+    Value(Resolution),
+    OwnerGrant(&'a str),
+}
+
+fn parse_call<'a>(
+    tool: &str,
+    args: &'a Value,
+) -> Result<(&'a str, &'a str, Submitted<'a>), String> {
     let (id_key, value_key) = if tool == ANSWER {
         ("question_id", "response")
     } else {
         ("approval_id", "decision")
     };
-    let allowed = ["task_id", id_key, value_key, "request_id"];
+    let allowed = ["task_id", id_key, value_key, "request_id", "grant_id"];
     if args
         .as_object()
         .is_none_or(|obj| obj.keys().any(|key| !allowed.contains(&key.as_str())))
@@ -235,27 +246,129 @@ fn parse_call<'a>(tool: &str, args: &'a Value) -> Result<(&'a str, &'a str, Reso
         return Err("Unsupported interaction arguments.".into());
     }
     arg_id(args, "request_id")?;
-    Ok((
-        arg_id(args, "task_id")?,
-        arg_id(args, id_key)?,
-        Resolution::parse(tool, &args[value_key])?,
-    ))
+    let submitted = match (args.get(value_key), args.get("grant_id")) {
+        (Some(value), None) => Submitted::Value(Resolution::parse(tool, value)?),
+        (None, Some(_)) => Submitted::OwnerGrant(arg_id(args, "grant_id")?),
+        _ => return Err("Supply either the resolution or its owner grant ID.".into()),
+    };
+    Ok((arg_id(args, "task_id")?, arg_id(args, id_key)?, submitted))
 }
 
-/// Check scope and elevation before touching a replay receipt, even if the
-/// interaction has resolved. No answer or decision body is returned by replay.
+/// Replaying a receipt cannot deliver the staged answer or bypass today's scope.
 pub(crate) fn authorize_replay(
     service: &Service,
     client: &ExternalMcpClient,
     tool: &str,
     args: &Value,
 ) -> Result<(), String> {
-    let (task_id, _, resolution) = parse_call(tool, args)?;
-    if !resolution.allowed(client) {
+    let (task_id, _, submitted) = parse_call(tool, args)?;
+    let allowed = match submitted {
+        Submitted::Value(resolution) => resolution.allowed(client),
+        Submitted::OwnerGrant(_) if tool == ANSWER => client.can_answer_questions,
+        Submitted::OwnerGrant(_) => client.can_resolve_approvals,
+    };
+    if !allowed {
         return Err(UNAVAILABLE.into());
     }
     task_project(&service.committed_data()?.snapshot, client, task_id)?;
     Ok(())
+}
+
+/// Standing authority is monotonic: a decline cannot grant execution or write
+/// permission. Classify the backend-issued Codex file permission, not text.
+fn standing_decline(client: &ExternalMcpClient, request: &ApprovalRequest) -> bool {
+    client.can_resolve_approvals
+        && client.can_decline_file_changes
+        && request.provider == "codex"
+        && request.input.is_none()
+        && request.session_scope.as_deref() == Some("file_changes")
+        && request.tool == "File change"
+}
+
+pub(crate) fn project_for_client(
+    service: &Service,
+    client: &ExternalMcpClient,
+    request: &ApprovalRequest,
+) -> Value {
+    let mut row = project_interaction(request);
+    if row["id"].is_null() {
+        return row;
+    }
+    // The grant ID is only useful with this client's current authentication,
+    // task and exact interaction. Its answer and decision stay on the server.
+    let _ = service.external_mcp_store.with_active_client_revision(
+        &client.id,
+        now(),
+        |current, revision| {
+            if !current.matches_token_hash(&client.token_hash) {
+                return Err(UNAVAILABLE.into());
+            }
+            if standing_decline(current, request) {
+                row["standingDecisions"] = json!(["deny"]);
+            }
+            let mut grants = service
+                .external_mcp_interaction_grants
+                .0
+                .lock()
+                .map_err(|_| "Interaction grant registry unavailable.")?;
+            grants.retain(|_, grant| grant.revision == revision && grant.expires_at > now());
+            if let Some(grant) = grants.get(&(client.id.clone(), request.id.clone())) {
+                if grant.resolution.allowed(current) && grant.task_id == request.task_id {
+                    row["grantId"] = json!(grant.grant_id);
+                    row["grantExpiresAt"] = json!(grant.expires_at);
+                    row["requiresOwner"] = json!(false);
+                }
+            }
+            Ok(())
+        },
+    );
+    row
+}
+
+pub(crate) fn owner_review(service: &Service, args: Value) -> Result<Value, String> {
+    let client_id = arg_id(&args, "clientId")?;
+    service.external_mcp_store.with_active_client_revision(client_id, now(), |client, revision| {
+        let data = service.committed_data()?;
+        let grants = service.external_mcp_interaction_grants.0.lock()
+            .map_err(|_| "Interaction grant registry unavailable.")?;
+        let interactions: Vec<_> = data.snapshot.approval_requests.iter()
+            .filter(|request| request.status == "pending")
+            .filter_map(|request| {
+                task_project(&data.snapshot, client, &request.task_id).ok()?;
+                live_request(service, &data.snapshot, &request.task_id, &request.id).ok()?;
+                let task = data.snapshot.tasks.iter().find(|task| task.id == request.task_id)?;
+                let decisions: Vec<_> = [
+                    ApprovalDecision::ApproveOnce,
+                    ApprovalDecision::ApproveSession,
+                    ApprovalDecision::ApproveAlways,
+                    ApprovalDecision::Deny,
+                ].into_iter().filter(|decision| {
+                    let resolution = Resolution::Approval(*decision);
+                    resolution.allowed(client) && resolution.validate_request(request).is_ok()
+                }).map(ApprovalDecision::stored).collect();
+                let questions = if client.can_answer_questions {
+                    visible_questions(request).map(|input| &input.questions)
+                } else {
+                    None
+                };
+                if decisions.is_empty() && questions.is_none() {
+                    return None;
+                }
+                // Keep review bounded. Large interactions remain on the owner chat surface.
+                if request.detail.len() > 32 * 1024 || request.summary.len() > 4096 {
+                    return None;
+                }
+                let expires_at = grants.get(&(client.id.clone(), request.id.clone()))
+                    .filter(|grant| grant.revision == revision && grant.expires_at > now())
+                    .map(|grant| grant.expires_at);
+                Some(json!({
+                    "id":request.id, "taskId":request.task_id, "taskTitle":task.title,
+                    "summary":request.summary, "detail":request.detail,
+                    "questions":questions, "decisions":decisions, "grantExpiresAt":expires_at
+                }))
+            }).take(20).collect();
+        Ok(json!({"clientId":client.id,"clientName":client.name,"revision":revision,"interactions":interactions}))
+    })
 }
 
 pub(crate) fn owner_grant(service: &Service, args: Value) -> Result<Value, String> {
@@ -277,7 +390,12 @@ pub(crate) fn owner_grant(service: &Service, args: Value) -> Result<Value, Strin
                 .map_err(|_| "Interaction grant registry unavailable.")?;
             let key = (client_id.to_owned(), interaction_id.to_owned());
             if resolution.is_null() {
-                grants.remove(&key);
+                if grants
+                    .get(&key)
+                    .is_some_and(|grant| grant.task_id == task_id)
+                {
+                    grants.remove(&key);
+                }
                 return Ok(json!({"granted":false}));
             }
             let tool = if resolution.is_string() {
@@ -312,7 +430,8 @@ pub(crate) fn owner_grant(service: &Service, args: Value) -> Result<Value, Strin
                     task_id: task_id.into(),
                     project_id: project_id.into(),
                     runtime_id,
-                    fingerprint: resolution.fingerprint(),
+                    grant_id: id(),
+                    resolution,
                     expires_at,
                 },
             );
@@ -328,25 +447,30 @@ pub(crate) fn resolve(
     tool: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let (task_id, interaction_id, resolution) = parse_call(tool, args)?;
-    if !resolution.allowed(client) {
-        return Err(UNAVAILABLE.into());
-    }
+    let (task_id, interaction_id, submitted) = parse_call(tool, args)?;
     let mut grants = service
         .external_mcp_interaction_grants
         .0
         .lock()
         .map_err(|_| "Interaction grant registry unavailable.")?;
+    grants.retain(|_, grant| grant.revision == revision && grant.expires_at > now());
     let key = (client.id.clone(), interaction_id.to_owned());
-    let grant = grants
-        .get(&key)
-        .filter(|grant| {
-            grant.revision == revision
-                && grant.task_id == task_id
-                && grant.expires_at > now()
-                && grant.fingerprint == resolution.fingerprint()
-        })
-        .ok_or("An exact, unexpired owner grant is required for this interaction.")?;
+    let current_grant = grants.get(&key).filter(|grant| grant.task_id == task_id);
+    let (resolution, grant) = match submitted {
+        Submitted::Value(resolution) => {
+            let exact = current_grant.filter(|grant| grant.resolution == resolution);
+            (resolution, exact)
+        }
+        Submitted::OwnerGrant(grant_id) => {
+            let exact = current_grant
+                .filter(|grant| grant.grant_id == grant_id && grant.resolution.tool() == tool)
+                .ok_or("The selected owner grant expired or changed.")?;
+            (exact.resolution.clone(), Some(exact))
+        }
+    };
+    if !resolution.allowed(client) {
+        return Err(UNAVAILABLE.into());
+    }
     let title = resolution.event_title();
     let client_name: String = client
         .name
@@ -358,12 +482,18 @@ pub(crate) fn resolve(
     let authorize = |snapshot: &mut Snapshot, request: &ApprovalRequest| {
         let project_id = task_project(snapshot, client, task_id)?;
         let (_, runtime_id) = live_request(service, snapshot, task_id, interaction_id)?;
-        if request.task_id != task_id
-            || project_id != grant.project_id
-            || runtime_id != grant.runtime_id
-            || grant.expires_at <= now()
+        if let Some(grant) = grant {
+            if project_id != grant.project_id
+                || runtime_id != grant.runtime_id
+                || grant.expires_at <= now()
+            {
+                return Err(UNAVAILABLE.into());
+            }
+        } else if current_grant.is_some()
+            || resolution != Resolution::Approval(ApprovalDecision::Deny)
+            || !standing_decline(client, request)
         {
-            return Err(UNAVAILABLE.into());
+            return Err("An exact, unexpired owner grant is required for this interaction.".into());
         }
         resolution.validate_request(request)?;
         snapshot.events.push(Arc::new(RunEvent {
@@ -533,6 +663,7 @@ mod tests {
                         preset: ExternalMcpPreset::TaskRunner,
                         can_answer_questions: true,
                         can_resolve_approvals: true,
+                        can_decline_file_changes: false,
                         allow_permanent_rules: false,
                         allowed_agent_ids: None,
                         allowed_sandboxes: None,
@@ -869,5 +1000,120 @@ mod tests {
                 .is_empty()
         );
         fixture.remove();
+    }
+    #[test]
+    fn owner_review_and_redemption_keep_the_staged_answer_private() {
+        let f = Fixture::new();
+        let question = question(false);
+        let pending = f.ask(question.clone());
+        let interaction = pending["approvalRequestId"].as_str().unwrap();
+        let owner = owner_review(&f.service, json!({"clientId":f.client_id})).unwrap();
+        assert_eq!(owner["interactions"][0]["id"], interaction);
+        assert_eq!(
+            owner["interactions"][0]["questions"][0]["question"],
+            "Fixture question text"
+        );
+
+        let response = json!({"answers":{"choice":{"answers":["owner-created private marker"]}}});
+        f.grant(interaction, response.clone()).unwrap();
+        let waiting = f.wait();
+        let first = waiting["inputs"][0]["grantId"].as_str().unwrap();
+        assert!(!waiting.to_string().contains("owner-created private marker"));
+        f.grant(interaction, Value::Null).unwrap();
+        f.grant(interaction, response.clone()).unwrap();
+        let second = f.wait();
+        let second = second["inputs"][0]["grantId"].as_str().unwrap();
+        assert_ne!(first, second);
+        let call = |request_id, grant_id| {
+            json!({
+                "task_id":f.task_id, "question_id":interaction, "request_id":request_id, "grant_id":grant_id
+            })
+        };
+        assert_eq!(f.rpc(ANSWER, call("old", first))["result"]["isError"], true);
+        assert_eq!(f.ask(question.clone())["status"], "pending");
+        let result = f.rpc_over_loopback(ANSWER, call("new", second));
+        assert_eq!(
+            result["result"]["structuredContent"]["resolved"], true,
+            "{result}"
+        );
+        assert!(!result.to_string().contains("owner-created private marker"));
+        assert_eq!(f.ask(question)["response"], response);
+        assert_eq!(
+            f.rpc(ANSWER, call("new", second))["result"]["structuredContent"]["idempotent_replay"],
+            true
+        );
+        f.remove();
+    }
+
+    #[test]
+    fn standing_file_decline_cannot_approve_or_decline_opaque_commands() {
+        let f = Fixture::new();
+        let turn = "fixture-turn";
+        f.control.set_app_server_turn(turn.into());
+        let approval = |tool: &str, run_id: &str| {
+            f.service
+                .create_app_server_approval(
+                    &f.control,
+                    turn,
+                    crate::CreateApprovalRequest {
+                        task_id: f.task_id.clone(),
+                        provider: "codex".into(),
+                        run_id: run_id.into(),
+                        tool: tool.into(),
+                        summary: "Fixture request".into(),
+                        detail: String::new(),
+                        risk: "medium".into(),
+                        raw_input: None,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let file = approval("File change", "file");
+        let command = approval("Command execution", "command");
+        let call = |interaction: &str, request_id: &str, decision: &str| {
+            json!({
+                "task_id":f.task_id, "approval_id":interaction, "request_id":request_id, "decision":decision
+            })
+        };
+        assert_eq!(
+            f.rpc(RESOLVE, call(&file.id, "missing-opt-in", "deny"))["result"]["isError"],
+            true
+        );
+        let store = &f.service.external_mcp_store;
+        let config = store.projection().unwrap();
+        let mut input = config.clients[0].grant.clone();
+        input.can_decline_file_changes = true;
+        store
+            .update_client(&config.settings.revision, &f.client_id, input, now())
+            .unwrap();
+        assert_eq!(
+            f.rpc(RESOLVE, call(&file.id, "positive", "approve_once"))["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            f.rpc(RESOLVE, call(&command.id, "opaque", "deny"))["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            f.rpc(RESOLVE, call(&file.id, "safe-decline", "deny"))["result"]["structuredContent"]["resolved"],
+            true
+        );
+        assert_eq!(
+            f.service.wait_for_approval(&file.id, || true).unwrap(),
+            ApprovalDecision::Deny
+        );
+        assert_eq!(
+            f.service
+                .snapshot()
+                .unwrap()
+                .approval_requests
+                .iter()
+                .find(|row| row.id == command.id)
+                .unwrap()
+                .status,
+            "pending"
+        );
+        f.remove();
     }
 }

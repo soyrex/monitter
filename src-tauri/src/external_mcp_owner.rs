@@ -109,6 +109,7 @@ pub(crate) fn invoke(
                     "preset",
                     "canAnswerQuestions",
                     "canResolveApprovals",
+                    "canDeclineFileChanges",
                     "allowPermanentRules",
                     "allowedAgentIds",
                     "allowedSandboxes",

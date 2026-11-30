@@ -285,6 +285,7 @@ mod tests {
                         preset,
                         can_answer_questions: false,
                         can_resolve_approvals: false,
+                        can_decline_file_changes: false,
                         allow_permanent_rules: false,
                         allowed_agent_ids: Some(vec![agent_id.clone()]),
                         allowed_sandboxes: Some(vec!["read-only".into()]),

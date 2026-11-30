@@ -116,7 +116,7 @@ mod tests {
         let mut settings = projection.settings;
         settings.enabled = true; settings.relay_rendezvous_enabled = true;
         let projection = store.save_settings(&settings.revision.clone(), settings).unwrap();
-        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
+        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, can_decline_file_changes:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
         let result = store.create_client(&projection.settings.revision, input, 1).unwrap();
         let id = result.config.clients[0].id.clone();
         (root, store, id, result.token)
@@ -230,7 +230,7 @@ mod relay_lifecycle_tests {
         let store = ExternalMcpStore::open(&root).unwrap();
         let mut settings = store.projection().unwrap().settings; settings.enabled = true; settings.relay_rendezvous_enabled = true;
         let config = store.save_settings(&settings.revision.clone(), settings).unwrap();
-        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
+        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, can_decline_file_changes:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
         let created = store.create_client(&config.settings.revision, input, 1).unwrap();
         let id = created.config.clients[0].id.clone();
         let server_id = PairingIdentity::generate().unwrap();
@@ -285,7 +285,7 @@ mod direct_lifecycle_tests {
         let store = Arc::new(ExternalMcpStore::open(&root).unwrap());
         let mut settings = store.projection().unwrap().settings; settings.enabled = true; settings.relay_rendezvous_enabled = true;
         let config = store.save_settings(&settings.revision.clone(), settings).unwrap();
-        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
+        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, can_decline_file_changes:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
         let created = store.create_client(&config.settings.revision, input, 1).unwrap();
         let id = created.config.clients[0].id.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -363,7 +363,7 @@ mod mock_relay_socket_tests {
         let store = Arc::new(ExternalMcpStore::open(&root).unwrap());
         let mut settings = store.projection().unwrap().settings; settings.enabled = true; settings.relay_rendezvous_enabled = true;
         let config = store.save_settings(&settings.revision.clone(), settings).unwrap();
-        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
+        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, can_decline_file_changes:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
         let created = store.create_client(&config.settings.revision, input, 1).unwrap();
         let id = created.config.clients[0].id.clone();
         let host_id = PairingIdentity::generate().unwrap(); let pin = host_id.public_key().unwrap();

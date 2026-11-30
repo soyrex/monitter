@@ -1,6 +1,6 @@
 //! Narrow projections for external MCP. The caller must authenticate the current
 //! grant on every call; a previously authenticated client is not a lease.
-use crate::external_mcp_interactions::project_interaction;
+use crate::external_mcp_interactions::project_for_client;
 use crate::external_mcp_store::{ExternalMcpClient, ExternalMcpPreset};
 use crate::external_mcp_tasks::{self, project_allowed, ExternalTaskSource};
 use crate::model::{Snapshot, Task};
@@ -312,9 +312,9 @@ pub(crate) fn dispatch_read(
             let pending = snapshot.approval_requests.iter()
                 .filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str()));
             let approvals: Vec<_> = pending.clone().filter(|a| a.input.is_none())
-                .map(project_interaction).collect();
+                .map(|a| project_for_client(service, client, a)).collect();
             let inputs: Vec<_> = pending.filter(|a| a.input.is_some())
-                .map(project_interaction).collect();
+                .map(|a| project_for_client(service, client, a)).collect();
             let plans: Vec<_> = snapshot
                 .work_plans
                 .iter()
@@ -425,7 +425,7 @@ pub(crate) fn dispatch_read(
                 .collect();
             let mut interactions: Vec<_> = snapshot.approval_requests.iter()
                 .filter(|a| a.status == "pending" && visible.contains(a.task_id.as_str()))
-                .take(101).map(project_interaction).collect();
+                .take(101).map(|a| project_for_client(service, client, a)).collect();
             let has_more = interactions.len() > 100;
             interactions.truncate(100);
             Ok(json!({"interactions":interactions, "hasMore":has_more}))
@@ -474,9 +474,9 @@ pub(crate) fn dispatch_read(
             let pending = snapshot.approval_requests.iter()
                 .filter(|a| a.task_id == id && a.status == "pending");
             let approvals: Vec<_> = pending.clone().filter(|a| a.input.is_none())
-                .map(project_interaction).collect();
+                .map(|a| project_for_client(service, client, a)).collect();
             let inputs: Vec<_> = pending.filter(|a| a.input.is_some())
-                .map(project_interaction).collect();
+                .map(|a| project_for_client(service, client, a)).collect();
             let events: Vec<_> = snapshot
                 .events
                 .iter()
@@ -847,6 +847,7 @@ mod tests {
             preset: ExternalMcpPreset::ReadOnly,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,
@@ -1063,7 +1064,7 @@ pub(crate) fn wait_for_task(
         let approvals: Vec<_> = pending
             .iter()
             .filter(|a| a.input.is_none())
-            .map(|a| project_interaction(a))
+            .map(|a| project_for_client(service, &client, a))
             .collect();
         if !approvals.is_empty() {
             return Ok(Some(
@@ -1073,7 +1074,7 @@ pub(crate) fn wait_for_task(
         let inputs: Vec<_> = pending
             .iter()
             .filter(|a| a.input.is_some())
-            .map(|a| project_interaction(a))
+            .map(|a| project_for_client(service, &client, a))
             .collect();
         if !inputs.is_empty() {
             return Ok(Some(
@@ -1192,6 +1193,7 @@ mod wait_tests {
             preset: ExternalMcpPreset::TaskRunner,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,

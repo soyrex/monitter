@@ -265,6 +265,7 @@ fn packaged_mode_c_bridge_enrolls_uses_relay_then_upgrades_to_direct() {
                 preset: ExternalMcpPreset::ReadOnly,
                 can_answer_questions: false,
                 can_resolve_approvals: false,
+                can_decline_file_changes: false,
                 allow_permanent_rules: false,
                 allowed_agent_ids: None,
                 allowed_sandboxes: None,

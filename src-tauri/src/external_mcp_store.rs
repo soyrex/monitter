@@ -38,6 +38,8 @@ pub struct ExternalMcpClient {
     pub preset: ExternalMcpPreset,
     pub can_answer_questions: bool,
     pub can_resolve_approvals: bool,
+    #[serde(default)]
+    pub can_decline_file_changes: bool,
     pub allow_permanent_rules: bool,
     pub allowed_agent_ids: Option<Vec<String>>,
     pub allowed_sandboxes: Option<Vec<String>>,
@@ -97,6 +99,8 @@ pub struct ExternalMcpClientInput {
     pub preset: ExternalMcpPreset,
     pub can_answer_questions: bool,
     pub can_resolve_approvals: bool,
+    #[serde(default)]
+    pub can_decline_file_changes: bool,
     pub allow_permanent_rules: bool,
     pub allowed_agent_ids: Option<Vec<String>>,
     pub allowed_sandboxes: Option<Vec<String>>,
@@ -141,6 +145,7 @@ impl ExternalMcpClient {
                 preset: self.preset,
                 can_answer_questions: self.can_answer_questions,
                 can_resolve_approvals: self.can_resolve_approvals,
+                can_decline_file_changes: self.can_decline_file_changes,
                 allow_permanent_rules: self.allow_permanent_rules,
                 allowed_agent_ids: self.allowed_agent_ids.clone(),
                 allowed_sandboxes: self.allowed_sandboxes.clone(),
@@ -161,6 +166,7 @@ impl ExternalMcpClient {
         self.preset = input.preset;
         self.can_answer_questions = input.can_answer_questions;
         self.can_resolve_approvals = input.can_resolve_approvals;
+        self.can_decline_file_changes = input.can_decline_file_changes;
         self.allow_permanent_rules = input.allow_permanent_rules;
         self.allowed_agent_ids = input.allowed_agent_ids;
         self.allowed_sandboxes = input.allowed_sandboxes;
@@ -175,6 +181,9 @@ fn validate(input: &ExternalMcpClientInput) -> Result<(), String> {
     }
     if input.allow_permanent_rules && !input.can_resolve_approvals {
         return Err("permanent rules require approval permission".into());
+    }
+    if input.can_decline_file_changes && !input.can_resolve_approvals {
+        return Err("Standing file-change declines require approval permission".into());
     }
     if input.max_concurrent_tasks == Some(0) {
         return Err("max concurrent tasks must be positive".into());
@@ -314,6 +323,7 @@ impl ExternalMcpStore {
                 preset: ExternalMcpPreset::ReadOnly,
                 can_answer_questions: false,
                 can_resolve_approvals: false,
+                can_decline_file_changes: false,
                 allow_permanent_rules: false,
                 allowed_agent_ids: None,
                 allowed_sandboxes: None,
@@ -797,6 +807,7 @@ mod tests {
             preset: ExternalMcpPreset::ReadOnly,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,

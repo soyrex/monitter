@@ -1,9 +1,16 @@
 //! Owner-local external MCP controls. Tokens exist only in transient view state.
 use super::*;
 
+#[path = "interaction_review.rs"]
+mod review;
+use review::InteractionReview;
+
 pub(super) struct ExternalState {
     config: Option<Value>,
     audit: Option<Vec<Value>>,
+    review: InteractionReview,
+    #[cfg(test)]
+    test_review_commands: Option<Vec<(&'static str, Value)>>,
     busy: bool,
     error: Option<String>,
     token: Option<String>,
@@ -25,6 +32,9 @@ impl ExternalState {
         Self {
             config: None,
             audit: None,
+            review: InteractionReview::default(),
+            #[cfg(test)]
+            test_review_commands: None,
             busy: false,
             error: None,
             token: None,
@@ -70,6 +80,12 @@ impl ExtensionsPane {
         if self.external.busy {
             return;
         }
+        #[cfg(test)]
+        if let Some(commands) = self.external.test_review_commands.as_mut() {
+            commands.push((command, args));
+            cx.notify();
+            return;
+        }
         self.external.busy = true;
         self.external.error = None;
         let service = self.service.clone();
@@ -93,6 +109,19 @@ impl ExtensionsPane {
             let _ = pane.update(cx, |pane, cx| {
                 pane.external.busy = false;
                 match result {
+                    Ok(value) if command == review::READ => {
+                        pane.external.review.data = Some(value);
+                    }
+                    Ok(value) if command == review::WRITE => {
+                        pane.external.review.notice = Some(if value["granted"] == true {
+                            "Response staged for this client."
+                        } else {
+                            "Staged response revoked."
+                        });
+                        if let Some(client) = pane.external.review.client.clone() {
+                            pane.ext_review(client, cx);
+                        }
+                    }
                     Ok(value) if command == "external_mcp_read_audit" => {
                         pane.external.audit = value.as_array().cloned();
                         if pane.external.audit.is_none() {
@@ -113,6 +142,11 @@ impl ExtensionsPane {
                         pane.external.draft = None;
                     }
                     Ok(value) => {
+                        if pane.external.review.data.as_ref().is_some_and(|review| {
+                            review["revision"] != value["settings"]["revision"]
+                        }) {
+                            pane.external.review = InteractionReview::default();
+                        }
                         pane.external.config = Some(value);
                         if command == "external_mcp_update_client" {
                             pane.external.draft = None;
@@ -527,7 +561,7 @@ impl ExtensionsPane {
                 }),
             ));
         }
-        card=card.child(ui::button("external-add").label("Add client").disabled(self.external.busy).on_click(cx.listener(|p,_,window,cx|p.ext_edit(json!({"name":"","preset":"read_only","projectScope":{"mode":"allow_list","project_ids":[]},"canAnswerQuestions":false,"canResolveApprovals":false,"allowPermanentRules":false,"enabled":true,"maxConcurrentTasks":8,"publicKey":null,"expiresAt":null,"allowedAgentIds":null,"allowedSandboxes":null}),window,cx))));
+        card=card.child(ui::button("external-add").label("Add client").disabled(self.external.busy).on_click(cx.listener(|p,_,window,cx|p.ext_edit(json!({"name":"","preset":"read_only","projectScope":{"mode":"allow_list","project_ids":[]},"canAnswerQuestions":false,"canResolveApprovals":false,"canDeclineFileChanges":false,"allowPermanentRules":false,"enabled":true,"maxConcurrentTasks":8,"publicKey":null,"expiresAt":null,"allowedAgentIds":null,"allowedSandboxes":null}),window,cx))));
         for client in list(&config, "clients") {
             let id = text(&client, "id");
             let enabled = client["enabled"] == true;
@@ -587,6 +621,19 @@ impl ExtensionsPane {
                         })),
                 );
             }
+            if enabled && settings["enabled"] == true && settings["pausedAll"] != true
+                && (client["canAnswerQuestions"] == true || client["canResolveApprovals"] == true)
+            {
+                let review_client = id.clone();
+                row = row.child(ui::button(format!("external-review-{id}"))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("external-review-{id}")
+                    })
+                    .label("Review pending prompts")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(move |p, _, _, cx| p.ext_review(review_client.clone(), cx))));
+            }
             let edit = client.clone();
             row = row.child(
                 ui::button(format!("external-edit-{id}"))
@@ -635,6 +682,9 @@ impl ExtensionsPane {
                     })),
             );
             card = card.child(row);
+            if self.external.review.client.as_deref() == Some(&id) {
+                card = card.child(self.render_interaction_review(palette, cx));
+            }
         }
         if let Some(draft) = self.external.draft.clone() {
             card = card.child(ui::field(
@@ -728,8 +778,9 @@ impl ExtensionsPane {
                     palette,
                 ));
             for (key, label) in [
-                ("canAnswerQuestions", "May answer questions"),
-                ("canResolveApprovals", "May resolve approvals"),
+                ("canAnswerQuestions", "May submit owner-staged answers"),
+                ("canResolveApprovals", "May submit owner-staged approvals"),
+                ("canDeclineFileChanges", "May decline Codex file changes without review"),
                 (
                     "allowPermanentRules",
                     "May create permanent approval rules — use with care",
@@ -739,9 +790,14 @@ impl ExtensionsPane {
                     Checkbox::new(format!("external-grant-{key}"))
                         .label(label)
                         .checked(draft[key] == true)
+                        .disabled(matches!(key, "canDeclineFileChanges" | "allowPermanentRules") && draft["canResolveApprovals"] != true)
                         .on_change(cx.listener(move |p, v, _, cx| {
                             if let Some(d) = &mut p.external.draft {
-                                d[key] = json!(*v)
+                                d[key] = json!(*v);
+                                if key == "canResolveApprovals" && !*v {
+                                    d["canDeclineFileChanges"] = json!(false);
+                                    d["allowPermanentRules"] = json!(false);
+                                }
                             }
                             cx.notify();
                         })),

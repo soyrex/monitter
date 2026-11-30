@@ -368,12 +368,12 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
     let (properties, required) = match name {
         "monitter_list_projects" | "monitter_list_pending_interactions" => (json!({}), vec![]),
         "monitter_answer_question" => (
-            json!({"task_id":{"type":"string"},"question_id":{"type":"string"},"response":{"type":"object","properties":{"answers":{"type":"object","additionalProperties":{"type":"object","properties":{"answers":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["answers"],"additionalProperties":false}}},"required":["answers"],"additionalProperties":false},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
-            vec!["task_id", "question_id", "response", "request_id"],
+            json!({"task_id":{"type":"string"},"question_id":{"type":"string"},"grant_id":{"type":"string"},"response":{"type":"object","properties":{"answers":{"type":"object","additionalProperties":{"type":"object","properties":{"answers":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["answers"],"additionalProperties":false}}},"required":["answers"],"additionalProperties":false},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "question_id", "request_id"],
         ),
         "monitter_resolve_approval" => (
-            json!({"task_id":{"type":"string"},"approval_id":{"type":"string"},"decision":{"type":"string","enum":["approve_once","approve_session","approve_always","deny"]},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
-            vec!["task_id", "approval_id", "decision", "request_id"],
+            json!({"task_id":{"type":"string"},"approval_id":{"type":"string"},"grant_id":{"type":"string"},"decision":{"type":"string","enum":["approve_once","approve_session","approve_always","deny"]},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "approval_id", "request_id"],
         ),
         "monitter_list_agents" => (json!({"project_id":{"type":"string"}}), vec![]),
         "monitter_get_project_overview"
@@ -446,9 +446,15 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
         // More schemas may be added only together with complete handlers.
         _ => return None,
     };
-    Some(
-        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-    )
+    let mut schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    if let Some(field) = match name {
+        "monitter_answer_question" => Some("response"),
+        "monitter_resolve_approval" => Some("decision"),
+        _ => None,
+    } {
+        schema["oneOf"] = json!([{"required":[field]},{"required":["grant_id"]}]);
+    }
+    Some(schema)
 }
 
 /// In-process entry point for future transports. Authentication is repeated
@@ -814,6 +820,7 @@ mod authenticated_tests {
             preset: ExternalMcpPreset::TaskRunner,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,
@@ -888,6 +895,7 @@ mod authenticated_tests {
             preset: ExternalMcpPreset::TaskRunner,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,
@@ -956,6 +964,7 @@ mod authenticated_tests {
             preset: ExternalMcpPreset::TaskRunner,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,
@@ -1013,6 +1022,7 @@ mod authenticated_tests {
             preset: ExternalMcpPreset::ReadOnly,
             can_answer_questions: false,
             can_resolve_approvals: false,
+            can_decline_file_changes: false,
             allow_permanent_rules: false,
             allowed_agent_ids: None,
             allowed_sandboxes: None,

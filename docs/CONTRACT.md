@@ -3772,8 +3772,20 @@ the existing owner surfaces.
 `monitter_answer_question({task_id, question_id, response, request_id})` uses the
 native question response format. `monitter_resolve_approval({task_id, approval_id,
 decision, request_id})` takes a native approval decision. Both require the
-corresponding client opt-in and an exact owner grant. Saving a permanent rule
+corresponding client opt-in. Exact owner grants cover all answers and positive
+approval decisions. Saving a permanent rule
 also requires the separate permanent-rule opt-in and native exact-action scope.
+In GPUI Settings → Extensions → External MCP, open **Review pending prompts**
+under the client. The owner chooses the exact decision or enters the exact
+answers and stages them for delivery. Purchase approval and other owner-only
+decisions belong in the native chat. The selected client discovers its opaque
+`grantId` in pending interactions and submits it as `grant_id` in place of the
+response or decision. Staging a replacement invalidates the previous ID. No
+answer value is returned to the external client. A separate, default-off
+`canDeclineFileChanges` client setting permits only denial of a live, typed
+Codex file-change approval without staging an exact grant. No standing
+decision can approve commands, grant permissions, answer questions, or create
+rules.
 The owner-local GPUI command
 `external_mcp_set_interaction_grant({clientId, taskId, interactionId,
 expectedRevision, resolution})` accepts the exact question response or approval

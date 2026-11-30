@@ -8,7 +8,7 @@ use gpui_kit::{
     component::{Icon, Sizable},
 };
 #[path = "interaction_input.rs"]
-mod input;
+pub(crate) mod input;
 
 fn interaction_rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
