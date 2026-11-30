@@ -622,7 +622,14 @@ mod tests {
                 std::thread::spawn(move || s.create_client(&r, input(), 0).is_ok())
             })
             .collect();
-        assert_eq!(handles.into_iter().filter(|h| h.join().unwrap()).count(), 1);
+        assert_eq!(
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
         fs::remove_dir_all(path).unwrap();
     }
 }
