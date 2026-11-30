@@ -174,7 +174,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("SSH host is invalid or not explicitly allowed".into());
         }
     }
-    let mut url = endpoint(
+    let url = endpoint(
         &std::env::var("MONITTER_MCP_URL").unwrap_or_else(|_| "http://127.0.0.1:19439/mcp".into()),
     )?;
     let token =
@@ -182,13 +182,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !token.starts_with("mnt_ext_") || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("invalid MCP token format".into());
     }
-    let _tunnel = if let Some(host) = ssh_host {
-        let (forwarded, tunnel) = start_ssh(&host, &token)?;
-        url = forwarded;
-        Some(tunnel)
-    } else {
-        None
-    };
+    // Fail closed: the local-forward port cannot yet be bound atomically by
+    // this process and transferred to ssh. A competing local listener could
+    // receive the bearer token during the authentication probe.
+    if ssh_host.is_some() {
+        return Err(
+            "SSH transport is unavailable pending local port ownership verification".into(),
+        );
+    }
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
