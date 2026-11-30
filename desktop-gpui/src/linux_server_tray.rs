@@ -13,14 +13,15 @@ struct State {
     active_agents: Vec<String>,
     restart_pending: bool,
     restart_retryable: bool,
+    confirmation_id: Option<String>,
     busy: bool,
 }
 
 #[derive(serde::Deserialize)]
-struct Event { action: String }
+struct Event { action: String, #[serde(default)] confirmation_id: Option<String> }
 
 enum ResultMessage {
-    Begun(Result<monitter_lib::experimental_desktop::RestartStatus, String>),
+    Begun(bool, Result<monitter_lib::experimental_desktop::RestartStatus, String>),
     Polled(Result<Option<monitter_lib::experimental_desktop::RestartStatus>, String>),
     Cancelled(Result<(), String>),
     GuiRestarted(Result<(), String>),
@@ -97,7 +98,8 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    let mut state = State { kind: "state", status: "Backend running".into(), active_agents: vec![], restart_pending: false, restart_retryable: false, busy: false };
+    let mut state = State { kind: "state", status: "Backend running".into(), active_agents: vec![], restart_pending: false, restart_retryable: false, confirmation_id: None, busy: false };
+    let mut confirmation_deadline = None;
     let mut next_poll = Instant::now();
     let mut next_activity = Instant::now();
     let mut polling = true;
@@ -114,7 +116,7 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
                     });
                     if let Err(e) = result { state.status = format!("Could not open Monitter: {e}"); }
                 },
-                "quit" if !state.busy => {
+                "quit" if !state.busy && state.confirmation_id.is_none() => {
                     state.busy = true; state.status = "Saving and closing Monitter windows…".into();
                     let p = plan(&server, &gui);
                     start_worker(&tx, move || ResultMessage::Quit(p.and_then(|p| coordinated_restart::close_exact_gui(&p))));
@@ -124,10 +126,24 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
                     let p = plan(&server, &gui); let gui = gui.clone();
                     start_worker(&tx, move || ResultMessage::GuiRestarted(p.and_then(|p| coordinated_restart::close_exact_gui(&p)).and_then(|_| open_gui(&gui))));
                 }
-                "restart_when_idle" | "restart_now" if !state.busy && !state.restart_pending => {
-                    state.busy = true; state.status = "Recording restart…".into();
-                    let owner = server.clone(); let mode = if event.action == "restart_now" { RestartMode::Force } else { RestartMode::Wait };
-                    start_worker(&tx, move || ResultMessage::Begun(owner.begin_restart(mode)));
+                "restart_when_idle" | "request_restart_now" if !state.busy && !state.restart_pending => {
+                    state.busy = true;
+                    state.status = "Checking running agents…".into();
+                    let owner = server.clone();
+                    let immediate = event.action == "request_restart_now";
+                    start_worker(&tx, move || ResultMessage::Begun(immediate, owner.begin_restart(RestartMode::Wait)));
+                }
+                "confirm_restart" | "decline_restart" if !state.busy && state.confirmation_id.is_some()
+                    && state.confirmation_id == event.confirmation_id => {
+                    state.confirmation_id = None;
+                    confirmation_deadline = None;
+                    state.busy = true;
+                    let owner = server.clone();
+                    if event.action == "confirm_restart" {
+                        start_worker(&tx, move || ResultMessage::Begun(false, owner.begin_restart(RestartMode::Force)));
+                    } else {
+                        start_worker(&tx, move || ResultMessage::Cancelled(owner.cancel_restart()));
+                    }
                 }
                 "retry_restart" if !state.busy && state.restart_pending && state.restart_retryable => {
                     state.restart_retryable = false;
@@ -136,6 +152,7 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
                     next_poll = Instant::now();
                 }
                 "cancel_restart" if !state.busy && state.restart_pending => {
+                    state.confirmation_id = None; confirmation_deadline = None;
                     state.busy = true; let owner = server.clone();
                     start_worker(&tx, move || ResultMessage::Cancelled(owner.cancel_restart()));
                 }
@@ -145,7 +162,15 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
         while let Ok(result) = rx.try_recv() {
             state.busy = false;
             match result {
-                ResultMessage::Begun(Ok(status)) => { state.restart_pending = true; polling = true; state.active_agents = labels(&status); state.status = "Restart pending".into(); next_poll = Instant::now(); }
+                ResultMessage::Begun(true, Ok(status)) if !status.ready => {
+                    state.restart_pending = true;
+                    state.confirmation_id = Some(uuid::Uuid::new_v4().to_string());
+                    confirmation_deadline = Some(Instant::now() + Duration::from_secs(120));
+                    state.active_agents = labels(&status);
+                    state.status = format!("{} active agents. Waiting for restart confirmation…", status.active_agents.len());
+                    polling = false;
+                }
+                ResultMessage::Begun(_, Ok(status)) => { state.restart_pending = true; polling = true; state.active_agents = labels(&status); state.status = "Restart pending".into(); next_poll = Instant::now(); }
                 ResultMessage::Polled(Ok(Some(status))) if status.ready => {
                     state.active_agents = labels(&status); state.busy = true; state.status = "Preparing agents and windows for restart…".into();
                     let owner = server.clone(); let p = plan(&server, &gui);
@@ -176,8 +201,19 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
                     state.status = format!("Restart paused: {error}");
                     polling = false;
                 }
-                ResultMessage::Begun(Err(e)) | ResultMessage::Cancelled(Err(e)) | ResultMessage::GuiRestarted(Err(e)) | ResultMessage::Quit(Err(e)) => { state.status = format!("Restart paused: {e}"); polling = false; }
+                ResultMessage::Begun(_, Err(e)) => {
+                    state.status = format!("Restart paused. Could not verify or prepare running agents: {e}");
+                    polling = false;
+                }
+                ResultMessage::Cancelled(Err(e)) | ResultMessage::GuiRestarted(Err(e)) | ResultMessage::Quit(Err(e)) => { state.status = format!("Restart paused: {e}"); polling = false; }
             }
+        }
+        if confirmation_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !state.busy {
+            state.confirmation_id = None;
+            confirmation_deadline = None;
+            state.busy = true;
+            let owner = server.clone();
+            start_worker(&tx, move || ResultMessage::Cancelled(owner.cancel_restart()));
         }
         if state.restart_pending && polling && !state.busy && Instant::now() >= next_poll {
             state.busy = true; next_poll = Instant::now() + Duration::from_secs(2);
@@ -198,7 +234,7 @@ mod tests {
     #[test]
     fn serialized_state_fits_helper_limit_for_escaped_input() {
         let state = State { kind: "state", status: "\u{1}".repeat(10000),
-            active_agents: vec!["\u{1}".repeat(10000); 1000], restart_pending: true, restart_retryable: false, busy: false };
+            active_agents: vec!["\u{1}".repeat(10000); 1000], restart_pending: true, restart_retryable: false, confirmation_id: None, busy: false };
         let line = serialize_state(&state).unwrap();
         assert!(line.len() < 64 * 1024);
         let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();

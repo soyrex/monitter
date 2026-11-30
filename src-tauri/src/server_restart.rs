@@ -104,6 +104,9 @@ impl Service {
             .restart_mode
             .lock()
             .map_err(|_| "Restart lock failed.")?;
+        if matches!((*pending, mode), (Some(RestartMode::Force), _) | (Some(RestartMode::Wait), RestartMode::Wait)) {
+            return Err("A server restart is already pending.".into());
+        }
         let agents = self.restart_agents_locked()?;
         if mode == RestartMode::Force {
             let intent = Intent {
@@ -362,6 +365,7 @@ mod tests {
     fn wait_fences_admission_and_reservation_until_cancelled() {
         let (dir, service, task) = fixture();
         assert!(service.begin_restart(RestartMode::Wait).unwrap().ready);
+        assert!(service.begin_restart(RestartMode::Wait).is_err());
         assert!(service
             .mutate(Some(task.clone()), |snapshot| {
                 snapshot
@@ -404,7 +408,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        assert!(!service.begin_restart(RestartMode::Wait).unwrap().ready);
         let status = service.begin_restart(RestartMode::Force).unwrap();
+        assert!(service.begin_restart(RestartMode::Wait).is_err());
+        assert!(service.begin_restart(RestartMode::Force).is_err());
         assert!(status.ready);
         assert_eq!(status.active_agents.len(), 1);
         let intent: Intent =

@@ -10,6 +10,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPointer>
 #include <QSocketNotifier>
 #include <QSystemTrayIcon>
 #include <QStringList>
@@ -68,8 +69,7 @@ public:
         restartWindow = menu.addAction(QStringLiteral("Restart window"), [&] { send("restart_gui"); });
         restartIdle = menu.addAction(QStringLiteral("Restart Monitter when agents finish"), [&] { send("restart_when_idle"); });
         restartNow = menu.addAction(QStringLiteral("Restart Monitter now…"), [&] {
-            if (confirm(QStringLiteral("Restart Monitter now?"),
-                        QStringLiteral("This will interrupt running agents. Sessions will resume where supported.")) && restartNow->isEnabled()) send("restart_now");
+            send("request_restart_now");
         });
         retry = menu.addAction(QStringLiteral("Retry pending restart"), [&] { send("retry_restart"); });
         cancel = menu.addAction(QStringLiteral("Cancel pending restart"), [&] { send("cancel_restart"); });
@@ -108,24 +108,49 @@ public:
         restartWindow->setEnabled(!busy && !pending);
         restartIdle->setEnabled(!busy && !pending);
         restartNow->setEnabled(!busy && !pending);
-        quit->setEnabled(!busy);
+        const QString request = state.value(QStringLiteral("confirmationId")).toString();
+        quit->setEnabled(!busy && request.isEmpty());
         const bool retryable = state.value(QStringLiteral("restartRetryable")).toBool(false);
         retry->setVisible(pending && retryable);
         retry->setEnabled(!busy && pending && retryable);
         cancel->setEnabled(!busy && pending);
+        if (request == confirmationId) return;
+        confirmationId = request;
+        if (restartPrompt) restartPrompt->close();
+        if (request.isEmpty()) return;
+
+        auto answer = [this, request](bool accepted) {
+            if (confirmationId == request)
+                send(accepted ? "confirm_restart" : "decline_restart", request);
+        };
+        if (confirmation) { answer(confirmation()); return; }
+        restartPrompt = new QMessageBox(QMessageBox::Warning, QStringLiteral("Restart Monitter now?"),
+            QStringLiteral("Running agents will be interrupted. Sessions will resume where supported."),
+            QMessageBox::Yes | QMessageBox::Cancel);
+        restartPrompt->setDefaultButton(QMessageBox::Cancel);
+        restartPrompt->setAttribute(Qt::WA_DeleteOnClose);
+        QObject::connect(restartPrompt.data(), &QDialog::finished, [answer](int result) { answer(result == QMessageBox::Yes); });
+        restartPrompt->open();
     }
 
     bool smokeTest() {
         QStringList emitted;
         if (open->isEnabled() || restartWindow->isEnabled() || restartIdle->isEnabled() || restartNow->isEnabled() || quit->isEnabled() || cancel->isEnabled()) return false;
         update(QJsonObject{{"busy", false}});
-        sink = [&](const char *action) { emitted << QString::fromLatin1(action); };
+        sink = [&](const char *action, const QString &request) { emitted << QString::fromLatin1(action) + request; };
         confirmation = [] { return false; };
         restartNow->trigger(); quit->trigger();
-        if (!emitted.isEmpty()) return false;
+        if (emitted != QStringList({"request_restart_now"})) return false;
+        update(QJsonObject{{"busy", false}, {"restartPending", true}, {"confirmationId", "first"}});
+        if (emitted.last() != "decline_restartfirst") return false;
+        confirmation = [] { return true; };
+        update(QJsonObject{{"busy", false}, {"restartPending", true}, {"confirmationId", "second"}});
+        if (emitted.last() != "confirm_restartsecond") return false;
+        update(QJsonObject{{"busy", false}});
+        emitted.clear();
         confirmation = [] { return true; };
         open->trigger(); restartNow->trigger(); quit->trigger(); restartWindow->trigger(); restartIdle->trigger();
-        if (emitted != QStringList({"open", "restart_now", "quit", "restart_gui", "restart_when_idle"})) return false;
+        if (emitted != QStringList({"open", "request_restart_now", "quit", "restart_gui", "restart_when_idle"})) return false;
         update(QJsonObject{{"type", "state"}, {"busy", true}, {"restartPending", true}});
         if (open->isEnabled() || restartWindow->isEnabled() || restartIdle->isEnabled() || restartNow->isEnabled() || quit->isEnabled() || cancel->isEnabled()) return false;
         update(QJsonObject{{"type", "state"}, {"busy", false}, {"restartPending", true}, {"activeAgents", QJsonArray{"Agent & one"}}});
@@ -139,9 +164,11 @@ public:
         return emitted.last() == "cancel_restart";
     }
 private:
-    void send(const char *action) {
-        if (sink) { sink(action); return; }
-        const QByteArray line = QJsonDocument(QJsonObject{{QStringLiteral("action"), QString::fromLatin1(action)}}).toJson(QJsonDocument::Compact) + '\n';
+    void send(const char *action, const QString &request = {}) {
+        if (sink) { sink(action, request); return; }
+        QJsonObject event{{QStringLiteral("action"), QString::fromLatin1(action)}};
+        if (!request.isEmpty()) event.insert(QStringLiteral("confirmation_id"), request);
+        const QByteArray line = QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
         if (std::fwrite(line.constData(), 1, static_cast<size_t>(line.size()), stdout) != static_cast<size_t>(line.size()) || std::fflush(stdout) != 0)
             QApplication::quit();
     }
@@ -154,7 +181,9 @@ private:
     QAction *open = nullptr, *status = nullptr, *restartWindow = nullptr, *restartIdle = nullptr, *restartNow = nullptr, *retry = nullptr, *cancel = nullptr, *quit = nullptr;
     QMenu *agents = nullptr;
     bool smokeMode;
-    std::function<void(const char *)> sink;
+    QString confirmationId;
+    QPointer<QMessageBox> restartPrompt;
+    std::function<void(const char *, const QString &)> sink;
     std::function<bool()> confirmation;
 };
 

@@ -185,7 +185,7 @@ def main():
             restarted_window = int(lines(root/'guis')[-1])
             hold = root/'hold-close'
             hold.touch()
-            send(root, pid, 'restart_when_idle')
+            send(root, pid, 'request_restart_now')
             def retry_available():
                 states = [json.loads(line.split(' ', 1)[1]) for line in lines(root/'states')
                           if line.startswith(f"{pid} ")]
@@ -204,7 +204,7 @@ def main():
             assert replacement != pid and assert_owned(replacement, server, profile)
             wait_for('restart completion receipt', lambda: any('"Complete"' in p.read_text() for p in profile.glob('restart-*.receipt.json')), 45)
             assert proc.wait(timeout=5) == 0
-            print('PASS: idle restart starts a fresh backend and reopens GUI')
+            print('PASS: Restart Monitter now on an idle backend completes without confirmation')
             restarted_gui = int(lines(root/'guis')[-1])
             wait_ready(root, replacement)
             send(root, replacement, 'quit')

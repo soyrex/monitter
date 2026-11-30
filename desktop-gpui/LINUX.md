@@ -98,6 +98,9 @@ The menu provides Open Monitter, running-agent status, Restart window, Restart
 Monitter when agents finish, Restart Monitter now, Cancel pending restart, and
 Quit Monitter. Open focuses the existing window through Hyprland or opens the
 GUI if closed. Restart window saves and closes the GUI without stopping agents.
+Restart Monitter now checks for active turns while pausing admission. An idle backend
+restarts immediately. With active agents, the tray asks before interrupting them.
+Cancelling or letting the two-minute confirmation expire releases admission.
 Full restart uses the backend's existing restart journal; waiting pauses new turns
 until current agents finish, while the confirmed immediate option interrupts them
 and requests resumption where supported. Quit also requires confirmation.
