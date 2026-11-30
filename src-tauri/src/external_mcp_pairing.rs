@@ -327,3 +327,81 @@ mod direct_lifecycle_tests {
         drop(client); worker.join().unwrap(); drop(requests); drop(store); std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod mock_relay_socket_tests {
+    use super::*;
+    use crate::external_mcp_remote::{RelayClient, RelayServer};
+    use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+    use crate::pairing_crypto::PairingIdentity;
+    use serde_json::{json, Value};
+    use std::{net::{TcpListener, TcpStream}, sync::{Arc, mpsc}, time::Duration};
+    use tungstenite::{Message, WebSocket};
+    fn read(ws: &mut WebSocket<TcpStream>) -> Value { match ws.read().unwrap() { Message::Text(v) => serde_json::from_str(&v).unwrap(), v => panic!("unexpected {v:?}") } }
+    fn write(ws: &mut WebSocket<TcpStream>, v: &Value) { ws.send(Message::Text(v.to_string().into())).unwrap(); }
+    #[test]
+    fn disposable_relay_socket_pairing_and_authorized_rpc() {
+        let root = std::env::temp_dir().join(format!("mock-relay-pair-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(ExternalMcpStore::open(&root).unwrap());
+        let mut settings = store.projection().unwrap().settings; settings.enabled = true; settings.relay_rendezvous_enabled = true;
+        let config = store.save_settings(&settings.revision.clone(), settings).unwrap();
+        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
+        let created = store.create_client(&config.settings.revision, input, 1).unwrap();
+        let id = created.config.clients[0].id.clone();
+        let host_id = PairingIdentity::generate().unwrap(); let pin = host_id.public_key().unwrap();
+        let client_id = PairingIdentity::generate().unwrap();
+        let expected_client_key = client_id.public_key().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap(); let addr = listener.local_addr().unwrap();
+        let mock = std::thread::spawn(move || {
+            let (host, _) = listener.accept().unwrap(); let mut host = tungstenite::accept(host).unwrap();
+            let (client, _) = listener.accept().unwrap(); let mut client = tungstenite::accept(client).unwrap();
+            assert_eq!(read(&mut host)["role"], "desktop"); assert_eq!(read(&mut client)["role"], "mobile");
+            for ws in [&mut host, &mut client] { write(ws, &json!({"type":"joined"})); write(ws, &json!({"type":"peer"})); }
+            for from_host in [true,false,true,false,false,true,false,true] {
+                let frame = if from_host { read(&mut host) } else { read(&mut client) };
+                assert!(matches!(frame["type"].as_str(), Some("hello"|"secure")));
+                if from_host { write(&mut client, &frame); } else { write(&mut host, &frame); }
+            }
+        });
+        let connect = || { let stream = TcpStream::connect(addr).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); tungstenite::client(format!("ws://{addr}/relay"), stream).unwrap().0 };
+        let mut host_socket = connect(); let mut client_socket = connect();
+        write(&mut host_socket, &RelayServer::join("AAAAAAAAAAAAAAAAAAAAAAAA"));
+        write(&mut client_socket, &RelayClient::join("AAAAAAAAAAAAAAAAAAAAAAAA"));
+        let (evidence_send, evidence_recv) = mpsc::channel();
+        let (approved_send, approved_recv) = mpsc::channel::<()>();
+        let host_store = store.clone(); let expected_token = created.token.clone();
+        let host = std::thread::spawn(move || {
+            let mut state = RelayServer::new(&host_id).unwrap();
+            let mut auth = |key: &str, id: &str, token: &str| {
+                host_store.authenticate(token, 20)?.filter(|c| c.id == id && c.public_key.as_deref() == Some(key)).ok_or("denied")?; Ok(token.to_owned())
+            };
+            let mut dispatch = |token: &str, req: &Value| {
+                if token != expected_token { return Err("denied".into()); }
+                host_store.authenticate(token, 20)?.filter(|client| client.public_key.as_deref() == Some(expected_client_key.as_str())).ok_or("revoked")?; Ok(Some(req.clone()))
+            };
+            for index in 0..6 {
+                let incoming = read(&mut host_socket);
+                if let Some(reply) = state.on_frame(&incoming, &mut auth, &mut dispatch).unwrap() { write(&mut host_socket, &reply); }
+                if index == 3 {
+                    evidence_send.send(PeerEvidence::from_session(state.session()).unwrap()).unwrap();
+                    approved_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+        });
+        let mut client = RelayClient::new(client_id, pin).unwrap();
+        for _ in 0..4 { let incoming = read(&mut client_socket); if let Some(reply) = client.on_frame(&incoming).unwrap() { write(&mut client_socket, &reply); } }
+        let evidence = evidence_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(client.verification(), Some(evidence.verification.as_str()));
+        let pending = PairingRequests::default();
+        // A synthetic owner holds the fixture token; no production token storage is implied.
+        let req = pending.begin(&store, &evidence, &id, &created.token, 10).unwrap();
+        pending.approve(&store, &req.id, &req.verification, &created.config.settings.revision, 11).unwrap();
+        approved_send.send(()).unwrap();
+        write(&mut client_socket, &client.seal(&json!({"type":"auth","clientId":id,"token":created.token})).unwrap());
+        assert_eq!(client.on_frame(&read(&mut client_socket)).unwrap().unwrap()["type"], "authenticated");
+        write(&mut client_socket, &client.seal(&json!({"type":"rpc","request":{"method":"ping"}})).unwrap());
+        assert_eq!(client.on_frame(&read(&mut client_socket)).unwrap().unwrap()["response"]["method"], "ping");
+        host.join().unwrap(); mock.join().unwrap(); drop(store); std::fs::remove_dir_all(root).unwrap();
+    }
+}
