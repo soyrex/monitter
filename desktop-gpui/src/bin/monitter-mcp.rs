@@ -308,6 +308,11 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains("authorization: bearer mnt_ext_fixture")
             );
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("mcp-protocol-version: 2025-06-18")
+            );
             let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
             write!(
                 stream,
