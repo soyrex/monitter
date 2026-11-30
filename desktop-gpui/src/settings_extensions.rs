@@ -1,4 +1,5 @@
 //! Native editor for the private MCP and managed-skill configuration.
+mod external_mcp;
 use crate::design::{Palette, ui_scaled_px as px};
 use crate::settings::settings_design as ui;
 use futures::channel::oneshot;
@@ -84,6 +85,7 @@ pub struct ExtensionsPane {
     skill_content: Entity<TextareaState>,
     import_json: Entity<TextareaState>,
     paste_open: bool,
+    external: external_mcp::ExternalState,
 }
 
 impl ExtensionsPane {
@@ -94,6 +96,7 @@ impl ExtensionsPane {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            external: external_mcp::ExternalState::new(window, cx),
             service,
             snapshot: snapshot.clone(),
             config: None,
@@ -401,6 +404,7 @@ impl ExtensionsPane {
         if let Some(notice) = &self.notice {
             panel = panel.child(div().text_color(rgb(palette.accent)).child(notice.clone()));
         }
+        panel = panel.child(self.render_external(palette, cx));
         if self.config.is_none() {
             if self.busy {
                 panel = panel.child(

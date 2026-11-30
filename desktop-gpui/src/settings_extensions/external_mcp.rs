@@ -1,0 +1,638 @@
+//! Owner-local external MCP controls. Tokens exist only in transient view state.
+use super::*;
+
+pub(super) struct ExternalState {
+    config: Option<Value>,
+    audit: Vec<Value>,
+    busy: bool,
+    error: Option<String>,
+    token: Option<String>,
+    draft: Option<Value>,
+    name: Entity<InputState>,
+    projects: Entity<TextareaState>,
+    agents: Entity<TextareaState>,
+    sandboxes: Entity<TextareaState>,
+    max_tasks: Entity<InputState>,
+    ssh_hint: Entity<InputState>,
+}
+impl ExternalState {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<ExtensionsPane>) -> Self {
+        Self {
+            config: None,
+            audit: vec![],
+            busy: false,
+            error: None,
+            token: None,
+            draft: None,
+            name: cx.new(|cx| InputState::new(window, cx).placeholder("Client name")),
+            projects: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("One project ID per line")),
+            agents: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("One agent ID per line")),
+            sandboxes: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("One sandbox per line")),
+            max_tasks: cx.new(|cx| InputState::new(window, cx).placeholder("8")),
+            ssh_hint: cx.new(|cx| InputState::new(window, cx).placeholder("user@host")),
+        }
+    }
+}
+fn ids(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+impl ExtensionsPane {
+    fn ext_call(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
+        if self.external.busy {
+            return;
+        }
+        self.external.busy = true;
+        self.external.error = None;
+        let service = self.service.clone();
+        let (tx, rx) = oneshot::channel();
+        if let Err(e) = thread::Builder::new()
+            .name("gpui-external-mcp-settings".into())
+            .stack_size(STACK)
+            .spawn(move || {
+                let _ = tx.send(service.invoke(command, args));
+            })
+        {
+            self.external.busy = false;
+            self.external.error = Some(e.to_string());
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |pane, cx| {
+            let result = rx
+                .await
+                .unwrap_or_else(|_| Err("External MCP settings worker stopped.".into()));
+            let _ = pane.update(cx, |pane, cx| {
+                pane.external.busy = false;
+                match result {
+                    Ok(value) if command == "external_mcp_read_audit" => {
+                        pane.external.audit = value.as_array().cloned().unwrap_or_default()
+                    }
+                    Ok(value)
+                        if command == "external_mcp_create_client"
+                            || command == "external_mcp_rotate_token" =>
+                    {
+                        pane.external.token = value
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        pane.external.config = value.get("config").cloned();
+                        pane.external.draft = None;
+                    }
+                    Ok(value) => {
+                        pane.external.config = Some(value);
+                        if command == "external_mcp_update_client" {
+                            pane.external.draft = None;
+                        }
+                    }
+                    Err(error) => pane.external.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn ext_revision(&self) -> String {
+        self.external
+            .config
+            .as_ref()
+            .map(|v| text(&v["settings"], "revision"))
+            .unwrap_or_default()
+    }
+    fn ext_patch(&mut self, patch: Value, cx: &mut Context<Self>) {
+        self.ext_call(
+            "external_mcp_save_settings",
+            json!({"expectedRevision":self.ext_revision(),"patch":patch}),
+            cx,
+        );
+    }
+    fn ext_edit(&mut self, client: Value, window: &mut Window, cx: &mut Context<Self>) {
+        Self::set_field(&self.external.name, text(&client, "name"), window, cx);
+        Self::set_area(
+            &self.external.projects,
+            lines(&client["projectScope"], "project_ids"),
+            window,
+            cx,
+        );
+        Self::set_area(
+            &self.external.agents,
+            lines(&client, "allowedAgentIds"),
+            window,
+            cx,
+        );
+        Self::set_area(
+            &self.external.sandboxes,
+            lines(&client, "allowedSandboxes"),
+            window,
+            cx,
+        );
+        Self::set_field(
+            &self.external.max_tasks,
+            client["maxConcurrentTasks"]
+                .as_u64()
+                .unwrap_or(8)
+                .to_string(),
+            window,
+            cx,
+        );
+        self.external.draft = Some(client);
+        self.external.token = None;
+        cx.notify();
+    }
+    fn ext_save(&mut self, cx: &mut Context<Self>) {
+        let Some(mut draft) = self.external.draft.clone() else {
+            return;
+        };
+        let name = self.external.name.read(cx).value().trim().to_owned();
+        let max = self.external.max_tasks.read(cx).value().parse::<u32>();
+        if name.is_empty() || !matches!(max, Ok(1..=1000)) {
+            self.external.error =
+                Some("Enter a name and a concurrency limit from 1 to 1000.".into());
+            cx.notify();
+            return;
+        }
+        let id = text(&draft, "id");
+        draft["name"] = json!(name);
+        for key in [
+            "id",
+            "tokenPrefix",
+            "createdAt",
+            "updatedAt",
+            "lastUsedAt",
+            "lastTransport",
+        ] {
+            if let Some(object) = draft.as_object_mut() {
+                object.remove(key);
+            }
+        }
+        if draft["projectScope"]["mode"] != "all_projects" {
+            draft["projectScope"] = json!({"mode":"allow_list","project_ids":ids(&self.external.projects.read(cx).value())});
+        }
+        let agents = ids(&self.external.agents.read(cx).value());
+        let sandboxes = ids(&self.external.sandboxes.read(cx).value());
+        draft["allowedAgentIds"] = if agents.is_empty() {
+            Value::Null
+        } else {
+            json!(agents)
+        };
+        draft["allowedSandboxes"] = if sandboxes.is_empty() {
+            Value::Null
+        } else {
+            json!(sandboxes)
+        };
+        draft["maxConcurrentTasks"] = json!(max.unwrap());
+        if id.is_empty() {
+            self.ext_call(
+                "external_mcp_create_client",
+                json!({"expectedRevision":self.ext_revision(),"input":draft}),
+                cx,
+            );
+        } else {
+            self.ext_call(
+                "external_mcp_update_client",
+                json!({"expectedRevision":self.ext_revision(),"clientId":id,"patch":draft}),
+                cx,
+            );
+        }
+    }
+    pub(super) fn render_external(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut card = ui::card(
+            "External MCP Server",
+            "Owner-managed access for external clients.",
+            palette,
+        )
+        .gap(px(ui::FIELD_GAP));
+        if let Some(error) = &self.external.error {
+            card = card.child(ui::error(error.clone(), palette));
+        }
+        if self.external.config.is_none() {
+            return card
+                .child(
+                    ui::button("external-load")
+                        .label("Load External MCP settings")
+                        .disabled(self.external.busy)
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.ext_call("external_mcp_get_config", json!({}), cx)
+                        })),
+                )
+                .into_any_element();
+        }
+        let config = self.external.config.clone().unwrap();
+        let settings = &config["settings"];
+        for (key, label) in [
+            ("enabled", "Enable External MCP"),
+            ("pausedAll", "Pause all clients"),
+            ("relayRendezvousEnabled", "Remote rendezvous (E2EE)"),
+        ] {
+            let checked = settings[key] == true;
+            card = card.child(
+                Checkbox::new(format!("external-{key}"))
+                    .label(label)
+                    .checked(checked)
+                    .disabled(self.external.busy)
+                    .on_change(cx.listener(move |p, v, _, cx| {
+                        p.ext_patch(json!({(key):*v}), cx);
+                    })),
+            );
+        }
+        card = card.child(super::note(
+            format!(
+                "Loopback port: {} · Direct WebSocket port: {}",
+                settings["port"], settings["directWsPort"]
+            ),
+            palette,
+        ));
+        card = card
+            .child(ui::field(
+                "SSH host hint",
+                "Shared only within the encrypted rendezvous.",
+                ui::input(&self.external.ssh_hint, palette).aria_label("SSH host hint"),
+                palette,
+            ))
+            .child(
+                ui::button("external-save-ssh")
+                    .label("Save SSH hint")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        let value = p.external.ssh_hint.read(cx).value().trim().to_string();
+                        p.ext_patch(
+                            json!({"sshHint":if value.is_empty(){None}else{Some(value)}}),
+                            cx,
+                        );
+                    })),
+            );
+        card = card.child(
+            ui::button("external-refresh")
+                .label("Refresh")
+                .disabled(self.external.busy)
+                .on_click(
+                    cx.listener(|p, _, _, cx| p.ext_call("external_mcp_get_config", json!({}), cx)),
+                ),
+        );
+        card = card.child(super::note(
+            format!(
+                "Current SSH hint: {}",
+                settings["sshHint"].as_str().unwrap_or("None")
+            ),
+            palette,
+        ));
+        let transport = &config["transport"];
+        if let Some(pin) = transport["pin"].as_str() {
+            card = card.child(super::note(format!("Rendezvous PIN: {pin}"), palette));
+        }
+        if let Some(urls) = transport["directUrls"].as_array() {
+            for url in urls.iter().filter_map(Value::as_str) {
+                card = card.child(super::note(format!("Direct: {url}"), palette));
+            }
+        }
+        if transport.is_object() {
+            card = card.child(super::note(
+                if transport["connected"] == true {
+                    "Rendezvous connected"
+                } else {
+                    "Rendezvous disconnected"
+                },
+                palette,
+            ));
+            card = card.child(
+                ui::button("external-rotate-pin")
+                    .label("Rotate pairing PIN")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.ext_call(
+                            "external_mcp_relay_command",
+                            json!({"command":{"type":"rotate_pin"}}),
+                            cx,
+                        )
+                    })),
+            );
+            for pending in list(transport, "pending") {
+                let id = text(&pending, "id");
+                let sas = text(&pending, "sas");
+                let mut row = div().flex().flex_wrap().gap(px(8.)).child(format!(
+                    "Pending device: {} · Verification code: {}",
+                    id, sas
+                ));
+                if !id.is_empty() && !sas.is_empty() {
+                    let approve = id.clone();
+                    row = row.child(
+                        ui::button(format!("external-approve-{id}"))
+                            .label("Approve matching code")
+                            .disabled(self.external.busy)
+                            .on_click(cx.listener(move |p, _, _, cx| {
+                                p.ext_call(
+                                    "external_mcp_relay_command",
+                                    json!({"command":{"type":"approve_pending","id":approve}}),
+                                    cx,
+                                )
+                            })),
+                    );
+                }
+                let reject = id.clone();
+                row = row.child(
+                    ui::button(format!("external-reject-{id}"))
+                        .label("Reject")
+                        .disabled(self.external.busy)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            p.ext_call(
+                                "external_mcp_relay_command",
+                                json!({"command":{"type":"reject_pending","id":reject}}),
+                                cx,
+                            )
+                        })),
+                );
+                card = card.child(row);
+            }
+            for device in list(transport, "devices") {
+                let key = text(&device, "publicKey");
+                let name = text(&device, "name");
+                let revoke = key.clone();
+                card = card.child(
+                    div().flex().gap(px(8.)).child(name).child(
+                        ui::button(format!("external-device-revoke-{key}"))
+                            .label("Revoke device")
+                            .disabled(self.external.busy)
+                            .on_click(cx.listener(move |p, _, _, cx| {
+                                p.ext_call(
+                                    "external_mcp_relay_command",
+                                    json!({"command":{"type":"revoke_device","publicKey":revoke}}),
+                                    cx,
+                                )
+                            })),
+                    ),
+                );
+            }
+        } else {
+            card = card.child(super::note(
+                "Remote rendezvous status is unavailable.",
+                palette,
+            ));
+        }
+        card = card.child(
+            ui::button("external-audit")
+                .label("Load recent external activity")
+                .disabled(self.external.busy)
+                .on_click(cx.listener(|p, _, _, cx| {
+                    p.ext_call("external_mcp_read_audit", json!({"limit":50}), cx)
+                })),
+        );
+        for entry in &self.external.audit {
+            card = card.child(super::note(
+                format!(
+                    "{} · {} · {}",
+                    text(entry, "clientName"),
+                    text(entry, "tool"),
+                    text(entry, "outcome")
+                ),
+                palette,
+            ));
+        }
+        if let Some(token) = &self.external.token {
+            let http = json!({"url":format!("http://127.0.0.1:{}/mcp", settings["port"].as_u64().unwrap_or(19439)),"headers":{"Authorization":format!("Bearer {token}")}}).to_string();
+            let stdio =
+                json!({"command":"monitter-mcp","env":{"MONITTER_MCP_TOKEN":token}}).to_string();
+            let copy_http = http.clone();
+            let copy_stdio = stdio.clone();
+            card = card
+                .child(super::note(
+                    "Copy this token now. It will not be shown again.",
+                    palette,
+                ))
+                .child(div().child(token.clone()))
+                .child(super::note("HTTP configuration", palette))
+                .child(div().child(http))
+                .child(
+                    ui::button("external-copy-http")
+                        .label("Copy HTTP configuration")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_http.clone()))
+                        })),
+                )
+                .child(super::note("Local stdio configuration", palette))
+                .child(div().child(stdio))
+                .child(
+                    ui::button("external-copy-stdio")
+                        .label("Copy stdio configuration")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_stdio.clone()))
+                        })),
+                )
+                .child(
+                    ui::button("external-dismiss-token")
+                        .label("Done")
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.external.token = None;
+                            cx.notify();
+                        })),
+                );
+        }
+        card=card.child(ui::button("external-add").label("Add client").disabled(self.external.busy).on_click(cx.listener(|p,_,window,cx|p.ext_edit(json!({"name":"","preset":"read_only","projectScope":{"mode":"allow_list","project_ids":[]},"canAnswerQuestions":false,"canResolveApprovals":false,"allowPermanentRules":false,"enabled":true,"maxConcurrentTasks":8,"publicKey":null,"expiresAt":null,"allowedAgentIds":null,"allowedSandboxes":null}),window,cx))));
+        for client in list(&config, "clients") {
+            let id = text(&client, "id");
+            let enabled = client["enabled"] == true;
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(format!(
+                    "{} · {}… · {}",
+                    text(&client, "name"),
+                    text(&client, "tokenPrefix"),
+                    text(&client, "preset")
+                ))
+                .child(super::note(
+                    format!(
+                        "Scope: {} · {}{}{}{} · Last used: {} · {}",
+                        text(&client["projectScope"], "mode"),
+                        if client["publicKey"].is_string() {
+                            "E2EE paired "
+                        } else {
+                            ""
+                        },
+                        if client["canAnswerQuestions"] == true {
+                            "Questions "
+                        } else {
+                            ""
+                        },
+                        if client["canResolveApprovals"] == true {
+                            "Approvals "
+                        } else {
+                            ""
+                        },
+                        if client["allowPermanentRules"] == true {
+                            "Permanent rules"
+                        } else {
+                            ""
+                        },
+                        client["lastUsedAt"]
+                            .as_i64()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "Never".into()),
+                        text(&client, "lastTransport")
+                    ),
+                    palette,
+                ));
+            let edit = client.clone();
+            row = row.child(
+                ui::button(format!("external-edit-{id}"))
+                    .label("Edit")
+                    .on_click(
+                        cx.listener(move |p, _, window, cx| p.ext_edit(edit.clone(), window, cx)),
+                    ),
+            );
+            let toggle = id.clone();
+            row=row.child(ui::button(format!("external-toggle-{id}")).label(if enabled {"Pause"}else{"Resume"}).disabled(self.external.busy).on_click(cx.listener(move |p,_,_,cx|p.ext_call("external_mcp_update_client",json!({"expectedRevision":p.ext_revision(),"clientId":toggle,"patch":{"enabled":!enabled}}),cx))));
+            let rotate = id.clone();
+            row = row.child(
+                ui::button(format!("external-rotate-{id}"))
+                    .label("Rotate token")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        p.ext_call(
+                            "external_mcp_rotate_token",
+                            json!({"expectedRevision":p.ext_revision(),"clientId":rotate}),
+                            cx,
+                        )
+                    })),
+            );
+            let revoke = id.clone();
+            row = row.child(
+                ui::button(format!("external-revoke-{id}"))
+                    .label("Revoke")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        p.ext_call(
+                            "external_mcp_delete_client",
+                            json!({"expectedRevision":p.ext_revision(),"clientId":revoke}),
+                            cx,
+                        )
+                    })),
+            );
+            card = card.child(row);
+        }
+        if let Some(draft) = self.external.draft.clone() {
+            card = card.child(ui::field(
+                "Client name",
+                "",
+                ui::input(&self.external.name, palette).aria_label("Client name"),
+                palette,
+            ));
+            for (preset, label) in [
+                ("read_only", "Read only"),
+                ("task_runner", "Task runner"),
+                ("orchestrator", "Orchestrator"),
+            ] {
+                card = card.child(
+                    Checkbox::new(format!("external-preset-{preset}"))
+                        .label(label)
+                        .checked(draft["preset"] == preset)
+                        .on_change(cx.listener(move |p, v, _, cx| {
+                            if *v {
+                                if let Some(d) = &mut p.external.draft {
+                                    d["preset"] = json!(preset)
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            card = card.child(
+                Checkbox::new("external-all-projects")
+                    .label("All projects, including future projects")
+                    .checked(draft["projectScope"]["mode"] == "all_projects")
+                    .on_change(cx.listener(|p, v, _, cx| {
+                        if let Some(d) = &mut p.external.draft {
+                            d["projectScope"] = if *v {
+                                json!({"mode":"all_projects"})
+                            } else {
+                                json!({"mode":"allow_list","project_ids":[]})
+                            };
+                        }
+                        cx.notify();
+                    })),
+            );
+            if draft["projectScope"]["mode"] != "all_projects" {
+                card = card.child(ui::field(
+                    "Allowed project IDs",
+                    "One ID per line; blank grants access to no projects.",
+                    ui::textarea(&self.external.projects, palette)
+                        .aria_label("Allowed project IDs")
+                        .h(px(72.)),
+                    palette,
+                ));
+            }
+            card = card
+                .child(ui::field(
+                    "Allowed agent IDs",
+                    "One per line; blank allows any agent.",
+                    ui::textarea(&self.external.agents, palette)
+                        .aria_label("Allowed agent IDs")
+                        .h(px(72.)),
+                    palette,
+                ))
+                .child(ui::field(
+                    "Allowed sandboxes",
+                    "One per line; blank allows any sandbox.",
+                    ui::textarea(&self.external.sandboxes, palette)
+                        .aria_label("Allowed sandboxes")
+                        .h(px(72.)),
+                    palette,
+                ))
+                .child(ui::field(
+                    "Maximum concurrent tasks",
+                    "",
+                    ui::input(&self.external.max_tasks, palette)
+                        .aria_label("Maximum concurrent tasks"),
+                    palette,
+                ));
+            for (key, label) in [
+                ("canAnswerQuestions", "May answer questions"),
+                ("canResolveApprovals", "May resolve approvals"),
+                (
+                    "allowPermanentRules",
+                    "May create permanent approval rules — use with care",
+                ),
+            ] {
+                card = card.child(
+                    Checkbox::new(format!("external-grant-{key}"))
+                        .label(label)
+                        .checked(draft[key] == true)
+                        .on_change(cx.listener(move |p, v, _, cx| {
+                            if let Some(d) = &mut p.external.draft {
+                                d[key] = json!(*v)
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            card = card
+                .child(
+                    ui::button("external-save-client")
+                        .label("Save client")
+                        .disabled(self.external.busy)
+                        .on_click(cx.listener(|p, _, _, cx| p.ext_save(cx))),
+                )
+                .child(
+                    ui::button("external-cancel-client")
+                        .label("Cancel")
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.external.draft = None;
+                            cx.notify();
+                        })),
+                );
+        }
+        card.into_any_element()
+    }
+}
