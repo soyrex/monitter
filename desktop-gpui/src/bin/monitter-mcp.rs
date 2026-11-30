@@ -1,8 +1,11 @@
 //! Local stdio-to-HTTP adapter for the external MCP gateway.
 //! Remote transports deliberately fail closed until their authenticated implementation exists.
 use std::io::{self, BufRead, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::Instant;
 
 const MAX_REQUEST: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
@@ -28,11 +31,106 @@ fn endpoint(raw: &str) -> Result<url::Url, &'static str> {
     Ok(url)
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args_os().len() != 1 {
-        return Err("remote and command-line options are not yet supported".into());
+fn valid_ssh_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 128
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c))
+        && host.matches('@').count() <= 1
+        && !host.starts_with('@')
+        && !host.ends_with('@')
+}
+
+struct Tunnel(Child);
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    let url = endpoint(
+}
+
+fn start_ssh(host: &str, token: &str) -> Result<(url::Url, Tunnel), Box<dyn std::error::Error>> {
+    if !valid_ssh_host(host) {
+        return Err("invalid SSH host".into());
+    }
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let forward = format!("127.0.0.1:{port}:127.0.0.1:19439");
+    let child = Command::new("ssh")
+        .args([
+            "-N",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-L",
+            &forward,
+            "--",
+            host,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut tunnel = Tunnel(child);
+    let url = endpoint(&format!("http://127.0.0.1:{port}/mcp"))?;
+    let probe = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if tunnel.0.try_wait()?.is_some() {
+            return Err("SSH tunnel exited before authentication".into());
+        }
+        let reply = probe.post(url.clone()).bearer_auth(token).json(&serde_json::json!({"jsonrpc":"2.0","id":"monitter-ssh-probe","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"monitter-mcp","version":"1"}}})).send();
+        if let Ok(reply) = reply {
+            if reply.status().is_success() {
+                let mut body = Vec::new();
+                reply
+                    .take((MAX_RESPONSE + 1) as u64)
+                    .read_to_end(&mut body)?;
+                if body.len() <= MAX_RESPONSE {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        if value["id"] == "monitter-ssh-probe"
+                            && value["result"]["serverInfo"]["name"] == "monitter-external-mcp"
+                        {
+                            return Ok((url, tunnel));
+                        }
+                    }
+                }
+            }
+            return Err("SSH tunnel authentication probe failed".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("SSH tunnel timed out".into())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let mut ssh_host = None;
+    let mut allow_ssh = std::env::var("MONITTER_MCP_ALLOW_SSH").unwrap_or_default() == "1";
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--allow-ssh" => allow_ssh = true,
+            "--ssh" if ssh_host.is_none() => {
+                ssh_host = Some(args.next().ok_or("--ssh requires a host")?)
+            }
+            _ => return Err("unsupported or duplicate option".into()),
+        }
+    }
+    if ssh_host.is_some() && !allow_ssh {
+        return Err("SSH requires explicit --allow-ssh or MONITTER_MCP_ALLOW_SSH=1".into());
+    }
+    let mut url = endpoint(
         &std::env::var("MONITTER_MCP_URL").unwrap_or_else(|_| "http://127.0.0.1:19439/mcp".into()),
     )?;
     let token =
@@ -40,6 +138,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !token.starts_with("mnt_ext_") || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("invalid MCP token format".into());
     }
+    let _tunnel = if let Some(host) = ssh_host {
+        let (forwarded, tunnel) = start_ssh(&host, &token)?;
+        url = forwarded;
+        Some(tunnel)
+    } else {
+        None
+    };
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -63,7 +168,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let value: serde_json::Value = serde_json::from_slice(&line)?;
         let id = value.get("id").cloned();
-        let initialize = value.get("method").and_then(|v| v.as_str()) == Some("initialize");
+        let initialize = matches!(
+            value.get("method").and_then(|v| v.as_str()),
+            Some("initialize" | "notifications/initialized")
+        );
         // Bound the number of concurrent long polls and preserve cancellation handling.
         workers.retain(|worker: &std::thread::JoinHandle<()>| !worker.is_finished());
         if workers.len() >= 32 {
@@ -110,7 +218,28 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::endpoint;
+    use super::{endpoint, valid_ssh_host};
+    #[test]
+    fn rejects_unsafe_ssh_hosts() {
+        for host in [
+            "",
+            "-oProxyCommand=x",
+            "a b",
+            "a:22",
+            "a;id",
+            "a/dir",
+            "a$HOME",
+            "a`id`",
+            "@host",
+            "a@",
+            "a@b@c",
+        ] {
+            assert!(!valid_ssh_host(host), "{host}");
+        }
+        for host in ["alex@desktop.tailnet", "desktop-1"] {
+            assert!(valid_ssh_host(host));
+        }
+    }
     #[test]
     fn only_explicit_loopback_http_is_accepted() {
         assert!(endpoint("http://127.0.0.1:19439/mcp").is_ok());
