@@ -599,8 +599,23 @@ mod tests {
 
     #[test]
     fn external_mcp_run_now_completes_an_attributed_fixture_cycle() {
-        use std::time::{Duration, Instant};
+        use crate::external_mcp_interactions::{ANSWER, RESOLVE, owner_grant};
+        use std::sync::atomic::AtomicBool;
         let f = Fixture::new(ExternalMcpPreset::Orchestrator);
+        let store = &f.service.external_mcp_store;
+        let current = store.projection().unwrap();
+        let mut client_grant = current.clients[0].grant.clone();
+        client_grant.can_answer_questions = true;
+        client_grant.can_resolve_approvals = true;
+        let config = store
+            .update_client(
+                &current.settings.revision,
+                f.client_id(),
+                client_grant,
+                model::now(),
+            )
+            .unwrap();
+        let revision = config.settings.revision;
         let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../scripts/fixtures/codex-app-server/mock.mjs");
         assert!(fixture.is_file());
@@ -633,48 +648,71 @@ mod tests {
             f.ok("monitter_orchestrator_control", now)["idempotent_replay"],
             true
         );
-        let until = Instant::now() + Duration::from_secs(15);
-        loop {
-            let snapshot = f.service.snapshot().unwrap();
-            let task_row = snapshot.tasks.iter().find(|row| row.id == task).unwrap();
-            if let Some(request) = snapshot
-                .approval_requests
-                .iter()
-                .find(|r| r.task_id == task && r.status == "pending")
-            {
-                if request.input.is_some() {
-                    f.service
-                        .resolve_input_request(
-                            &request.id,
-                            json!({"answers":{"confirm":{"answers":["yes"]}}}),
-                        )
-                        .unwrap();
-                } else {
-                    f.service
-                        .resolve_approval_request(&request.id, crate::ApprovalDecision::ApproveOnce)
-                        .unwrap();
-                }
-            } else if task_row.status == "completed" {
-                assert!(snapshot.messages.iter().any(|m| m.task_id == task
-                    && m.role == "assistant"
-                    && m.text.contains("fixture response")));
-                assert!(snapshot.events.iter().any(|e| e.task_id == task
-                    && e.title == "Orchestrator cycle accepted via External MCP (fixture)"));
-                break;
+        let wait =
+            |operation_id| {
+                let reply = crate::external_mcp::handle_authenticated_with_wait(
+                &f.service, &f.grant.token, "2025-06-18",
+                json!({"jsonrpc":"2.0","id":operation_id,"method":"tools/call","params":{
+                    "name":"monitter_wait_for_task","arguments":{"task_id":task,"timeout_seconds":5}
+                }}),
+                true, Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(AtomicBool::new(true))),
+            ).unwrap().unwrap();
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                reply["result"]["structuredContent"].clone()
+            };
+
+        for (step, expected) in ["needs_approval", "needs_approval", "needs_input"]
+            .into_iter()
+            .enumerate()
+        {
+            let pending = wait(step);
+            assert_eq!(pending["outcome"], expected, "{pending}");
+            let (tool, interaction_id, decision) = if expected == "needs_input" {
+                (
+                    ANSWER,
+                    pending["inputs"][0]["id"].as_str().unwrap(),
+                    json!({"answers":{"confirm":{"answers":["yes"]}}}),
+                )
             } else {
-                assert_ne!(
-                    task_row.status,
-                    "error",
-                    "{:?}",
-                    snapshot
-                        .events
-                        .iter()
-                        .filter(|event| event.task_id == task)
-                        .collect::<Vec<_>>()
-                );
-            }
-            assert!(Instant::now() < until, "fixture coordinator did not finish");
-            std::thread::sleep(Duration::from_millis(20));
+                (
+                    RESOLVE,
+                    pending["approvals"][0]["id"].as_str().unwrap(),
+                    json!("approve_once"),
+                )
+            };
+            owner_grant(
+                &f.service,
+                json!({
+                    "clientId":f.client_id(), "taskId":task, "interactionId":interaction_id,
+                    "expectedRevision":revision, "resolution":decision
+                }),
+            )
+            .unwrap();
+            let request_id = format!("fixture-resolution-{step}");
+            let arguments = if tool == ANSWER {
+                json!({"task_id":task,"question_id":interaction_id,"response":decision,"request_id":request_id})
+            } else {
+                json!({"task_id":task,"approval_id":interaction_id,"decision":decision,"request_id":request_id})
+            };
+            assert_eq!(f.ok(tool, arguments)["resolved"], true);
         }
+
+        let completed = wait(3);
+        assert_eq!(completed["outcome"], "completed", "{completed}");
+        assert!(
+            completed["latest_assistant_message"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("fixture response")
+        );
+        let snapshot = f.service.snapshot().unwrap();
+        assert!(snapshot.events.iter().any(|e| e.task_id == task
+            && e.title == "Orchestrator cycle accepted via External MCP (fixture)"));
+        let resolutions = snapshot
+            .events
+            .iter()
+            .filter(|e| e.task_id == task && e.kind == "externalMcpInteractionResolved")
+            .count();
+        assert_eq!(resolutions, 3);
     }
 }
