@@ -227,7 +227,7 @@ pub(crate) fn dispatch_read(
                 .filter(|t| visible_task(&snapshot, client, t))
                 .map(|t| t.id.as_str())
                 .collect();
-            let interactions: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible.contains(a.task_id.as_str())).take(100).map(|a| {
+            let mut interactions: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible.contains(a.task_id.as_str())).take(101).map(|a| {
                 match a.input.as_ref() {
                     Some(input) if input.kind == "questions" => {
                         let secret = input.questions.iter().any(|q| q.is_secret);
@@ -237,7 +237,9 @@ pub(crate) fn dispatch_read(
                     None => json!({"id":a.id,"taskId":a.task_id,"kind":"approval","tool":a.tool,"summary":a.summary,"createdAt":a.created_at}),
                 }
             }).collect();
-            Ok(json!({"interactions":interactions}))
+            let has_more = interactions.len() > 100;
+            interactions.truncate(100);
+            Ok(json!({"interactions":interactions, "hasMore":has_more}))
         }
         "monitter_get_task_messages" => {
             let id = required(args, "task_id")?;
