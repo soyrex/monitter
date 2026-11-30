@@ -70,6 +70,11 @@ pub(crate) fn invoke(
             )?;
             let settings: ExternalMcpSettings =
                 serde_json::from_value(settings).map_err(|e| format!("invalid settings: {e}"))?;
+            // The listener lifecycle is not integrated yet. Never claim that enabling
+            // a persisted switch starts a service or opens a remote transport.
+            if settings.enabled || settings.relay_rendezvous_enabled {
+                return Err("External MCP transport is not available yet".into());
+            }
             if settings.port == settings.direct_ws_port {
                 return Err("Ports must differ".into());
             }

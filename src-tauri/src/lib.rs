@@ -63,6 +63,14 @@ mod delegation_register;
 mod collaboration_client_tests;
 mod collaboration_mcp;
 mod external_mcp;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_store;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_owner;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_ops;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_remote;
 mod interface_settings;
 pub mod custom_themes;
 mod interface_themes;
@@ -448,6 +456,8 @@ fn approval_session_scope(input: &CreateApprovalRequest) -> Option<String> {
 }
 
 pub(crate) struct Service {
+    #[cfg(feature = "experimental-gpui")]
+    external_mcp_store: external_mcp_store::ExternalMcpStore,
     #[cfg(feature = "experimental-gpui")]
     native_preferences: experimental_desktop::NativePreferenceStore,
     #[cfg(feature = "experimental-gpui")]
@@ -954,6 +964,8 @@ impl Service {
         }
         let shortcut_mode = native_shortcut_mode_code(&snapshot.settings.shortcut_mode);
         let service = Arc::new(Self {
+            #[cfg(feature = "experimental-gpui")]
+            external_mcp_store: external_mcp_store::ExternalMcpStore::open(&dir)?,
             #[cfg(feature = "experimental-gpui")]
             native_preferences: experimental_desktop::NativePreferenceStore::new(dir.clone()),
             #[cfg(feature = "experimental-gpui")]

@@ -49,6 +49,7 @@ libc = "0.2"
 socket2 = "=0.6.5"
 portable-pty = "0.9"
 sha2 = "0.10"
+subtle = "2"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 croner = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

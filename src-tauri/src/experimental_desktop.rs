@@ -1450,6 +1450,9 @@ impl BackendService {
         }
         let service = &self.0.service;
         match command {
+            name if crate::external_mcp_owner::COMMANDS.contains(&name) => {
+                crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now())
+            }
             "change_task_provider" => serde_json::to_value(service.change_task_provider(
                 args["taskId"].as_str().ok_or("taskId is required.")?,
                 args["agentId"].as_str().ok_or("agentId is required.")?,
