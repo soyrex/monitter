@@ -1,5 +1,5 @@
 //! Local stdio-to-HTTP adapter for the external MCP gateway.
-//! Remote transports deliberately fail closed until their authenticated implementation exists.
+//! Direct and relay transports fail closed until their authenticated implementation exists.
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -266,9 +266,14 @@ mod tests {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(3)))
                 .unwrap();
-            let mut input = [0; 4096];
-            let count = stream.read(&mut input).unwrap();
-            let request = String::from_utf8_lossy(&input[..count]);
+            let mut input = Vec::new();
+            let mut chunk = [0; 1024];
+            while !input.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0 && input.len() + count <= 8192);
+                input.extend_from_slice(&chunk[..count]);
+            }
+            let request = String::from_utf8_lossy(&input);
             assert!(request.starts_with("POST /mcp HTTP/1.1"));
             assert!(
                 request
