@@ -387,6 +387,10 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
             json!({"project_id":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
             vec!["project_id", "text", "request_id"],
         ),
+        "monitter_wait_for_task" => (
+            json!({"task_id":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":5,"maximum":60},"since_revision":{"type":"string"}}),
+            vec!["task_id"],
+        ),
         "monitter_project_board_read" => (
             json!({"project_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec!["project_id"],
@@ -423,6 +427,18 @@ pub(crate) fn handle_authenticated(
     token: &str,
     version: &str,
     request: serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
+    handle_authenticated_with_wait(service, token, version, request, false, None)
+}
+
+#[cfg(feature = "experimental-gpui")]
+pub(crate) fn handle_authenticated_with_wait(
+    service: &std::sync::Arc<crate::Service>,
+    token: &str,
+    version: &str,
+    request: serde_json::Value,
+    supports_wait: bool,
+    disconnect: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Option<serde_json::Value>, String> {
     use crate::external_mcp_store::ExternalMcpPreset;
     let client = service
@@ -470,10 +486,15 @@ pub(crate) fn handle_authenticated(
         "monitter_build_queue_list",
         "monitter_orchestrator_get",
     ];
+    let request_key = request.get("id").and_then(rpc_wait_key);
+    let mut available = READS.to_vec();
+    if supports_wait {
+        available.push("monitter_wait_for_task");
+    }
     Ok(handle_rpc(
         &grants,
         version,
-        READS,
+        &available,
         &[
             "monitter_project_board_post",
             "monitter_project_ideas_add",
@@ -481,6 +502,18 @@ pub(crate) fn handle_authenticated(
         ],
         request,
         |name, args| {
+            if name == "monitter_wait_for_task" {
+                let id = request_key
+                    .as_deref()
+                    .ok_or_else(|| DispatchError::Invalid("Invalid wait identifier".into()))?;
+                let cancelled = disconnect.ok_or_else(|| {
+                    DispatchError::Domain("Disconnect monitoring unavailable".into())
+                })?;
+                return crate::external_mcp_ops::wait_for_task(
+                    service, &client.id, id, &args, cancelled,
+                )
+                .map_err(DispatchError::Domain);
+            }
             if !matches!(
                 name,
                 "monitter_project_board_post"
