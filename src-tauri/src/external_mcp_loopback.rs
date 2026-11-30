@@ -229,6 +229,71 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    #[ignore = "requires a separately built monitter-mcp fixture binary"]
+    fn stdio_bridge_to_authenticated_gateway_fixture() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let binary =
+            std::env::var_os("MONITTER_MCP_FIXTURE_BIN").expect("fixture binary path required");
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-stdio-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let store = &service.external_mcp_store;
+        let mut settings = store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::ReadOnly,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let listener = LoopbackServer::start(&service, 0).unwrap();
+        let mut child = Command::new(binary)
+            .env(
+                "MONITTER_MCP_URL",
+                format!("http://127.0.0.1:{}/mcp", listener.port),
+            )
+            .env("MONITTER_MCP_TOKEN", &client.token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let init: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"monitter_list_projects"}})).unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 2);
+        assert!(reply["result"]["structuredContent"].is_object());
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        drop(listener);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn parses_disposable_loopback_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
