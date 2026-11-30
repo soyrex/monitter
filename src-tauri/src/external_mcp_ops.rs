@@ -497,7 +497,7 @@ pub(crate) fn dispatch_read(
                         {
                             next.history.remove(0);
                         }
-                        next.updated_at = now;
+                        next.updated_at = now.max(idea.updated_at.saturating_add(1));
                         next.updated_by = Some(actor.clone());
                     }
                     *idea = next.clone();
