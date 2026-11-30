@@ -900,6 +900,7 @@ pub(crate) fn wait_for_task(
             .count();
         if queued == 0 && matches!(task.status.as_str(), "completed" | "error" | "cancelled") {
             let status = task.status.clone();
+            let updated_at = task.updated_at;
             let revision = format!("{}:{}", service.revision_epoch, data.revision);
             let last_error = snapshot
                 .events
@@ -914,13 +915,24 @@ pub(crate) fn wait_for_task(
                 .external_mcp_store
                 .revalidate_client(client_id, crate::model::now())?
                 .ok_or("Client disabled or External MCP paused.")?;
+            require_runner(&current)?;
             let fresh = service.snapshot()?;
-            if !fresh
+            let current_task = fresh
                 .tasks
                 .iter()
-                .any(|t| t.id == task_id && visible_task(&fresh, &current, t))
+                .find(|t| t.id == task_id && visible_task(&fresh, &current, t))
+                .ok_or("Task not found or not permitted.")?;
+            if current_task.status != status
+                || current_task.updated_at != updated_at
+                || fresh
+                    .approval_requests
+                    .iter()
+                    .any(|a| a.task_id == task_id && a.status == "pending")
+                || fresh.queued_messages.iter().any(|m| {
+                    m.task_id == task_id && matches!(m.status.as_str(), "queued" | "sending")
+                })
             {
-                return Err("Task not found or not permitted.".into());
+                return Ok(None);
             }
             return Ok(Some(
                 json!({"outcome":status,"revision":revision,"latestAssistantMessage":latest,"lastErrorEvent":last_error}),
