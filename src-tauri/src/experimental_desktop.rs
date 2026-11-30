@@ -2081,6 +2081,31 @@ fn open_external_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn external_mcp_owner_settings_control_loopback_lifecycle() {
+        use super::*;
+        use serde_json::json;
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let dir = std::env::temp_dir().join(format!("mcp-owner-lifecycle-{}", uuid::Uuid::new_v4()));
+        let service = Service::open(None, dir.clone()).unwrap();
+        let desktop = BackendService(Arc::new(Session { lan_control: std::sync::Mutex::new(()), service }));
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let config = desktop.invoke("external_mcp_get_config", json!({})).unwrap();
+        let enabled = desktop.invoke("external_mcp_save_settings", json!({
+            "expectedRevision": config["settings"]["revision"], "patch":{"enabled":true,"port":port}
+        })).unwrap();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+        desktop.invoke("external_mcp_save_settings", json!({
+            "expectedRevision":enabled["settings"]["revision"], "patch":{"enabled":false}
+        })).unwrap();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        desktop.shutdown();
+        drop(desktop);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn custom_theme_store_checks_revision_and_preserves_state() {
         let dir = std::env::temp_dir().join(format!("theme-store-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
