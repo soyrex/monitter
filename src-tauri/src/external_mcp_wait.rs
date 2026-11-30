@@ -29,10 +29,36 @@ impl Drop for Registration<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.registry.state.lock() {
             state.waits.remove(&self.key);
+            #[cfg(test)]
+            self.registry.changed.notify_all();
         }
     }
 }
 impl WaitRegistry {
+    #[cfg(test)]
+    pub(crate) fn wait_until_registered(&self, client: &str, request: &str) -> bool {
+        let key = (client.to_owned(), request.to_owned());
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                !state.waits.contains_key(&key)
+            })
+            .unwrap();
+        state.waits.contains_key(&key)
+    }
+    #[cfg(test)]
+    pub(crate) fn wait_until_removed(&self, client: &str, request: &str) -> bool {
+        let key = (client.to_owned(), request.to_owned());
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                state.waits.contains_key(&key)
+            })
+            .unwrap();
+        !state.waits.contains_key(&key)
+    }
     pub(crate) fn notify(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.generation = state.generation.wrapping_add(1);
@@ -87,6 +113,8 @@ impl WaitRegistry {
                 return Err("Wait already active".into());
             }
             state.waits.insert(key.clone(), cancelled.clone());
+            #[cfg(test)]
+            self.changed.notify_all();
         }
         let registration = Registration {
             registry: self,
