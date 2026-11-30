@@ -527,6 +527,71 @@ mod authenticated_tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn board_mutation_replays_and_rejects_changed_arguments() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-journal-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        service
+            .mutate(None, |snapshot| {
+                snapshot.settings.project_board_enabled = true;
+                snapshot.projects.push(
+                    serde_json::from_value(json!({"id":"p","name":"P","description":""})).unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let store = &service.external_mcp_store;
+        let mut settings = store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllowList {
+                project_ids: vec!["p".into()],
+            },
+            preset: ExternalMcpPreset::TaskRunner,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitter_project_board_post","arguments":{"project_id":"p","request_id":"r","text":"hello"}}});
+        let first = handle_authenticated(&service, &client.token, "2025-06-18", request.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first["result"]["structuredContent"]["idempotent_replay"],
+            false
+        );
+        let replay = handle_authenticated(&service, &client.token, "2025-06-18", request.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replay["result"]["structuredContent"]["idempotent_replay"],
+            true
+        );
+        let mut changed = request;
+        changed["params"]["arguments"]["text"] = json!("changed");
+        let conflict = handle_authenticated(&service, &client.token, "2025-06-18", changed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflict["error"]["code"], -32602);
+        assert_eq!(service.snapshot().unwrap().project_board_messages.len(), 1);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn rechecks_disabled_and_revoked_grants_before_dispatch() {
         use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
         let root =
