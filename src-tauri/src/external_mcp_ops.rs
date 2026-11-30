@@ -544,6 +544,29 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn secret_input_is_not_exposed_by_overview() {
+        let dir = std::env::temp_dir().join(format!("monitter-ext-secret-{}", crate::model::id()));
+        let service = Service::open(None, dir).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        service.mutate(None, |s| {
+            s.projects.push(serde_json::from_value(json!({"id":"p","name":"P","description":""})).unwrap());
+            s.tasks.push(serde_json::from_value(json!({"id":"t","agentId":agent,"title":"T","nativeSessionId":null,"status":"running","createdAt":0,"updatedAt":0,"parentTaskId":null,"channelId":null,"hostId":"h","cwd":"/tmp","provider":"codex","model":"","sandbox":"read-only","projectId":"p"})).unwrap());
+            s.approval_requests.push(serde_json::from_value(json!({"id":"q","taskId":"t","provider":"codex","runId":"r","tool":"ask_user","summary":"private text","detail":"private text","risk":"low","status":"pending","createdAt":0,"input":{"kind":"questions","questions":[{"id":"q1","header":"private text","question":"private text","isSecret":true}]}})).unwrap());
+            Ok(())
+        }).unwrap();
+        let c = client(ProjectScope::AllProjects);
+        let result = external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_get_project_overview",
+            json!({"project_id":"p"}),
+        )
+        .unwrap();
+        assert!(!result.to_string().contains("private text"));
+        assert_eq!(result["pendingInputs"][0]["requiresOwner"], true);
+        assert!(result["pendingInputs"][0]["questions"].is_null());
+    }
+    #[test]
     fn board_replay_is_durable_scoped_and_attributed() {
         let dir = std::env::temp_dir().join(format!("monitter-ext-ops-{}", crate::model::id()));
         let service = Service::open(None, dir).unwrap();
