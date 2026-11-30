@@ -80,6 +80,8 @@ mod external_mcp_ops;
 mod pairing_crypto;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_remote;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_pairing;
 mod interface_settings;
 pub mod custom_themes;
 mod interface_themes;
