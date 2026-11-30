@@ -663,7 +663,7 @@ pub(crate) fn claim_private_invitation(relay: &str, pin: &str) -> Result<Value, 
     if decoded.len() != 18 || URL_SAFE_NO_PAD.encode(decoded) != room { return Err("Invalid invitation.".into()) }
     let public = invitation.get("publicKey").and_then(Value::as_str).ok_or("Invalid invitation.")?;
     let key = URL_SAFE_NO_PAD.decode(public).map_err(|_| "Invalid invitation.")?;
-    if key.len() != 65 || key[0] != 4 || URL_SAFE_NO_PAD.encode(key) != public { return Err("Invalid invitation.".into()) }
+    if key.len() != 65 || key[0] != 4 || p256::PublicKey::from_sec1_bytes(&key).is_err() || URL_SAFE_NO_PAD.encode(&key) != public { return Err("Invalid invitation.".into()) }
     Ok(Value::Object(invitation.clone()))
 }
 
