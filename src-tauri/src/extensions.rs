@@ -383,7 +383,7 @@ fn bounded_map(
 }
 
 fn validate_http_url(value: &str) -> Result<(), String> {
-    let valid = match tauri::Url::parse(value) {
+    let valid = match url::Url::parse(value) {
         Ok(url) => {
             matches!(url.scheme(), "http" | "https")
                 && url.host_str().is_some()

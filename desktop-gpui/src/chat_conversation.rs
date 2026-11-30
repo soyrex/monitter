@@ -29,7 +29,7 @@ mod voice_capture_policy;
 use voice_capture_policy::CapturePolicy;
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -126,6 +126,54 @@ fn removes_live_assistant_message(seen: &HashSet<String>, removed: &HashSet<Stri
 mod refresh_tests {
     use ::core::prelude::v1::test;
     use super::*;
+
+    fn assert_consistent(window: &ObservedIdWindow) {
+        assert_eq!(window.order.len(), window.set.len());
+        assert!(window.order.iter().all(|id| window.set.contains(id)));
+    }
+
+    #[test]
+    fn observed_ids_evict_oldest_first_and_ignore_duplicates() {
+        let mut window = ObservedIdWindow::default();
+        for index in 0..OBSERVED_ID_CAP {
+            assert!(window.insert(index.to_string()));
+        }
+        assert!(window.contains("0"));
+        assert!(!window.insert("0".into()), "a duplicate is not re-queued");
+        assert_eq!(window.len(), 512);
+        assert!(window.contains("0"), "a duplicate evicts nothing");
+        assert!(window.insert("new".into()));
+        assert_eq!(window.len(), 512);
+        assert!(!window.contains("0"));
+        assert!(window.contains("1") && window.contains("511") && window.contains("new"));
+        assert_consistent(&window);
+        window.clear();
+        assert_eq!(window.len(), 0);
+        assert!(!window.contains("new"));
+        assert_consistent(&window);
+    }
+
+    #[test]
+    fn observed_ids_seed_and_extend_in_chronological_order() {
+        let ids = (0..600).map(|index| index.to_string()).collect::<Vec<_>>();
+        let mut window = ObservedIdWindow::default();
+        window.insert("stale".into());
+        // The repeated final ID must occupy only one slot.
+        window.reset_from_iter(ids.iter().map(String::as_str).chain(["599"]));
+        assert_eq!(window.len(), 512);
+        assert!(!window.contains("stale") && !window.contains("87"));
+        assert_eq!(window.iter().next().map(String::as_str), Some("88"));
+        assert_eq!(window.iter().last().map(String::as_str), Some("599"));
+        assert_consistent(&window);
+
+        // Re-observing the whole history plus one reply drops only the oldest.
+        window.extend_recent(ids.iter().map(String::as_str).chain(["600"]));
+        assert_eq!(window.len(), 512);
+        assert!(!window.contains("88"));
+        assert_eq!(window.iter().next().map(String::as_str), Some("89"));
+        assert_eq!(window.iter().last().map(String::as_str), Some("600"));
+        assert_consistent(&window);
+    }
 
     #[test]
     fn voice_is_enabled_on_macos_unless_explicitly_disabled() {
@@ -237,6 +285,87 @@ pub(crate) enum ConversationEvent {
     UseDraft { task_id: String, text: String },
 }
 
+const OBSERVED_ID_CAP: usize = 512;
+
+/// Bounded FIFO of message IDs already seen, with constant-time membership.
+/// `order` and `set` always hold the same IDs, oldest at the front.
+struct ObservedIdWindow {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+    cap: usize,
+}
+
+impl Default for ObservedIdWindow {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            set: HashSet::new(),
+            cap: OBSERVED_ID_CAP,
+        }
+    }
+}
+
+impl ObservedIdWindow {
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    /// Returns false, leaving the order unchanged, when `id` is already held.
+    fn insert(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    /// Replace the contents with the newest unique IDs of a chronological
+    /// sequence, without copying the older history.
+    fn reset_from_iter<'a>(&mut self, chronological: impl DoubleEndedIterator<Item = &'a str>) {
+        self.clear();
+        for id in chronological.rev() {
+            if self.order.len() >= self.cap {
+                break;
+            }
+            if !self.contains(id) {
+                self.set.insert(id.to_owned());
+                self.order.push_front(id.to_owned());
+            }
+        }
+    }
+
+    /// Append the unseen IDs among the newest of a chronological sequence.
+    /// Older history is skipped so it cannot displace newer IDs.
+    fn extend_recent<'a>(&mut self, chronological: impl DoubleEndedIterator<Item = &'a str>) {
+        let recent: Vec<&str> = chronological.rev().take(self.cap).collect();
+        for id in recent.into_iter().rev() {
+            if !self.contains(id) {
+                self.insert(id.to_owned());
+            }
+        }
+    }
+
+    /// Oldest first.
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.order.iter()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
 pub(crate) struct ChatConversation {
     service: DesktopService,
     task_id: String,
@@ -245,7 +374,7 @@ pub(crate) struct ChatConversation {
     lease: Option<VoiceLease>,
     audio: Option<NativeVoiceSession>,
     policy: ConversationModel,
-    observed_ids: Vec<String>,
+    observed_ids: ObservedIdWindow,
     live_assistant_ids: HashSet<String>,
     session_started_at: i64,
     starting: bool,
@@ -294,7 +423,7 @@ impl ChatConversation {
             lease: None,
             audio: None,
             policy: ConversationModel::default(),
-            observed_ids: vec![],
+            observed_ids: ObservedIdWindow::default(),
             live_assistant_ids: HashSet::new(),
             session_started_at: 0,
             starting: false,
@@ -390,13 +519,13 @@ impl ChatConversation {
 
     pub(crate) fn observe(&mut self, messages: &[Value], _reset: bool, cx: &mut Context<Self>) {
         if !self.active() {
-            self.observed_ids = messages
-                .iter()
-                .filter(|m| m["taskId"].as_str() == Some(self.task_id.as_str()))
-                .filter_map(|m| m["id"].as_str().map(str::to_owned))
-                .rev()
-                .take(512)
-                .collect();
+            let task_id = self.task_id.as_str();
+            self.observed_ids.reset_from_iter(
+                messages
+                    .iter()
+                    .filter(|m| m["taskId"].as_str() == Some(task_id))
+                    .filter_map(|m| m["id"].as_str()),
+            );
             return;
         }
         for row in messages {
@@ -424,7 +553,7 @@ impl ChatConversation {
             };
             if self.composer_visible
                 && row["role"].as_str() == Some("user")
-                && !self.observed_ids.iter().any(|old| old == id)
+                && !self.observed_ids.contains(id)
                 && !text.trim().is_empty()
             {
                 self.transcript
@@ -465,7 +594,7 @@ impl ChatConversation {
                 return;
             }
             if row["createdAt"].as_i64().unwrap_or(0) >= self.session_started_at
-                && !self.observed_ids.iter().any(|old| old == id)
+                && !self.observed_ids.contains(id)
                 && row["role"].as_str() == Some("assistant")
                 && row["streamStatus"].as_str() != Some("interrupted")
                 && row["senderAgentId"].as_str().is_none_or(str::is_empty)
@@ -476,18 +605,13 @@ impl ChatConversation {
                 self.live_assistant_ids.insert(id.to_owned());
             }
         }
-        for id in messages
-            .iter()
-            .filter(|m| m["taskId"].as_str() == Some(self.task_id.as_str()))
-            .filter_map(|m| m["id"].as_str())
-        {
-            if !self.observed_ids.iter().any(|old| old == id) {
-                self.observed_ids.push(id.to_owned());
-            }
-        }
-        if self.observed_ids.len() > 512 {
-            self.observed_ids.drain(..self.observed_ids.len() - 512);
-        }
+        let task_id = self.task_id.as_str();
+        self.observed_ids.extend_recent(
+            messages
+                .iter()
+                .filter(|m| m["taskId"].as_str() == Some(task_id))
+                .filter_map(|m| m["id"].as_str()),
+        );
         self.speak_next(cx);
     }
 
@@ -676,21 +800,14 @@ impl ChatConversation {
         .detach();
     }
 
-    fn pause_for_handoff(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
+    fn pause_for_handoff(&mut self, cx: &mut Context<Self>) {
         if !self.active() {
-            return None;
+            return;
         }
         self.stop_audio(cx);
-        None
     }
 
-    fn stop_audio(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
+    fn stop_audio(&mut self, cx: &mut Context<Self>) {
         self.run = self.run.wrapping_add(1);
         if let Some(cancel) = self.startup_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
@@ -748,7 +865,6 @@ impl ChatConversation {
             cx.global_mut::<VoiceOwner>().owner = None;
         }
         self.changed(cx);
-        None
     }
 
     pub(crate) fn pause(&mut self, cx: &mut Context<Self>) {

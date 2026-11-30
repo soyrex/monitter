@@ -1,3 +1,4 @@
+#![cfg(feature = "tauri-app")]
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},

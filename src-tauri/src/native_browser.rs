@@ -1,3 +1,4 @@
+#![cfg(feature = "tauri-app")]
 //! Local-owner native browser tabs.
 //!
 //! Each tab is a Tauri child webview backed by the operating system webview

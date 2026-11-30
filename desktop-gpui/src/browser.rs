@@ -528,33 +528,41 @@ impl BrowserTab {
             self._page_edge_watch.take();
             self.page_edge_colour = None;
             self.page_edge_generation = self.page_edge_generation.wrapping_add(1);
-            // Pinned Wry emits didCommit/didFinish, but exposes no failure
-            // callback. Observe WKWebView's real loading state only while a
-            // navigation is pending, so failed/cancelled loads also settle.
-            if self.visible { self._loading_watch = Some(cx.spawn(async move |tab, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(100)).await;
-                    let keep_watching = tab.update(cx, |tab, cx| {
-                        if !tab.visible || !tab.loading || tab.unloaded { return false; }
-                        let native_loading = tab.webview.as_ref().is_some_and(|view| {
-                            #[cfg(target_os = "macos")]
-                            { unsafe { view.read(cx).raw().webview().isLoading() } }
-                            #[cfg(target_os = "linux")]
-                            { view.read(cx).raw().is_loading() }
-                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                            { let _ = view; false }
-                        });
-                        if !native_loading {
-                            tab.loading = false;
-                            cx.notify();
-                        }
-                        native_loading
-                    }).unwrap_or(false);
-                    if !keep_watching { break; }
-                }
-            })); }
+            self.ensure_loading_watch(cx);
         }
         cx.notify();
+    }
+
+    // Pinned Wry emits didCommit/didFinish, but exposes no failure
+    // callback. Observe WKWebView's real loading state only while a
+    // navigation is pending, so failed/cancelled loads also settle.
+    // Render calls this directly: it must not notify or reset edge state.
+    fn ensure_loading_watch(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || !self.loading || self._loading_watch.is_some() {
+            return;
+        }
+        self._loading_watch = Some(cx.spawn(async move |tab, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let keep_watching = tab.update(cx, |tab, cx| {
+                    if !tab.visible || !tab.loading || tab.unloaded { return false; }
+                    let native_loading = tab.webview.as_ref().is_some_and(|view| {
+                        #[cfg(target_os = "macos")]
+                        { unsafe { view.read(cx).raw().webview().isLoading() } }
+                        #[cfg(target_os = "linux")]
+                        { view.read(cx).raw().is_loading() }
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        { let _ = view; false }
+                    });
+                    if !native_loading {
+                        tab.loading = false;
+                        cx.notify();
+                    }
+                    native_loading
+                }).unwrap_or(false);
+                if !keep_watching { break; }
+            }
+        }));
     }
 
     pub(crate) fn request_search_text(&self, callback: impl Fn(String) + Send + Sync + 'static, cx: &App) {
@@ -1477,7 +1485,7 @@ impl BrowserTab {
 impl Render for BrowserTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.visible && self.native_deferred { self.start_native(window, cx); }
-        if self.visible && self.loading && self._loading_watch.is_none() { self.set_loading(true, cx); }
+        self.ensure_loading_watch(cx);
         self.reconcile_page_edge_watch(cx);
         #[cfg(target_os = "macos")]
         self.apply_native_tile_corners(cx);

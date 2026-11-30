@@ -1066,24 +1066,33 @@ impl RetainedProject {
     fn follower(&self, id: &str) -> Motion {
         self.followers.get(id).copied().unwrap_or(self.target)
     }
-    fn spring_strength(&self, id: &str) -> f32 {
-        let rect = self.card_rect(id);
-        let hub = self.hub.unwrap();
+    /// Spring weight for a retained card; `None` when the card or hub has been removed.
+    fn spring_strength(&self, id: &str) -> Option<f32> {
+        let rect = self.checked_card_rect(id)?;
+        let hub = self.hub?;
         let distance = (rect.x + rect.w / 2. - hub.x - hub.w / 2.)
             .hypot(rect.y + rect.h / 2. - hub.y - hub.h / 2.);
         // Distance adds a little weight; stable variation keeps equidistant
         // siblings from moving as one rigid group. No randomness or slot changes.
         let variation = id.bytes().fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte as u32)) % 17;
-        (0.20 / (1. + distance / 450.)) * (0.94 + variation as f32 * 0.0075)
+        Some((0.20 / (1. + distance / 450.)) * (0.94 + variation as f32 * 0.0075))
     }
     fn card_rect(&self, id: &str) -> MapRect {
         let mut rect = self.cards[id];
+        self.apply_card_offsets(id, &mut rect);
+        rect
+    }
+    fn checked_card_rect(&self, id: &str) -> Option<MapRect> {
+        let mut rect = *self.cards.get(id)?;
+        self.apply_card_offsets(id, &mut rect);
+        Some(rect)
+    }
+    fn apply_card_offsets(&self, id: &str, rect: &mut MapRect) {
         let mut current = Some(id);
         while let Some(node) = current {
             if let Some(offset) = self.card_motion.get(node) { rect.x += offset.x; rect.y += offset.y; }
             current = self.parents.get(node).map(String::as_str);
         }
-        rect
     }
 }
 #[derive(Clone)]
@@ -1303,7 +1312,10 @@ pub struct ActivityOverview {
     suppress_card_click: Option<String>,
     motion_task: Option<Task<()>>,
     communications: Rc<RefCell<communications::Communications>>,
-    _communication_clock: Task<()>,
+    /// Whether the owning surface currently shows this overview.
+    visible: bool,
+    /// Runs only while visible with live communication links.
+    communication_clock: Option<Task<()>>,
     _subscription: Subscription,
     _refresh: Task<()>,
 }
@@ -1325,12 +1337,11 @@ impl ActivityOverview {
                     .await;
                 if overview
                     .update(cx, |overview, cx| {
-                        overview.model_revision = overview.model_revision.wrapping_add(1);
-                        overview.model = OverviewModel::from_indexed_snapshot(
-                            &overview.snapshot,
-                            &overview.child_counts,
-                        );
-                        cx.notify();
+                        // Reopening refreshes the model; hidden work is wasted.
+                        if overview.visible {
+                            overview.refresh_model();
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -1339,19 +1350,6 @@ impl ActivityOverview {
             }
         });
         let communications = Rc::new(RefCell::new(communications::Communications::default()));
-        let clock_state = communications.clone();
-        let communication_clock = cx.spawn_in(window, async move |overview, cx| {
-            let mut previous = std::time::Instant::now();
-            loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                let now = std::time::Instant::now();
-                let elapsed = now.duration_since(previous);
-                previous = now;
-                if overview.update_in(cx, |_, window, cx| {
-                    if clock_state.borrow_mut().tick(elapsed, window.is_window_active()) { cx.notify(); }
-                }).is_err() { break; }
-            }
-        });
         Self {
             focus: cx.focus_handle(),
             search,
@@ -1378,10 +1376,64 @@ impl ActivityOverview {
             suppress_card_click: None,
             motion_task: None,
             communications,
-            _communication_clock: communication_clock,
+            visible: false,
+            communication_clock: None,
             _subscription: subscription,
             _refresh: refresh,
         }
+    }
+    fn refresh_model(&mut self) {
+        self.model_revision = self.model_revision.wrapping_add(1);
+        self.model = OverviewModel::from_indexed_snapshot(&self.snapshot, &self.child_counts);
+    }
+    pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = visible && !self.visible;
+        self.visible = visible;
+        if opened {
+            // Relative times may have aged while the 60 s refresh was idle.
+            self.refresh_model();
+            cx.notify();
+        }
+        self.sync_communication_clock(window, cx);
+    }
+    fn should_run_communication_clock(&self) -> bool {
+        self.visible && !self.communications.borrow().links.is_empty()
+    }
+    /// Start or cancel the 100 ms viewing clock to match what can be seen.
+    fn sync_communication_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.should_run_communication_clock() {
+            if self.communication_clock.take().is_some() {
+                // Paint not yet counted must not be credited on a later opening.
+                self.communications.borrow_mut().painted.clear();
+            }
+            return;
+        }
+        if self.communication_clock.is_some() {
+            return;
+        }
+        let clock_state = self.communications.clone();
+        self.communication_clock = Some(cx.spawn_in(window, async move |overview, cx| {
+            let mut previous = std::time::Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(previous);
+                previous = now;
+                let running = overview.update_in(cx, |overview, window, cx| {
+                    if clock_state.borrow_mut().tick(elapsed, window.is_window_active()) { cx.notify(); }
+                    let running = overview.should_run_communication_clock();
+                    if !running {
+                        overview.communication_clock = None;
+                    }
+                    running
+                });
+                if !matches!(running, Ok(true)) { break; }
+            }
+        }));
+    }
+    #[cfg(test)]
+    pub(crate) fn communication_clock_running(&self) -> bool {
+        self.communication_clock.is_some()
     }
     pub(crate) fn set_watch_panel(
         &mut self,
@@ -1453,8 +1505,21 @@ impl ActivityOverview {
         self.canvas_pan_drag = None;
         self.suppress_card_click = None;
         match &target {
-            DragTarget::Project(key) => self.layout.projects.get_mut(key).unwrap().target.stop(),
-            DragTarget::Card(key, id) => self.layout.projects.get_mut(key).unwrap().card_motion.entry(id.clone()).or_default().stop(),
+            DragTarget::Project(key) => {
+                let Some(project) = self.layout.projects.get_mut(key).filter(|project| project.bounds.is_some()) else {
+                    self.dragging = None;
+                    return;
+                };
+                project.target.stop();
+            }
+            DragTarget::Card(key, id) => {
+                let Some(project) = self.layout.projects.get_mut(key)
+                    .filter(|project| project.bounds.is_some() && project.cards.contains_key(id)) else {
+                    self.dragging = None;
+                    return;
+                };
+                project.card_motion.entry(id.clone()).or_default().stop();
+            }
         }
         self.dragging = Some(DragState::new(target, position));
         cx.notify();
@@ -1470,17 +1535,35 @@ impl ActivityOverview {
         }
         self.end_drag(cx);
     }
+    /// True while the dragged project or card still exists in the retained layout.
+    fn drag_target_exists(&self) -> bool {
+        match self.dragging.as_ref().map(|drag| &drag.target) {
+            Some(DragTarget::Project(key)) => self.layout.projects.get(key).is_some_and(|project| project.bounds.is_some()),
+            Some(DragTarget::Card(key, id)) => self.layout.projects.get(key)
+                .is_some_and(|project| project.bounds.is_some() && project.cards.contains_key(id)),
+            None => true,
+        }
+    }
     fn end_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.dragging.take() else { return; };
         let velocity = if drag.moved && drag.sampled_at.elapsed() < Duration::from_millis(100) && Self::motion_enabled(cx) {
             drag.velocity
         } else { Placement { x: 0., y: 0. } };
         let motion = match drag.target {
-            DragTarget::Project(key) => &mut self.layout.projects.get_mut(&key).unwrap().target,
+            DragTarget::Project(key) => self.layout.projects.get_mut(&key)
+                .filter(|project| project.bounds.is_some())
+                .map(|project| &mut project.target),
             DragTarget::Card(key, id) => {
                 if drag.moved { self.suppress_card_click = Some(id.clone()); }
-                self.layout.projects.get_mut(&key).unwrap().card_motion.entry(id).or_default()
+                self.layout.projects.get_mut(&key)
+                    .filter(|project| project.bounds.is_some() && project.cards.contains_key(&id))
+                    .map(|project| project.card_motion.entry(id).or_default())
             }
+        };
+        let Some(motion) = motion else {
+            // The dragged project or card was removed by a refresh; nothing to coast.
+            cx.notify();
+            return;
         };
         motion.vx = velocity.x;
         motion.vy = velocity.y;
@@ -1510,13 +1593,18 @@ impl ActivityOverview {
             return;
         }
         if self.dragging.is_none() { return; }
+        if !self.drag_target_exists() {
+            self.dragging = None;
+            cx.notify();
+            return;
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             self.end_drag(cx);
             return;
         }
         let scale = f32::from(px(1.)) * self.zoom * interface_font_ratio(cx.theme().font_size);
         let animate = Self::motion_enabled(cx);
-        let drag = self.dragging.as_mut().unwrap();
+        let Some(drag) = self.dragging.as_mut() else { return; };
         let distance = event.position - drag.start;
         if !drag.moved && f32::from(distance.x).hypot(f32::from(distance.y)) < 4. { return; }
         drag.moved = true;
@@ -1531,16 +1619,18 @@ impl ActivityOverview {
         drag.sampled_at = std::time::Instant::now();
         match &drag.target {
             DragTarget::Project(key) => {
-                let project = self.layout.projects.get_mut(key).unwrap();
-                let bounds = project.bounds.unwrap();
+                let Some(project) = self.layout.projects.get_mut(key) else { self.dragging = None; return; };
+                let Some(bounds) = project.bounds else { self.dragging = None; return; };
                 project.target.x = (project.target.x + dx).max(-bounds.x);
                 project.target.y = (project.target.y + dy).max(-bounds.y);
                 if !animate { for follower in project.followers.values_mut() { *follower = project.target; } }
             }
             DragTarget::Card(key, id) => {
-                let project = self.layout.projects.get_mut(key).unwrap();
-                let rect = project.cards[id];
-                let bounds = project.bounds.unwrap();
+                let Some(project) = self.layout.projects.get_mut(key) else { self.dragging = None; return; };
+                let (Some(rect), Some(bounds)) = (project.cards.get(id).copied(), project.bounds) else {
+                    self.dragging = None;
+                    return;
+                };
                 let follower = project.follower(id);
                 let offset = project.card_motion.entry(id.clone()).or_default();
                 offset.x = (offset.x + dx).max(-bounds.x - follower.x - rect.x);
@@ -1552,17 +1642,23 @@ impl ActivityOverview {
     }
     fn step_motion(&mut self, animate: bool) -> bool {
         let mut moving = false;
+        if !self.drag_target_exists() { self.dragging = None; }
         for p in self.layout.projects.values_mut() {
-            let bounds = p.bounds.unwrap();
+            let Some(bounds) = p.bounds else {
+                p.target.stop();
+                for offset in p.card_motion.values_mut() { offset.stop(); }
+                continue;
+            };
             if animate {
                 moving |= p.target.coast(-bounds.x, -bounds.y);
 
             } else {
                 p.target.stop();
             }
-            let springs: Vec<_> = p.cards.keys().map(|id| (id.clone(), p.spring_strength(id))).collect();
+            let springs: Vec<_> = p.cards.keys()
+                .filter_map(|id| p.spring_strength(id).map(|stiffness| (id.clone(), stiffness))).collect();
             for (id, stiffness) in springs {
-                let rect = p.card_rect(&id);
+                let Some(rect) = p.checked_card_rect(&id) else { continue; };
                 let follower = p.followers.entry(id).or_insert(p.target);
                 if animate {
                     moving |= follower.spring(Placement { x: p.target.x, y: p.target.y }, stiffness);
@@ -1572,7 +1668,7 @@ impl ActivityOverview {
             }
             for (id, offset) in &mut p.card_motion {
                 if animate {
-                    let rect = p.cards[id];
+                    let Some(rect) = p.cards.get(id).copied() else { offset.stop(); continue; };
                     let follower = p.followers.get(id).copied().unwrap_or(p.target);
                     moving |= offset.coast(-bounds.x - follower.x - rect.x, -bounds.y - follower.y - rect.y);
                 } else { offset.stop(); }
@@ -2102,6 +2198,8 @@ impl Focusable for ActivityOverview {
 }
 impl Render for ActivityOverview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Publications can add links without a window; rendering starts their clock.
+        self.sync_communication_clock(window, cx);
         let p = self.palette;
         let font = cx.theme().font_size;
         let list_metrics = (font, design::interface_scale(), cx.theme().font_family.clone());
@@ -2740,6 +2838,7 @@ pub(super) fn open_preview_if_requested(cx: &mut App) -> bool {
             }));
             view.palette = preview_palette;
             view.set_snapshot(snapshot.clone(),view.palette,cx);
+            view.set_visible(true, window, cx);
             if panel_preview {
                 let pane = cx.new(|cx| crate::chat::ChatPane::performance_fixture(
                     "a".into(), snapshot, window, cx,
@@ -2763,7 +2862,7 @@ pub(super) fn open_preview_if_requested(cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CARD_H, CARD_W, HUB_H, HUB_W, MapRect, RetainedProject, Filter, Motion,
+        CARD_H, CARD_W, Card, DragTarget, HUB_H, HUB_W, MapRect, RetainedProject, Filter, Motion,
         NativeActivityGrouping, OverviewModel, Placement, RetainedLayout, State,
         child_inputs_changed, clamped_zoom, cluster_layout, grouped, interface_font_ratio,
         distributed_positions, organic_positions, panned_placement, px, relevant_changed,
@@ -3087,6 +3186,56 @@ mod tests {
         overview.update(visual,|view,_| view.communications.borrow_mut().painted.clear());
         visual.update(|window,cx| window.draw(cx).clear(cx));
         overview.read_with(visual,|view,_| assert!(view.communications.borrow().painted.is_empty()));
+    }
+    #[gpui_kit::test]
+    fn activity_overview_communication_clock_runs_only_for_visible_links(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, IntoElement, Entity, Render, Window, Context};
+        use std::time::Duration;
+        struct Harness(Entity<super::ActivityOverview>);
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { self.0.clone() }
+        }
+        cx.update(|cx| { gpui_kit::init(cx); crate::native_motion::initialize_for_ui_fixture(cx); });
+        let mut retained = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let overview = cx.new(|cx| super::ActivityOverview::new(window, cx));
+            retained = Some(overview.clone());
+            gpui_kit::component::Root::new(cx.new(|_| Harness(overview)), window, cx)
+        });
+        let overview = retained.unwrap();
+        let state = |visual: &mut gpui_kit::VisualTestContext| {
+            overview.read_with(visual, |view, _| {
+                (view.should_run_communication_clock(), view.communication_clock_running())
+            })
+        };
+        let set_visible = |visual: &mut gpui_kit::VisualTestContext, visible: bool| {
+            visual.update(|window, cx| {
+                overview.update(cx, |view, cx| view.set_visible(visible, window, cx))
+            });
+            visual.run_until_parked();
+        };
+        assert_eq!(state(visual), (false, false), "no timer on construction");
+        set_visible(visual, true);
+        assert_eq!(state(visual), (false, false), "visible without links stays idle");
+        set_visible(visual, false);
+        overview.update(visual, |view, cx| {
+            view.set_snapshot(std::rc::Rc::new(json!({
+                "collaborations":[{"id":"real","kind":"message","status":"queued","fromTaskId":"a","toTaskId":"b"}]
+            })), view.palette, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(state(visual), (false, false), "hidden links need no timer");
+        set_visible(visual, true);
+        assert_eq!(state(visual), (true, true));
+        set_visible(visual, false);
+        assert_eq!(state(visual), (false, false), "closing cancels the timer");
+        set_visible(visual, true);
+        assert_eq!(state(visual), (true, true));
+        // The running clock stops itself once the last link has expired.
+        overview.update(visual, |view, _| view.communications.borrow_mut().links.clear());
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        assert_eq!(state(visual), (false, false));
     }
     #[test]
     fn real_tasks_attention_and_status_counts_exclude_archives_and_internal_agents() {
@@ -3691,8 +3840,8 @@ mod tests {
         project.hub = Some(MapRect { x: 0., y: 0., w: HUB_W, h: HUB_H });
         project.cards.insert("near".into(), MapRect { x: 180., y: 0., w: CARD_W, h: CARD_H });
         project.cards.insert("far".into(), MapRect { x: 650., y: 0., w: CARD_W, h: CARD_H });
-        let near_strength = project.spring_strength("near");
-        let far_strength = project.spring_strength("far");
+        let near_strength = project.spring_strength("near").unwrap();
+        let far_strength = project.spring_strength("far").unwrap();
         assert!(near_strength > far_strength, "farther cards have more lag");
         let target = Placement { x: 120., y: 45. };
         let mut near = Motion::default();
@@ -3767,5 +3916,111 @@ mod tests {
     fn updated_time_is_explicit_and_never_inferred_from_task_creation() {
         assert_eq!(updated_label(0, 100_000), "");
         assert_eq!(updated_label(60_000, 240_000), "updated 3m");
+    }
+    #[test]
+    fn retained_project_helpers_tolerate_missing_cards_and_hub() {
+        let mut project = RetainedProject::default();
+        assert!(project.checked_card_rect("gone").is_none());
+        assert!(project.spring_strength("gone").is_none());
+        project.cards.insert("c".into(), MapRect { x: 10., y: 10., w: CARD_W, h: CARD_H });
+        assert!(project.spring_strength("c").is_none(), "no hub means no spring");
+        project.hub = Some(MapRect { x: 0., y: 0., w: HUB_W, h: HUB_H });
+        assert!(project.spring_strength("c").is_some());
+        project.card_motion.entry("c".into()).or_default().x = 5.;
+        assert_eq!(project.checked_card_rect("c").unwrap().x, 15.);
+    }
+    fn fixture_cards() -> Vec<Card> {
+        let now = chrono::Utc::now().timestamp_millis();
+        OverviewModel::from_snapshot(&json!({
+            "projects":[{"id":"p","name":"Monitter"}],
+            "tasks":[{"id":"a","projectId":"p","status":"running","updatedAt":now},
+                {"id":"b","projectId":"p","status":"running","updatedAt":now}]
+        })).cards
+    }
+    #[gpui_kit::test]
+    fn drag_and_motion_cancel_cleanly_when_project_or_card_disappears(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, IntoElement, Entity, Render, Window, Context, MouseButton, MouseMoveEvent, point};
+        use std::time::Duration;
+        struct Harness(Entity<super::ActivityOverview>);
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { self.0.clone() }
+        }
+        cx.update(|cx| { gpui_kit::init(cx); crate::native_motion::initialize_for_ui_fixture(cx); });
+        let mut retained = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let overview = cx.new(|cx| {
+                let mut view = super::ActivityOverview::new(window, cx);
+                let mut layout = RetainedLayout::default();
+                layout.sync(fixture_cards(), 1000., 700., NativeActivityGrouping::Project);
+                view.layout = layout;
+                view
+            });
+            retained = Some(overview.clone());
+            gpui_kit::component::Root::new(cx.new(|_| Harness(overview)), window, cx)
+        });
+        let overview = retained.unwrap();
+        let key = overview.read_with(visual, |view, _| view.layout.projects.keys().next().cloned().unwrap());
+        let moved = |x: f32| MouseMoveEvent {
+            position: point(px(x), px(40.)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        };
+        // Card removed mid-drag: the next move cancels the drag instead of indexing.
+        overview.update(visual, |view, cx| {
+            view.begin_drag(DragTarget::Card(key.clone(), "a".into()), point(px(0.), px(40.)), cx);
+            assert!(view.dragging.is_some());
+            view.layout.projects.get_mut(&key).unwrap().cards.remove("a");
+            view.drag_mouse_move(&moved(30.), cx);
+            assert!(view.dragging.is_none(), "stale card drag is cancelled");
+            assert!(!view.step_motion(true), "motion stops without the removed card");
+        });
+        // Project removed mid-drag: moves and release are harmless.
+        overview.update(visual, |view, cx| {
+            view.begin_drag(DragTarget::Project(key.clone()), point(px(0.), px(40.)), cx);
+            view.layout.projects.remove(&key);
+            view.drag_mouse_move(&moved(30.), cx);
+            assert!(view.dragging.is_none(), "stale project drag is cancelled");
+            view.begin_drag(DragTarget::Project(key.clone()), point(px(0.), px(40.)), cx);
+            assert!(view.dragging.is_none(), "cannot begin a drag on a missing project");
+            view.begin_drag(DragTarget::Card(key.clone(), "b".into()), point(px(0.), px(40.)), cx);
+            assert!(view.dragging.is_none(), "cannot begin a drag on a missing card");
+            view.end_drag(cx);
+            assert!(!view.step_motion(true));
+        });
+        // Removal between the last move and release, and bounds disappearing mid-drag.
+        overview.update(visual, |view, cx| {
+            let mut layout = RetainedLayout::default();
+            layout.sync(fixture_cards(), 1000., 700., NativeActivityGrouping::Project);
+            view.layout = layout;
+            view.begin_drag(DragTarget::Card(key.clone(), "b".into()), point(px(0.), px(40.)), cx);
+            view.layout.projects.get_mut(&key).unwrap().cards.remove("b");
+            view.end_drag(cx);
+            assert!(view.dragging.is_none());
+            view.begin_drag(DragTarget::Project(key.clone()), point(px(0.), px(40.)), cx);
+            assert!(view.dragging.is_some());
+            view.layout.projects.get_mut(&key).unwrap().bounds = None;
+            view.drag_mouse_move(&moved(30.), cx);
+            assert!(view.dragging.is_none(), "missing bounds mid-drag cancel the drag");
+            view.begin_drag(DragTarget::Project(key.clone()), point(px(0.), px(40.)), cx);
+            assert!(view.dragging.is_none(), "cannot begin drag without bounds");
+            assert!(!view.step_motion(true));
+        });
+        // Card removed while coasting in motion_task: task exits cleanly on the next tick.
+        overview.update(visual, |view, cx| {
+            let mut layout = RetainedLayout::default();
+            layout.sync(fixture_cards(), 1000., 700., NativeActivityGrouping::Project);
+            let project = layout.projects.get_mut(&key).unwrap();
+            let offset = project.card_motion.entry("a".into()).or_default();
+            offset.vx = 12.;
+            project.cards.remove("a");
+            view.layout = layout;
+            view.start_motion(cx);
+            assert!(view.motion_task.is_some());
+        });
+        visual.executor().advance_clock(Duration::from_millis(16));
+        visual.run_until_parked();
+        overview.read_with(visual, |view, _| {
+            assert!(view.motion_task.is_none(), "motion_task stops cleanly when coasting card disappears");
+        });
     }
 }

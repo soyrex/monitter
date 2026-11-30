@@ -274,6 +274,7 @@ impl Service {
                             text: message.text,
                             created_at: message.created_at,
                             task_id: Some(task_id.into()),
+                            attachments: Vec::new(),
                         });
                     }
                 }

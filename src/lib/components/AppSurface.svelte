@@ -240,6 +240,25 @@
   type TabPayload = { watch?:boolean;ideaDraftKey?:string;settingsEditor?:AgentEditorState;settingsCategory?:string; tab: PaneTabTransfer; draft?: TaskDraft; document?: MarkdownDocument; browser?: BrowserTabMetadata; text?: string; attachments?:Attachment[]; attachmentContext?:string;recipients?:string[] };
   type MarkdownDocument = { taskId: string; path: string; title: string; kind?: 'markdown' | 'image' | 'pdf' | 'html' };
   type PaneState = { settingsEditor?:AgentEditorState;overviewOpen:boolean;settingsOpen:boolean;settingsCategory:string;openTerminalIds:string[];selectedTerminalId:string|null;openBrowserIds:string[];selectedBrowserId:string|null;browserTabs:Record<string,BrowserTabMetadata>;ideaDraftKeys?:Record<string,string>;openIdeaProjectIds:string[];selectedIdeaProjectId:string|null;openGitTaskIds:string[];selectedGitTaskId:string|null;openEmptyIds:string[];selectedEmptyId:string|null;documents:Record<string,MarkdownDocument>;openTaskIds:string[];openDraftIds:string[];openChannelIds:string[];tabOrder:TabKey[];taskDrafts:Record<string,TaskDraft>;drafts:Record<string,string>;selectedTaskId:string|null;currentDraftId:string|null;selectedChannelId:string|null;pane:typeof pane;focusedAgentId:string|null;focusedProjectId:string|null;showDetail:boolean;watchTaskIds?:string[];detailTab:'run'|'timeline'|'approvals'|'subagents';queuedAttachments:Record<string,Attachment[]>;attachmentContexts:Record<string,string>;channelRecipients:Record<string,string[]> };
+  // Targeted copies replace JSON round-trips. Svelte 5 `$state` values are
+  // Proxies, so structuredClone would throw; every copy below is explicit.
+  function cloneAgent(agent: Agent): Agent {
+    return {
+      ...agent,
+      acp: agent.acp ? { ...agent.acp, args: [...agent.acp.args] } : agent.acp,
+      expertise: [...(agent.expertise ?? [])],
+      responsibilities: [...(agent.responsibilities ?? [])],
+      skills: [...(agent.skills ?? [])],
+      ...(agent.jevModelTiers ? { jevModelTiers: { ...agent.jevModelTiers } } : {}),
+      modelCuration: agent.modelCuration ? agent.modelCuration.map(entry => ({ ...entry })) : agent.modelCuration,
+    };
+  }
+  function cloneAgentEditorState(draft: Agent | null, edits: Record<string, Agent>): AgentEditorState {
+    return {
+      draft: draft ? cloneAgent(draft) : null,
+      edits: Object.fromEntries(Object.entries(edits).map(([id, agent]) => [id, cloneAgent(agent)])),
+    };
+  }
   let layout = $state<PaneLayout>({id:'main'}), activePaneId = $state('main');
   let sidebarSelected = $state(false);
   let pendingEmptyPaneIds = $state<string[]>([]);
@@ -1549,7 +1568,28 @@
   export function hasPending() { return ideaSaving || terminalBusy || Object.values(composerPending).some(Boolean) || Object.values(pendingUploads).some(Boolean); }
   export function captureState():PaneState {
     // Persistence must only read reactive state: writing here can recursively trigger itself.
-    const captured:PaneState=JSON.parse(JSON.stringify({settingsEditor:{draft:agentDraft,edits:agentEdits},overviewOpen,settingsOpen,settingsCategory,openTerminalIds,selectedTerminalId,openBrowserIds,selectedBrowserId,browserTabs,ideaDraftKeys,openIdeaProjectIds,selectedIdeaProjectId,openGitTaskIds,selectedGitTaskId,openEmptyIds,selectedEmptyId,documents,openTaskIds,openDraftIds,openChannelIds,tabOrder:orderedTabs(),taskDrafts,drafts,selectedTaskId,currentDraftId,selectedChannelId,pane,focusedAgentId,focusedProjectId,showDetail,watchTaskIds,detailTab,queuedAttachments,attachmentContexts,channelRecipients}));
+    const captured:PaneState={
+      settingsEditor:cloneAgentEditorState(agentDraft,agentEdits),
+      overviewOpen,settingsOpen,settingsCategory,
+      openTerminalIds:[...openTerminalIds],selectedTerminalId,
+      openBrowserIds:[...openBrowserIds],selectedBrowserId,
+      browserTabs:Object.fromEntries(Object.entries(browserTabs).map(([k,v])=>[k,{...v}])),
+      ideaDraftKeys:{...ideaDraftKeys},
+      openIdeaProjectIds:[...openIdeaProjectIds],selectedIdeaProjectId,
+      openGitTaskIds:[...openGitTaskIds],selectedGitTaskId,
+      openEmptyIds:[...openEmptyIds],selectedEmptyId,
+      documents:Object.fromEntries(Object.entries(documents).map(([k,v])=>[k,{...v}])),
+      openTaskIds:[...openTaskIds],openDraftIds:[...openDraftIds],openChannelIds:[...openChannelIds],
+      tabOrder:orderedTabs().map(tab=>({...tab})),
+      taskDrafts:Object.fromEntries(Object.entries(taskDrafts).map(([k,v])=>[k,{...v,...(v.modelSettings?{modelSettings:{...v.modelSettings}}:{})}])),
+      drafts:{...drafts},
+      selectedTaskId,currentDraftId,selectedChannelId,pane,
+      focusedAgentId,focusedProjectId,showDetail,
+      watchTaskIds:[...watchTaskIds],detailTab,
+      queuedAttachments:Object.fromEntries(Object.entries(queuedAttachments).map(([k,v])=>[k,v.map(item=>({...item}))])),
+      attachmentContexts:{...attachmentContexts},
+      channelRecipients:Object.fromEntries(Object.entries(channelRecipients).map(([k,v])=>[k,[...v]])),
+    };
     const key=currentDraftKey();
     if(key)captured.drafts[key]=composer;
     if(pane==='channel' && selectedChannelId)captured.channelRecipients[selectedChannelId]=[...recipients];
@@ -1886,10 +1926,69 @@
     if (embedded) onWorkspaceChange?.();
     else workspaceSave.schedule();
   }
+  // Svelte tracks every state read inside the effect below. These readers walk
+  // exactly the state the saved workspace depends on, without copying drafts,
+  // documents, or base64 attachment previews.
+  function trackValue(_value: unknown): void {}
+  function trackList(items: readonly unknown[] | null | undefined): void {
+    if (!items) return;
+    void items.length;
+    for (const item of items) trackValue(item);
+  }
+  function trackRecord<T>(record: Record<string, T> | null | undefined, read: (value: T) => void): void {
+    if (!record) return;
+    for (const key of Object.keys(record)) { void key; read(record[key]); }
+  }
+  function trackDocument(document: MarkdownDocument): void {
+    void document.taskId; void document.path; void document.title; void document.kind;
+  }
+  function trackTaskDraftFields(draft: TaskDraft): void {
+    for (const value of Object.values(draft)) trackValue(value);
+    const settings = draft.modelSettings;
+    if (settings) { void settings.model; void settings.reasoningEffort; void settings.fastMode; }
+  }
+  function trackQueuedAttachments(items: Attachment[]): void {
+    void items.length;
+    for (const item of items) void item.id;
+  }
+  function trackAgent(agent: Agent | null | undefined): void {
+    if (!agent) return;
+    for (const value of Object.values(agent)) trackValue(value);
+    if (agent.acp) { void agent.acp.command; trackList(agent.acp.args); }
+    trackList(agent.expertise);
+    trackList(agent.responsibilities);
+    trackList(agent.skills);
+    if (agent.jevModelTiers) for (const value of Object.values(agent.jevModelTiers)) trackValue(value);
+    if (agent.modelCuration) for (const entry of agent.modelCuration) for (const value of Object.values(entry)) trackValue(value);
+  }
+  function trackLayout(node: PaneLayout): void {
+    void node.id;
+    if ('axis' in node) { void node.axis; void node.ratio; trackLayout(node.first); trackLayout(node.second); }
+  }
   $effect(() => {
     // Track nested pane edits. Composer text has its own small effect below so
-    // typing does not serialize every retained draft and attachment preview.
-    JSON.stringify({ agentDraft, agentEdits, overviewOpen, settingsOpen, settingsCategory, openTerminalIds, selectedTerminalId, openGitTaskIds, selectedGitTaskId, openEmptyIds, selectedEmptyId, documents, openTaskIds, openDraftIds, openChannelIds, tabOrder:paneLocal.order, taskDrafts, drafts, selectedTaskId, currentDraftId, selectedChannelId, pane, taskTitle, taskAgentId, taskProjectId, taskParentId, taskNativeSessionId, taskCwd, focusedAgentId, focusedProjectId, showDetail, detailTab, queuedAttachments, attachmentContexts, channelRecipients, recipients, layout, activePaneId, sidebarCollapsed, collapsedAgents, collapsedProjects });
+    // typing does not copy every retained draft and attachment preview.
+    trackAgent(agentDraft);
+    trackRecord(agentEdits, trackAgent);
+    trackValue(overviewOpen); trackValue(settingsOpen); trackValue(settingsCategory);
+    trackValue(selectedTerminalId); trackValue(selectedGitTaskId); trackValue(selectedEmptyId);
+    trackValue(selectedTaskId); trackValue(currentDraftId); trackValue(selectedChannelId);
+    trackValue(pane); trackValue(taskTitle); trackValue(taskAgentId); trackValue(taskProjectId);
+    trackValue(taskParentId); trackValue(taskNativeSessionId); trackValue(taskCwd);
+    trackValue(focusedAgentId); trackValue(focusedProjectId); trackValue(showDetail);
+    trackValue(detailTab); trackValue(activePaneId); trackValue(sidebarCollapsed);
+    trackList(openTerminalIds); trackList(openGitTaskIds); trackList(openEmptyIds);
+    trackList(openTaskIds); trackList(openDraftIds); trackList(openChannelIds);
+    trackList(paneLocal.order); trackList(recipients);
+    trackRecord(drafts, trackValue);
+    trackRecord(attachmentContexts, trackValue);
+    trackRecord(collapsedAgents, trackValue);
+    trackRecord(collapsedProjects, trackValue);
+    trackRecord(documents, trackDocument);
+    trackRecord(taskDrafts, trackTaskDraftFields);
+    trackRecord(queuedAttachments, trackQueuedAttachments);
+    trackRecord(channelRecipients, trackList);
+    trackLayout(layout);
     workspaceReady;
     untrack(scheduleWorkspaceChange);
   });
@@ -1937,7 +2036,7 @@
     }
     if(tab.kind==='settings') {
       if(!settingsOpen)return null;
-      const category=settingsCategory,settingsEditor:AgentEditorState=JSON.parse(JSON.stringify({draft:agentDraft,edits:agentEdits}));closeSettings(false);forgetTab(tab);return {tab,settingsCategory:category,settingsEditor};
+      const category=settingsCategory,settingsEditor:AgentEditorState=cloneAgentEditorState(agentDraft,agentEdits);closeSettings(false);forgetTab(tab);return {tab,settingsCategory:category,settingsEditor};
     }
     if(tab.kind==='terminal') {
       if(terminalBusy || !openTerminalIds.includes(tab.id))return null;
@@ -4011,8 +4110,8 @@
     agentDraftDirty = true;
   }
   function selectAgentEditor(id:string) {
-    if(agentDraft)agentEdits[agentDraft.id]=JSON.parse(JSON.stringify(agentDraft));
-    agentDraft=JSON.parse(JSON.stringify(agentEdits[id]??settingsAgents.find(agent=>agent.id===id)??blankAgent()));
+    if(agentDraft)agentEdits[agentDraft.id]=cloneAgent(agentDraft);
+    agentDraft=cloneAgent(agentEdits[id]??settingsAgents.find(agent=>agent.id===id)??blankAgent());
     agentRoute = id ? { kind: 'edit', agentId: id } : { kind: 'new' };
     agentDraftDirty = false;
   }
@@ -4023,8 +4122,8 @@
    * than the directory.
    */
   export function openAgentSettings(draft:Agent) {
-    if(agentDraft)agentEdits[agentDraft.id]=JSON.parse(JSON.stringify(agentDraft));
-    agentDraft=JSON.parse(JSON.stringify(agentEdits[draft.id]??draft));
+    if(agentDraft)agentEdits[agentDraft.id]=cloneAgent(agentDraft);
+    agentDraft=cloneAgent(agentEdits[draft.id]??draft);
     agentRoute = draft.id ? { kind: 'edit', agentId: draft.id } : { kind: 'new' };
     agentDraftDirty = false;
     // First time after the upgrade, surface the permission migration notice
@@ -4130,7 +4229,7 @@
     if(await run(()=>bridge.saveAgent(submitted),'Agent saved.')){
       delete agentEdits[oldId];
       markAgentClean(submitted.id);
-      agentDraft=JSON.parse(JSON.stringify(settingsAgents.find(agent=>agent.id===submitted.id)??submitted));
+      agentDraft=cloneAgent(settingsAgents.find(agent=>agent.id===submitted.id)??submitted);
       // Once we have a real id, the edit view becomes a real edit, not a new agent.
       if (agentDraft?.id && agentRoute.kind === 'new') agentRoute = { kind: 'edit', agentId: agentDraft.id };
       void refreshCodexAccounts();
@@ -6405,7 +6504,7 @@
     {@const editAgentId = agentRoute.kind === 'edit' ? agentRoute.agentId : ''}
     {@const persisted = settingsAgents.find(agent => agent.id === editAgentId)}
     {#if persisted}
-      {agentDraft = JSON.parse(JSON.stringify(persisted))}
+      {agentDraft = cloneAgent(persisted)}
     {:else if agentRoute.kind !== 'new'}
       {agentDraft = blankAgent()}
     {/if}

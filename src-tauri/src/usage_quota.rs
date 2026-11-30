@@ -266,6 +266,7 @@ fn refresh_codex(host: &Host, attempted_at: i64, home: Option<&str>) -> Subscrip
             "Codex account home is unavailable. Check the selected account folder.");
     }
     configure(&mut command);
+    command.stdin(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -424,7 +425,7 @@ fn configure(command: &mut Command) {
     }
     command
         .env("PATH", quota_probe_path())
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 }
@@ -565,6 +566,7 @@ fn read_all_bounded(child: &mut Child) -> Result<Vec<u8>, ()> {
 }
 
 fn read_all_bounded_with_timeout(child: &mut Child, timeout: Duration) -> Result<Vec<u8>, ()> {
+    drop(child.stdin.take());
     let stdout = child.stdout.take().ok_or(())?;
     let (tx, rx) = mpsc::channel();
     let deadline = Instant::now() + timeout;

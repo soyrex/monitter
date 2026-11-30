@@ -1,3 +1,4 @@
+#![cfg(feature = "tauri-app")]
 //! Bounded host for unpacked Safari/WebExtension-compatible directories.
 //!
 //! This module is deliberately macOS-only. It owns one `WKWebExtensionController`

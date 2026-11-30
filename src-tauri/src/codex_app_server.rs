@@ -7,6 +7,7 @@
 use crate::{
     model::{InputOption, InputQuestion, InteractionInput, Task},
     runner::{parse_codex_subagent_updates, RunControl, SpawnedAppServer},
+    runtime_io::{read_bounded_line_strict, OwnedRun},
     ApprovalDecision, CreateApprovalRequest, Parsed, Service,
 };
 use serde_json::{json, Value};
@@ -445,20 +446,6 @@ struct RequestLifecycle {
     approvals: HashMap<String, String>,
     received: HashSet<String>,
     resolved: HashSet<String>,
-}
-
-struct OwnedRun {
-    service: Arc<Service>,
-    task_id: String,
-    control: Arc<RunControl>,
-}
-
-impl Drop for OwnedRun {
-    fn drop(&mut self) {
-        self.control.terminate_owned();
-        self.service
-            .release_app_server_run(&self.task_id, &self.control);
-    }
 }
 
 pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Arc<RunControl>) {
@@ -1248,37 +1235,7 @@ fn read_bounded_line<R: std::io::Read>(
     reader: &mut BufReader<R>,
     max: usize,
 ) -> Result<Option<String>, String> {
-    let mut bytes = Vec::new();
-    loop {
-        let available = reader.fill_buf().map_err(|e| e.to_string())?;
-        if available.is_empty() {
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        let take = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|index| index + 1)
-            .unwrap_or(available.len());
-        if bytes.len().saturating_add(take) > max {
-            return Err(format!(
-                "Codex app-server emitted a line larger than {max} bytes."
-            ));
-        }
-        bytes.extend_from_slice(&available[..take]);
-        reader.consume(take);
-        if bytes.last() == Some(&b'\n') {
-            break;
-        }
-    }
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| "Codex app-server emitted non-UTF-8 output.".into())
+    read_bounded_line_strict(reader, max, "Codex app-server")
 }
 
 fn remembered_file_change_item(item: &Value) -> Option<Value> {
@@ -1399,9 +1356,11 @@ fn handle_server_request(
         );
         return;
     }
+    // Every exit path (early return, error, panic) releases the received slot.
+    let received_guard = ReceivedRequestGuard::new(lifecycle.clone(), rpc_id.clone());
     if outstanding.fetch_add(1, Ordering::SeqCst) >= MAX_SERVER_REQUESTS {
         outstanding.fetch_sub(1, Ordering::SeqCst);
-        let _ = finish_request(&lifecycle, &rpc_id);
+        drop(received_guard);
         send_protocol_response(
             &service,
             &task_id,
@@ -1420,6 +1379,7 @@ fn handle_server_request(
             }
         }
         let _slot = RequestSlot(outstanding);
+        let received_guard = received_guard;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -1560,7 +1520,6 @@ fn handle_server_request(
                     Some(turn_id),
                     json!({"id":id,"error":{"code":-32602,"message":"Unsupported Codex input request."}}),
                 );
-                let _ = finish_request(&lifecycle, &rpc_id);
                 return;
             }
             let approval = service.create_app_server_approval(
@@ -1593,7 +1552,7 @@ fn handle_server_request(
             });
             match approval {
                 Ok(response) => {
-                    let response_live = finish_request(&lifecycle, &rpc_id);
+                    let response_live = received_guard.finish();
                     if response_live && control.app_server_turn_is_current(thread_id, turn_id) {
                         send_protocol_response(
                             &service,
@@ -1606,7 +1565,7 @@ fn handle_server_request(
                     }
                 }
                 Err(error) => {
-                    let response_live = finish_request(&lifecycle, &rpc_id);
+                    let response_live = received_guard.finish();
                     if response_live && control.app_server_turn_is_current(thread_id, turn_id) {
                         send_protocol_response(
                             &service,
@@ -1650,7 +1609,6 @@ fn handle_server_request(
                     Some(turn_id),
                     json!({"id":id,"result":{"action":"decline","content":null,"_meta":null}}),
                 );
-                let _ = finish_request(&lifecycle, &rpc_id);
                 return;
             };
             let request = service.create_app_server_approval(
@@ -1691,7 +1649,7 @@ fn handle_server_request(
                 }
                 Err(_) => json!({"action":"decline","content":null,"_meta":null}),
             };
-            let response_live = finish_request(&lifecycle, &rpc_id);
+            let response_live = received_guard.finish();
             if response_live && control.app_server_turn_is_current(thread_id, turn_id) {
                 send_protocol_response(
                     &service,
@@ -1757,7 +1715,6 @@ fn handle_server_request(
                     Some(turn_id),
                     json!({"id":id,"error":{"code":-32601,"message":"Monitter does not support this interactive Codex request."}}),
                 );
-                let _ = finish_request(&lifecycle, &rpc_id);
                 return;
             }
         };
@@ -1786,7 +1743,6 @@ fn handle_server_request(
                     Some(turn_id),
                     json!({"id":id,"error":{"code":-32000,"message":error}}),
                 );
-                let _ = finish_request(&lifecycle, &rpc_id);
                 return;
             }
         };
@@ -1812,7 +1768,7 @@ fn handle_server_request(
             }
             _ => json!({"decision":"decline"}),
         };
-        let response_live = finish_request(&lifecycle, &rpc_id);
+        let response_live = received_guard.finish();
         if response_live && control.app_server_turn_is_current(thread_id, turn_id) {
             send_protocol_response(
                 &service,
@@ -2289,12 +2245,13 @@ fn handle_notification_with_trace(
             // Revoke response rights before durable completion wakes waiters.
             // This ordering prevents an error result racing upstream's own
             // terminal notification.
-            if let Ok(mut state) = lifecycle.lock() {
-                let rpc_ids = state.received.iter().cloned().collect::<Vec<_>>();
-                let mapped = state.approvals.keys().cloned().collect::<HashSet<_>>();
-                state.resolved.retain(|rpc_id| mapped.contains(rpc_id));
-                state.resolved.extend(rpc_ids);
-                state.received.clear();
+            let expired_approvals = lifecycle
+                .lock()
+                .ok()
+                .map(|mut state| revoke_turn_requests(&mut state))
+                .unwrap_or_default();
+            for approval_id in expired_approvals {
+                let _ = service.expire_approval_request(&approval_id);
             }
             let error = params
                 .pointer("/turn/error/message")
@@ -2359,6 +2316,58 @@ fn register_request(lifecycle: &Mutex<RequestLifecycle>, rpc_id: &str, approval_
         .unwrap_or(true)
 }
 
+/// Marks every in-flight request resolved on turn completion and drains
+/// `state.approvals` (returning approval IDs to expire) so stale approval
+/// entries cannot block subsequent server requests.
+fn revoke_turn_requests(state: &mut RequestLifecycle) -> Vec<String> {
+    let revoked = state.received.drain().collect::<Vec<_>>();
+    let expired_approvals = state.approvals.drain().map(|(_, id)| id).collect();
+    state.resolved.clear();
+    state.resolved.extend(revoked);
+    expired_approvals
+}
+
+/// Releases a request's `received`/`approvals`/`resolved` entries when dropped,
+/// so no exit path (early return, error, or panic) can leak toward
+/// `MAX_SERVER_REQUESTS`. Calling `finish()` disarms the guard so a reused
+/// `rpc_id` cannot be clobbered when the guard goes out of scope.
+struct ReceivedRequestGuard {
+    lifecycle: Arc<Mutex<RequestLifecycle>>,
+    rpc_id: String,
+    active: bool,
+}
+
+impl ReceivedRequestGuard {
+    fn new(lifecycle: Arc<Mutex<RequestLifecycle>>, rpc_id: String) -> Self {
+        Self {
+            lifecycle,
+            rpc_id,
+            active: true,
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        self.active = false;
+        finish_request(&self.lifecycle, &self.rpc_id)
+    }
+}
+
+impl Drop for ReceivedRequestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // A poisoned lifecycle still needs its entry removed.
+        let mut state = match self.lifecycle.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.approvals.remove(&self.rpc_id);
+        state.received.remove(&self.rpc_id);
+        state.resolved.remove(&self.rpc_id);
+    }
+}
+
 fn accept_received_request(lifecycle: &Mutex<RequestLifecycle>, rpc_id: &str) -> bool {
     lifecycle
         .lock()
@@ -2369,6 +2378,7 @@ fn accept_received_request(lifecycle: &Mutex<RequestLifecycle>, rpc_id: &str) ->
             {
                 false
             } else {
+                state.resolved.remove(rpc_id);
                 state.received.insert(rpc_id.into());
                 true
             }
@@ -3419,6 +3429,83 @@ mod tests {
         lifecycle.lock().unwrap().resolved.insert("7".into());
         assert!(!finish_request(&lifecycle, "7"));
         assert!(lifecycle.lock().unwrap().approvals.is_empty());
+    }
+
+    #[test]
+    fn received_guard_releases_every_exit_path() {
+        let lifecycle = Arc::new(Mutex::new(RequestLifecycle::default()));
+        for round in 0..(MAX_SERVER_REQUESTS * 2) {
+            let rpc_id = round.to_string();
+            assert!(accept_received_request(&lifecycle, &rpc_id));
+            let guard = ReceivedRequestGuard::new(lifecycle.clone(), rpc_id.clone());
+            if round % 2 == 0 {
+                // Early return after approval registration.
+                assert!(!register_request(&lifecycle, &rpc_id, "approval"));
+            }
+            drop(guard);
+        }
+        let state = lifecycle.lock().unwrap();
+        assert!(state.received.is_empty() && state.approvals.is_empty() && state.resolved.is_empty());
+    }
+
+    #[test]
+    fn received_guard_releases_on_panic_and_poisoned_lock() {
+        let lifecycle = Arc::new(Mutex::new(RequestLifecycle::default()));
+        assert!(accept_received_request(&lifecycle, "p"));
+        let cloned = lifecycle.clone();
+        let result = std::thread::spawn(move || {
+            let _guard = ReceivedRequestGuard::new(cloned, "p".into());
+            panic!("simulated handler panic");
+        })
+        .join();
+        assert!(result.is_err());
+        assert!(!lifecycle.lock().unwrap().received.contains("p"));
+        assert!(accept_received_request(&lifecycle, "p"));
+        // Poison the lock, then confirm the guard still releases.
+        let poisoner = lifecycle.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        drop(ReceivedRequestGuard::new(lifecycle.clone(), "p".into()));
+        let state = lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!state.received.contains("p"));
+    }
+
+    #[test]
+    fn received_guard_finish_disarms_drop_for_reused_rpc_id() {
+        let lifecycle = Arc::new(Mutex::new(RequestLifecycle::default()));
+        assert!(accept_received_request(&lifecycle, "42"));
+        let guard = ReceivedRequestGuard::new(lifecycle.clone(), "42".into());
+        assert!(guard.finish());
+        assert!(accept_received_request(&lifecycle, "42"));
+        assert!(lifecycle.lock().unwrap().received.contains("42"));
+    }
+
+    #[test]
+    fn turn_completion_prunes_stale_approvals_and_revokes_live_waiters() {
+        let lifecycle = Arc::new(Mutex::new(RequestLifecycle::default()));
+        {
+            let mut state = lifecycle.lock().unwrap();
+            state.approvals.insert("orphan".into(), "a1".into());
+            state.approvals.insert("live".into(), "a2".into());
+            state.received.insert("live".into());
+            state.resolved.insert("stale-resolved".into());
+            let mut expired = revoke_turn_requests(&mut state);
+            expired.sort();
+            assert_eq!(expired, vec!["a1".to_string(), "a2".to_string()]);
+            assert!(state.approvals.is_empty());
+            assert!(state.received.is_empty());
+            assert!(state.resolved.contains("live"));
+            assert!(!state.resolved.contains("orphan"));
+            assert!(!state.resolved.contains("stale-resolved"));
+        }
+        // Live waiter suppresses its late response on finish.
+        assert!(!finish_request(&lifecycle, "live"));
+        // Subsequent server requests with previously-approved IDs are not blocked.
+        assert!(accept_received_request(&lifecycle, "orphan"));
+        assert!(accept_received_request(&lifecycle, "live"));
     }
 
     #[test]

@@ -252,8 +252,21 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
     const stopConnection = subscribeOwnerRelayConnection(connected => {
       if (connected) untrack(refreshConnectedHistory);
     });
-    const timer = setInterval(refreshConnectedHistory, 2000);
-    return () => { stopConnection(); clearInterval(timer); if (relayHistoryGeneration === generation) relayHistoryGeneration++; };
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      refreshConnectedHistory();
+    }, 2000);
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+      untrack(refreshConnectedHistory);
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      stopConnection();
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (relayHistoryGeneration === generation) relayHistoryGeneration++;
+    };
   });
   const displayExchangeGroups = $derived(transcriptExchangeGroups(display.conversationItems));
   const displayExchangeMembers = $derived(new Set([...displayExchangeGroups.values()].flatMap(events => events.slice(1).map(event => event.id))));

@@ -141,13 +141,44 @@ impl RuntimeHandle {
 struct Transfer { size:usize, data:Vec<u8>, index:u64, deadline:Instant }
 struct Receipt { fingerprint:String, response:Option<Value> }
 struct Completed { generation:u64, epoch:u64, id:String, owner:bool, result:Result<Value,String>, appearance:bool }
+#[derive(Default)]
+struct OutgoingQueue {
+    items: VecDeque<(Value, usize)>,
+    bytes: usize,
+}
+impl OutgoingQueue {
+    fn len(&self) -> usize { self.items.len() }
+    fn bytes(&self) -> usize { self.bytes }
+    fn push_back(&mut self, value: Value) {
+        let size = value.to_string().len();
+        self.push_back_sized(value, size);
+    }
+    fn push_back_sized(&mut self, value: Value, size: usize) {
+        self.bytes = self.bytes.saturating_add(size);
+        self.items.push_back((value, size));
+    }
+    fn pop_front(&mut self) -> Option<Value> {
+        let (value, size) = self.items.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(size);
+        Some(value)
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&Value) -> bool) {
+        let mut bytes = 0usize;
+        self.items.retain(|(value, size)| {
+            let kept = keep(value);
+            if kept { bytes = bytes.saturating_add(*size); }
+            kept
+        });
+        self.bytes = bytes;
+    }
+}
 struct Connection {
     socket:WebSocket<MaybeTlsStream<TcpStream>>, direct:bool, crypto:CryptoSession, epoch:u64,
     joined:bool, heartbeat:bool, ping_at:Instant, pong_deadline:Option<Instant>, pairing_deadline:Instant,
     requested:bool, approved:bool, owner_requested:bool, owner:bool,
     remembered_controller:bool, remembered_owner:bool, large_chunks:bool, send_receipts:bool,
     transfers:HashMap<String,Transfer>, uploads:HashMap<String,ControllerUpload>, receipts:HashMap<String,Receipt>, active:usize,
-    outgoing:VecDeque<Value>, sent:VecDeque<Instant>, generation:Arc<AtomicU64>,
+    outgoing:OutgoingQueue, sent:VecDeque<Instant>, generation:Arc<AtomicU64>,
 }
 impl Drop for Connection {fn drop(&mut self){self.generation.fetch_add(1,Ordering::SeqCst);}}
 fn revoke_owner(c:&mut Connection){c.generation.fetch_add(1,Ordering::SeqCst);c.owner=false;c.owner_requested=false;c.transfers.clear();c.outgoing.retain(|v|!v["type"].as_str().is_some_and(|t|t.starts_with("owner-response-")||t=="owner-workspace-approved"));}
@@ -165,7 +196,7 @@ fn connect(record:&Record,epoch:u64)->Result<Connection,String>{
     new_connection(record,epoch,socket,false)
 }
 fn new_connection(record:&Record,epoch:u64,socket:WebSocket<MaybeTlsStream<TcpStream>>,direct:bool)->Result<Connection,String>{
-    Ok(Connection{socket,direct,crypto:CryptoSession::new(&record.identity)?,epoch,joined:false,heartbeat:direct,ping_at:Instant::now(),pong_deadline:None,pairing_deadline:Instant::now()+Duration::from_secs(300),requested:false,approved:false,owner_requested:false,owner:false,remembered_controller:false,remembered_owner:false,large_chunks:false,send_receipts:false,transfers:HashMap::new(),uploads:HashMap::new(),receipts:HashMap::new(),active:0,outgoing:VecDeque::new(),sent:VecDeque::new(),generation:Arc::new(AtomicU64::new(0))})
+    Ok(Connection{socket,direct,crypto:CryptoSession::new(&record.identity)?,epoch,joined:false,heartbeat:direct,ping_at:Instant::now(),pong_deadline:None,pairing_deadline:Instant::now()+Duration::from_secs(300),requested:false,approved:false,owner_requested:false,owner:false,remembered_controller:false,remembered_owner:false,large_chunks:false,send_receipts:false,transfers:HashMap::new(),uploads:HashMap::new(),receipts:HashMap::new(),active:0,outgoing:OutgoingQueue::default(),sent:VecDeque::new(),generation:Arc::new(AtomicU64::new(0))})
 }
 // Direct transport carries the identical encrypted protocol and grants. The
 // listener is deliberately separate from the unauthenticated LAN web bridge.
@@ -271,10 +302,14 @@ fn run(service:DesktopService,path:PathBuf,mut record:Record,commands:mpsc::Rece
     let listener=TcpListener::bind(("0.0.0.0",DIRECT_PORT)).ok().filter(|listener|listener.set_nonblocking(true).is_ok());
     DIRECT_AVAILABLE.store(listener.is_some(),Ordering::Relaxed);
     let mut direct:Option<Connection>=None;
+    let mut pending_command:Option<Command>=None;
     publish(&shared,&record,None,&error);
     loop {
         // A disconnected UI command sender means the native application closed.
-        let command=match commands.try_recv(){Ok(command)=>Some(command),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>break};
+        let command=match pending_command.take(){
+            Some(command)=>Some(command),
+            None=>match commands.try_recv(){Ok(command)=>Some(command),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>break},
+        };
         if let Some(command)=command {
             let result=(||->Result<(),String>{match command{
                 Command::SetEnabled(enabled)=>{record.enabled=enabled;save(&path,&record)?;connection=None;epoch+=1;next_connect=Instant::now();need_registry=enabled;error=None;},
@@ -286,10 +321,20 @@ fn run(service:DesktopService,path:PathBuf,mut record:Record,commands:mpsc::Rece
                 Command::Reject{id}=>{let c=connection.as_mut().ok_or("No pending pairing request.")?;if id==format!("{}:owner",c.epoch)&&c.owner_requested{c.owner_requested=false;c.outgoing.push_back(json!({"type":"owner-workspace-rejected"}));}else if id==format!("{}:controller",c.epoch)&&c.requested{c.requested=false;c.outgoing.push_back(json!({"type":"rejected"}));c.pairing_deadline=Instant::now()+Duration::from_secs(3);}else{return Err("Pairing request is no longer pending.".into());}},
             }Ok(())})();if let Err(reason)=result{if reason.starts_with("Pairing record could not be saved:"){record.enabled=false;connection=None;}error=Some(reason);}
         }
-        if !record.enabled {direct=None;publish(&shared,&record,None,&error);thread::sleep(Duration::from_millis(100));continue;}
-        publish(&shared,&record,connection.as_ref(),&error);
-        if need_registry {need_registry=false;match registry(&record,false){Ok(pin)=>{record.pin=pin;if let Err(reason)=save(&path,&record){record.enabled=false;error=Some(reason);continue;}},Err(reason)=>error=Some(reason)}}
-        publish(&shared,&record,connection.as_ref(),&error);
+        if !record.enabled {
+            direct=None;
+            publish(&shared,&record,None,&error);
+            match commands.recv(){Ok(command)=>{pending_command=Some(command);continue;},Err(_)=>break}
+        }
+        if need_registry {
+            publish(&shared,&record,connection.as_ref(),&error);
+            need_registry=false;
+            match registry(&record,false){
+                Ok(pin)=>{record.pin=pin;if let Err(reason)=save(&path,&record){record.enabled=false;error=Some(reason);continue;}},
+                Err(reason)=>error=Some(reason),
+            }
+            publish(&shared,&record,connection.as_ref(),&error);
+        }
         // An unauthenticated socket can never replace a phone with pending or
         // approved access. Direct candidates use a separate provisional session.
         if !connection.as_ref().is_some_and(|c|c.approved||c.requested) {
@@ -349,20 +394,28 @@ fn run(service:DesktopService,path:PathBuf,mut record:Record,commands:mpsc::Rece
         publish(&shared,&record,connection.as_ref(),&error);
     }
 }
-fn queue_controller(c:&mut Connection,mut response:Value)->Result<(),String>{
-    if response.to_string().len()>MAX_CONTROLLER{response=json!({"version":1,"id":response["id"],"ok":false,"error":{"code":"response_too_large","message":"Controller response exceeds 1 MiB. Use the owner workspace."}});}
+fn queue_controller(c:&mut Connection,response:Value)->Result<(),String>{
+    let mut encoded=response.to_string();
+    if encoded.len()>MAX_CONTROLLER{
+        encoded=json!({"version":1,"id":response["id"],"ok":false,"error":{"code":"response_too_large","message":"Controller response exceeds 1 MiB. Use the owner workspace."}}).to_string();
+    }
     if c.outgoing.len()>1024{return Err("Pairing response queue is full.".into());}
-    c.outgoing.push_back(json!({"type":"response","json":response.to_string()}));Ok(())
+    let approx_size=encoded.len().saturating_add(32);
+    c.outgoing.push_back_sized(json!({"type":"response","json":encoded}),approx_size);Ok(())
 }
 fn queue_owner(c:&mut Connection,id:&str,response:Value)->Result<(),String>{
     let bytes=response.to_string().into_bytes();
-    let queued=c.outgoing.iter().map(|value|value.to_string().len()).sum::<usize>();
+    let queued=c.outgoing.bytes();
     if bytes.len()>MAX_OWNER||queued.saturating_add(bytes.len()*4/3+4096)>64*1024*1024{
         c.outgoing.push_back(json!({"type":"owner-response-error","id":id,"error":"Owner response exceeds bounded transfer capacity."}));return Ok(());
     }
     c.outgoing.push_back(json!({"type":"owner-response-start","id":id,"bytes":bytes.len()}));
     let chunk=if c.large_chunks{CHUNK}else{32*1024};
-    for(index,data)in bytes.chunks(chunk).enumerate(){c.outgoing.push_back(json!({"type":"owner-response-chunk","id":id,"index":index,"data":STANDARD.encode(data)}));}
+    for(index,data)in bytes.chunks(chunk).enumerate(){
+        let encoded=STANDARD.encode(data);
+        let approx_size=encoded.len().saturating_add(id.len()).saturating_add(64);
+        c.outgoing.push_back_sized(json!({"type":"owner-response-chunk","id":id,"index":index,"data":encoded}),approx_size);
+    }
     c.outgoing.push_back(json!({"type":"owner-response-end","id":id}));Ok(())
 }
 fn valid_id(value:&Value)->bool {value.as_str().is_some_and(|s|s.len()==36&&uuid::Uuid::parse_str(s).is_ok())}

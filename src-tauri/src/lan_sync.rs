@@ -379,8 +379,17 @@ pub fn compact_snapshot(snapshot: &Snapshot) -> Snapshot {
         subagent_sessions: snapshot.subagent_sessions.clone(),
         subagent_transcripts: snapshot.subagent_transcripts.clone(),
         queued_messages: snapshot.queued_messages.clone(),
-        approval_requests: snapshot.approval_requests.clone(),
-        approval_rules: snapshot.approval_rules.clone(),
+        // Private scope fingerprints stay in durable state only.
+        approval_requests: snapshot
+            .approval_requests
+            .iter()
+            .map(|request| request.ui_projection())
+            .collect(),
+        approval_rules: snapshot
+            .approval_rules
+            .iter()
+            .map(|rule| rule.ui_projection())
+            .collect(),
         schedules: snapshot.schedules.clone(),
         chat_archive_rules: snapshot.chat_archive_rules.clone(),
         schedule_runs: snapshot.schedule_runs.clone(),

@@ -101,6 +101,91 @@ pub(super) struct WatcherState {
     pub(super) fade_in: bool,
     pub(super) transition_serial: u64,
     transition_task: Option<Task<()>>,
+    cached_projection: Option<CachedWatcherProjection>,
+}
+
+/// Inputs of the last overview projection. Sources are held weakly so the cache
+/// never retains a superseded publication, while a live weak pointer prevents
+/// its address from being reused or mutated in place.
+struct CachedWatcherProjection {
+    snapshot: std::rc::Weak<Value>,
+    task_id: String,
+    messages: Option<std::rc::Weak<im::Vector<Rc<Value>>>>,
+    records: std::sync::Weak<Vec<Value>>,
+    projection: Rc<WatcherProjection>,
+}
+
+impl CachedWatcherProjection {
+    fn matches(
+        &self,
+        snapshot: &Rc<Value>,
+        task_id: &str,
+        records: &std::sync::Arc<Vec<Value>>,
+        messages: Option<&Rc<im::Vector<Rc<Value>>>>,
+    ) -> bool {
+        self.task_id == task_id
+            && self
+                .snapshot
+                .upgrade()
+                .is_some_and(|cached| Rc::ptr_eq(&cached, snapshot))
+            && self
+                .records
+                .upgrade()
+                .is_some_and(|cached| std::sync::Arc::ptr_eq(&cached, records))
+            && match (&self.messages, messages) {
+                (None, None) => true,
+                (Some(cached), Some(messages)) => cached
+                    .upgrade()
+                    .is_some_and(|cached| Rc::ptr_eq(&cached, messages)),
+                _ => false,
+            }
+    }
+
+    /// An active task's age follows the wall clock, not any cached input.
+    fn refresh_duration(&mut self, snapshot: &Value) {
+        if !active(&self.projection.status) {
+            return;
+        }
+        let task_id = self.task_id.as_str();
+        let duration = values(snapshot, "tasks")
+            .find(|task| task["id"] == task_id)
+            .map(task_duration)
+            .unwrap_or_default();
+        if self.projection.duration != duration {
+            Rc::make_mut(&mut self.projection).duration = duration;
+        }
+    }
+}
+
+impl WatcherState {
+    fn projection(
+        &mut self,
+        snapshot: &Rc<Value>,
+        task_id: &str,
+        records: &std::sync::Arc<Vec<Value>>,
+        messages: Option<&Rc<im::Vector<Rc<Value>>>>,
+    ) -> Rc<WatcherProjection> {
+        if let Some(cached) = self
+            .cached_projection
+            .as_mut()
+            .filter(|cached| cached.matches(snapshot, task_id, records, messages))
+        {
+            cached.refresh_duration(snapshot);
+            return cached.projection.clone();
+        }
+        let projection = Rc::new(match messages {
+            Some(messages) => WatcherProjection::new(snapshot, task_id, records, &**messages),
+            None => WatcherProjection::new(snapshot, task_id, records, &[]),
+        });
+        self.cached_projection = Some(CachedWatcherProjection {
+            snapshot: Rc::downgrade(snapshot),
+            task_id: task_id.to_owned(),
+            messages: messages.map(Rc::downgrade),
+            records: std::sync::Arc::downgrade(records),
+            projection: projection.clone(),
+        });
+        projection
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,16 +212,21 @@ struct InterjectionProjection {
 }
 
 impl InterjectionExchange {
-    fn capture(text: String, wire_text: String, snapshot: &Value, messages: &[Rc<Value>]) -> Self {
+    fn capture<'a>(
+        text: String,
+        wire_text: String,
+        snapshot: &Value,
+        messages: impl IntoIterator<Item = &'a Rc<Value>> + Copy,
+    ) -> Self {
         Self {
             text,
             wire_text,
             known_message_ids: messages
-                .iter()
+                .into_iter()
                 .map(|message| field(message, "id"))
                 .collect(),
             assistant_baseline: messages
-                .iter()
+                .into_iter()
                 .filter(|message| field(message, "role") == "assistant")
                 .map(|message| {
                     (
@@ -152,12 +242,16 @@ impl InterjectionExchange {
         }
     }
 
-    fn project(
+    fn project<'a, M>(
         &self,
         snapshot: &Value,
         task_id: &str,
-        messages: &[Rc<Value>],
-    ) -> InterjectionProjection {
+        messages: M,
+    ) -> InterjectionProjection
+    where
+        M: IntoIterator<Item = &'a Rc<Value>> + Copy,
+        M::IntoIter: DoubleEndedIterator,
+    {
         let queued = values(snapshot, "queuedMessages")
             .filter(|message| {
                 message["taskId"] == task_id
@@ -165,7 +259,7 @@ impl InterjectionExchange {
                     && !self.known_queue_ids.contains(&field(message, "id"))
             })
             .last();
-        let acknowledged = messages.iter().any(|message| {
+        let acknowledged = messages.into_iter().any(|message| {
             field(message, "role") == "user"
                 && field(message, "senderAgentId").is_empty()
                 && field(message, "text") == self.wire_text
@@ -173,7 +267,7 @@ impl InterjectionExchange {
         });
         let response = acknowledged
             .then(|| {
-                messages.iter().rev().find(|message| {
+                messages.into_iter().rev().find(|message| {
                     if field(message, "role") != "assistant" {
                         return false;
                     }
@@ -829,11 +923,11 @@ fn measure_watch_card(
 }
 
 /// Only a settled local answer from the current turn belongs in completed Watch.
-fn watcher_final_reply(
+fn watcher_final_reply<'a>(
     status: &str,
     task_id: &str,
     latest_user_at: Option<i64>,
-    messages: &[Rc<Value>],
+    messages: impl IntoIterator<Item = &'a Rc<Value>> + Copy,
 ) -> Option<Rc<Value>> {
     if !matches!(
         status,
@@ -846,13 +940,13 @@ fn watcher_final_reply(
         .into_iter()
         .chain(
             messages
-                .iter()
+                .into_iter()
                 .filter(|message| scoped(message) && message["role"] == "user")
                 .map(|message| at(message, "createdAt")),
         )
         .max()?;
     let answer = messages
-        .iter()
+        .into_iter()
         .filter(|message| {
             scoped(message)
                 && message["role"] == "assistant"
@@ -866,7 +960,30 @@ fn watcher_final_reply(
         .then(|| answer.clone())
 }
 
-#[derive(Debug)]
+/// One overview activity candidate. The greatest rank is the least recent row
+/// (ties keep source order), so a bounded max-heap evicts it first.
+struct RecentEvent<'a> {
+    rank: (std::cmp::Reverse<i64>, usize),
+    event: &'a Value,
+}
+impl PartialEq for RecentEvent<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank == other.rank
+    }
+}
+impl Eq for RecentEvent<'_> {}
+impl PartialOrd for RecentEvent<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RecentEvent<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank.cmp(&other.rank)
+    }
+}
+
+#[derive(Clone, Debug)]
 struct WatcherProjection {
     plan: Option<Value>,
     /// True only while this chat has a plan the agent is still working through.
@@ -891,7 +1008,12 @@ struct WatcherProjection {
 }
 
 impl WatcherProjection {
-    fn new(snapshot: &Value, task_id: &str, records: &[Value], messages: &[Rc<Value>]) -> Self {
+    fn new<'a>(
+        snapshot: &Value,
+        task_id: &str,
+        records: &[Value],
+        messages: impl IntoIterator<Item = &'a Rc<Value>> + Copy,
+    ) -> Self {
         let task = values(snapshot, "tasks")
             .find(|task| task["id"] == task_id)
             .cloned();
@@ -925,7 +1047,7 @@ impl WatcherProjection {
         // The summary describes what this chat is doing now, so it is the latest
         // request the owner sent. Delegated and steered peer traffic is not it.
         let request = messages
-            .iter()
+            .into_iter()
             .filter(|message| {
                 field(message, "role") == "user"
                     && field(message, "senderAgentId").is_empty()
@@ -964,30 +1086,60 @@ impl WatcherProjection {
             .iter()
             .filter(|record| active(&field(record, "status")))
             .count();
-        let latest = |kinds: &[&str]| {
-            values(snapshot, "events")
-                .filter(|event| {
-                    event["taskId"] == task_id
-                        && user_at.is_some_and(|start| at(event, "createdAt") >= start)
-                        && kinds.contains(&event["kind"].as_str().unwrap_or_default())
-                })
-                .max_by_key(|event| at(event, "createdAt"))
-                .and_then(|event| event["title"].as_str())
-                .filter(|text| !text.trim().is_empty())
-                .map(str::to_owned)
-        };
-        let mut activity: Vec<_> = values(snapshot, "events")
-            .filter(|event| {
-                event["taskId"] == task_id
-                    && user_at.is_some_and(|start| at(event, "createdAt") >= start)
-            })
-            .cloned()
-            .collect();
-        activity.sort_by_key(|event| std::cmp::Reverse(at(event, "createdAt")));
         let final_reply = watcher_final_reply(&status, task_id, user_at, messages);
         // Live Watch needs only eight rows. Retain more only when the user can
         // open the completed card's Activity detail.
-        activity.truncate(if final_reply.is_some() { 200 } else { 8 });
+        let activity_limit = if final_reply.is_some() { 200 } else { 8 };
+        // (createdAt, title) of the latest event; later rows win ties.
+        let mut progress: Option<(i64, Option<&str>)> = None;
+        let mut latest_tool: Option<(i64, Option<&str>)> = None;
+        let mut recent = std::collections::BinaryHeap::with_capacity(activity_limit);
+        if let Some(start) = user_at {
+            for (index, event) in values(snapshot, "events").enumerate() {
+                if event["taskId"] != task_id {
+                    continue;
+                }
+                let created_at = at(event, "createdAt");
+                if created_at < start {
+                    continue;
+                }
+                let latest = match event["kind"].as_str() {
+                    Some("agent_progress") => Some(&mut progress),
+                    Some("tool" | "computer") => Some(&mut latest_tool),
+                    _ => None,
+                };
+                if let Some(latest) = latest
+                    && latest.is_none_or(|(latest_at, _)| created_at >= latest_at)
+                {
+                    *latest = Some((created_at, event["title"].as_str()));
+                }
+                let candidate = RecentEvent {
+                    rank: (std::cmp::Reverse(created_at), index),
+                    event,
+                };
+                if recent.len() < activity_limit {
+                    recent.push(candidate);
+                } else if let Some(mut oldest) = recent.peek_mut()
+                    && candidate < *oldest
+                {
+                    *oldest = candidate;
+                }
+            }
+        }
+        // Only the retained rows are cloned, newest first.
+        let activity: Vec<Value> = recent
+            .into_sorted_vec()
+            .into_iter()
+            .map(|recent| recent.event.clone())
+            .collect();
+        let shown_title = |latest: Option<(i64, Option<&str>)>| {
+            latest
+                .and_then(|(_, title)| title)
+                .filter(|title| !title.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let progress = shown_title(progress);
+        let latest_tool = shown_title(latest_tool);
         let last_turn_status = activity
             .iter()
             .find(|event| field(event, "kind") == "status")
@@ -1003,7 +1155,9 @@ impl WatcherProjection {
             finished_plan,
             title: task
                 .as_ref()
-                .map(|task| crate::task_identity::title(task, messages.iter().map(Rc::as_ref)))
+                .map(|task| {
+                    crate::task_identity::title(task, messages.into_iter().map(Rc::as_ref))
+                })
                 .unwrap_or_default(),
             provider: task
                 .as_ref()
@@ -1020,8 +1174,8 @@ impl WatcherProjection {
             agents,
             running_agents,
             status,
-            progress: latest(&["agent_progress"]),
-            latest_tool: latest(&["tool", "computer"]),
+            progress,
+            latest_tool,
             activity,
             attention,
         }
@@ -1206,16 +1360,16 @@ impl ChatPane {
             return;
         }
         let wire_text = chat_slash::literal_prompt(&text);
+        let empty = im::Vector::new();
         let messages = self
             .transcripts
             .get(&self.task_id())
-            .map(|state| state.messages.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or(&empty, |state| &*state.messages);
         self.watcher.interjection = Some(InterjectionExchange::capture(
             text,
             wire_text,
             &self.snapshot,
-            &messages,
+            messages,
         ));
         self.slash.update(cx, |slash, cx| {
             slash.handle_action(crate::slash_palette::PaletteAction::Dismiss, cx);
@@ -1503,15 +1657,15 @@ impl ChatPane {
         let attachments_for_paste = self.attachments.clone();
         let geometry = self.decoration_bounds.composer.clone();
         let task_id = self.task_id();
+        let empty = im::Vector::new();
         let messages = self
             .transcripts
             .get(&task_id)
-            .map(|state| state.messages.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or(&empty, |state| &*state.messages);
         let exchange = self.watcher.interjection.clone();
         let projection = exchange
             .as_ref()
-            .map(|exchange| exchange.project(&self.snapshot, &task_id, &messages));
+            .map(|exchange| exchange.project(&self.snapshot, &task_id, messages));
         let response = projection.as_ref().and_then(|projection| {
             projection
                 .response_id
@@ -2243,12 +2397,15 @@ impl ChatPane {
                 Some(cx.observe(&self.activity, |_, _, cx| cx.notify()));
         }
         let records = self.companion.read(cx).records();
-        let messages: Vec<Rc<Value>> = self
-            .transcripts
-            .get(&self.task_id())
-            .map(|state| state.messages.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let state = WatcherProjection::new(&self.snapshot, &self.task_id(), &records, &messages);
+        let task_id = self.task_id();
+        let state = self.watcher.projection(
+            &self.snapshot,
+            &task_id,
+            &records,
+            self.transcripts
+                .get(&task_id)
+                .map(|transcript| &transcript.messages),
+        );
         let completed_reply_id = state
             .final_reply
             .as_ref()
@@ -3452,6 +3609,119 @@ mod tests {
             exchange.project(&fallback, "watch", &baseline).status,
             "Steer unavailable · queued for the next turn"
         );
+    }
+
+    /// The historical selection: stable newest-first sort, then truncate.
+    fn newest_ids(events: &[Value], limit: usize) -> Vec<String> {
+        let mut rows = events
+            .iter()
+            .filter(|event| event["taskId"] == "a" && at(event, "createdAt") >= 100)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|event| std::cmp::Reverse(at(event, "createdAt")));
+        rows.iter().take(limit).map(|event| field(event, "id")).collect()
+    }
+
+    fn ids(rows: &[Value]) -> Vec<String> {
+        rows.iter().map(|row| field(row, "id")).collect()
+    }
+
+    fn scan_events(count: usize) -> Vec<Value> {
+        let mut events = (0..count)
+            .map(|index| {
+                // Scrambled timestamps with many ties, some before the turn.
+                json!({"id":format!("e{index}"),"taskId":"a","kind":"output",
+                    "title":"Output","createdAt":90 + (index * 7 % 23) as i64})
+            })
+            .collect::<Vec<_>>();
+        events.push(json!({"id":"foreign","taskId":"b","kind":"tool","title":"No","createdAt":999}));
+        events
+    }
+
+    #[::core::prelude::v1::test]
+    fn watcher_live_activity_keeps_the_newest_eight_in_stable_order() {
+        let mut events = scan_events(40);
+        events.extend([
+            json!({"id":"p1","taskId":"a","kind":"agent_progress","title":"First","createdAt":500}),
+            json!({"id":"p2","taskId":"a","kind":"agent_progress","title":"Second","createdAt":500}),
+            json!({"id":"t1","taskId":"a","kind":"tool","title":"cargo test","createdAt":400}),
+            json!({"id":"t2","taskId":"a","kind":"computer","title":"  ","createdAt":450}),
+            json!({"id":"s","taskId":"a","kind":"status","title":"turn.failed","createdAt":600}),
+        ]);
+        let snapshot = json!({"tasks":[{"id":"a","status":"running"}],
+            "nativeMessageContext":{"a":{"latestUserAt":100}},"events":events.clone()});
+        let state = WatcherProjection::new(&snapshot, "a", &[], &[]);
+        assert_eq!(state.activity.len(), 8);
+        assert_eq!(ids(&state.activity), newest_ids(&events, 8));
+        assert_eq!(&ids(&state.activity)[..3], ["s", "p1", "p2"]);
+        assert_eq!(state.progress.as_deref(), Some("Second"));
+        assert_eq!(
+            state.latest_tool, None,
+            "an untitled latest tool does not fall back to an older one"
+        );
+        assert!(state.completion_failed);
+
+        let no_turn = json!({"tasks":[{"id":"a","status":"running"}],"events":events});
+        let state = WatcherProjection::new(&no_turn, "a", &[], &[]);
+        assert!(state.activity.is_empty());
+        assert!(state.progress.is_none() && state.latest_tool.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn watcher_completed_activity_keeps_the_newest_two_hundred() {
+        let events = scan_events(400);
+        let snapshot = json!({"tasks":[{"id":"a","status":"idle"}],
+            "nativeMessageContext":{"a":{"latestUserAt":100}},"events":events.clone()});
+        let messages = vec![Rc::new(json!({"id":"answer","taskId":"a","role":"assistant",
+            "text":"Done","createdAt":120}))];
+        let state = WatcherProjection::new(&snapshot, "a", &[], &messages);
+        assert!(state.final_reply.is_some());
+        assert_eq!(state.activity.len(), 200);
+        assert_eq!(ids(&state.activity), newest_ids(&events, 200));
+        assert!(!state.completion_failed);
+    }
+
+    #[::core::prelude::v1::test]
+    fn watcher_projection_cache_follows_its_inputs() {
+        let snapshot = Rc::new(json!({"tasks":[{"id":"a","status":"idle"},
+            {"id":"b","status":"idle"}]}));
+        let records = std::sync::Arc::new(vec![]);
+        let mut messages: Rc<im::Vector<Rc<Value>>> = Rc::new(im::Vector::new());
+        let mut watcher = WatcherState::default();
+        let first = watcher.projection(&snapshot, "a", &records, Some(&messages));
+        let hit = watcher.projection(&snapshot, "a", &records, Some(&messages));
+        assert!(Rc::ptr_eq(&first, &hit));
+
+        let task = watcher.projection(&snapshot, "b", &records, Some(&messages));
+        assert!(!Rc::ptr_eq(&first, &task));
+
+        let before = watcher.projection(&snapshot, "a", &records, Some(&messages));
+        let next_snapshot = Rc::new(snapshot.as_ref().clone());
+        let after = watcher.projection(&next_snapshot, "a", &records, Some(&messages));
+        assert!(!Rc::ptr_eq(&before, &after));
+        assert_eq!(
+            Rc::strong_count(&next_snapshot),
+            1,
+            "the cache must not retain a publication"
+        );
+
+        // An in-place style edit moves away from the weakly held allocation.
+        Rc::make_mut(&mut messages).push_back(Rc::new(json!({"id":"m","taskId":"a",
+            "role":"user","text":"Next","createdAt":1})));
+        let edited = watcher.projection(&next_snapshot, "a", &records, Some(&messages));
+        assert!(!Rc::ptr_eq(&after, &edited));
+        assert_eq!(edited.request.as_deref(), Some("Next"));
+
+        let missing = watcher.projection(&next_snapshot, "a", &records, None);
+        assert!(!Rc::ptr_eq(&edited, &missing));
+        assert!(Rc::ptr_eq(
+            &missing,
+            &watcher.projection(&next_snapshot, "a", &records, None)
+        ));
+
+        let next_records = std::sync::Arc::new(vec![json!({"id":"child","status":"running"})]);
+        let children = watcher.projection(&next_snapshot, "a", &next_records, None);
+        assert!(!Rc::ptr_eq(&missing, &children));
+        assert_eq!(children.running_agents, 1);
     }
 }
 

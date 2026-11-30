@@ -1,3 +1,4 @@
+#![cfg(feature = "tauri-app")]
 //! Main-thread bridge for the native HTTP Basic Auth navigation delegate.
 //! Calls must originate in a Tauri `Webview::with_webview` callback, while the
 //! child WKWebView and Wry's navigation delegate are both alive.

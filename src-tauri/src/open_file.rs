@@ -50,8 +50,16 @@ fn open_task_relative_file(cwd: &str, href: &str, base_path: Option<&str>) -> Re
     // Empty slice: any extension is fine here, since the OS — not Monitter —
     // decides how to open it.
     let path = resolve_local_link(&cwd, href, base_path, &[])?;
-    tauri_plugin_opener::open_path(&path, None::<&str>)
-        .map_err(|error| format!("Could not open file: {error}"))
+    #[cfg(feature = "tauri-app")]
+    {
+        tauri_plugin_opener::open_path(&path, None::<&str>)
+            .map_err(|error| format!("Could not open file: {error}"))
+    }
+    #[cfg(not(feature = "tauri-app"))]
+    {
+        let _ = path;
+        Err("File opening is only available in desktop application.".to_string())
+    }
 }
 
 #[cfg(test)]

@@ -112,7 +112,7 @@ fn large_history_mutation_and_ui_snapshot_latency() {
                 id: "bench-channel".into(), name: "Synthetic channel".into(), description: String::new(),
                 agent_ids: vec![], messages: (0..messages).map(|index| ChannelMessage {
                     id: format!("channel-{index}"), role: "assistant".into(), text: message_text.clone(),
-                    created_at: index as i64, agent_id: None, task_id: None,
+                    created_at: index as i64, agent_id: None, task_id: None, attachments: Vec::new(),
                 }).collect(), agent_conversation_enabled: false, agent_conversation_turn_limit: 6,
                 agent_conversation_turns_used: 0, agent_conversation_paused: false,
             }];

@@ -13,8 +13,11 @@ fn main() {
         println!("cargo:rerun-if-changed=native-browser-auth.m");
         println!("cargo:rerun-if-changed=apple-speech.m");
     }
-    tauri_build::try_build(
-        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new()),
-    )
-    .expect("failed to build the Monitter Tauri application");
+    #[cfg(feature = "tauri-app")]
+    {
+        tauri_build::try_build(
+            tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new()),
+        )
+        .expect("failed to build the Monitter Tauri application");
+    }
 }

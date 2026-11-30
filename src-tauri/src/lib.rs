@@ -70,6 +70,7 @@ mod collaboration_transport;
 mod jev_decisions;
 mod jev_decisions_mcp;
 mod deletion;
+#[cfg(feature = "tauri-app")]
 mod dev_ui;
 mod environment_secrets;
 mod extensions;
@@ -100,17 +101,26 @@ mod mail_triage;
 mod mail;
 mod mail_mcp;
 mod mail_runtime;
+#[cfg(feature = "tauri-app")]
 mod menu;
+#[cfg(not(feature = "tauri-app"))]
+mod menu {
+    #[allow(dead_code)]
+    pub(crate) const STANDARD_SHORTCUT_MODE: &str = super::STANDARD_SHORTCUT_MODE;
+    #[allow(dead_code)]
+    pub(crate) const VIM_SHORTCUT_MODE: &str = super::VIM_SHORTCUT_MODE;
+}
 pub mod model;
 pub mod model_router;
 mod models;
 mod outbound_transport;
+#[cfg(feature = "tauri-app")]
 mod native_browser;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(all(feature = "tauri-app", any(target_os = "linux", windows)))]
 mod native_browser_history_portable;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "tauri-app", target_os = "macos"))]
 mod native_browser_extensions_macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "tauri-app", target_os = "macos"))]
 mod native_browser_auth_macos;
 mod process_metrics;
 mod work_log;
@@ -127,6 +137,9 @@ mod project_roster;
 mod build_queue;
 pub mod profile_init;
 mod runner;
+pub mod runtime_io;
+#[cfg(feature = "tauri-app")]
+pub mod tauri_commands;
 mod runtime_gc;
 mod subagent_reconciliation;
 mod auto_archive;
@@ -172,14 +185,23 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(feature = "tauri-app")]
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[cfg(not(feature = "tauri-app"))]
 #[derive(Clone)]
-struct AppState(Arc<Service>);
+pub(crate) struct AppHandle;
+
+#[cfg(feature = "tauri-app")]
+#[derive(Clone)]
+pub(crate) struct AppState(pub(crate) Arc<Service>);
+
+pub(crate) const STANDARD_SHORTCUT_MODE: &str = "standard";
+pub(crate) const VIM_SHORTCUT_MODE: &str = "vim";
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +250,9 @@ struct AutonameTarget {
 #[derive(Clone, PartialEq, Eq)]
 struct ServiceData {
     voice_admission: Option<VoiceAdmissionRecord>,
+    /// Transient task IDs whose usage samples must be deleted atomically
+    /// inside the same SQLite transaction that commits this mutation.
+    pending_usage_removals: Vec<String>,
     snapshot: Snapshot,
     task_hosts: HashMap<String, Host>,
     attachments: HashMap<String, attachments::StoredAttachment>,
@@ -250,7 +275,7 @@ struct ServiceData {
 #[derive(Clone, PartialEq, Eq)]
 struct VoiceAdmissionRecord { id: String, task_id: String, payload: String }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AcceptedTurn {
     receipt: String,
     prompt: String,
@@ -488,6 +513,8 @@ pub(crate) struct Service {
     model_settings_save_lock: Mutex<()>,
     model_catalogs: Mutex<HashMap<String, (Instant, ModelCatalog)>>,
     quota_cache: Mutex<Option<(Instant, Vec<SubscriptionUsageSource>)>>,
+    quota_refresh_lock: Mutex<()>,
+    collaboration_wait: (Mutex<u64>, Condvar),
     browser_open_requests: Mutex<browser_open::BrowserOpenQueue>,
     report_theme: Mutex<Option<report_styles::CapturedTheme>>,
     terminals: Mutex<HashMap<String, Arc<terminal::Session>>>,
@@ -957,6 +984,7 @@ impl Service {
             restart_intent_path: dir.join("server-restart.json"),
             data: Mutex::new(Arc::new(ServiceData {
                 voice_admission: None,
+                pending_usage_removals: Vec::new(),
                 snapshot,
                 task_hosts,
                 attachments,
@@ -992,6 +1020,8 @@ impl Service {
             model_settings_save_lock: Mutex::new(()),
             model_catalogs: Mutex::new(HashMap::new()),
             quota_cache: Mutex::new(None),
+            quota_refresh_lock: Mutex::new(()),
+            collaboration_wait: (Mutex::new(0), Condvar::new()),
             browser_open_requests: Mutex::new(browser_open::BrowserOpenQueue::default()),
             report_theme: Mutex::new(None),
             terminals: Mutex::new(HashMap::new()),
@@ -1699,40 +1729,14 @@ impl Service {
                     }
                 }
             }
-            self.mutate_data(None, |data| {
+            if !affected_task_ids.is_empty() {
                 let affected_set: HashSet<String> =
                     affected_task_ids.iter().cloned().collect();
-                data.snapshot.tasks.retain(|t| !affected_set.contains(&t.id));
-                data.snapshot
-                    .messages
-                    .retain(|m| !affected_set.contains(&m.task_id));
-                data.snapshot
-                    .mail_batches
-                    .retain(|batch| !affected_set.contains(&batch.task_id));
-                data.snapshot.work_plans.retain(|plan| !affected_set.contains(&plan.task_id));
-                data.snapshot
-                    .events
-                    .retain(|e| !affected_set.contains(&e.task_id));
-                data.snapshot
-                    .subagent_sessions
-                    .retain(|s| !affected_set.contains(&s.parent_task_id));
-                data.snapshot
-                    .queued_messages
-                    .retain(|m| !affected_set.contains(&m.task_id));
-                data.snapshot
-                    .approval_requests
-                    .retain(|r| !affected_set.contains(&r.task_id));
-                data.snapshot.collaborations.retain(|c| {
-                    !affected_set.contains(&c.from_task_id)
-                        && !affected_set.contains(&c.to_task_id)
-                });
-                for task_id in &affected_task_ids {
-                    let _ = self.store.remove_task_usage(task_id);
-                    data.task_hosts.remove(task_id);
-                    data.collaboration_turn_budgets.remove(task_id);
-                }
-                Ok(())
-            })?;
+                self.mutate_data(None, |data| {
+                    purge_tasks_from_data(data, &affected_set);
+                    Ok(())
+                })?;
+            }
         }
 
         self.snapshot()
@@ -1763,12 +1767,21 @@ impl Service {
             let cancelled_at = now();
             state.tasks[ix].status = "interrupted".into();
             state.tasks[ix].updated_at = cancelled_at;
-            for message in state.messages.iter_mut() {
-                if message.task_id == task_id
-                    && message.stream_status.as_deref() == Some("streaming")
-                {
+            let streaming_indices: Vec<usize> = state
+                .messages
+                .scope_indices(task_id)
+                .into_iter()
+                .filter(|&index| {
+                    state
+                        .messages
+                        .get(index)
+                        .is_some_and(|message| message.stream_status.as_deref() == Some("streaming"))
+                })
+                .collect();
+            for index in streaming_indices {
+                state.messages.update_at(index, |message| {
                     message.stream_status = Some("interrupted".into());
-                }
+                });
             }
             state.messages.push(Message {
                 stream_status: None,
@@ -2014,7 +2027,6 @@ impl Service {
     }
 
     fn task_captured_events(&self, task_id: &str, before: Option<i64>, limit: Option<u32>) -> Result<lan_sync::TaskEventsPage, String> {
-        let _writer = self.state_writes.lock().map_err(|_| "State writer lock failed.".to_string())?;
         let data = self.committed_data()?;
         if !data.snapshot.tasks.iter().any(|task| task.id == task_id) { return Err("Task was not found.".into()); }
         self.store.task_captured_events(task_id, before, limit)
@@ -2026,7 +2038,6 @@ impl Service {
         before: Option<i64>,
         limit: Option<u32>,
     ) -> Result<lan_sync::TaskEventsPage, String> {
-        let _writer = self.state_writes.lock().map_err(|_| "State writer lock failed.".to_string())?;
         let data = self.committed_data()?;
         if !data.snapshot.tasks.iter().any(|task| task.id == task_id) {
             return Err("Task was not found.".into());
@@ -2041,7 +2052,6 @@ impl Service {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<lan_sync::EventDetailChunk, String> {
-        let _writer = self.state_writes.lock().map_err(|_| "State writer lock failed.".to_string())?;
         let data = self.committed_data()?;
         if !data.snapshot.tasks.iter().any(|task|task.id==task_id) { return Err("Task was not found.".into()); }
         let mut detail_snapshot = default_snapshot();
@@ -2202,7 +2212,7 @@ impl Service {
             "invoke_ui_mutation" => self.invoke_ui_mutation(
                 &arg::<String>(&args, "command")?, arg(&args, "args")?,
             ),
-            "get_snapshot" => value(self.snapshot()?),
+            "get_snapshot" => value(ui_snapshot_approvals(self.snapshot()?)),
             // Approved owner LAN/relay only; readers retain task-folder containment.
             "read_markdown_file" => value(self.read_markdown_file(
                 &arg::<String>(&args, "taskId")?, &arg::<String>(&args, "href")?,
@@ -2242,11 +2252,13 @@ impl Service {
                 self.task_events(
                     &arg::<String>(&args, "taskId")?,
                     args.get("before")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
                         .map_err(|_| "Invalid before.")?,
                     args.get("limit")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
@@ -2258,11 +2270,13 @@ impl Service {
                     &arg::<String>(&args, "taskId")?,
                     &arg::<String>(&args, "eventId")?,
                     args.get("offset")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
                         .map_err(|_| "Invalid offset.")?,
                     args.get("limit")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
@@ -2340,13 +2354,14 @@ impl Service {
             }
             "delete_agent" => {
                 let id: String = arg(&args, "id")?;
-                let handling: DeleteAgentChatHandling = match args.get("chatHandling") {
-                    Some(value) => match value.as_str() {
-                        Some(text) => DeleteAgentChatHandling::parse(text)?,
-                        None => return Err("chatHandling must be a string.".into()),
-                    },
-                    None => DeleteAgentChatHandling::Archive,
-                };
+                let handling: DeleteAgentChatHandling =
+                    match args.get("chatHandling").filter(|value| !value.is_null()) {
+                        Some(value) => match value.as_str() {
+                            Some(text) => DeleteAgentChatHandling::parse(text)?,
+                            None => return Err("chatHandling must be a string.".into()),
+                        },
+                        None => DeleteAgentChatHandling::Archive,
+                    };
                 let snapshot = self.delete_agent(&id, handling)?;
                 if native { value(json!({"accepted": true, "deletedId": id})) }
                 else { snapshot_value(snapshot) }
@@ -2356,7 +2371,7 @@ impl Service {
             "fork_task" => value(self.fork_task(arg(&args, "input")?)?),
             "autoname" => {
                 let snapshot = self.autoname(arg(&args, "target")?)?;
-                if native { snapshot_value(snapshot) } else { value(snapshot) }
+                if native { snapshot_value(snapshot) } else { value(ui_snapshot_approvals(snapshot)) }
             }
             "rename_task" => {
                 let id: String = arg(&args, "id")?;
@@ -2426,6 +2441,7 @@ impl Service {
                     arg(&args, "taskId")?,
                     arg(&args, "text")?,
                     args.get("attachmentIds")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
@@ -2447,6 +2463,7 @@ impl Service {
                     arg(&args, "taskId")?,
                     arg(&args, "text")?,
                     args.get("attachmentIds")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
@@ -2519,6 +2536,7 @@ impl Service {
                     arg(&args, "text")?,
                     arg(&args, "agentIds")?,
                     args.get("attachmentIds")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
@@ -2532,6 +2550,7 @@ impl Service {
                     arg(&args, "text")?,
                     arg(&args, "agentIds")?,
                     args.get("attachmentIds")
+                        .filter(|value| !value.is_null())
                         .cloned()
                         .map(serde_json::from_value)
                         .transpose()
@@ -2539,9 +2558,7 @@ impl Service {
                 )?;
                 value(lan_sync::Accepted { accepted: true })
             }
-            "probe_host" => value(tauri::async_runtime::block_on(probe_host(arg(
-                &args, "host",
-            )?))?),
+            "probe_host" => value(probe_host_blocking(arg(&args, "host")?)?),
             "discover_acp_agents" => {
                 let host_id = arg::<String>(&args, "hostId")?;
                 let host = self
@@ -3171,6 +3188,7 @@ impl Service {
                         launcher_fingerprint: scope.launcher_fingerprint,
                         action_fingerprint: scope.action_fingerprint,
                         sandbox: scope.sandbox,
+                        scope_description: String::new(),
                     });
                     id
                 }));
@@ -3413,8 +3431,6 @@ impl Service {
         task_id: &str,
         settings: ModelSettings,
     ) -> Result<Snapshot, String> {
-        let _selection = self.model_settings_save_lock.lock()
-            .map_err(|_| "Model settings save lock failed.".to_string())?;
         let (task, host) = self.task_and_host(task_id)?;
         if task.archived {
             return Err("Restore this archived task before changing its model.".into());
@@ -3481,6 +3497,8 @@ impl Service {
                 return Err("Fast mode is not supported by this model.".into());
             }
         }
+        let _selection = self.model_settings_save_lock.lock()
+            .map_err(|_| "Model settings save lock failed.".to_string())?;
         self.mutate(Some(task_id.into()), |snapshot| {
             let task = snapshot
                 .tasks
@@ -3518,11 +3536,13 @@ impl Service {
                     // Keep the divider's identity while replacing its earlier
                     // choice with the final settings for this uninterrupted run.
                     let model = if task.model.is_empty() { "Harness default" } else { &task.model };
-                    snapshot.messages[index].text = format!(
-                        "{MODEL_SETTINGS_CHANGE_PREFIX}Model → {model} · Thinking level → {}{timing}",
-                        current_effort.unwrap_or("Default"),
-                    );
-                    snapshot.messages[index].created_at = changed_at;
+                    snapshot.messages.update_at(index, |message| {
+                        message.text = format!(
+                            "{MODEL_SETTINGS_CHANGE_PREFIX}Model → {model} · Thinking level → {}{timing}",
+                            current_effort.unwrap_or("Default"),
+                        );
+                        message.created_at = changed_at;
+                    });
                 } else {
                     snapshot.messages.push(Message {
                         stream_status: None,
@@ -3576,7 +3596,15 @@ impl Service {
         })
     }
 
+    pub(crate) fn notify_collaboration_waiters(&self) {
+        if let Ok(mut generation) = self.collaboration_wait.0.lock() {
+            *generation = generation.wrapping_add(1);
+            self.collaboration_wait.1.notify_all();
+        }
+    }
+
     fn changed(&self, task_id: Option<String>) {
+        self.notify_collaboration_waiters();
         #[cfg(feature = "experimental-gpui")]
         if let Ok(mut subscribers) = self.native_subscribers.lock() {
             subscribers.retain(|sender| match sender.try_send(()) {
@@ -3584,19 +3612,27 @@ impl Service {
                 Err(async_channel::TrySendError::Closed(_)) => false,
             });
         }
+        #[cfg(feature = "tauri-app")]
         if let Some(app) = &self.app {
             let _ = app.emit("monitter:changed", serde_json::json!({ "taskId": task_id }));
         }
+        #[cfg(not(feature = "tauri-app"))]
+        let _ = (&self.app, task_id);
     }
 
     fn apply_shortcut_mode(&self, shortcut_mode: &str) -> Result<(), String> {
-        let Some(app) = &self.app else {
-            return Ok(());
-        };
-        let menu = menu::build_for_shortcut_mode(app, shortcut_mode)
-            .map_err(|error| format!("Could not create native menu: {error}"))?;
-        app.set_menu(menu)
-            .map_err(|error| format!("Could not update native menu: {error}"))?;
+        #[cfg(feature = "tauri-app")]
+        {
+            let Some(app) = &self.app else {
+                return Ok(());
+            };
+            let menu = menu::build_for_shortcut_mode(app, shortcut_mode)
+                .map_err(|error| format!("Could not create native menu: {error}"))?;
+            app.set_menu(menu)
+                .map_err(|error| format!("Could not update native menu: {error}"))?;
+        }
+        #[cfg(not(feature = "tauri-app"))]
+        let _ = (&self.app, shortcut_mode);
         Ok(())
     }
 
@@ -3636,13 +3672,15 @@ impl Service {
             let mut lifecycle=self.work_log_lifecycle.lock().map_err(|_| "Work log lifecycle unavailable.")?;
             let mut next_lifecycle=lifecycle.clone();
             let records=next_lifecycle.changes(&previous.snapshot,&candidate.snapshot);
-            self.store.save_update_work_log(
+            self.store.save_update_work_log_removing_usage(
                 (&previous.snapshot, &previous.task_hosts, &previous.attachments),
                 (&candidate.snapshot, &candidate.task_hosts, &candidate.attachments),
                 &records,
                 candidate.voice_admission.as_ref(),
+                &candidate.pending_usage_removals,
             )?;
             candidate.voice_admission = None;
+            candidate.pending_usage_removals.clear();
             *lifecycle=next_lifecycle;
             drop(lifecycle);
             resident_history::evict(&mut candidate.snapshot);
@@ -5100,6 +5138,7 @@ impl Service {
                             text,
                             created_at: now(),
                             task_id: Some(task_id.into()),
+                            attachments: Vec::new(),
                         });
                     }
                 }
@@ -5266,10 +5305,6 @@ impl Service {
         }
         let homes = homes.into_values().collect::<Vec<_>>();
         drop(data);
-        let mut cache = self
-            .quota_cache
-            .lock()
-            .map_err(|_| "Monitter quota cache lock failed.".to_string())?;
         let expected = allowance_providers
             .iter()
             .flat_map(|provider| {
@@ -5283,35 +5318,54 @@ impl Service {
                 }
             })
             .collect::<std::collections::BTreeSet<_>>();
-        let stale = cache
-            .as_ref()
-            .is_none_or(|(fetched, sources)| {
+        let is_stale = |cache: &Option<(Instant, Vec<SubscriptionUsageSource>)>| {
+            cache.as_ref().is_none_or(|(fetched, sources)| {
                 fetched.elapsed() >= Duration::from_secs(60)
-                    || sources
-                        .iter()
+                    || sources.iter()
                         .map(|source| (source.provider.as_str(), source.codex_home.clone()))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        != expected
-            });
-        if policy == "refresh" || (policy == "if-stale" && stale) {
-            if let Some(host) = local_host.as_ref() {
-                let mut sources = Vec::new();
-                for provider in &allowance_providers {
-                    if *provider == "codex" {
-                        sources.extend(homes.iter().map(|account| {
-                            usage_quota::refresh_codex_quota(host, &account.home, &account.label)
-                        }));
-                    } else {
-                        sources.push(usage_quota::refresh_provider_quota(host, provider));
-                    }
-                }
-                *cache = Some((Instant::now(), sources));
+                        .collect::<std::collections::BTreeSet<_>>() != expected
+            })
+        };
+        {
+            let cache = self.quota_cache.lock()
+                .map_err(|_| "Monitter quota cache lock failed.".to_string())?;
+            if policy == "cache-only" || local_host.is_none()
+                || (policy == "if-stale" && !is_stale(&cache))
+            {
+                overview.subscriptions = cache.as_ref()
+                    .map(|(_, sources)| sources.clone()).unwrap_or_default();
+                return Ok(overview);
             }
         }
-        overview.subscriptions = cache
-            .as_ref()
-            .map(|(_, sources)| sources.clone())
-            .unwrap_or_default();
+        let _refresh = self.quota_refresh_lock.lock()
+            .map_err(|_| "Monitter quota refresh lock failed.".to_string())?;
+        if policy == "if-stale" {
+            let cache = self.quota_cache.lock()
+                .map_err(|_| "Monitter quota cache lock failed.".to_string())?;
+            if !is_stale(&cache) {
+                overview.subscriptions = cache.as_ref()
+                    .map(|(_, sources)| sources.clone()).unwrap_or_default();
+                return Ok(overview);
+            }
+        }
+        let host = local_host.as_ref().expect("refresh requires a local host");
+        let mut sources = Vec::new();
+        for provider in &allowance_providers {
+            if *provider == "codex" {
+                sources.extend(homes.iter().map(|account| {
+                    usage_quota::refresh_codex_quota(host, &account.home, &account.label)
+                }));
+            } else {
+                sources.push(usage_quota::refresh_provider_quota(host, provider));
+            }
+        }
+        {
+            let mut cache = self.quota_cache.lock()
+                .map_err(|_| "Monitter quota cache lock failed.".to_string())?;
+            *cache = Some((Instant::now(), sources.clone()));
+        }
+        drop(_refresh);
+        overview.subscriptions = sources;
         Ok(overview)
     }
 
@@ -5861,9 +5915,11 @@ impl Service {
             response["modelStatus"] = serde_json::json!(status);
             response["applied"] = serde_json::json!(matches!(status, "applied" | "already_current"));
             response["outcome"] = serde_json::json!(outcome);
-            let mut updated = (*state.events[index]).clone();
-            updated.detail = detail.to_string().into();
-            state.events[index] = Arc::new(updated);
+            state.events.update_at(index, |event| {
+                let mut updated = (**event).clone();
+                updated.detail = detail.to_string().into();
+                *event = Arc::new(updated);
+            });
             Ok(())
         })
     }
@@ -5934,9 +5990,11 @@ impl Service {
             };
             detail["response"]["reasoningStatus"] = serde_json::json!(status);
             detail["response"]["appliedReasoning"] = serde_json::json!(applied_value);
-            let mut updated = (*state.events[index]).clone();
-            updated.detail = detail.to_string().into();
-            state.events[index] = Arc::new(updated);
+            state.events.update_at(index, |event| {
+                let mut updated = (**event).clone();
+                updated.detail = detail.to_string().into();
+                *event = Arc::new(updated);
+            });
             Ok(())
         })
     }
@@ -6253,7 +6311,7 @@ impl Service {
         slash_command: Option<String>,
         delivery_mode: Option<&str>,
         voice_identity: Option<(&str, &str, &str, &str)>,
-        queued_identity: Option<&str>,
+        queued_dispatch: Option<(&str, bool)>,
     ) -> Result<Option<AcceptedTurn>, String> {
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return Err("Message cannot be empty.".into());
@@ -6285,7 +6343,7 @@ impl Service {
                 let local = data.task_hosts.get(&task_id).is_some_and(|host| host.kind == "local");
                 if task.archived || task.provider != "codex" || task.channel_id.is_some() || !local { return Err("Voice task is no longer eligible.".into()); }
             }
-            if let Some(queued_id) = queued_identity {
+            if let Some((queued_id, _)) = queued_dispatch {
                 let queued = data.snapshot.queued_messages.iter().find(|row| row.id == queued_id && row.task_id == task_id && row.status == "sending" && row.channel_id.is_none()).ok_or("Queued message is no longer available.")?;
                 if queued.text != user_text || queued.attachment_ids != attachment_ids { return Err("Queued message changed before dispatch.".into()); }
             }
@@ -6296,7 +6354,7 @@ impl Service {
                 return Err("Restore this archived task before sending a message.".into());
             }
             let retry_launch = if slash_command.is_none()
-                && queued_identity.is_none()
+                && queued_dispatch.is_none()
                 && voice_identity.is_none()
                 && delivery_mode != Some("orchestrator_idle")
             {
@@ -6327,7 +6385,7 @@ impl Service {
             let attachments = resolve_attachment_ids(&data.attachments, &task.host_id, &task.cwd, &attachment_ids)?;
             if state.tasks[ix].status == "running" {
                 if delivery_mode == Some("orchestrator_idle") { return Err("Coordinator conversation became busy.".into()); }
-                if queued_identity.is_some() { return Err("Task became busy before queued delivery.".into()); }
+                if queued_dispatch.is_some() { return Err("Task became busy before queued delivery.".into()); }
                 if slash_command.is_some() {
                     return Err("Provider commands are available after the current turn finishes.".into());
                 }
@@ -6380,7 +6438,13 @@ impl Service {
                 }
                 return Ok((None, None));
             }
-            let message_id = voice_identity.map(|(_, row, _, _)| row.to_owned()).or_else(|| queued_identity.map(str::to_owned)).unwrap_or_else(id);
+            let message_id = voice_identity
+                .map(|(_, row, _, _)| row.to_owned())
+                .or_else(|| {
+                    queued_dispatch
+                        .and_then(|(queued_id, preserve_id)| preserve_id.then(|| queued_id.to_owned()))
+                })
+                .unwrap_or_else(id);
             if let Some((utterance, _, client, digest)) = voice_identity { data.voice_admission = Some(voice_admission_record(&task_id, utterance, &message_id, "accepted", client, digest)); }
             state.messages.push(Message { stream_status: None, phase: (delivery_mode == Some("orchestrator_idle")).then(|| "orchestrator_cycle".into()), response_metadata: None,
                 sender_agent_id: None,
@@ -6396,6 +6460,12 @@ impl Service {
             });
             if let Some(launch) = retry_launch {
                 state.tasks[ix].acp = Some(launch);
+            }
+            if let Some((queued_id, _)) = queued_dispatch {
+                // Remove the queued row atomically with appending the transcript
+                // message and accepting the turn, so a fast-failing launch can
+                // never leave the already-appended message duplicated or marked "error".
+                state.queued_messages.retain(|item| item.id != queued_id);
             }
             state.tasks[ix].status = "running".into();
             state.tasks[ix].updated_at = now();
@@ -6438,7 +6508,7 @@ impl Service {
     fn launch_accepted(self: &Arc<Self>, task_id: String, accepted: Option<AcceptedTurn>) {
         if let Some(accepted) = accepted {
             let service = Arc::clone(self);
-            tauri::async_runtime::spawn_blocking(move || {
+            thread::spawn(move || {
                 service.deliver_accepted(task_id, accepted);
             });
         }
@@ -6944,7 +7014,15 @@ impl Service {
 
     fn accept_queued_user(self: &Arc<Self>, queued: &QueuedMessage) -> Result<Option<AcceptedTurn>, String> {
         let voice_linked = self.store.voice_queue_linked(&queued.task_id, &queued.id)?;
-        self.accept_send_inner(queued.task_id.clone(), queued.text.clone(), queued.attachment_ids.clone(), None, None, None, voice_linked.then_some(queued.id.as_str()))
+        self.accept_send_inner(
+            queued.task_id.clone(),
+            queued.text.clone(),
+            queued.attachment_ids.clone(),
+            None,
+            None,
+            None,
+            Some((queued.id.as_str(), voice_linked)),
+        )
     }
 
     fn send_queued_user(self: &Arc<Self>, queued: &QueuedMessage) -> Result<Snapshot, String> {
@@ -6983,6 +7061,15 @@ impl Service {
                 return Ok(None);
             }
             if task.status == "running" || (task.provider == "claude" && task.status == "interrupted") {
+                return Ok(None);
+            }
+            // Guard against concurrent dispatch_queued promotions or an
+            // in-flight live steer already occupying this task.
+            if snapshot
+                .queued_messages
+                .iter()
+                .any(|message| message.task_id == task_id && message.status == "sending")
+            {
                 return Ok(None);
             }
             let Some(index) = snapshot
@@ -7031,34 +7118,39 @@ impl Service {
         } else {
             self.send_queued_user(&queued)
         };
-        let _ = self.mutate(None, |snapshot| {
-            let Some(message) = snapshot
-                .queued_messages
-                .iter_mut()
-                .find(|message| message.id == queued.id)
-            else {
-                return Ok(());
-            };
-            match result {
-                Ok(_)
-                    if snapshot
-                        .tasks
-                        .iter()
-                        .any(|task| task.id == queued.task_id && task.status == "running") =>
-                {
-                    snapshot.queued_messages.retain(|item| item.id != queued.id);
-                }
-                Ok(_) => {
-                    message.status = "error".into();
-                    message.error = Some("Queued message could not start a new turn.".into());
-                }
-                Err(error) => {
+        // On Ok(_), both send_queued_user and send_queued_channel have already
+        // removed `queued.id` atomically inside the same `mutate_data` commit
+        // that appended the message and started the turn, so a fast-failing or
+        // fast-completing turn cannot falsely transition it back to "error".
+        if let Err(error) = result {
+            let busy_race = matches!(
+                error.as_str(),
+                "Task became busy before queued delivery."
+                    | "Queued channel task is not ready to receive a message."
+            );
+            let _ = self.mutate(None, |snapshot| {
+                let task_busy = snapshot.tasks.iter().any(|task| {
+                    task.id == queued.task_id && task.status == "running" && !task.archived
+                });
+                let Some(message) = snapshot
+                    .queued_messages
+                    .iter_mut()
+                    .find(|message| message.id == queued.id && message.status == "sending")
+                else {
+                    return Ok(());
+                };
+                if busy_race && task_busy {
+                    // Another turn started between Pass 1 and acceptance; keep
+                    // this message queued for FIFO dispatch when that turn ends.
+                    message.status = "queued".into();
+                    message.error = None;
+                } else {
                     message.status = "error".into();
                     message.error = Some(error);
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
     }
 
     fn send_queued_channel(self: &Arc<Self>, queued: &QueuedMessage) -> Result<Snapshot, String> {
@@ -7099,6 +7191,11 @@ impl Service {
                 {
                     return Err("Channel peer delivery is no longer active.".into());
                 }
+            }
+            if !snapshot.queued_messages.iter().any(|row| {
+                row.id == queued.id && row.task_id == queued.task_id && row.status == "sending"
+            }) {
+                return Err("Queued message is no longer available.".into());
             }
             let task = snapshot.tasks[task_ix].clone();
             let attachments = resolve_attachment_ids(
@@ -7142,6 +7239,9 @@ impl Service {
                 created_at: now(),
                 attachments: attachments.clone(),
             });
+            // Remove the queued row atomically with appending the message and
+            // starting the turn.
+            snapshot.queued_messages.retain(|item| item.id != queued.id);
             snapshot.tasks[task_ix].status = "running".into();
             snapshot.tasks[task_ix].updated_at = now();
             let prompt = format!(
@@ -7221,7 +7321,7 @@ impl Service {
         self.send(task_id, text, vec![])
     }
 
-    fn cancel(&self, task_id: &str) -> Result<Snapshot, String> {
+    pub(crate) fn cancel_single_task(&self, task_id: &str) -> Result<(), String> {
         let (expired_approvals, cancelled_control) =
             self.mutate_data(Some(task_id.into()), |data| {
                 // A delayed send waiting behind retirement must never attach its
@@ -7262,10 +7362,20 @@ impl Service {
                 let cancelled_at = now();
                 state.tasks[ix].status = "interrupted".into();
                 state.tasks[ix].updated_at = cancelled_at;
-                for message in state.messages.iter_mut().filter(|m| {
-                    m.task_id == task_id && m.stream_status.as_deref() == Some("streaming")
-                }) {
-                    message.stream_status = Some("interrupted".into());
+                let streaming_indices: Vec<usize> = state
+                    .messages
+                    .scope_indices(task_id)
+                    .into_iter()
+                    .filter(|&index| {
+                        state.messages.get(index).is_some_and(|message| {
+                            message.stream_status.as_deref() == Some("streaming")
+                        })
+                    })
+                    .collect();
+                for index in streaming_indices {
+                    state.messages.update_at(index, |message| {
+                        message.stream_status = Some("interrupted".into());
+                    });
                 }
                 // Unlike activity, messages are never compacted out of the chat
                 // transcript. This system record preserves the user's Stop action
@@ -7329,6 +7439,11 @@ impl Service {
         if let Some(control) = cancelled_control {
             control.cancel();
         }
+        Ok(())
+    }
+
+    fn cancel(&self, task_id: &str) -> Result<Snapshot, String> {
+        self.cancel_single_task(task_id)?;
         self.cancel_collaboration_children(task_id);
         self.snapshot()
     }
@@ -7388,6 +7503,16 @@ impl Service {
         })
     }
 
+    /// Cancels `task_id` if it is still running, treating `"Task is not running."`
+    /// as an expected no-op when a task finishes naturally mid-loop.
+    fn cancel_if_running(&self, task_id: &str) -> Result<(), String> {
+        match self.cancel(task_id) {
+            Ok(_) => Ok(()),
+            Err(error) if error == "Task is not running." => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn stop_channel_agent_conversation(
         self: &Arc<Self>,
         channel_id: &str,
@@ -7421,7 +7546,7 @@ impl Service {
         // Persist pause before cancellation: buffered process output cannot
         // schedule another peer delivery while Stop is taking effect.
         for task_id in running {
-            self.cancel(&task_id)?;
+            self.cancel_if_running(&task_id)?;
         }
         self.snapshot()
     }
@@ -7537,7 +7662,7 @@ impl Service {
                 .iter()
                 .any(|task| task.id == task_id && task.status == "running");
             if still_running {
-                self.cancel(&task_id)?;
+                self.cancel_if_running(&task_id)?;
             }
         }
         self.snapshot()
@@ -8395,552 +8520,21 @@ fn append_attachment_paths(prompt: String, attachments: &[attachments::Attachmen
     format!("{prompt}\n\nAttached files are available at these host paths:\n{paths}")
 }
 
-#[tauri::command]
-async fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.snapshot())
-        .await
-        .map_err(|error| format!("Snapshot worker failed: {error}"))?
-}
-
-#[tauri::command]
-fn get_command_capabilities() -> Result<CommandCapabilities, String> {
-    command_capabilities("native")
-}
-
-/// Negotiated receipt adapter. Legacy mutation commands keep their results.
-#[tauri::command]
-async fn invoke_ui_mutation(
-    state: State<'_, AppState>,
-    command: String,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.invoke_ui_mutation(&command, args))
-        .await
-        .map_err(|error| format!("UI mutation worker failed: {error}"))?
-}
-
-/// Native-owner only: route a fresh prompt through the locally stored Jev
-/// credential. The secret, raw prompt, and filesystem authority never cross
-/// this command boundary.
-#[tauri::command]
-async fn plan_jev_route(
-    state: State<'_, AppState>,
-    agent_id: String,
-    prompt: String,
-) -> Result<model_router::JevRoutePlan, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.plan_jev_route(&agent_id, &prompt))
-        .await
-        .map_err(|_| "System One route worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn record_jev_route(
-    state: State<'_, AppState>,
-    task_id: String,
-    trace_id: String,
-) -> Result<(), String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.record_jev_route(&task_id, &trace_id))
-        .await
-        .map_err(|_| "System One route record worker failed.".to_string())?
-}
-
-/// Native-owner only: make one bounded, advisory Cmd-P selection with the
-/// locally stored Jev credential. This command is intentionally absent from
-/// `Service::lan_invoke`; LAN/controller and visitor clients cannot send a
-/// command catalogue or receive a proposal.
-#[tauri::command]
-async fn plan_jev_command(
-    state: State<'_, AppState>,
-    query: String,
-    candidates: Vec<model_router::JevCommandCandidate>,
-) -> Result<model_router::JevCommandPlan, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.plan_jev_command(&query, &candidates))
-        .await
-        .map_err(|_| "Jev command planning worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn get_process_metrics(
-    state: State<'_, AppState>,
-) -> Result<process_metrics::ProcessMetricsSample, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.process_metrics())
-        .await
-        .map_err(|error| format!("Process metrics worker failed: {error}"))?
-}
-
-/// Native desktop only. Browser engines cannot reliably enumerate installed
-/// families; the Rust backend queries the host OS and returns names only.
-#[tauri::command]
-async fn list_system_fonts() -> Result<Vec<SystemFontFamily>, String> {
-    tauri::async_runtime::spawn_blocking(load_system_font_families)
-        .await
-        .map_err(|error| format!("System font worker failed: {error}"))
+fn ui_snapshot_approvals(mut snapshot: Snapshot) -> Snapshot {
+    snapshot.approval_rules = snapshot
+        .approval_rules
+        .iter()
+        .map(ApprovalRule::ui_projection)
+        .collect();
+    snapshot.approval_requests = snapshot
+        .approval_requests
+        .iter()
+        .map(ApprovalRequest::ui_projection)
+        .collect();
+    snapshot
 }
 
 // Mail account administration is owner-desktop-only, never LAN/controller/visitor.
-#[tauri::command]
-async fn mail_get_config(state: State<'_, AppState>) -> Result<mail::MailConfig, String> {
-    let mail = state.0.mail.clone();
-    tauri::async_runtime::spawn_blocking(move || mail.config()).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-#[tauri::command]
-async fn mail_configure_gmail(state: State<'_, AppState>, revision: String, client_id: String, client_secret: Option<String>) -> Result<mail::MailConfig, String> {
-    let mail = state.0.mail.clone();
-    tauri::async_runtime::spawn_blocking(move || mail.configure_gmail(revision, client_id, client_secret)).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-#[tauri::command]
-async fn mail_start_connect(state: State<'_, AppState>) -> Result<mail::MailConnectStart, String> {
-    use tauri_plugin_opener::OpenerExt;
-    let mail = state.0.mail.clone();
-    let app = state.0.app.clone().ok_or("Gmail connection requires the native desktop.")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let start = mail.start_connect()?;
-        if app.opener().open_url(start.authorization_url.clone(), None::<&str>).is_err() {
-            let _ = mail.cancel_connect(&start.attempt_id);
-            return Err("Could not open the system browser for Gmail sign-in. Try again.".into());
-        }
-        Ok(start)
-    }).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-#[tauri::command]
-async fn mail_connect_status(state: State<'_, AppState>, attempt_id: String) -> Result<mail::MailConnectStatus, String> {
-    let mail = state.0.mail.clone();
-    tauri::async_runtime::spawn_blocking(move || mail.connect_status(&attempt_id)).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-#[tauri::command]
-async fn mail_cancel_connect(state: State<'_, AppState>, attempt_id: String) -> Result<(), String> {
-    let mail = state.0.mail.clone();
-    tauri::async_runtime::spawn_blocking(move || mail.cancel_connect(&attempt_id)).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-#[tauri::command]
-async fn mail_set_account_agents(state: State<'_, AppState>, revision: String, account_id: String, agent_ids: Vec<String>) -> Result<mail::MailConfig, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_mail_account_agents(revision, account_id, agent_ids)).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-#[tauri::command]
-async fn mail_disconnect(state: State<'_, AppState>, revision: String, account_id: String) -> Result<mail::MailConfig, String> {
-    let mail = state.0.mail.clone();
-    tauri::async_runtime::spawn_blocking(move || mail.disconnect(revision, account_id)).await.map_err(|_| "Mail worker failed.".to_string())?
-}
-
-/// Native desktop only. This command is deliberately absent from the LAN
-/// dispatcher and Snapshot because MCP environment/header values are private.
-#[tauri::command]
-async fn get_extension_config(
-    state: State<'_, AppState>,
-) -> Result<extensions::ExtensionConfig, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.extension_config())
-        .await
-        .map_err(|_| "Extension configuration worker failed.".to_string())?
-}
-
-/// Native desktop only. Saving configuration does not start, stop, or replay
-/// a run; adapters take the persisted configuration on their next launch.
-#[tauri::command]
-async fn save_extension_config(
-    state: State<'_, AppState>,
-    config: extensions::ExtensionConfig,
-) -> Result<extensions::ExtensionConfig, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.save_extension_config(config))
-        .await
-        .map_err(|_| "Extension configuration worker failed.".to_string())?
-}
-
-/// Native desktop only. This returns redacted metadata from macOS Keychain;
-/// neither a Snapshot nor LAN/controller/visitor surface can invoke it.
-#[tauri::command]
-async fn list_environment_secrets(
-    state: State<'_, AppState>,
-) -> Result<environment_secrets::EnvironmentSecretsConfig, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.environment_secrets())
-        .await
-        .map_err(|_| "Environment & Secrets worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn set_environment_secret(
-    state: State<'_, AppState>,
-    revision: String,
-    name: String,
-    value: String,
-    description: String,
-) -> Result<environment_secrets::EnvironmentSecretsConfig, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.set_environment_secret(revision, name, value, description)
-    })
-    .await
-    .map_err(|_| "Environment & Secrets worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn delete_environment_secret(
-    state: State<'_, AppState>,
-    revision: String,
-    name: String,
-) -> Result<environment_secrets::EnvironmentSecretsConfig, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.delete_environment_secret(revision, name))
-        .await
-        .map_err(|_| "Environment & Secrets worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn get_ui_snapshot(
-    state: State<'_, AppState>,
-    revision: Option<String>,
-) -> Result<lan_sync::UiSnapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.ui_snapshot(revision.as_deref()))
-        .await
-        .map_err(|error| format!("Snapshot worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_ui_delta(state: State<'_, AppState>, revision: Option<String>, metadata_patch: Option<bool>) -> Result<ui_sync::UiDeltaResponse, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.ui_delta_with_metadata_patch(revision.as_deref(), metadata_patch.unwrap_or(false)))
-        .await.map_err(|error| format!("Snapshot delta worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_channel_messages(state: State<'_, AppState>, channel_id: String, before_id: Option<String>, limit: Option<u32>) -> Result<ui_sync::ChannelMessagesPage, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.channel_messages(&channel_id, before_id.as_deref(), limit))
-        .await.map_err(|error| format!("Channel page worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_task_messages(state: State<'_, AppState>, task_id: String, before_id: Option<String>, limit: Option<u32>) -> Result<ui_sync::TaskMessagesPage, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.task_messages(&task_id, before_id.as_deref(), limit))
-        .await.map_err(|error| format!("Transcript page worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_task_events(
-    state: State<'_, AppState>,
-    task_id: String,
-    before: Option<i64>,
-    limit: Option<u32>,
-) -> Result<lan_sync::TaskEventsPage, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.task_events(&task_id, before, limit))
-        .await
-        .map_err(|error| format!("Task event worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_usage_overview(
-    state: State<'_, AppState>,
-    policy: Option<String>,
-) -> Result<UsageOverview, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.usage_overview(policy.as_deref()))
-        .await
-        .map_err(|error| format!("Usage overview worker failed: {error}"))?
-}
-
-/// Native desktop and owner-LAN discovery of local account directories. It
-/// neither reads credentials nor starts a Codex session.
-#[tauri::command]
-async fn list_codex_accounts(
-    state: State<'_, AppState>,
-) -> Result<Vec<codex_accounts::CodexAccount>, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.list_codex_accounts())
-        .await
-        .map_err(|error| format!("Codex account discovery worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_task_event_detail(
-    state: State<'_, AppState>,
-    task_id: String,
-    event_id: String,
-    offset: Option<usize>,
-    limit: Option<usize>,
-) -> Result<lan_sync::EventDetailChunk, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.task_event_detail(&task_id, &event_id, offset, limit)
-    })
-    .await
-    .map_err(|error| format!("Task event detail worker failed: {error}"))?
-}
-
-/// Native desktop only. This is intentionally absent from the LAN dispatcher.
-#[tauri::command]
-async fn read_markdown_file(
-    state: State<'_, AppState>,
-    task_id: String,
-    href: String,
-    base_path: Option<String>,
-) -> Result<markdown::MarkdownDocument, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.read_markdown_file(&task_id, &href, base_path.as_deref())
-    })
-    .await
-    .map_err(|_| "Markdown reader worker failed.".to_string())?
-}
-
-/// Native desktop only. This is intentionally absent from the LAN dispatcher.
-#[tauri::command]
-async fn read_image_file(
-    state: State<'_, AppState>,
-    task_id: String,
-    href: String,
-    base_path: Option<String>,
-) -> Result<image_file::ImageDocument, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.read_image_file(&task_id, &href, base_path.as_deref())
-    })
-    .await
-    .map_err(|_| "Image reader worker failed.".to_string())?
-}
-
-/// Native desktop only. This is intentionally absent from the LAN dispatcher.
-#[tauri::command]
-async fn read_report_file(
-    state: State<'_, AppState>,
-    task_id: String,
-    href: String,
-    base_path: Option<String>,
-) -> Result<report_file::ReportDocument, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.read_report_file(&task_id, &href, base_path.as_deref())
-    })
-    .await
-    .map_err(|_| "Report reader worker failed.".to_string())?
-}
-
-/// Native desktop only. This is intentionally absent from the LAN dispatcher.
-#[tauri::command]
-async fn open_task_file(
-    state: State<'_, AppState>,
-    task_id: String,
-    href: String,
-    base_path: Option<String>,
-) -> Result<(), String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.open_task_file(&task_id, &href, base_path.as_deref()))
-        .await
-        .map_err(|_| "File opener worker failed.".to_string())?
-}
-
-/// The token is generated in memory on each app launch and is never written to
-/// the workspace. It is intentionally returned only to the native renderer.
-#[tauri::command]
-fn get_lan_server_info(state: State<'_, AppState>) -> lan::Info {
-    state.0.lan_info()
-}
-
-/// Desktop-side endpoint for an explicitly approved owner relay session.
-/// It deliberately reuses the owner LAN command allow-list instead of exposing
-/// the broader native Tauri surface to a paired phone.
-#[tauri::command]
-async fn owner_relay_invoke(
-    state: State<'_, AppState>,
-    command: String,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.lan_invoke(&command, args))
-        .await
-        .map_err(|error| format!("Owner relay worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn resolve_approval(
-    state: State<'_, AppState>,
-    approval_id: String,
-    decision: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    let decision = ApprovalDecision::from_stored(&decision)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        service.resolve_approval_request(&approval_id, decision)
-    })
-    .await
-    .map_err(|error| format!("Approval worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn revoke_approval_rule(
-    state: State<'_, AppState>,
-    rule_id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.revoke_approval_rule(&rule_id))
-        .await
-        .map_err(|error| format!("Approval worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn resolve_input(
-    state: State<'_, AppState>,
-    approval_id: String,
-    response: serde_json::Value,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.resolve_input_request(&approval_id, response)
-    })
-    .await
-    .map_err(|error| format!("Input worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn read_attachment_file(
-    source_path: String,
-) -> Result<attachments::ReadAttachmentFile, String> {
-    tauri::async_runtime::spawn_blocking(move || attachments::read_attachment_file(&source_path))
-        .await
-        .map_err(|error| format!("Attachment file worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn transcribe_voice_message(audio_base64: String) -> Result<voice::VoiceTranscript, String> {
-    tauri::async_runtime::spawn_blocking(move || voice::transcribe(audio_base64))
-        .await
-        .map_err(|_| "Voice transcription worker failed.".to_string())?
-}
-
-/// Native desktop only. Owner LAN and paired mobile keep the existing Whisper
-/// command; the Apple engine is an explicit local macOS preference.
-#[tauri::command]
-async fn transcribe_voice_message_apple(audio_base64: String) -> Result<voice::VoiceTranscript, String> {
-    tauri::async_runtime::spawn_blocking(move || voice::transcribe_apple(audio_base64))
-        .await
-        .map_err(|_| "Apple speech transcription worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn read_attachment_image(
-    state: State<'_, AppState>,
-    attachment_id: String,
-) -> Result<attachments::ReadAttachmentFile, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.read_attachment_image(&attachment_id))
-        .await
-        .map_err(|error| format!("Attachment image worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn read_attachment_audio(
-    state: State<'_, AppState>,
-    attachment_id: String,
-) -> Result<attachments::ReadAttachmentFile, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.read_attachment_audio(&attachment_id))
-        .await
-        .map_err(|_| "Attachment audio worker failed.".to_string())?
-}
-
-#[tauri::command]
-async fn store_attachment(
-    state: State<'_, AppState>,
-    target: attachments::AttachmentTarget,
-    filename: String,
-    mime_type: String,
-    data_base64: String,
-    preview_data_url: Option<String>,
-    source_id: Option<String>,
-) -> Result<attachments::Attachment, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.store_attachment(
-            target,
-            filename,
-            mime_type,
-            data_base64,
-            preview_data_url,
-            source_id,
-        )
-    })
-    .await
-    .map_err(|error| format!("Attachment storage worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn save_host(state: State<'_, AppState>, mut host: Host) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.mutate(None, |snapshot| {
-        if host.id.trim().is_empty() {
-            host.id = id();
-        }
-        if host.name.trim().is_empty() {
-            return Err("Host name is required.".into());
-        }
-        if !matches!(host.kind.as_str(), "local" | "ssh") {
-            return Err("Host kind must be local or ssh.".into());
-        }
-        if host.kind == "ssh" && host.address.trim().is_empty() {
-            return Err("SSH host needs an address or configured alias.".into());
-        }
-        if let Some(current) = snapshot
-            .hosts
-            .iter_mut()
-            .find(|current| current.id == host.id)
-        {
-            *current = host;
-        } else {
-            snapshot.hosts.push(host);
-        }
-        Ok(snapshot.clone())
-    }))
-    .await
-    .map_err(|error| format!("Host save worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn delete_host(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.mutate(None, |snapshot| {
-        let host = snapshot
-            .hosts
-            .iter()
-            .find(|host| host.id == id)
-            .ok_or_else(|| "Host was not found.".to_string())?;
-        let default_local = snapshot
-            .hosts
-            .iter()
-            .find(|host| host.kind == "local")
-            .map(|host| host.id.as_str());
-        if host.kind == "local" && default_local == Some(id.as_str()) {
-            return Err("The default local host cannot be deleted.".into());
-        }
-        if snapshot.agents.iter().any(|agent| agent.host_id == id)
-            || snapshot.tasks.iter().any(|task| task.host_id == id)
-        {
-            return Err("Host is referenced by an agent or task.".into());
-        }
-        if snapshot.projects.iter().any(|project| {
-            project
-                .workspaces
-                .iter()
-                .any(|workspace| workspace.host_id == id)
-        }) {
-            return Err("Host is referenced by a project workspace.".into());
-        }
-        snapshot.hosts.retain(|host| host.id != id);
-        Ok(snapshot.clone())
-    }))
-    .await
-    .map_err(|error| format!("Host deletion worker failed: {error}"))?
-}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -9042,62 +8636,6 @@ fn probe_host_blocking(host: Host) -> Result<ProbeResult, String> {
     }
 }
 
-#[tauri::command]
-async fn probe_host(host: Host) -> Result<ProbeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || probe_host_blocking(host))
-        .await
-        .map_err(|error| format!("CLI probe worker failed: {error}"))?
-}
-
-/// Discovery is deliberately desktop-owner only: it uses an already-saved
-/// host and never accepts arbitrary visitor-supplied connection settings.
-#[tauri::command]
-async fn discover_acp_agents(
-    state: State<'_, AppState>,
-    host_id: String,
-) -> Result<Vec<acp_discovery::AcpCandidate>, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let host = service
-            .snapshot()?
-            .hosts
-            .into_iter()
-            .find(|host| host.id == host_id)
-            .ok_or("Host was not found.")?;
-        acp_discovery::discover(&host)
-    })
-        .await
-        .map_err(|error| format!("ACP discovery worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn verify_acp_agent(
-    state: State<'_, AppState>,
-    host_id: String,
-    launch: AcpLaunch,
-) -> Result<acp_probe::ProbeResult, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let host = service
-            .snapshot()?
-            .hosts
-            .into_iter()
-            .find(|host| host.id == host_id)
-            .ok_or("Host was not found.")?;
-        acp_probe::verify(&host, &launch)
-    })
-        .await
-        .map_err(|error| format!("ACP verification worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn save_agent(state: State<'_, AppState>, agent: Agent) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.save_agent(agent))
-        .await
-        .map_err(|error| format!("Agent save worker failed: {error}"))?
-}
-
 fn normalize_agent_codex_home(agent: &mut Agent, host: &Host) -> Result<(), String> {
     let Some(home) = agent.codex_home.as_deref() else {
         return Ok(());
@@ -9177,29 +8715,6 @@ fn validate_agent_avatar(avatar: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-async fn delete_agent(
-    state: State<'_, AppState>,
-    id: String,
-    chat_handling: Option<String>,
-) -> Result<Snapshot, String> {
-    let handling = match chat_handling.as_deref() {
-        Some(value) => DeleteAgentChatHandling::parse(value)?,
-        None => DeleteAgentChatHandling::Archive,
-    };
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.delete_agent(&id, handling))
-        .await
-        .map_err(|error| format!("Agent deletion worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn choose_local_folder(initial: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || choose_local_folder_blocking(initial))
-        .await
-        .map_err(|error| format!("Folder chooser worker failed: {error}"))?
-}
-
 fn choose_local_folder_blocking(initial: String) -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -9234,30 +8749,6 @@ end try")
         let _ = initial;
         Err("Folder browsing is currently available on macOS only.".into())
     }
-}
-
-#[tauri::command]
-async fn create_task(state: State<'_, AppState>, input: CreateTaskInput) -> Result<Task, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.create_task(input))
-        .await
-        .map_err(|error| format!("Task creation worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn handoff_task(state: State<'_, AppState>, input: HandoffTaskInput) -> Result<Task, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.handoff_task(input))
-        .await
-        .map_err(|error| format!("Task handoff worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn fork_task(state: State<'_, AppState>, input: ForkTaskInput) -> Result<Task, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.fork_task(input))
-        .await
-        .map_err(|error| format!("Task fork worker failed: {error}"))?
 }
 
 fn validate_project(project: &Project, snapshot: &Snapshot) -> Result<(), String> {
@@ -9304,99 +8795,6 @@ fn validate_project(project: &Project, snapshot: &Snapshot) -> Result<(), String
         }
     }
     Ok(())
-}
-
-#[tauri::command]
-async fn merge_task_worktree(state: State<'_, AppState>, task_id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.merge_task_worktree(&task_id))
-        .await.map_err(|error| format!("Worktree merge worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn save_project(state: State<'_, AppState>, project: Project) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.save_project(project))
-        .await
-        .map_err(|error| format!("Project save worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn save_project_ideas(
-    state: State<'_, AppState>,
-    project_id: String,
-    ideas: Vec<ProjectIdea>,
-    expected_revision: u64,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.save_project_ideas(&project_id, ideas, expected_revision)
-    })
-    .await
-    .map_err(|error| format!("Idea List save worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn delete_project(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.delete_project(&id))
-        .await
-        .map_err(|error| format!("Project deletion worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn read_project_build_queue(state: State<'_, AppState>, project_id: String) -> Result<serde_json::Value, String> {
-    state.0.read_project_build_queue(&project_id)
-}
-#[tauri::command]
-async fn recover_project_build(state: State<'_, AppState>, build_run_id: String, process_stopped: bool, summary: String) -> Result<serde_json::Value, String> {
-    state.0.recover_project_build(&build_run_id, process_stopped, &summary)
-}
-#[tauri::command]
-async fn post_project_board_note(state: State<'_, AppState>, project_id: String, text: String, request_id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.post_project_board_note(&project_id, &text, &request_id))
-        .await.map_err(|error| format!("Project board worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_task_project(
-    state: State<'_, AppState>,
-    task_id: String,
-    project_id: Option<String>,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_task_project(&task_id, project_id))
-        .await
-        .map_err(|error| format!("Task project worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn rename_task(state: State<'_, AppState>, id: String, title: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.mutate(Some(id.clone()), |snapshot| {
-        if title.trim().is_empty() {
-            return Err("Task title is required.".into());
-        }
-        let task = snapshot
-            .tasks
-            .iter_mut()
-            .find(|task| task.id == id)
-            .ok_or_else(|| "Task was not found.".to_string())?;
-        task.title = title.trim().into();
-        task.updated_at = now();
-        Ok(snapshot.clone())
-    }))
-    .await
-    .map_err(|error| format!("Task rename worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn autoname(state: State<'_, AppState>, target: AutonameTarget) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.autoname(target))
-        .await
-        .map_err(|error| format!("Auto-name worker failed: {error}"))?
 }
 
 fn title_prompt(content: &str) -> String {
@@ -9530,6 +8928,101 @@ impl Service {
     }
 }
 
+/// Permanently purges all state owned by `task_ids` from `data` and schedules
+/// their usage ledger entries for atomic deletion alongside the SQLite commit.
+fn purge_tasks_from_data(data: &mut ServiceData, task_ids: &HashSet<String>) {
+    if task_ids.is_empty() {
+        return;
+    }
+    let mut candidate_attachments: HashSet<String> = HashSet::new();
+    for message in data.snapshot.messages.iter() {
+        if task_ids.contains(&message.task_id) {
+            for attachment in &message.attachments {
+                candidate_attachments.insert(attachment.id.clone());
+            }
+        }
+    }
+    for queued in &data.snapshot.queued_messages {
+        if task_ids.contains(&queued.task_id) {
+            for attachment_id in &queued.attachment_ids {
+                candidate_attachments.insert(attachment_id.clone());
+            }
+        }
+    }
+    let removed_subagent_ids: HashSet<String> = data
+        .snapshot
+        .subagent_sessions
+        .iter()
+        .filter(|session| task_ids.contains(&session.parent_task_id))
+        .map(|session| session.id.clone())
+        .collect();
+
+    data.snapshot
+        .tasks
+        .retain(|task| !task_ids.contains(&task.id));
+    data.snapshot
+        .messages
+        .retain(|message| !task_ids.contains(&message.task_id));
+    data.snapshot
+        .mail_batches
+        .retain(|batch| !task_ids.contains(&batch.task_id));
+    data.snapshot
+        .work_plans
+        .retain(|plan| !task_ids.contains(&plan.task_id));
+    data.snapshot
+        .events
+        .retain(|event| !task_ids.contains(&event.task_id));
+    data.snapshot
+        .subagent_sessions
+        .retain(|session| !task_ids.contains(&session.parent_task_id));
+    for session_id in &removed_subagent_ids {
+        data.snapshot.subagent_transcripts.remove(session_id);
+    }
+    data.snapshot
+        .queued_messages
+        .retain(|message| !task_ids.contains(&message.task_id));
+    data.snapshot
+        .approval_requests
+        .retain(|request| !task_ids.contains(&request.task_id));
+    data.snapshot.collaborations.retain(|collab| {
+        !task_ids.contains(&collab.from_task_id) && !task_ids.contains(&collab.to_task_id)
+    });
+    for task_id in task_ids {
+        data.task_hosts.remove(task_id);
+        data.collaboration_turn_budgets.remove(task_id);
+        data.blocked_channel_deliveries.remove(task_id);
+        data.accepted_turns.remove(task_id);
+        if !data.pending_usage_removals.contains(task_id) {
+            data.pending_usage_removals.push(task_id.clone());
+        }
+    }
+    if !candidate_attachments.is_empty() {
+        let mut referenced: HashSet<&str> = HashSet::new();
+        for message in data.snapshot.messages.iter() {
+            for attachment in &message.attachments {
+                referenced.insert(attachment.id.as_str());
+            }
+        }
+        for queued in &data.snapshot.queued_messages {
+            for attachment_id in &queued.attachment_ids {
+                referenced.insert(attachment_id.as_str());
+            }
+        }
+        for channel in &data.snapshot.channels {
+            for message in channel.messages.iter() {
+                for attachment in &message.attachments {
+                    referenced.insert(attachment.id.as_str());
+                }
+            }
+        }
+        for attachment_id in candidate_attachments {
+            if !referenced.contains(attachment_id.as_str()) {
+                data.attachments.remove(&attachment_id);
+            }
+        }
+    }
+}
+
 fn delete_task_blocking(service: &Service, id: String) -> Result<Snapshot, String> {
     service.mutate_data(Some(id.clone()), |data| {
         if data.snapshot.collaborations.iter().any(|delivery| {
@@ -9552,47 +9045,10 @@ fn delete_task_blocking(service: &Service, id: String) -> Result<Snapshot, Strin
         if task.status == "running" {
             return Err("Cancel a running task before deleting it.".into());
         }
-        data.snapshot.tasks.retain(|task| task.id != id);
-        data.snapshot
-            .messages
-            .retain(|message| message.task_id != id);
-        data.snapshot
-            .mail_batches
-            .retain(|batch| batch.task_id != id);
-        data.snapshot.work_plans.retain(|plan| plan.task_id != id);
-        data.snapshot.events.retain(|event| event.task_id != id);
-        data.snapshot
-            .subagent_sessions
-            .retain(|session| session.parent_task_id != id);
-        service.store.remove_task_usage(&id)?;
-        data.snapshot
-            .queued_messages
-            .retain(|message| message.task_id != id);
-        data.task_hosts.remove(&id);
+        let removed = HashSet::from([id]);
+        purge_tasks_from_data(data, &removed);
         Ok(data.snapshot.clone())
     })
-}
-
-#[tauri::command]
-async fn delete_task(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || delete_task_blocking(&service, id))
-        .await
-        .map_err(|error| format!("Task deletion worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn preview_task_deletion(
-    state: State<'_, AppState>,
-    task_id: String,
-) -> Result<deletion::DeletionPreview, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        Ok(deletion::preview(&service.snapshot()?, &task, &host))
-    })
-    .await
-    .map_err(|error| format!("Task deletion preview worker failed: {error}"))?
 }
 
 fn delete_archived_task_blocking(
@@ -9612,204 +9068,6 @@ fn delete_archived_task_blocking(
         deletion::remove_verified(&snapshot, &task, &host)?;
     }
     delete_task_blocking(service, task_id)
-}
-
-#[tauri::command]
-async fn delete_archived_task(
-    state: State<'_, AppState>,
-    task_id: String,
-    remove_native_files: bool,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        delete_archived_task_blocking(&service, task_id, remove_native_files)
-    })
-    .await
-    .map_err(|error| format!("Archived task deletion worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_task_archived(
-    state: State<'_, AppState>,
-    task_id: String,
-    archived: bool,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_task_archived(&task_id, archived))
-        .await
-        .map_err(|error| format!("Task archive worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_task_pinned(
-    state: State<'_, AppState>,
-    task_id: String,
-    pinned: bool,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_task_pinned(&task_id, pinned))
-        .await
-        .map_err(|error| format!("Task pin worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn clear_task_context(
-    state: State<'_, AppState>,
-    task_id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.clear_task_context(&task_id))
-        .await
-        .map_err(|error| format!("Task context worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn send_message(
-    state: State<'_, AppState>,
-    task_id: String,
-    text: String,
-    attachment_ids: Option<Vec<String>>,
-    delivery_mode: Option<String>,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.send_with_delivery_mode(
-            task_id,
-            text,
-            attachment_ids.unwrap_or_default(),
-            delivery_mode,
-        )
-    })
-    .await
-    .map_err(|error| format!("Send worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn send_message_fast(
-    state: State<'_, AppState>,
-    task_id: String,
-    text: String,
-    attachment_ids: Option<Vec<String>>,
-    delivery_mode: Option<String>,
-) -> Result<lan_sync::Accepted, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.send_fast_with_delivery_mode(
-            task_id,
-            text,
-            attachment_ids.unwrap_or_default(),
-            delivery_mode,
-        )
-    })
-    .await
-    .map_err(|error| format!("Send worker failed: {error}"))??;
-    Ok(lan_sync::Accepted { accepted: true })
-}
-
-#[tauri::command]
-async fn refresh_mail_inbox(
-    state: State<'_, AppState>, task_id: String, account_id: String, query: String,
-) -> Result<serde_json::Value, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.refresh_mail_inbox(task_id, account_id, query))
-        .await.map_err(|error| format!("Mail inbox worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn request_mail_detail(
-    state: State<'_, AppState>,
-    task_id: String,
-    mail_id: String,
-) -> Result<mail_triage::MailDetailRequestResult, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.request_mail_detail(task_id, mail_id))
-        .await
-        .map_err(|error| format!("Mail detail request worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_mail_detail(
-    state: State<'_, AppState>,
-    task_id: String,
-    mail_id: String,
-) -> Result<Option<mail_triage::MailDetail>, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.get_mail_detail(&task_id, &mail_id))
-        .await
-        .map_err(|error| format!("Mail detail read worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn summarize_mail_thread(
-    state: State<'_, AppState>, task_id: String, mail_id: String,
-) -> Result<mail_triage::MailThreadSummary, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.summarize_mail_thread(&task_id, &mail_id))
-        .await.map_err(|error| format!("Mail thread summary worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn resume_task(state: State<'_, AppState>, task_id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.resume(task_id))
-        .await
-        .map_err(|error| format!("Task resume worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn cancel_task(state: State<'_, AppState>, task_id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.cancel(&task_id))
-        .await
-        .map_err(|error| format!("Task cancellation worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn cancel_queued_message(state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.cancel_queued_message(&id))
-        .await
-        .map_err(|error| format!("Queued message cancellation worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_channel_agent_conversation(
-    state: State<'_, AppState>,
-    channel_id: String,
-    enabled: bool,
-    turn_limit: u32,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.set_channel_agent_conversation(&channel_id, enabled, turn_limit)
-    })
-    .await
-    .map_err(|error| format!("Channel conversation worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn stop_channel_agent_conversation(
-    state: State<'_, AppState>,
-    channel_id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.stop_channel_agent_conversation(&channel_id)
-    })
-    .await
-    .map_err(|error| format!("Channel conversation stop worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn edit_queued_message(
-    state: State<'_, AppState>,
-    id: String,
-    text: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.edit_queued_message(&id, text))
-        .await
-        .map_err(|error| format!("Queued message edit worker failed: {error}"))?
 }
 
 fn validate_settings(settings: &Settings) -> Result<(), String> {
@@ -9884,7 +9142,7 @@ fn validate_settings(settings: &Settings) -> Result<(), String> {
     }
     if !matches!(
         settings.shortcut_mode.as_str(),
-        menu::STANDARD_SHORTCUT_MODE | menu::VIM_SHORTCUT_MODE
+        STANDARD_SHORTCUT_MODE | VIM_SHORTCUT_MODE
     ) {
         return Err("Shortcut mode must be standard or vim.".into());
     }
@@ -9924,167 +9182,19 @@ fn validate_board_guidance_text(text: &Option<String>, scope: &str) -> Result<()
     Ok(())
 }
 
-/// Native desktop and LAN desktop surface. Returns the full
-/// snapshot; the frontend reads the `schedules` and `schedule_runs`
-/// fields. The chat-MCP surface calls the equivalent
-/// `mcp__monitter__list_schedules` tool.
-#[tauri::command]
-async fn list_schedules(state: State<'_, AppState>) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.list_schedules())
-        .await
-        .map_err(|error| format!("Schedule list worker failed: {error}"))?
-}
-
-/// Creates or updates a schedule. `id` empty creates; non-empty
-/// upserts. `preset` and `frequency` are mutually exclusive at the
-/// input layer; `preset` wins when both are present. Validation
-/// rejects unknown presets, invalid cron, missing or internal agents,
-/// and unknown timezones before any persistence happens.
-#[tauri::command]
-async fn save_schedule(
-    state: State<'_, AppState>,
-    input: scheduler::ScheduleInput,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.save_schedule(input))
-        .await
-        .map_err(|error| format!("Schedule save worker failed: {error}"))?
-}
-
-/// Removes the schedule row and any historical runs. Tasks created
-/// by past fires are not touched; they remain in the user's chat
-/// history under their original titles.
-#[tauri::command]
-async fn delete_schedule(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.delete_schedule(id))
-        .await
-        .map_err(|error| format!("Schedule delete worker failed: {error}"))?
-}
-
-/// Dispatches the schedule immediately, records a run, and returns
-/// the snapshot. The dispatch goes through the same overlap and
-/// mode-aware path as a normal timer fire, so user-driven runs and
-/// timer-driven runs share the activity log shape.
-#[tauri::command]
-async fn run_schedule_now(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.run_schedule_now(id))
-        .await
-        .map_err(|error| format!("Schedule run-now worker failed: {error}"))?
-}
-
-/// Flips `enabled: false`. A disabled schedule stays in the list and
-/// can be re-enabled; its run log and last-fire timestamp are
-/// preserved.
-#[tauri::command]
-async fn pause_schedule(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_schedule_enabled(id, false))
-        .await
-        .map_err(|error| format!("Schedule pause worker failed: {error}"))?
-}
-
-/// Flips `enabled: true` and resets the consecutive-failure counter.
-#[tauri::command]
-async fn resume_schedule(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_schedule_enabled(id, true))
-        .await
-        .map_err(|error| format!("Schedule resume worker failed: {error}"))?
-}
-
 fn save_settings_blocking(service: &Service, settings: Settings) -> Result<Snapshot, String> {
     validate_settings(&settings)?;
     let snapshot = service.mutate(None, |snapshot| {
         snapshot.settings = settings;
         Ok(snapshot.clone())
     })?;
-    if snapshot.settings.shortcut_mode != menu::VIM_SHORTCUT_MODE {
+    if snapshot.settings.shortcut_mode != VIM_SHORTCUT_MODE {
         // Clear before replacing the native menu so an in-flight renderer
         // focus update cannot leave Escape consumed in standard mode.
         service.set_native_escape_shield(false);
     }
     service.apply_shortcut_mode(&snapshot.settings.shortcut_mode)?;
     Ok(snapshot)
-}
-
-#[tauri::command]
-async fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&service, settings))
-        .await
-        .map_err(|error| format!("Settings save worker failed: {error}"))?
-}
-
-/// The renderer enables this only for Vim command handling outside a terminal.
-/// On macOS it prevents Escape from being claimed by native fullscreen before
-/// the renderer can cancel or arm its Vim command state.
-#[tauri::command]
-fn set_native_escape_shield(state: State<'_, AppState>, enabled: bool) {
-    state.0.set_native_escape_shield(enabled);
-}
-
-#[tauri::command]
-fn load_dev_ui(app: AppHandle) -> Result<(), String> {
-    dev_ui::enter(&app)
-}
-
-#[tauri::command]
-fn use_packaged_ui(app: AppHandle, state: State<'_, dev_ui::DevUiState>) -> Result<(), String> {
-    dev_ui::leave(&app, &state)
-}
-
-#[tauri::command]
-async fn save_channel(state: State<'_, AppState>, channel: Channel) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.save_channel(channel))
-        .await
-        .map_err(|error| format!("Channel save worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_channel_membership(
-    state: State<'_, AppState>,
-    channel_id: String,
-    agent_id: String,
-    member: bool,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.set_channel_membership(&channel_id, &agent_id, member)
-    })
-    .await
-    .map_err(|error| format!("Channel membership worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn send_channel_message(
-    state: State<'_, AppState>,
-    channel_id: String,
-    text: String,
-    agent_ids: Vec<String>,
-    attachment_ids: Option<Vec<String>>,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        send_channel_message_blocking(service, channel_id, text, agent_ids, attachment_ids)
-    })
-    .await
-    .map_err(|error| format!("Channel send worker failed: {error}"))?
 }
 
 fn send_channel_message_blocking(
@@ -10125,6 +9235,14 @@ fn send_channel_message_accepted(
         {
             return Err("Recipients must be explicitly selected channel agents.".into());
         }
+        let channel_attachments = attachment_ids
+            .iter()
+            .filter_map(|attachment_id| {
+                data.attachments
+                    .get(attachment_id)
+                    .map(|stored| stored.attachment.clone())
+            })
+            .collect::<Vec<_>>();
         state.channels[channel_ix].messages.push(ChannelMessage {
             id: id(),
             role: "user".into(),
@@ -10132,6 +9250,7 @@ fn send_channel_message_accepted(
             text: user_text.clone(),
             created_at: now(),
             task_id: None,
+            attachments: channel_attachments,
         });
         if state.channels[channel_ix].agent_conversation_enabled {
             state.channels[channel_ix].agent_conversation_turns_used = 0;
@@ -10334,41 +9453,6 @@ fn send_channel_message_accepted(
         service.launch_accepted(task_id, Some(accepted));
     }
     Ok(())
-}
-
-#[tauri::command]
-async fn send_channel_message_fast(
-    state: State<'_, AppState>,
-    channel_id: String,
-    text: String,
-    agent_ids: Vec<String>,
-    attachment_ids: Option<Vec<String>>,
-) -> Result<lan_sync::Accepted, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        send_channel_message_accepted(service, channel_id, text, agent_ids, attachment_ids)
-    })
-    .await
-    .map_err(|error| format!("Channel send worker failed: {error}"))??;
-    Ok(lan_sync::Accepted { accepted: true })
-}
-
-#[tauri::command]
-async fn get_resume_command(state: State<'_, AppState>, task_id: String) -> Result<String, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        if task.status == "running" {
-            return Err("A running task cannot be resumed from another terminal.".into());
-        }
-        let native = task
-            .native_session_id
-            .as_ref()
-            .ok_or_else(|| "Task has no native session ID yet.".to_string())?;
-        runner::resume_command(&host, &task, native)
-    })
-    .await
-    .map_err(|error| format!("Resume command worker failed: {error}"))?
 }
 
 pub fn smoke_sequence(
@@ -10607,48 +9691,6 @@ fn wait_for_run_exit(service: &Service, task_id: &str, seconds: u64) {
     }
 }
 
-#[tauri::command]
-async fn get_task_goal(
-    state: State<'_, AppState>,
-    task_id: String,
-) -> Result<Option<serde_json::Value>, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        if task.provider != "codex" {
-            return Ok(None);
-        }
-        goals::read_goal(&host, &task)
-    })
-        .await
-        .map_err(|error| format!("Goal lookup worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_task_slash_commands(
-    state: State<'_, AppState>,
-    task_id: String,
-) -> Result<Vec<SlashCommand>, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.task_slash_commands(&task_id))
-        .await
-        .map_err(|error| format!("Slash command lookup worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn execute_task_slash_command(
-    state: State<'_, AppState>,
-    task_id: String,
-    command: String,
-) -> Result<SlashCommandExecution, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.execute_task_slash_command(task_id, command)
-    })
-    .await
-    .map_err(|error| format!("Slash command worker failed: {error}"))?
-}
-
 enum SubagentTranscriptTarget {
     /// Codex has a separately re-queryable native thread: read it live.
     CodexThread(Host, Option<String>, String),
@@ -10713,38 +9755,6 @@ fn subagent_transcript_target(
         )),
         _ => Err("This subagent transcript is stored in its Monitter task.".into()),
     }
-}
-
-#[tauri::command]
-async fn get_subagent_transcript(
-    state: State<'_, AppState>,
-    task_id: String,
-    subagent_id: String,
-) -> Result<Vec<SubagentTranscriptEntry>, String> {
-    match subagent_transcript_target(&state.0, &task_id, &subagent_id)? {
-        SubagentTranscriptTarget::CodexThread(host, codex_home, thread_id) => {
-            tauri::async_runtime::spawn_blocking(move || {
-                goals::read_subagent_transcript(&host, codex_home.as_deref(), &thread_id)
-            })
-            .await
-            .map_err(|error| format!("Subagent transcript worker failed: {error}"))?
-        }
-        SubagentTranscriptTarget::Inline(entries) => Ok(entries),
-    }
-}
-
-#[tauri::command]
-async fn clear_task_goal(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        if task.provider != "codex" {
-            return Err("Only Codex tasks have a native goal to clear.".into());
-        }
-        goals::clear_goal(&host, &task)
-    })
-        .await
-        .map_err(|error| format!("Goal clear worker failed: {error}"))?
 }
 
 fn get_model_catalog_blocking(
@@ -10894,148 +9904,7 @@ fn get_model_catalog_blocking(
     Ok(model::CuratedModelCatalog { catalog, curation })
 }
 
-#[tauri::command]
-async fn get_model_catalog(
-    state: State<'_, AppState>,
-    target: ModelCatalogTarget,
-) -> Result<model::CuratedModelCatalog, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || get_model_catalog_blocking(&service, target))
-    .await
-    .map_err(|error| format!("Model catalog worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn clear_model_catalog_cache(state: State<'_, AppState>) -> Result<(), String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.clear_model_catalog_cache())
-        .await
-        .map_err(|error| format!("Model catalog clear worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_task_model_settings(
-    state: State<'_, AppState>,
-    task_id: String,
-    settings: ModelSettings,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        service.set_task_model_settings(&task_id, settings)
-    })
-    .await
-    .map_err(|error| format!("Model settings worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn set_task_sandbox(
-    state: State<'_, AppState>,
-    task_id: String,
-    sandbox: String,
-) -> Result<Snapshot, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.set_task_sandbox(&task_id, sandbox))
-        .await
-        .map_err(|error| format!("Task permissions worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_task_git_status(
-    state: State<'_, AppState>,
-    task_id: String,
-    detector_session: String,
-    include_stats: Option<bool>,
-) -> Result<git::GitStatus, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        if include_stats.unwrap_or(false) { git::status_with_stats(&host, &task.cwd) }
-        else { Ok::<_, String>(git::detect_status(&host, &task.cwd, &detector_session)) }
-    })
-    .await
-    .map_err(|error| format!("Git status worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn wait_for_task_git_marker(
-    state: State<'_, AppState>,
-    task_id: String,
-    detector_session: String,
-) -> Result<String, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        git::wait_for_marker(&host, &task.cwd, &detector_session)
-    })
-    .await
-    .map_err(|error| format!("Git marker watcher failed: {error}"))?
-}
-
-#[tauri::command]
-async fn get_task_git_diff(
-    state: State<'_, AppState>,
-    task_id: String,
-    path: String,
-    scope: String,
-    context_lines: Option<u32>,
-) -> Result<git::GitDiff, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (task, host) = service.task_and_host(&task_id)?;
-        git::diff_with_context(&host, &task.cwd, &path, &scope, context_lines.unwrap_or(3))
-    })
-        .await
-        .map_err(|error| format!("Git diff worker failed: {error}"))?
-}
-
-#[tauri::command]
-fn finish_quit(app: AppHandle) {
-    app.exit(0);
-}
-
-#[tauri::command]
-async fn list_terminals(state: State<'_, AppState>) -> Result<Vec<terminal::TerminalSession>, String> {
-    let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.list_terminals())
-        .await
-        .map_err(|error| format!("Terminal list worker failed: {error}"))?
-}
-
-#[tauri::command]
-async fn open_terminal(
-    state: State<'_, AppState>,
-    target: terminal::TerminalTarget,
-    cols: u16,
-    rows: u16,
-) -> Result<terminal::TerminalSession, String> {
-    let service = Arc::clone(&state.0);
-    tauri::async_runtime::spawn_blocking(move || service.open_terminal(target, cols, rows))
-        .await
-        .map_err(|error| format!("Terminal worker failed: {error}"))?
-}
-#[tauri::command]
-async fn write_terminal(
-    state: State<'_, AppState>,
-    id: String,
-    data: String,
-) -> Result<(), String> {
-    let service = Arc::clone(&state.0);
-    tauri::async_runtime::spawn_blocking(move || service.write_terminal(&id, data))
-        .await
-        .map_err(|error| format!("Terminal worker failed: {error}"))?
-}
-#[tauri::command]
-async fn resize_terminal(
-    state: State<'_, AppState>,
-    id: String,
-    cols: u16,
-    rows: u16,
-) -> Result<(), String> {
-    let service = Arc::clone(&state.0);
-    tauri::async_runtime::spawn_blocking(move || service.resize_terminal(&id, cols, rows))
-        .await
-        .map_err(|error| format!("Terminal worker failed: {error}"))?
-}
+#[cfg(feature = "tauri-app")]
 #[tauri::command]
 async fn read_terminal(
     state: State<'_, AppState>,
@@ -11047,92 +9916,17 @@ async fn read_terminal(
         .await
         .map_err(|error| format!("Terminal worker failed: {error}"))?
 }
-#[tauri::command]
-async fn close_terminal(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let service = Arc::clone(&state.0);
-    tauri::async_runtime::spawn_blocking(move || service.close_terminal(&id))
-        .await
-        .map_err(|error| format!("Terminal worker failed: {error}"))?
-}
 
 fn native_shortcut_mode_code(mode: &str) -> u8 {
     match mode {
-        menu::STANDARD_SHORTCUT_MODE => 1,
-        menu::VIM_SHORTCUT_MODE => 2,
+        STANDARD_SHORTCUT_MODE => 1,
+        VIM_SHORTCUT_MODE => 2,
         _ => 0,
     }
 }
 
-/// AppKit processes Escape before WKWebView's DOM key handlers while a native
-/// fullscreen window is active. A local monitor is the supported interception
-/// point: it consumes only an explicitly renderer-armed Escape and reports it
-/// back to the renderer. Terminal focus never arms this shield.
-#[cfg(target_os = "macos")]
-fn install_macos_escape_shield(app: AppHandle, service: Arc<Service>) {
-    use block2::RcBlock;
-    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSWindow};
-    use std::ptr::NonNull;
-
-    let handler = RcBlock::new(move |event: NonNull<NSEvent>| {
-        const ESCAPE_KEY_CODE: u16 = 53;
-        const W_KEY_CODE: u16 = 13;
-        let event = unsafe { event.as_ref() };
-        if !matches!(event.keyCode(), ESCAPE_KEY_CODE | W_KEY_CODE) {
-            return event as *const NSEvent as *mut NSEvent;
-        }
-        let main_window = app
-            .get_webview_window("main")
-            .and_then(|window| window.ns_window().ok())
-            .and_then(|window| unsafe { window.cast::<NSWindow>().as_ref() });
-        let is_main_window = main_window
-            .map(|window| {
-                window.windowNumber() == event.windowNumber() && window.attachedSheet().is_none()
-            })
-            .unwrap_or(false);
-        let app_modifier = NSEventModifierFlags::Control
-            | NSEventModifierFlags::Option
-            | NSEventModifierFlags::Command;
-        let modifiers = event.modifierFlags();
-        let standard_shortcuts = service.native_shortcut_mode
-            .load(std::sync::atomic::Ordering::Acquire) == 1;
-        if is_main_window
-            && standard_shortcuts
-            && modifiers.contains(NSEventModifierFlags::Command)
-            && !modifiers.intersects(
-                NSEventModifierFlags::Control
-                    | NSEventModifierFlags::Option
-                    | NSEventModifierFlags::Shift,
-            )
-            && event.keyCode() == W_KEY_CODE
-        {
-            if let Err(error) = app.emit("monitter-close-tab", ()) {
-                eprintln!("Could not dispatch native close-tab action: {error}");
-            }
-            std::ptr::null_mut()
-        } else if is_main_window
-            && !modifiers.intersects(app_modifier)
-            && service
-                .native_escape_shield
-                .load(std::sync::atomic::Ordering::Acquire)
-            && event.keyCode() == ESCAPE_KEY_CODE
-        {
-            if let Err(error) = app.emit("monitter-native-escape", ()) {
-                eprintln!("Could not dispatch native Escape action: {error}");
-            }
-            std::ptr::null_mut()
-        } else {
-            event as *const NSEvent as *mut NSEvent
-        }
-    });
-
-    // AppKit retains the registered monitor until application termination.
-    // The callback only has effect while the renderer has armed the shield.
-    let _ = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
-    };
-}
-
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(feature = "tauri-app")]
+#[cfg_attr(all(feature = "tauri-app", mobile), tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -11182,7 +9976,7 @@ pub fn run() {
             let shortcut_mode = service.committed_data()?.snapshot.settings.shortcut_mode.clone();
             service.apply_shortcut_mode(&shortcut_mode)?;
             #[cfg(target_os = "macos")]
-            install_macos_escape_shield(app.handle().clone(), Arc::clone(&service));
+            tauri_commands::install_macos_escape_shield(app.handle().clone(), Arc::clone(&service));
             service.initialize_collaboration()?;
             service.dispatch_startup_queues();
             service.start_idle_collector();
@@ -11213,116 +10007,116 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_snapshot,
-            get_command_capabilities,
-            invoke_ui_mutation,
-            plan_jev_route,
-            record_jev_route,
-            plan_jev_command,
-            get_process_metrics,
-            list_system_fonts,
-            mail_get_config,
-            mail_configure_gmail,
-            mail_start_connect,
-            mail_connect_status,
-            mail_cancel_connect,
-            mail_set_account_agents,
-            mail_disconnect,
-            get_extension_config,
-            save_extension_config,
-            list_environment_secrets,
-            set_environment_secret,
-            delete_environment_secret,
-            get_ui_snapshot,
-            get_ui_delta,
-            get_task_messages,
-            get_channel_messages,
-            get_task_events,
-            get_usage_overview,
-            list_codex_accounts,
-            get_task_event_detail,
-            read_markdown_file,
-            read_image_file,
-            read_report_file,
-            open_task_file,
-            get_lan_server_info,
-            owner_relay_invoke,
-            resolve_approval,
-            revoke_approval_rule,
-            resolve_input,
-            finish_quit,
-            read_attachment_file,
-            transcribe_voice_message,
-            transcribe_voice_message_apple,
-            read_attachment_image,
-            read_attachment_audio,
-            store_attachment,
-            save_host,
-            delete_host,
-            probe_host,
-            discover_acp_agents,
-            verify_acp_agent,
-            save_agent,
-            delete_agent,
-            create_task,
-            handoff_task,
-            fork_task,
-            choose_local_folder,
-            save_project,
-            save_project_ideas,
-            merge_task_worktree,
-            delete_project,
-            post_project_board_note,
-            read_project_build_queue,
-            recover_project_build,
-            set_task_project,
-            rename_task,
-            autoname,
-            delete_task,
-            preview_task_deletion,
-            delete_archived_task,
-            set_task_archived,
-            set_task_pinned,
-            clear_task_context,
-            send_message,
-            send_message_fast,
-            refresh_mail_inbox,
-            request_mail_detail,
-            get_mail_detail,
-            summarize_mail_thread,
-            resume_task,
-            cancel_task,
-            cancel_queued_message,
-            edit_queued_message,
-            set_channel_agent_conversation,
-            stop_channel_agent_conversation,
-            save_settings,
-            set_native_escape_shield,
-            load_dev_ui,
-            use_packaged_ui,
-            save_channel,
-            set_channel_membership,
-            send_channel_message,
-            send_channel_message_fast,
-            get_resume_command,
-            get_model_catalog,
-            clear_model_catalog_cache,
-            set_task_model_settings,
-            set_task_sandbox,
-            get_task_goal,
-            get_task_slash_commands,
-            execute_task_slash_command,
-            get_subagent_transcript,
-            clear_task_goal,
-            get_task_git_status,
-            wait_for_task_git_marker,
-            get_task_git_diff,
-            open_terminal,
-            list_terminals,
-            write_terminal,
-            resize_terminal,
+            tauri_commands::get_snapshot,
+            tauri_commands::get_command_capabilities,
+            tauri_commands::invoke_ui_mutation,
+            tauri_commands::plan_jev_route,
+            tauri_commands::record_jev_route,
+            tauri_commands::plan_jev_command,
+            tauri_commands::get_process_metrics,
+            tauri_commands::list_system_fonts,
+            tauri_commands::mail_get_config,
+            tauri_commands::mail_configure_gmail,
+            tauri_commands::mail_start_connect,
+            tauri_commands::mail_connect_status,
+            tauri_commands::mail_cancel_connect,
+            tauri_commands::mail_set_account_agents,
+            tauri_commands::mail_disconnect,
+            tauri_commands::get_extension_config,
+            tauri_commands::save_extension_config,
+            tauri_commands::list_environment_secrets,
+            tauri_commands::set_environment_secret,
+            tauri_commands::delete_environment_secret,
+            tauri_commands::get_ui_snapshot,
+            tauri_commands::get_ui_delta,
+            tauri_commands::get_task_messages,
+            tauri_commands::get_channel_messages,
+            tauri_commands::get_task_events,
+            tauri_commands::get_usage_overview,
+            tauri_commands::list_codex_accounts,
+            tauri_commands::get_task_event_detail,
+            tauri_commands::read_markdown_file,
+            tauri_commands::read_image_file,
+            tauri_commands::read_report_file,
+            tauri_commands::open_task_file,
+            tauri_commands::get_lan_server_info,
+            tauri_commands::owner_relay_invoke,
+            tauri_commands::resolve_approval,
+            tauri_commands::revoke_approval_rule,
+            tauri_commands::resolve_input,
+            tauri_commands::finish_quit,
+            tauri_commands::read_attachment_file,
+            tauri_commands::transcribe_voice_message,
+            tauri_commands::transcribe_voice_message_apple,
+            tauri_commands::read_attachment_image,
+            tauri_commands::read_attachment_audio,
+            tauri_commands::store_attachment,
+            tauri_commands::save_host,
+            tauri_commands::delete_host,
+            tauri_commands::probe_host,
+            tauri_commands::discover_acp_agents,
+            tauri_commands::verify_acp_agent,
+            tauri_commands::save_agent,
+            tauri_commands::delete_agent,
+            tauri_commands::create_task,
+            tauri_commands::handoff_task,
+            tauri_commands::fork_task,
+            tauri_commands::choose_local_folder,
+            tauri_commands::save_project,
+            tauri_commands::save_project_ideas,
+            tauri_commands::merge_task_worktree,
+            tauri_commands::delete_project,
+            tauri_commands::post_project_board_note,
+            tauri_commands::read_project_build_queue,
+            tauri_commands::recover_project_build,
+            tauri_commands::set_task_project,
+            tauri_commands::rename_task,
+            tauri_commands::autoname,
+            tauri_commands::delete_task,
+            tauri_commands::preview_task_deletion,
+            tauri_commands::delete_archived_task,
+            tauri_commands::set_task_archived,
+            tauri_commands::set_task_pinned,
+            tauri_commands::clear_task_context,
+            tauri_commands::send_message,
+            tauri_commands::send_message_fast,
+            tauri_commands::refresh_mail_inbox,
+            tauri_commands::request_mail_detail,
+            tauri_commands::get_mail_detail,
+            tauri_commands::summarize_mail_thread,
+            tauri_commands::resume_task,
+            tauri_commands::cancel_task,
+            tauri_commands::cancel_queued_message,
+            tauri_commands::edit_queued_message,
+            tauri_commands::set_channel_agent_conversation,
+            tauri_commands::stop_channel_agent_conversation,
+            tauri_commands::save_settings,
+            tauri_commands::set_native_escape_shield,
+            tauri_commands::load_dev_ui,
+            tauri_commands::use_packaged_ui,
+            tauri_commands::save_channel,
+            tauri_commands::set_channel_membership,
+            tauri_commands::send_channel_message,
+            tauri_commands::send_channel_message_fast,
+            tauri_commands::get_resume_command,
+            tauri_commands::get_model_catalog,
+            tauri_commands::clear_model_catalog_cache,
+            tauri_commands::set_task_model_settings,
+            tauri_commands::set_task_sandbox,
+            tauri_commands::get_task_goal,
+            tauri_commands::get_task_slash_commands,
+            tauri_commands::execute_task_slash_command,
+            tauri_commands::get_subagent_transcript,
+            tauri_commands::clear_task_goal,
+            tauri_commands::get_task_git_status,
+            tauri_commands::wait_for_task_git_marker,
+            tauri_commands::get_task_git_diff,
+            tauri_commands::open_terminal,
+            tauri_commands::list_terminals,
+            tauri_commands::write_terminal,
+            tauri_commands::resize_terminal,
             read_terminal,
-            close_terminal,
+            tauri_commands::close_terminal,
             native_browser::browser_open,
             native_browser::browser_set_layout,
             native_browser::browser_navigate,
@@ -11332,12 +10126,12 @@ pub fn run() {
             native_browser::browser_close,
             native_browser::browser_get_state,
             native_browser::browser_load_unpacked_extension,
-            list_schedules,
-            save_schedule,
-            delete_schedule,
-            run_schedule_now,
-            pause_schedule,
-            resume_schedule
+            tauri_commands::list_schedules,
+            tauri_commands::save_schedule,
+            tauri_commands::delete_schedule,
+            tauri_commands::run_schedule_now,
+            tauri_commands::pause_schedule,
+            tauri_commands::resume_schedule
         ])
         .build(tauri::generate_context!())
         .expect("error while running Monitter");
@@ -11364,6 +10158,90 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_cache_only_and_event_reads_do_not_take_writer_gates() {
+        let dir = temp_dir("read-gates");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service.create_task(task_input(agent, "read gates", None)).unwrap();
+        service.mutate(None, |snapshot| {
+            snapshot.events.push(Arc::new(RunEvent {
+                id: "read-gate-event".into(), task_id: task.id.clone(), kind: "status".into(),
+                title: "test".into(), detail: "detail".into(), created_at: now(),
+            }));
+            Ok(())
+        }).unwrap();
+        let refresh = service.quota_refresh_lock.lock().unwrap();
+        assert!(service.usage_overview(Some("cache-only")).is_ok());
+        drop(refresh);
+        let writer = service.state_writes.lock().unwrap();
+        assert!(service.task_events(&task.id, None, None).is_ok());
+        assert!(service.task_captured_events(&task.id, None, None).is_ok());
+        assert!(service.task_event_detail(&task.id, "read-gate-event", None, None).is_ok());
+        drop(writer);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn route_status_and_model_divider_updates_are_incremental() {
+        let dir = temp_dir("incremental-status");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service.create_task(task_input(agent, "incremental", None)).unwrap();
+        service.mutate(None, |snapshot| {
+            let current = snapshot.tasks.iter_mut().find(|item| item.id == task.id).unwrap();
+            current.model = "old".into();
+            snapshot.messages.push(Message {
+                id: id(), task_id: task.id.clone(), role: "system".into(),
+                text: format!("{MODEL_SETTINGS_CHANGE_PREFIX}old"), created_at: now(),
+                sender_agent_id: None, collaboration_id: None, stream_status: None,
+                phase: None, response_metadata: None, attachments: vec![],
+            });
+            snapshot.events.push(Arc::new(RunEvent {
+                id: id(), task_id: task.id.clone(), kind: "jevDecision".into(), title: "route".into(),
+                detail: r#"{"toolName":"jev_route","response":{"modelStatus":"pending","reasoningStatus":"pending"}}"#.into(),
+                created_at: now(),
+            }));
+            Ok(())
+        }).unwrap();
+        let before = service.committed_data().unwrap();
+        service.set_task_model_settings(&task.id, ModelSettings { model: String::new(), reasoning_effort: None, fast_mode: None }).unwrap();
+        let after = service.committed_data().unwrap();
+        assert!(matches!(after.snapshot.messages.delta_since(&before.snapshot.messages), history::HistoryDelta::Incremental { .. }));
+        service.set_jev_route_model_status(&task.id, "applied").unwrap();
+        let model = service.committed_data().unwrap();
+        assert!(matches!(model.snapshot.events.delta_since(&after.snapshot.events), history::HistoryDelta::Incremental { .. }));
+        service.set_jev_route_reasoning_status(&task.id, "applied", Some("high")).unwrap();
+        let reasoning = service.committed_data().unwrap();
+        assert!(matches!(reasoning.snapshot.events.delta_since(&model.snapshot.events), history::HistoryDelta::Incremental { .. }));
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finish_current_non_app_server_run_records_error_and_releases_owner() {
+        let dir = temp_dir("finish-current");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service.create_task(task_input(agent, "finish", None)).unwrap();
+        service.mutate(None, |snapshot| {
+            let current = snapshot.tasks.iter_mut().find(|item| item.id == task.id).unwrap();
+            current.provider = "test".into();
+            current.status = "running".into();
+            Ok(())
+        }).unwrap();
+        let control = runner::RunControl::new(false);
+        service.runs.lock().unwrap().tasks.insert(task.id.clone(), control.clone());
+        service.finish_if_current_run(&task.id, &control, "delivery failed".into());
+        assert!(!service.runs.lock().unwrap().tasks.contains_key(&task.id));
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.tasks.iter().find(|item| item.id == task.id).unwrap().status, "error");
+        assert!(snapshot.events.iter().any(|event| event.task_id == task.id && event.kind == "error" && event.detail.as_ref() == "delivery failed"));
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn command_contract_exposes_only_manifest_surfaces() {
@@ -11838,7 +10716,7 @@ name@rafa.test",
     fn settings_validation_limits_shortcut_mode_to_standard_or_vim() {
         let mut settings = default_snapshot().settings;
         assert!(validate_settings(&settings).is_ok());
-        settings.shortcut_mode = menu::VIM_SHORTCUT_MODE.into();
+        settings.shortcut_mode = VIM_SHORTCUT_MODE.into();
         assert!(validate_settings(&settings).is_ok());
         settings.shortcut_mode = "emacs".into();
         assert_eq!(
@@ -14620,6 +13498,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         text: "Keep this".into(),
                         created_at: now(),
                         task_id: None,
+                        attachments: Vec::new(),
                     }].into(),
                     agent_conversation_enabled: false,
                     agent_conversation_turn_limit: default_agent_conversation_turn_limit(),
@@ -15317,6 +14196,540 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                 .status,
             "error"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dispatch_queued_guards_concurrent_sending_and_busy_races_without_duplication() {
+        let dir = temp_dir("dispatch-queued-guards");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service
+            .create_task(task_input(agent_id, "queued-guards", None))
+            .unwrap();
+        let created_at = now();
+        service
+            .mutate(None, |snapshot| {
+                snapshot.queued_messages.extend([
+                    QueuedMessage {
+                        id: "q-sending".into(),
+                        task_id: task.id.clone(),
+                        channel_id: None,
+                        text: "first".into(),
+                        attachment_ids: vec![],
+                        created_at,
+                        status: "sending".into(),
+                        error: None,
+                        sender_agent_id: None,
+                        origin: None,
+                    },
+                    QueuedMessage {
+                        id: "q-next".into(),
+                        task_id: task.id.clone(),
+                        channel_id: None,
+                        text: "second".into(),
+                        attachment_ids: vec![],
+                        created_at: created_at + 1,
+                        status: "queued".into(),
+                        error: None,
+                        sender_agent_id: None,
+                        origin: None,
+                    },
+                ]);
+                Ok(())
+            })
+            .unwrap();
+
+        // Pass 1 must not promote q-next while q-sending is already in flight.
+        service.dispatch_queued(&task.id);
+        let after_guard = service.snapshot().unwrap();
+        assert_eq!(
+            after_guard
+                .queued_messages
+                .iter()
+                .find(|m| m.id == "q-next")
+                .unwrap()
+                .status,
+            "queued"
+        );
+
+        // If the task turns busy before accept_queued_user runs, it must reject
+        // instead of duplicating a non-voice queued message.
+        service
+            .mutate(None, |snapshot| {
+                snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == task.id)
+                    .unwrap()
+                    .status = "running".into();
+                Ok(())
+            })
+            .unwrap();
+        let q_sending = service
+            .snapshot()
+            .unwrap()
+            .queued_messages
+            .into_iter()
+            .find(|m| m.id == "q-sending")
+            .unwrap();
+        assert_eq!(
+            service.accept_queued_user(&q_sending).unwrap_err(),
+            "Task became busy before queued delivery."
+        );
+        assert_eq!(
+            service
+                .snapshot()
+                .unwrap()
+                .queued_messages
+                .iter()
+                .filter(|m| m.task_id == task.id)
+                .count(),
+            2
+        );
+
+        // When the task is idle again, accept_queued_user atomically appends
+        // the user message and removes q-sending from queued_messages.
+        service
+            .mutate(None, |snapshot| {
+                snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == task.id)
+                    .unwrap()
+                    .status = "idle".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(service.accept_queued_user(&q_sending).unwrap().is_some());
+        let after_accept = service.snapshot().unwrap();
+        assert!(after_accept
+            .messages
+            .iter()
+            .any(|m| m.task_id == task.id && m.text == "first"));
+        assert!(!after_accept
+            .queued_messages
+            .iter()
+            .any(|m| m.id == "q-sending"));
+        assert!(after_accept
+            .queued_messages
+            .iter()
+            .any(|m| m.id == "q-next" && m.status == "queued"));
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn channel_cancel_if_running_treats_not_running_as_noop() {
+        let dir = temp_dir("channel-cancel-noop");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let idle_task = service
+            .create_task(task_input(agent_id.clone(), "idle", None))
+            .unwrap();
+        let running_task = service
+            .create_task(task_input(agent_id, "running", None))
+            .unwrap();
+        service
+            .mutate(None, |snapshot| {
+                snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == running_task.id)
+                    .unwrap()
+                    .status = "running".into();
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(service.cancel_if_running(&idle_task.id).is_ok());
+        assert!(service.cancel_if_running(&running_task.id).is_ok());
+        assert_eq!(
+            service
+                .snapshot()
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|t| t.id == running_task.id)
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        assert_eq!(
+            service.cancel_if_running("nonexistent-task").unwrap_err(),
+            "Task was not found."
+        );
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn purge_tasks_from_data_cleans_all_related_state_and_usage_atomically() {
+        let dir = temp_dir("purge-tasks-atomic");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let doomed = service
+            .create_task(task_input(agent_id.clone(), "doomed", None))
+            .unwrap();
+        let survivor = service
+            .create_task(task_input(agent_id.clone(), "survivor", None))
+            .unwrap();
+        let make_attachment = |att_id: &str| attachments::Attachment {
+            id: att_id.into(),
+            name: format!("{att_id}.txt"),
+            mime_type: "text/plain".into(),
+            size: 4,
+            path: dir.join(format!("{att_id}.txt")).to_string_lossy().into_owned(),
+            preview_data_url: None,
+            source_id: None,
+        };
+        let att_only_doomed = make_attachment("att-only-doomed");
+        let att_shared = make_attachment("att-shared");
+        let att_draft = make_attachment("att-draft");
+        service
+            .mutate_data(None, |data| {
+                for att in [&att_only_doomed, &att_shared, &att_draft] {
+                    data.attachments.insert(
+                        att.id.clone(),
+                        attachments::StoredAttachment {
+                            attachment: att.clone(),
+                            host_id: doomed.host_id.clone(),
+                            cwd: doomed.cwd.clone(),
+                        },
+                    );
+                }
+                data.snapshot.messages.push(Message {
+                    id: "msg-doomed".into(),
+                    task_id: doomed.id.clone(),
+                    role: "user".into(),
+                    text: "doomed".into(),
+                    created_at: now(),
+                    attachments: vec![att_only_doomed.clone(), att_shared.clone()],
+                    stream_status: None,
+                    phase: None,
+                    response_metadata: None,
+                    sender_agent_id: None,
+                    collaboration_id: None,
+                });
+                data.snapshot.messages.push(Message {
+                    id: "msg-survivor".into(),
+                    task_id: survivor.id.clone(),
+                    role: "user".into(),
+                    text: "survivor".into(),
+                    created_at: now(),
+                    attachments: vec![att_shared.clone()],
+                    stream_status: None,
+                    phase: None,
+                    response_metadata: None,
+                    sender_agent_id: None,
+                    collaboration_id: None,
+                });
+                for (req_id, task_id) in [("req-doomed", &doomed.id), ("req-survivor", &survivor.id)] {
+                    data.snapshot.approval_requests.push(ApprovalRequest {
+                        id: req_id.into(),
+                        task_id: task_id.clone(),
+                        provider: "codex".into(),
+                        run_id: "run-1".into(),
+                        tool: "Bash".into(),
+                        summary: "run".into(),
+                        detail: "echo hi".into(),
+                        risk: "low".into(),
+                        status: "denied".into(),
+                        created_at: now(),
+                        resolved_at: Some(now()),
+                        decision: Some("deny".into()),
+                        rememberable: false,
+                        session_scope: None,
+                        rule_id: None,
+                        approval_scope: None,
+                        input: None,
+                        response: None,
+                    });
+                }
+                data.snapshot.collaborations.push(Collaboration {
+                    model_selection: None,
+                    id: "collab-doomed".into(),
+                    kind: "delegate".into(),
+                    from_agent_id: agent_id.clone(),
+                    from_task_id: doomed.id.clone(),
+                    to_agent_id: agent_id.clone(),
+                    to_task_id: survivor.id.clone(),
+                    text: "done".into(),
+                    request_id: "req-collab".into(),
+                    status: "completed".into(),
+                    result: Some("ok".into()),
+                    error: None,
+                    created_at: now(),
+                    updated_at: now(),
+                });
+                for (sid, parent) in [("sub-doomed", &doomed.id), ("sub-survivor", &survivor.id)] {
+                    data.snapshot.subagent_sessions.push(SubagentSession {
+                        id: sid.into(),
+                        source: "acp".into(),
+                        parent_task_id: parent.clone(),
+                        parent_thread_id: None,
+                        collaboration_id: None,
+                        agent_path: None,
+                        agent_thread_id: None,
+                        prompt: None,
+                        model: None,
+                        reasoning_effort: None,
+                        status: "completed".into(),
+                        result: None,
+                        error: None,
+                        created_at: now(),
+                        updated_at: now(),
+                    });
+                    data.snapshot.subagent_transcripts.insert(
+                        sid.into(),
+                        vec![SubagentTranscriptEntry {
+                            id: format!("entry-{sid}"),
+                            role: "assistant".into(),
+                            text: "hello".into(),
+                            created_at: now(),
+                        }]
+                        .into(),
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        for (sid, rid, tid) in [
+            ("u-doomed", "r-doomed", &doomed.id),
+            ("u-survivor", "r-survivor", &survivor.id),
+        ] {
+            service
+                .store
+                .stage_usage(RunUsageSample {
+                    sample_id: sid.into(),
+                    run_id: rid.into(),
+                    task_id: tid.clone(),
+                    provider: "codex".into(),
+                    configured_model: None,
+                    started_at: 1_000,
+                    observed_at: 2_000,
+                    final_sample: true,
+                    classification: "cumulative".into(),
+                    provider_turn_id: None,
+                    counter_epoch: None,
+                    tokens: UsageTokens::default(),
+                    cost_usd: None,
+                    duration_ms: Some(100),
+                    api_duration_ms: None,
+                    provider_turns: Some(1),
+                    context: None,
+                })
+                .unwrap();
+        }
+        service
+            .mutate(None, |s| {
+                s.tasks[0].updated_at += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(service.store.usage_overview().unwrap().recent_runs.len(), 2);
+
+        // Failing deletion (unarchived task) must NOT remove usage.
+        assert!(delete_task_blocking(&service, doomed.id.clone()).is_err());
+        assert_eq!(service.store.usage_overview().unwrap().recent_runs.len(), 2);
+
+        // Archiving then deleting purges all related records, unreferenced
+        // attachments, subagent transcripts, and usage atomically.
+        service.set_task_archived(&doomed.id, true).unwrap();
+        let after = delete_task_blocking(&service, doomed.id.clone()).unwrap();
+        assert!(!after.tasks.iter().any(|t| t.id == doomed.id));
+        assert!(after.tasks.iter().any(|t| t.id == survivor.id));
+        assert!(!after.approval_requests.iter().any(|r| r.task_id == doomed.id));
+        assert!(after.approval_requests.iter().any(|r| r.task_id == survivor.id));
+        assert!(!after.collaborations.iter().any(|c| c.id == "collab-doomed"));
+        assert!(!after.subagent_sessions.iter().any(|s| s.id == "sub-doomed"));
+        assert!(!after.subagent_transcripts.contains_key("sub-doomed"));
+        assert!(after.subagent_transcripts.contains_key("sub-survivor"));
+        let committed = service.committed_data().unwrap();
+        assert!(!committed.attachments.contains_key("att-only-doomed"));
+        assert!(committed.attachments.contains_key("att-shared"));
+        assert!(committed.attachments.contains_key("att-draft"));
+        let runs = service.store.usage_overview().unwrap().recent_runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].task_id, survivor.id);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn portable_invoke_accepts_null_optional_args_populates_channel_attachments_and_projects_approvals() {
+        let dir = temp_dir("portable-invoke-wave25");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let mut agent = service.snapshot().unwrap().agents[0].clone();
+        agent.id = "custom-agent".into();
+        agent.name = "Custom".into();
+        service.save_agent(agent.clone()).unwrap();
+
+        let task = service
+            .create_task(task_input(agent.id.clone(), "busy-task", None))
+            .unwrap();
+        let channel_att = attachments::Attachment {
+            id: "chan-att-1".into(),
+            name: "spec.txt".into(),
+            mime_type: "text/plain".into(),
+            size: 5,
+            path: dir.join("spec.txt").to_string_lossy().into_owned(),
+            preview_data_url: None,
+            source_id: None,
+        };
+        service
+            .mutate_data(None, |data| {
+                data.attachments.insert(
+                    channel_att.id.clone(),
+                    attachments::StoredAttachment {
+                        attachment: channel_att.clone(),
+                        host_id: task.host_id.clone(),
+                        cwd: task.cwd.clone(),
+                    },
+                );
+                let t = data
+                    .snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == task.id)
+                    .unwrap();
+                t.status = "running".into();
+                t.channel_id = Some("chan-1".into());
+                data.snapshot.channels.push(Channel {
+                    id: "chan-1".into(),
+                    name: "General".into(),
+                    description: String::new(),
+                    agent_ids: vec![agent.id.clone()],
+                    messages: Vec::new().into(),
+                    agent_conversation_enabled: false,
+                    agent_conversation_turn_limit: default_agent_conversation_turn_limit(),
+                    agent_conversation_turns_used: 0,
+                    agent_conversation_paused: false,
+                });
+                data.snapshot.approval_rules.push(ApprovalRule {
+                    id: "rule-1".into(),
+                    agent_id: agent.id.clone(),
+                    host_id: task.host_id.clone(),
+                    provider: "codex".into(),
+                    cwd: task.cwd.clone(),
+                    tool: "Bash".into(),
+                    summary: "echo".into(),
+                    detail: "echo hi".into(),
+                    created_at: now(),
+                    last_used_at: None,
+                    use_count: 1,
+                    host_fingerprint: "secret-host-fp".into(),
+                    launcher_fingerprint: "secret-launcher-fp".into(),
+                    action_fingerprint: "secret-action-fp".into(),
+                    sandbox: "workspace-write".into(),
+                    scope_description: String::new(),
+                });
+                data.snapshot.approval_requests.push(ApprovalRequest {
+                    id: "req-1".into(),
+                    task_id: task.id.clone(),
+                    provider: "codex".into(),
+                    run_id: "run-1".into(),
+                    tool: "Bash".into(),
+                    summary: "echo".into(),
+                    detail: "echo hi".into(),
+                    risk: "low".into(),
+                    status: "pending".into(),
+                    created_at: now(),
+                    resolved_at: None,
+                    decision: None,
+                    rememberable: true,
+                    session_scope: None,
+                    rule_id: None,
+                    approval_scope: Some(ApprovalScope {
+                        agent_id: agent.id.clone(),
+                        host_id: task.host_id.clone(),
+                        provider: "codex".into(),
+                        cwd: task.cwd.clone(),
+                        sandbox: "workspace-write".into(),
+                        host_fingerprint: "secret-host-fp".into(),
+                        launcher_fingerprint: "secret-launcher-fp".into(),
+                        action_fingerprint: "secret-action-fp".into(),
+                    }),
+                    input: None,
+                    response: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        // get_snapshot over LAN strips private approval fields and populates scopeDescription.
+        let projected = service.lan_invoke("get_snapshot", json!({})).unwrap();
+        let rule_json = &projected["approvalRules"][0];
+        assert!(rule_json.get("hostFingerprint").is_none());
+        assert!(rule_json.get("launcherFingerprint").is_none());
+        assert!(rule_json.get("actionFingerprint").is_none());
+        assert!(!rule_json["scopeDescription"].as_str().unwrap_or("").is_empty());
+        assert!(projected["approvalRequests"][0].get("approvalScope").is_none());
+        // Internal Service::snapshot() retains private fingerprints for matching.
+        let internal = service.snapshot().unwrap();
+        assert_eq!(internal.approval_rules[0].host_fingerprint, "secret-host-fp");
+        assert!(internal.approval_requests[0].approval_scope.is_some());
+
+        // Explicit JSON null for attachmentIds works across all send endpoints.
+        for method in ["send_message", "send_message_fast"] {
+            service
+                .lan_invoke(
+                    method,
+                    json!({
+                        "taskId": task.id,
+                        "text": format!("null attachments via {method}"),
+                        "attachmentIds": null,
+                        "deliveryMode": "queue"
+                    }),
+                )
+                .unwrap();
+        }
+        for method in ["send_channel_message", "send_channel_message_fast"] {
+            service
+                .lan_invoke(
+                    method,
+                    json!({
+                        "channelId": "chan-1",
+                        "text": format!("null channel attachments via {method}"),
+                        "agentIds": [agent.id],
+                        "attachmentIds": null
+                    }),
+                )
+                .unwrap();
+        }
+
+        // Channel message with attachment IDs populates ChannelMessage.attachments.
+        send_channel_message_accepted(
+            Arc::clone(&service),
+            "chan-1".into(),
+            "see attached".into(),
+            vec![agent.id.clone()],
+            Some(vec![channel_att.id.clone()]),
+        )
+        .unwrap();
+        let snap = service.snapshot().unwrap();
+        let user_msg = snap.channels[0]
+            .messages
+            .iter()
+            .find(|m| m.text == "see attached")
+            .expect("channel message recorded");
+        assert_eq!(user_msg.attachments.len(), 1);
+        assert_eq!(user_msg.attachments[0].id, channel_att.id);
+
+        // Explicit JSON null for delete_agent.chatHandling archives by default.
+        service
+            .lan_invoke(
+                "delete_agent",
+                json!({ "id": agent.id, "chatHandling": null }),
+            )
+            .unwrap();
+        let after_delete = service.snapshot().unwrap();
+        assert!(!after_delete.agents.iter().any(|a| a.id == agent.id));
+        assert!(after_delete
+            .tasks
+            .iter()
+            .any(|t| t.id == task.id && t.archived));
+        drop(service);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

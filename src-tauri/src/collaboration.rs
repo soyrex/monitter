@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -1034,14 +1033,13 @@ impl Service {
             .map(|data| collaboration_descendants(&data.snapshot, task_id))
             .unwrap_or_default();
         for child in children {
-            let _ = self.cancel(&child);
+            let _ = self.cancel_single_task(&child);
         }
         let _ = self.mutate(None, |snapshot| {
-            let descendants = collaboration_descendants(snapshot, task_id);
+            let mut descendants: HashSet<String> = collaboration_descendants(snapshot, task_id).into_iter().collect();
+            descendants.insert(task_id.to_string());
             for item in &mut snapshot.collaborations {
-                if item.from_task_id == task_id
-                    || descendants.iter().any(|child| child == &item.from_task_id)
-                {
+                if descendants.contains(&item.from_task_id) {
                     if matches!(item.status.as_str(), "queued" | "running") {
                         item.status = "interrupted".into();
                         item.error = Some(
@@ -1098,18 +1096,22 @@ impl Service {
     }
 
     fn incoming_messages(&self, caller_task: &str) -> Result<Vec<Value>, String> {
+        {
+            let data = self.data.lock().map_err(|_| "Monitter state lock failed.".to_string())?;
+            let snapshot = &data.snapshot;
+            if !snapshot.tasks.iter().any(|task| task.id == caller_task && task.status == "running") {
+                return Err("Collaboration is available only while this task is running.".into());
+            }
+            if !snapshot.collaborations.iter().any(|item| item.to_task_id == caller_task && item.kind == "message" && item.status == "queued") {
+                return Ok(incoming_message_values(snapshot, caller_task, &[]));
+            }
+        }
         self.mutate(Some(caller_task.into()), |snapshot| {
-            let running = snapshot.tasks.iter().any(|task| task.id == caller_task && task.status == "running");
-            if !running { return Err("Collaboration is available only while this task is running.".into()); }
+            if !snapshot.tasks.iter().any(|task| task.id == caller_task && task.status == "running") {
+                return Err("Collaboration is available only while this task is running.".into());
+            }
             let newly_delivered = Self::deliver_peer_messages(snapshot, caller_task, usize::MAX, usize::MAX);
-            Ok(snapshot.collaborations.iter().filter(|item| {
-                item.to_task_id == caller_task && item.kind == "message" && item.result.as_deref() == Some(DELIVERED_TO_ACTIVE_TURN)
-            }).rev().take(MAX_LIST_MESSAGES).map(|item| json!({
-                "collaboration_id":item.id, "from_agent_id":item.from_agent_id, "from_task_id":item.from_task_id,
-                "text":truncate(&item.text, MAX_MESSAGE_RETURN), "created_at":item.created_at,
-                "delivery_state":"delivered_to_active_turn",
-                "newly_delivered":newly_delivered.iter().any(|id| id == &item.id),
-            })).collect())
+            Ok(incoming_message_values(snapshot, caller_task, &newly_delivered))
         })
     }
 
@@ -1126,23 +1128,35 @@ impl Service {
             .clamp(1.0, 20.0);
         let deadline = Instant::now() + Duration::from_millis((seconds * 1000.0) as u64);
         loop {
+            // Capture the generation before reading state so a concurrent mutation cannot
+            // be missed between the state check and waiting on the condition variable.
+            let generation = *self.collaboration_wait.0.lock()
+                .map_err(|_| "Collaboration wait lock failed.".to_string())?;
             self.require_collaboration_caller(caller_task)?;
             let item = self.read_owned_collaboration(caller_task, &collaboration_id)?;
-            let response = self.result_with_inbox(caller_task, &item)?;
-            let has_incoming = response["incoming_messages"]
-                .as_array()
-                .is_some_and(|messages| {
-                    messages
-                        .iter()
-                        .any(|message| message["newly_delivered"].as_bool() == Some(true))
+            let has_incoming = {
+                let data = self.data.lock().map_err(|_| "Monitter state lock failed.".to_string())?;
+                data.snapshot.collaborations.iter().any(|message| {
+                    message.to_task_id == caller_task && message.kind == "message" && message.status == "queued"
+                })
+            };
+            let done = !matches!(item.status.as_str(), "queued" | "running");
+            if done || has_incoming || Instant::now() >= deadline {
+                let response = self.result_with_inbox(caller_task, &item)?;
+                let delivered = response["incoming_messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| message["newly_delivered"].as_bool() == Some(true))
                 });
-            if !matches!(item.status.as_str(), "queued" | "running")
-                || has_incoming
-                || Instant::now() >= deadline
-            {
-                return Ok(response);
+                if done || delivered || Instant::now() >= deadline {
+                    return Ok(response);
+                }
             }
-            thread::sleep(Duration::from_millis(100));
+            let guard = self.collaboration_wait.0.lock()
+                .map_err(|_| "Collaboration wait lock failed.".to_string())?;
+            if *guard == generation {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _guard = self.collaboration_wait.1.wait_timeout_while(guard, remaining, |current| *current == generation)
+                    .map_err(|_| "Collaboration wait lock failed.".to_string())?;
+            }
         }
     }
 
@@ -1533,6 +1547,17 @@ pub(crate) fn is_agent_ancestor(snapshot: &Snapshot, task_id: &str, agent_id: &s
     }
     false
 }
+fn incoming_message_values(snapshot: &Snapshot, caller_task: &str, newly_delivered: &[String]) -> Vec<Value> {
+    snapshot.collaborations.iter().filter(|item| {
+        item.to_task_id == caller_task && item.kind == "message" && item.result.as_deref() == Some(DELIVERED_TO_ACTIVE_TURN)
+    }).rev().take(MAX_LIST_MESSAGES).map(|item| json!({
+        "collaboration_id":item.id, "from_agent_id":item.from_agent_id, "from_task_id":item.from_task_id,
+        "text":truncate(&item.text, MAX_MESSAGE_RETURN), "created_at":item.created_at,
+        "delivery_state":"delivered_to_active_turn",
+        "newly_delivered":newly_delivered.iter().any(|id| id == &item.id),
+    })).collect()
+}
+
 fn collaboration_descendants(snapshot: &Snapshot, root: &str) -> Vec<String> {
     let mut output = Vec::new();
     let mut visited = HashSet::from([root.to_string()]);
@@ -1647,6 +1672,7 @@ fn collaboration_value(item: &Collaboration, include_result: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
     use crate::model::{Project, ProjectWorkspace};
     use std::{fs, path::PathBuf};
 
@@ -2396,6 +2422,79 @@ mod tests {
     }
 
     #[test]
+    fn wait_returns_on_completion_or_peer_message_without_polling_mutations() {
+        for peer in [false, true] {
+            let (service, dir) = service("wait-notification");
+            let worker = add_agent(&service, "Worker");
+            let caller = service.snapshot().unwrap().agents[0].clone();
+            let root = task(&service, &caller, "Root", None, None);
+            running(&service, &root.id);
+            let delegation = service.protocol(&root.id, "delegate_task", delegate_args(&worker, "wait", "work")).unwrap();
+            let child_id = delegation["to_task_id"].as_str().unwrap().to_string();
+            let collaboration_id = delegation["collaboration_id"].as_str().unwrap().to_string();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let waiting = service.clone();
+            let root_id = root.id.clone();
+            let wait_id = collaboration_id.clone();
+            let thread = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                result_tx.send(waiting.protocol(&root_id, "wait_for_task", json!({"collaboration_id": wait_id, "timeout_seconds": 20}))).unwrap();
+            });
+            started_rx.recv().unwrap();
+            service.mutate(None, |snapshot| {
+                if peer {
+                    snapshot.collaborations.push(Collaboration { model_selection: None,
+                        id: "wait-peer".into(), kind: "message".into(), from_agent_id: worker.id.clone(),
+                        from_task_id: child_id.clone(), to_agent_id: caller.id.clone(), to_task_id: root.id.clone(),
+                        text: "question".into(), request_id: "wait-peer".into(), status: "queued".into(),
+                        result: None, error: None, created_at: now(), updated_at: now(),
+                    });
+                } else {
+                    let item = snapshot.collaborations.iter_mut().find(|item| item.id == collaboration_id).unwrap();
+                    item.status = "completed".into();
+                    item.result = Some("done".into());
+                }
+                Ok(())
+            }).unwrap();
+            let response = result_rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            if peer {
+                assert_eq!(response["incoming_messages"][0]["newly_delivered"], true);
+            } else {
+                assert_eq!(response["status"], "completed");
+                assert_eq!(response["result"], "done");
+            }
+            thread.join().unwrap();
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn cancelling_root_interrupts_all_collaboration_descendants() {
+        let (service, dir) = service("cancel-descendants");
+        let child_agent = add_agent(&service, "Child");
+        let grandchild_agent = add_agent(&service, "Grandchild");
+        let caller = service.snapshot().unwrap().agents[0].clone();
+        let root = task(&service, &caller, "Root", None, None);
+        running(&service, &root.id);
+        let first = service.protocol(&root.id, "delegate_task", delegate_args(&child_agent, "child", "work")).unwrap();
+        let child = first["to_task_id"].as_str().unwrap().to_string();
+        running(&service, &child);
+        let second = service.protocol(&child, "delegate_task", delegate_args(&grandchild_agent, "grandchild", "work")).unwrap();
+        let grandchild = second["to_task_id"].as_str().unwrap().to_string();
+        running(&service, &grandchild);
+        service.cancel_collaboration_children(&root.id);
+        let snapshot = service.snapshot().unwrap();
+        for id in [&child, &grandchild] {
+            assert_eq!(snapshot.tasks.iter().find(|task| &task.id == id).unwrap().status, "interrupted");
+        }
+        for receipt in [&first, &second] {
+            assert_eq!(snapshot.collaborations.iter().find(|item| item.id == receipt["collaboration_id"].as_str().unwrap()).unwrap().status, "interrupted");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn child_can_message_running_parent_and_cancel_is_delegation_only() {
         let (service, dir) = service("mailbox");
         let child_agent = add_agent(&service, "Child");
@@ -2721,7 +2820,9 @@ mod tests {
             .unwrap();
         assert_eq!(listed["messages"][0]["status"], "completed");
         assert_eq!(listed["messages"][0]["result"], DELIVERED_TO_ACTIVE_TURN);
+        let generation = *service.collaboration_wait.0.lock().unwrap();
         let inbox = service.incoming_messages(&receiver_task.id).unwrap();
+        assert_eq!(*service.collaboration_wait.0.lock().unwrap(), generation);
         assert_eq!(inbox[0]["from_task_id"], sender_task.id);
         assert_eq!(inbox[0]["newly_delivered"], false);
         assert_eq!(service.snapshot().unwrap().messages.iter()

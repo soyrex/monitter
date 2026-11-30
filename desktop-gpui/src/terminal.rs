@@ -62,7 +62,7 @@ impl Appearance {
         height
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Palette {
     name: &'static str,
     background: u32,
@@ -619,6 +619,7 @@ pub struct TerminalPane {
     grid_bounds: Option<Bounds<Pixels>>,
     appearance: Appearance,
     palette: usize,
+    row_cache: RowShapeCache,
     selection: Option<Selection>,
     selecting: bool,
     protocol_button: Option<MouseButton>,
@@ -690,6 +691,23 @@ fn should_poll(visible: bool, paused: bool, busy: bool) -> bool {
 fn terminal_read_due(initial_read_pending: bool, status: &str) -> bool {
     initial_read_pending || status == "running"
 }
+fn poll_timer_active(
+    mode: &PaneMode,
+    visible: bool,
+    paused: bool,
+    exit_reported: bool,
+    initial_read_pending: bool,
+    has_queued_operations: bool,
+    selected_status: Option<&str>,
+) -> bool {
+    visible
+        && !paused
+        && !exit_reported
+        && (matches!(mode, PaneMode::Pinned { .. })
+            || initial_read_pending
+            || has_queued_operations
+            || selected_status.is_some_and(|status| terminal_read_due(false, status)))
+}
 fn schedule_initial_read(
     queue: &mut VecDeque<Operation>,
     mode: &PaneMode,
@@ -732,6 +750,7 @@ impl TerminalPane {
         cx.rehost_entity_window(id, window).map_err(|error| error.to_string())?;
         self.grid_bounds = None;
         self.last_mouse_cell = None;
+        self.row_cache = RowShapeCache::default();
         cx.notify();
         Ok(())
     }
@@ -830,7 +849,9 @@ impl TerminalPane {
         let (poll_wake, mut wakes) = futures::channel::mpsc::channel(1);
         let poll = cx.spawn(async move |pane, cx| {
             loop {
-                let Ok(active) = pane.update(cx, |pane, _| pane.visible && !pane.paused && !pane.exit_reported) else { break; };
+                let Ok(active) = pane.update(cx, |pane, _| pane.poll_timer_active()) else {
+                    break;
+                };
                 if active {
                     let timer = cx.background_executor().timer(Duration::from_millis(60)).fuse();
                     let wake = wakes.next().fuse();
@@ -841,37 +862,15 @@ impl TerminalPane {
                 } else if wakes.next().await.is_none() { break; }
                 if pane
                     .update(cx, |pane, cx| {
-                        if should_poll(pane.visible, pane.paused, pane.busy) {
-                            if let Some(id) = pane.selected.clone() {
-                                let status = pane
-                                    .models
-                                    .get(&id)
-                                    .map(|model| model.status.clone())
-                                    .unwrap_or_default();
-                                let after = pane
-                                    .models
-                                    .get(&id)
-                                    .map(|model| model.seq)
-                                    .unwrap_or_default();
-                                if terminal_read_due(pane.initial_read_pending, &status) {
-                                    if pane.initial_read_pending {
-                                    schedule_initial_read(
-                                        &mut pane.queue,
-                                        &pane.mode,
-                                        pane.initial_read_pending,
-                                        pane.visible,
-                                        pane.paused,
-                                        pane.busy,
-                                        after,
-                                    );
-                                    } else if !pane.queue.iter().any(
-                                        |op| matches!(op,Operation::Read{id:queued,..} if queued==&id),
-                                    )
-                                {
-                                    pane.queue.push_back(Operation::Read { id, after });
-                                }
-                            }
-                        }
+                        if !pane.exit_reported && should_poll(pane.visible, pane.paused, pane.busy)
+                            && let Some(id) = pane.selected.as_ref()
+                            && let Some(model) = pane.models.get(id)
+                            && terminal_read_due(pane.initial_read_pending, &model.status)
+                            && !pane.queue.iter().any(
+                                |op| matches!(op, Operation::Read { id: queued, .. } if queued == id),
+                            )
+                        {
+                            pane.queue.push_back(Operation::Read { id: id.clone(), after: model.seq });
                         }
                         if !pane.paused && !pane.busy {
                             pane.pump(cx);
@@ -948,6 +947,7 @@ impl TerminalPane {
             grid_bounds: None,
             appearance: Appearance::from_snapshot(snapshot),
             palette: crate::terminal_theme::current().palette_index,
+            row_cache: RowShapeCache::default(),
             selection: None,
             selecting: false,
             protocol_button: None,
@@ -963,6 +963,25 @@ impl TerminalPane {
         };
         pane
     }
+    fn poll_timer_active(&self) -> bool {
+        let selected_status = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.models.get(id))
+            .map(|model| model.status.as_str());
+        poll_timer_active(
+            &self.mode,
+            self.visible,
+            self.paused,
+            self.exit_reported,
+            self.initial_read_pending,
+            !self.queue.is_empty(),
+            selected_status,
+        )
+    }
+    fn wake_poll(&mut self) {
+        let _ = self.poll_wake.try_send(());
+    }
     fn report_exit(&mut self, id: &str, cx: &mut Context<Self>) {
         // Discard work for the exited process, without queuing a PTY Close.
         if let Some(event) =
@@ -972,7 +991,7 @@ impl TerminalPane {
                 let pane_id = cx.entity_id();
                 monitor.update(cx, |monitor, _| monitor.watch(pane_id, false));
             }
-            let _ = self.poll_wake.try_send(());
+            self.wake_poll();
             cx.emit(event);
         }
     }
@@ -991,7 +1010,7 @@ impl TerminalPane {
             return;
         }
         self.visible = visible;
-        let _ = self.poll_wake.try_send(());
+        self.wake_poll();
         if !visible {
             let pinned_id = match &self.mode {
                 PaneMode::Manager => None,
@@ -1056,6 +1075,16 @@ impl TerminalPane {
         self.selecting = false;
         self.focus_requested = request_focus;
         self.marked.clear();
+        self.wake_poll();
+    }
+    fn select_session(&mut self, id: String) {
+        self.selected = Some(id);
+        self.selection = None;
+        self.selecting = false;
+        self.protocol_button = None;
+        self.last_mouse_cell = None;
+        self.marked.clear();
+        self.wake_poll();
     }
     pub fn set_context(
         &mut self,
@@ -1109,6 +1138,7 @@ impl TerminalPane {
             return;
         }
         self.queue.push_back(op);
+        self.wake_poll();
         self.pump(cx);
     }
     fn pump(&mut self, cx: &mut Context<Self>) {
@@ -1123,7 +1153,7 @@ impl TerminalPane {
         }
         if self.initial_read_pending
             && matches!(&op, Operation::Read { id, .. }
-                if matches!(&self.mode, PaneMode::Pinned { session_id } if id == session_id))
+                if self.selected.as_ref() == Some(id))
         {
             self.initial_read_pending = false;
         }
@@ -1145,6 +1175,7 @@ impl TerminalPane {
                 if !pane.operation_allowed(&op) {
                     pane.error = Some("Terminal response did not match this pinned session.".into());
                     pane.paused = true;
+                    pane.wake_poll();
                     pane.pump(cx);
                     cx.notify();
                     return;
@@ -1180,7 +1211,7 @@ impl TerminalPane {
                     },
                 };
                 pane.report_known_exit(cx);
-                if pane.paused { let _ = pane.poll_wake.try_send(()); }
+                if pane.paused { pane.wake_poll(); }
                 pane.pump(cx);
                 if changed {
                     cx.notify();
@@ -1329,6 +1360,7 @@ impl TerminalPane {
                 data: chunk.to_vec(),
             });
         }
+        self.wake_poll();
         self.pump(cx);
     }
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -1662,6 +1694,7 @@ impl TerminalPane {
         if !self.paused {
             self.error = None;
         }
+        self.wake_poll();
         self.pump(cx);
     }
 }
@@ -1785,7 +1818,7 @@ fn color(value: vt100::Color, default: u32, palette: &Palette) -> u32 {
 }
 fn terminal_run(
     appearance: &Appearance,
-    text: &str,
+    len: usize,
     fg: u32,
     bold: bool,
     italic: bool,
@@ -1801,7 +1834,7 @@ fn terminal_run(
         font.style = FontStyle::Italic;
     }
     TextRun {
-        len: text.len(),
+        len,
         font,
         color: rgb(fg).into(),
         background_color: None,
@@ -1813,6 +1846,257 @@ fn terminal_run(
         strikethrough: None,
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellTextStyle {
+    fg: u32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+impl CellTextStyle {
+    fn text_run(self, appearance: &Appearance, len: usize) -> TextRun {
+        terminal_run(
+            appearance,
+            len,
+            self.fg,
+            self.bold,
+            self.italic,
+            self.underline,
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CellTextRun {
+    len: usize,
+    style: CellTextStyle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RowSegmentSpec {
+    start_col: u16,
+    text: String,
+    runs: Vec<CellTextRun>,
+    ascii_cells: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CellBackground {
+    col: u16,
+    columns: u16,
+    color: u32,
+}
+
+#[derive(Default)]
+struct RowRenderPlan {
+    segments: Vec<RowSegmentSpec>,
+    backgrounds: Vec<CellBackground>,
+}
+
+fn row_render_plan(screen: &vt100::Screen, row: u16, cols: u16, palette: &Palette) -> RowRenderPlan {
+    let mut plan = RowRenderPlan::default();
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut fg = color(cell.fgcolor(), palette.foreground, palette);
+        let mut bg = color(cell.bgcolor(), palette.background, palette);
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if cell.inverse() || cell.bgcolor() != vt100::Color::Default {
+            plan.backgrounds.push(CellBackground {
+                col,
+                columns: if cell.is_wide() { 2 } else { 1 },
+                color: bg,
+            });
+        }
+        if !cell.has_contents() {
+            continue;
+        }
+        if cell.dim() {
+            fg = (((fg >> 16) & 255) * 2 / 3) << 16
+                | (((fg >> 8) & 255) * 2 / 3) << 8
+                | (fg & 255) * 2 / 3;
+        }
+        let style = CellTextStyle {
+            fg,
+            bold: cell.bold(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+        };
+        let text = cell.contents();
+        let ascii_cells = !cell.is_wide() && text.len() == 1 && text.is_ascii();
+        if ascii_cells
+            && let Some(segment) = plan.segments.last_mut()
+            && segment.ascii_cells
+            && usize::from(segment.start_col) + segment.text.len() == usize::from(col)
+        {
+            segment.text.push_str(text);
+            if let Some(run) = segment.runs.last_mut().filter(|run| run.style == style) {
+                run.len += text.len();
+            } else {
+                segment.runs.push(CellTextRun { len: text.len(), style });
+            }
+        } else {
+            plan.segments.push(RowSegmentSpec {
+                start_col: col,
+                text: text.to_owned(),
+                runs: vec![CellTextRun { len: text.len(), style }],
+                ascii_cells,
+            });
+        }
+    }
+    plan
+}
+
+#[derive(Debug, PartialEq)]
+struct RowShapeKey {
+    session_id: String,
+    family: String,
+    appearance_bits: [u32; 3],
+    palette: Palette,
+    font_size: Pixels,
+    cell_width: Pixels,
+    underline_thickness: Pixels,
+    rows: u16,
+    cols: u16,
+}
+
+impl RowShapeKey {
+    fn new(
+        session_id: &str,
+        appearance: &Appearance,
+        palette: Palette,
+        font_size: Pixels,
+        cell_width: Pixels,
+        (rows, cols): (u16, u16),
+    ) -> Self {
+        Self {
+            session_id: session_id.to_owned(),
+            family: appearance.family.clone(),
+            appearance_bits: [
+                appearance.size.to_bits(),
+                appearance.weight.to_bits(),
+                appearance.line_ratio.to_bits(),
+            ],
+            palette,
+            font_size,
+            cell_width,
+            underline_thickness: ui_scaled_px(1.),
+            rows,
+            cols,
+        }
+    }
+}
+
+struct ShapedSegment {
+    start_col: u16,
+    line: ShapedLine,
+}
+
+#[derive(Default)]
+struct CachedRow {
+    specs: Vec<RowSegmentSpec>,
+    shaped: Vec<ShapedSegment>,
+}
+
+#[derive(Default)]
+struct RowShapeCache {
+    key: Option<RowShapeKey>,
+    rows: Vec<CachedRow>,
+}
+
+impl RowShapeCache {
+    fn prepare(&mut self, key: RowShapeKey) {
+        if self.key.as_ref() != Some(&key) {
+            self.rows.clear();
+            self.rows.resize_with(usize::from(key.rows), CachedRow::default);
+            self.key = Some(key);
+        }
+    }
+}
+
+fn shape_row_segment(
+    segment: &RowSegmentSpec,
+    appearance: &Appearance,
+    font_size: Pixels,
+    cell_width: Pixels,
+    text_system: &WindowTextSystem,
+    shaped: &mut Vec<ShapedSegment>,
+) {
+    let mut runs: Vec<TextRun> = segment
+        .runs
+        .iter()
+        .map(|run| run.style.text_run(appearance, run.len))
+        .collect();
+    let batch = segment.ascii_cells && segment.text.len() > 1;
+    if batch {
+        let features = FontFeatures::disable_ligatures();
+        for run in &mut runs {
+            run.font.features = features.clone();
+        }
+    }
+    let line = text_system.shape_line(segment.text.clone().into(), font_size, &runs, None);
+    if !batch || fits_cell_grid(&line, segment.text.len(), cell_width, text_system) {
+        shaped.push(ShapedSegment { start_col: segment.start_col, line });
+        return;
+    }
+    // GPUI's force_width only adjusts some glyph origins and leaves the line
+    // advance unchanged. Keep each cell at its grid origin when shaping drifts.
+    let mut offset = 0;
+    for mut run in runs {
+        let end = offset + run.len;
+        run.len = 1;
+        run.font.features = FontFeatures::default();
+        for index in offset..end {
+            let line = text_system.shape_line(
+                segment.text[index..index + 1].to_owned().into(),
+                font_size,
+                std::slice::from_ref(&run),
+                None,
+            );
+            shaped.push(ShapedSegment { start_col: segment.start_col + index as u16, line });
+        }
+        offset = end;
+    }
+}
+
+fn fits_cell_grid(
+    line: &ShapedLine,
+    columns: usize,
+    cell_width: Pixels,
+    text_system: &WindowTextSystem,
+) -> bool {
+    // Allow for floating-point accumulation of the same monospace advance.
+    const EPSILON: f32 = 0.01;
+    let mut glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+    if (line.width() - cell_width * columns).abs() > px(EPSILON)
+        || !(0..columns).all(|index| glyphs.next().is_some_and(|glyph| {
+            glyph.index == index && (glyph.position.x - cell_width * index).abs() <= px(EPSILON)
+        }))
+        || glyphs.next().is_some()
+    {
+        return false;
+    }
+    // ShapedLine uses one baseline and underline height for the entire line.
+    let metrics = |font| {
+        (text_system.ascent(font, line.font_size), text_system.descent(font, line.font_size))
+    };
+    let Some(first_run) = line.runs.first() else {
+        return false;
+    };
+    let first_font = first_run.font_id;
+    line.runs.iter().skip(1).all(|run| {
+        run.font_id == first_font || metrics(run.font_id) == metrics(first_font)
+    })
+}
+
 struct TerminalGrid {
     pane: Entity<TerminalPane>,
 }
@@ -1852,7 +2136,7 @@ impl Element for TerminalGrid {
         cx: &mut App,
     ) -> Pixels {
         let appearance = self.pane.read(cx).appearance.clone();
-        let run = terminal_run(&appearance, "M", 0xdddddd, false, false, false);
+        let run = terminal_run(&appearance, 1, 0xdddddd, false, false, false);
         let measure = window.text_system().shape_line(
             "M".into(),
             ui_scaled_px(appearance.size),
@@ -1893,63 +2177,44 @@ impl Element for TerminalGrid {
                 if inherited.is_some() {
                     window.paint_quad(fill(bounds, inherited_background(palette.background)));
                 }
-                if let Some(model) = pane.selected.as_ref().and_then(|id| pane.models.get(id)) {
+                if let Some(id) = &pane.selected
+                    && let Some(model) = pane.models.get(id)
+                {
                     let screen = model.parser.screen();
                     let (rows, cols) = screen.size();
+                    let font_size = ui_scaled_px(appearance.size);
+                    pane.row_cache.prepare(RowShapeKey::new(
+                        id, appearance, palette, font_size, *width, (rows, cols),
+                    ));
                     for row in 0..rows {
-                        for col in 0..cols {
-                            let Some(cell) = screen.cell(row, col) else {
-                                continue;
-                            };
-                            if cell.is_wide_continuation() {
-                                continue;
+                        let plan = row_render_plan(screen, row, cols, &palette);
+                        let y = bounds.origin.y + px(cell_height * f32::from(row));
+                        let origin_at = |col| point(bounds.origin.x + *width * f32::from(col), y);
+                        for background in plan.backgrounds {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: origin_at(background.col),
+                                    size: size(*width * f32::from(background.columns), px(cell_height)),
+                                },
+                                rgb(background.color),
+                            ));
+                        }
+                        // Compare the visible row itself so scrollback and parser
+                        // edits are reflected even when the read sequence is unchanged.
+                        let cached = &mut pane.row_cache.rows[usize::from(row)];
+                        if cached.specs != plan.segments {
+                            cached.shaped.clear();
+                            for segment in &plan.segments {
+                                shape_row_segment(
+                                    segment, appearance, font_size, *width,
+                                    window.text_system(), &mut cached.shaped,
+                                );
                             }
-                            let origin = point(
-                                bounds.origin.x + *width * col as f32,
-                                bounds.origin.y + px(cell_height * row as f32),
-                            );
-                            let mut fg = color(cell.fgcolor(), palette.foreground, &palette);
-                            let mut bg = color(cell.bgcolor(), palette.background, &palette);
-                            if cell.inverse() {
-                                std::mem::swap(&mut fg, &mut bg);
-                            }
-                            if cell.dim() {
-                                fg = (((fg >> 16) & 255) * 2 / 3) << 16
-                                    | (((fg >> 8) & 255) * 2 / 3) << 8
-                                    | (fg & 255) * 2 / 3;
-                            }
-                            if cell.inverse() || cell.bgcolor() != vt100::Color::Default {
-                                window.paint_quad(fill(
-                                    Bounds {
-                                        origin,
-                                        size: size(
-                                            *width * if cell.is_wide() { 2. } else { 1. },
-                                            px(cell_height),
-                                        ),
-                                    },
-                                    rgb(bg),
-                                ));
-                            }
-                            if !cell.has_contents() {
-                                continue;
-                            }
-                            let text = cell.contents();
-                            let run = terminal_run(
-                                appearance,
-                                text,
-                                fg,
-                                cell.bold(),
-                                cell.italic(),
-                                cell.underline(),
-                            );
-                            let line = window.text_system().shape_line(
-                                text.to_owned().into(),
-                                ui_scaled_px(appearance.size),
-                                &[run],
-                                None,
-                            );
-                            let _ = line.paint(
-                                origin,
+                            cached.specs = plan.segments;
+                        }
+                        for segment in &cached.shaped {
+                            let _ = segment.line.paint(
+                                origin_at(segment.start_col),
                                 px(cell_height),
                                 TextAlign::Left,
                                 None,
@@ -1995,7 +2260,7 @@ impl Element for TerminalGrid {
                     if !pane.marked.is_empty() {
                         let run = terminal_run(
                             appearance,
-                            &pane.marked,
+                            pane.marked.len(),
                             palette.foreground,
                             false,
                             false,
@@ -2180,12 +2445,7 @@ impl Render for TerminalPane {
                     cx,
                 )
                 .on_click(cx.listener(move |pane, _, window, cx| {
-                    pane.selected = Some(id.clone());
-                    pane.selection = None;
-                    pane.selecting = false;
-                    pane.protocol_button = None;
-                    pane.last_mouse_cell = None;
-                    pane.marked.clear();
+                    pane.select_session(id.clone());
                     window.focus(&pane.focus, cx);
                     cx.notify();
                 })),
@@ -2225,7 +2485,7 @@ impl Render for TerminalPane {
                 )
                 .on_click(cx.listener(|pane, _, _, cx| {
                     pane.paused = false;
-                    let _ = pane.poll_wake.try_send(());
+                    pane.wake_poll();
                     pane.error = None;
                     pane.pump(cx);
                     cx.notify();
@@ -2402,6 +2662,213 @@ impl Render for TerminalPane {
 mod native_terminal_tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[::core::prelude::v1::test]
+    fn terminal_row_batches_adjacent_cells_with_the_same_effective_style() {
+        let palette = PALETTES[0];
+        let mut parser = vt100::Parser::new(1, 30, 0);
+        parser.process(b"\x1b[1;3;4;31mAB C\x1b[0;32mDE\x1b[0;2;7;34;48;2;30;60;90mFG");
+        let plan = row_render_plan(parser.screen(), 0, 30, &palette);
+        let [segment] = plan.segments.as_slice() else {
+            panic!("expected one contiguous ASCII segment");
+        };
+        assert_eq!(segment.start_col, 0);
+        assert!(segment.ascii_cells);
+        assert_eq!(segment.text, "AB CDEFG");
+        let [red, green, inverse_dim] = segment.runs.as_slice() else {
+            panic!("expected three merged style runs");
+        };
+        assert_eq!((red.len, green.len, inverse_dim.len), (4, 2, 2));
+        assert_eq!(red.style, CellTextStyle {
+            fg: palette.ansi[1],
+            bold: true,
+            italic: true,
+            underline: true,
+        });
+        assert_eq!(green.style, CellTextStyle {
+            fg: palette.ansi[2],
+            bold: false,
+            italic: false,
+            underline: false,
+        });
+        assert_eq!(inverse_dim.style, CellTextStyle { fg: 0x14283c, ..green.style });
+        let appearance = Appearance::from_snapshot(&json!({}));
+        let run = red.style.text_run(&appearance, red.len);
+        assert_eq!(run.len, 4);
+        assert_eq!(run.font.weight, FontWeight(700.));
+        assert_eq!(run.font.style, FontStyle::Italic);
+        assert!(run.underline.is_some());
+        assert_eq!(plan.backgrounds, [
+            CellBackground { col: 6, columns: 1, color: palette.ansi[4] },
+            CellBackground { col: 7, columns: 1, color: palette.ansi[4] },
+        ]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_row_gaps_keep_underlined_spaces_and_skip_clear_cells() {
+        let palette = PALETTES[0];
+        let mut parser = vt100::Parser::new(1, 16, 0);
+        parser.process(b"\x1b[4mA B\x1b[5CC\x1b[44m\x1b[2X");
+        assert!(parser.screen().cell(0, 1).unwrap().has_contents());
+        assert!(!parser.screen().cell(0, 3).unwrap().has_contents());
+        let plan = row_render_plan(parser.screen(), 0, 16, &palette);
+        let [first, second] = plan.segments.as_slice() else {
+            panic!("expected two segments separated by cleared cells");
+        };
+        assert_eq!((first.start_col, first.text.as_str()), (0, "A B"));
+        assert_eq!((second.start_col, second.text.as_str()), (8, "C"));
+        for segment in [first, second] {
+            assert_eq!(segment.runs.len(), 1);
+            assert!(segment.runs[0].style.underline);
+            assert_eq!(segment.runs[0].len, segment.text.len());
+        }
+        assert_eq!(plan.backgrounds, [
+            CellBackground { col: 9, columns: 1, color: palette.ansi[4] },
+            CellBackground { col: 10, columns: 1, color: palette.ansi[4] },
+        ]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_row_keeps_wide_and_combining_cells_at_their_grid_columns() {
+        let palette = PALETTES[0];
+        let mut parser = vt100::Parser::new(1, 16, 0);
+        parser.process("A\x1b[44m中\x1b[0mBCe\u{0301}éZ".as_bytes());
+        assert!(parser.screen().cell(0, 2).unwrap().is_wide_continuation());
+        let plan = row_render_plan(parser.screen(), 0, 16, &palette);
+        let segments: Vec<_> = plan.segments.iter().map(|segment| (
+            segment.start_col,
+            segment.text.as_str(),
+            segment.runs[0].len,
+            segment.ascii_cells,
+        )).collect();
+        assert_eq!(segments, [
+            (0, "A", 1, true),
+            (1, "中", 3, false),
+            (3, "BC", 2, true),
+            (5, "e\u{0301}", 3, false),
+            (6, "é", 2, false),
+            (7, "Z", 1, true),
+        ]);
+        assert_eq!(plan.backgrounds, [
+            CellBackground { col: 1, columns: 2, color: palette.ansi[4] },
+        ]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_row_cache_keys_exact_content_style_and_shaping_inputs() {
+        let palette = PALETTES[0];
+        let appearance = Appearance::from_snapshot(&json!({}));
+        let mut model = TerminalModel::new(2, 16);
+        model.parser.process(b"AB");
+        let key = || RowShapeKey::new("session", &appearance, palette, px(14.), px(8.), (2, 16));
+        let mut cache = RowShapeCache::default();
+        cache.prepare(key());
+        cache.rows[0].specs = row_render_plan(model.parser.screen(), 0, 16, &palette).segments;
+        cache.prepare(key());
+        assert_eq!(cache.rows[0].specs, row_render_plan(model.parser.screen(), 0, 16, &palette).segments);
+
+        model.parser.process(b"\r\x1b[1mAB");
+        assert_ne!(cache.rows[0].specs, row_render_plan(model.parser.screen(), 0, 16, &palette).segments);
+        model.parser.process(b"\r\x1b[0mAC");
+        assert_ne!(cache.rows[0].specs, row_render_plan(model.parser.screen(), 0, 16, &palette).segments);
+        assert_eq!(model.seq, 0);
+
+        let mut changed_palette = palette;
+        changed_palette.ansi[1] ^= 1;
+        let mut changed_appearance = appearance.clone();
+        changed_appearance.line_ratio += 0.25;
+        let changed_keys = [
+            RowShapeKey::new("session", &appearance, changed_palette, px(14.), px(8.), (2, 16)),
+            RowShapeKey::new("session", &changed_appearance, palette, px(14.), px(8.), (2, 16)),
+            RowShapeKey::new("session", &appearance, palette, px(15.), px(8.), (2, 16)),
+            RowShapeKey::new("session", &appearance, palette, px(14.), px(9.), (2, 16)),
+            RowShapeKey::new("other", &appearance, palette, px(14.), px(8.), (2, 16)),
+        ];
+        for changed in changed_keys {
+            cache.prepare(key());
+            cache.rows[0].specs = row_render_plan(model.parser.screen(), 0, 16, &palette).segments;
+            assert_ne!(changed, key());
+            cache.prepare(changed);
+            assert!(cache.rows[0].specs.is_empty());
+        }
+        cache.prepare(RowShapeKey::new("session", &appearance, palette, px(14.), px(8.), (1, 16)));
+        assert_eq!(cache.rows.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn manager_poll_timer_only_runs_for_reads_or_queued_operations() {
+        let manager = &PaneMode::Manager;
+        assert!(!poll_timer_active(manager, true, false, false, false, false, None));
+        assert!(!poll_timer_active(manager, true, false, false, false, false, Some("exited")));
+        assert!(poll_timer_active(manager, true, false, false, false, false, Some("running")));
+        assert!(poll_timer_active(manager, true, false, false, false, true, None));
+        assert!(poll_timer_active(manager, true, false, false, true, false, Some("exited")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn hidden_paused_and_reported_panes_park_in_both_modes() {
+        let pinned = PaneMode::Pinned { session_id: "pinned".into() };
+        assert!(poll_timer_active(&pinned, true, false, false, false, false, Some("exited")));
+        for mode in [&PaneMode::Manager, &pinned] {
+            for (visible, paused, exit_reported) in [(false, false, false), (true, true, false), (true, false, true)] {
+                assert!(!poll_timer_active(mode, visible, paused, exit_reported, true, true, Some("running")));
+            }
+        }
+    }
+
+    #[cfg(feature = "visual-export")]
+    #[gpui_kit::test]
+    fn manager_session_and_queue_changes_signal_the_poll_task(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut retained = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let pane = cx.new(|cx| {
+                TerminalPane::new_inner(
+                    DesktopService::disconnected_for_ui_fixture(),
+                    &json!({}),
+                    window,
+                    PaneMode::Manager,
+                    false,
+                    false,
+                    cx,
+                )
+            });
+            retained = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = retained.unwrap();
+        let (sender, mut receiver) = futures::channel::mpsc::channel(1);
+        visual.update(|_, cx| {
+            pane.update(cx, |pane, cx| {
+                pane._poll = cx.spawn(async move |_, _| {});
+                pane.poll_wake = sender;
+                pane.visible = true;
+                pane.queue.clear();
+                // Keep operations queued for inspection without backend calls.
+                pane.busy = true;
+                assert!(!pane.poll_timer_active());
+                assert!(receiver.next().now_or_never().is_none());
+
+                pane.models.insert("listed".into(), TerminalModel::new(24, 80));
+                pane.select_session("listed".into());
+                assert!(pane.poll_timer_active());
+                assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+
+                pane.accept_opened_session(
+                    json!({"id":"opened","status":"running"}), 80, 24, cx,
+                ).unwrap();
+                assert_eq!(pane.selected.as_deref(), Some("opened"));
+                assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+
+                pane.enqueue(Operation::List, cx);
+                assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+                pane.bytes(b"input".to_vec(), cx);
+                assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+                pane.close(cx);
+                assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+            })
+        });
+    }
 
     #[cfg(feature = "visual-export")]
     struct TerminalTabRoot {

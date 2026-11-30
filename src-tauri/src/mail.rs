@@ -6,6 +6,7 @@
 //! through `call_for_agent`, which checks the account grant before *and after*
 //! each read.
 
+use crate::runtime_io::CurlChild;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +34,8 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const CALLBACK_MAX_BYTES: usize = 16 * 1024;
 const HTTP_MAX_BYTES: usize = 2 * 1024 * 1024;
 const ACCESS_TOKEN_TTL_SKEW: i64 = 30_000;
+/// Gmail `messages/batchModify` accepts at most 1000 message IDs per call.
+const GMAIL_BATCH_MODIFY_MAX_IDS: usize = 1000;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const UNSUPPORTED: &str = "Mail connections are supported only on macOS and Linux.";
 
@@ -109,6 +112,22 @@ enum AttemptState {
 struct ConnectAttempt {
     cancel: std::sync::atomic::AtomicBool,
     state: Mutex<AttemptState>,
+}
+
+/// Removes the account from the in-flight refresh set and wakes waiters.
+/// Panic safe: the marker is cleared even when the refresh unwinds.
+struct RefreshGuard<'a> {
+    service: &'a MailService,
+    account_id: String,
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.service.refresh_in_flight.lock() {
+            in_flight.remove(&self.account_id);
+        }
+        self.service.refresh_ready.notify_all();
+    }
 }
 
 /// Providers own remote requests and normalize their output; the service owns
@@ -202,6 +221,13 @@ pub(crate) struct MailService {
     writes: Mutex<()>,
     attempts: Mutex<HashMap<String, Arc<ConnectAttempt>>>,
     access_tokens: Mutex<HashMap<String, AccessToken>>,
+    /// Accounts whose OAuth refresh is currently running. Refreshes are
+    /// per-account so concurrent callers coalesce instead of issuing a
+    /// second network round trip.
+    refresh_in_flight: Mutex<HashSet<String>>,
+    /// Signalled whenever a refresh finishes so waiters can re-check the
+    /// token cache.
+    refresh_ready: Condvar,
     /// An agent's launch path can use this after the first metadata read without
     /// repeatedly opening Keychain or touching any credential value.
     granted_agents: Mutex<Option<HashSet<String>>>,
@@ -215,6 +241,8 @@ impl MailService {
             writes: Mutex::new(()),
             attempts: Mutex::new(HashMap::new()),
             access_tokens: Mutex::new(HashMap::new()),
+            refresh_in_flight: Mutex::new(HashSet::new()),
+            refresh_ready: Condvar::new(),
             granted_agents: Mutex::new(None),
             #[cfg(test)]
             test_vault: Mutex::new(MailVault::default()),
@@ -232,11 +260,21 @@ impl MailService {
         account: MailAccount,
         refresh_token: String,
     ) -> Result<(), String> {
+        self.seed_test_account_with_scope(account, refresh_token, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_account_with_scope(
+        &self,
+        account: MailAccount,
+        refresh_token: String,
+        modify_scope: bool,
+    ) -> Result<(), String> {
         let mut vault = self.test_vault.lock().map_err(|_| unavailable())?;
         vault.accounts.push(VaultAccount {
             public: account,
             refresh_token,
-            modify_scope: false,
+            modify_scope,
         });
         normalize_vault(&mut vault)?;
         self.refresh_granted_agents(&vault)?;
@@ -588,6 +626,44 @@ impl MailService {
         self.recheck_grant(agent_id, account_id)
     }
 
+    /// Marks many Gmail messages read with one `messages/batchModify` call
+    /// per chunk instead of one HTTP round trip per message.
+    pub(crate) fn native_mark_read_batch(
+        &self,
+        agent_id: &str,
+        account_id: &str,
+        message_ids: &[String],
+    ) -> Result<(), String> {
+        validate_agent_id(agent_id)?;
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut ids: Vec<String> = Vec::with_capacity(message_ids.len());
+        for id in message_ids {
+            validate_provider_id(id)?;
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.clone());
+            }
+        }
+        let account = self.authorized_account(agent_id, account_id)?;
+        if !account.modify_scope {
+            return Err("Reconnect this Gmail account to authorize marking messages read.".into());
+        }
+        let token = self.access_token(&account)?;
+        for chunk in gmail_batch_modify_chunks(&ids) {
+            self.recheck_grant(agent_id, account_id)?;
+            let body = gmail_batch_modify_body(&chunk)?;
+            curl_request_with_headers(
+                "POST",
+                "https://gmail.googleapis.com/gmail/v1/users/me/messages/batchModify",
+                &[&format!("Authorization: Bearer {token}")],
+                Some(&body),
+            )?;
+            self.recheck_grant(agent_id, account_id)?;
+        }
+        Ok(())
+    }
+
     fn accounts_for(&self, agent_id: &str) -> Result<Vec<MailAccount>, String> {
         Ok(self
             .read_vault()?
@@ -684,46 +760,81 @@ impl MailService {
     fn recheck_grant(&self, agent_id: &str, account_id: &str) -> Result<(), String> {
         self.authorized_account(agent_id, account_id).map(|_| ())
     }
-    fn access_token(&self, account: &VaultAccount) -> Result<String, String> {
+    /// Returns a cached access token that is still comfortably valid.
+    fn cached_token(&self, account_id: &str) -> Result<Option<String>, String> {
         let now = now();
-        if let Some(token) = self
-            .access_tokens
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&account.public.id)
-        {
-            if token.expires_at > now + ACCESS_TOKEN_TTL_SKEW {
-                return Ok(token.value.clone());
-            }
+        let tokens = self.access_tokens.lock().map_err(|_| unavailable())?;
+        Ok(tokens
+            .get(account_id)
+            .filter(|token| token.expires_at > now + ACCESS_TOKEN_TTL_SKEW)
+            .map(|token| token.value.clone()))
+    }
+
+    fn access_token(&self, account: &VaultAccount) -> Result<String, String> {
+        self.access_token_with(account, |client_id, secret, refresh_token| {
+            gmail_refresh(client_id, secret, refresh_token)
+        })
+    }
+
+    /// Refresh an access token without holding the vault lock across the
+    /// blocking OAuth HTTP round trip. Refreshes for one account are
+    /// coalesced: a second caller waits for the first refresh and then
+    /// reuses its cached token.
+    fn access_token_with<F>(&self, account: &VaultAccount, refresh_fn: F) -> Result<String, String>
+    where
+        F: FnOnce(&str, Option<&str>, &str) -> Result<AccessToken, String>,
+    {
+        let account_id = account.public.id.clone();
+        if let Some(token) = self.cached_token(&account_id)? {
+            return Ok(token);
         }
-        // Serialize refreshes, and reload the account while holding the same
-        // lock used for vault updates so a disconnect cannot race a refresh.
-        let _guard = self.writes.lock().map_err(|_| unavailable())?;
-        if let Some(token) = self
-            .access_tokens
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&account.public.id)
         {
-            if token.expires_at > now + ACCESS_TOKEN_TTL_SKEW {
-                return Ok(token.value.clone());
+            let mut in_flight = self.refresh_in_flight.lock().map_err(|_| unavailable())?;
+            while in_flight.contains(&account_id) {
+                in_flight = self
+                    .refresh_ready
+                    .wait(in_flight)
+                    .map_err(|_| unavailable())?;
             }
+            // Another thread may have populated the token while we waited.
+            if let Some(token) = self.cached_token(&account_id)? {
+                return Ok(token);
+            }
+            in_flight.insert(account_id.clone());
         }
-        let vault = self.read_vault()?;
-        let account = vault
-            .accounts
-            .iter()
-            .find(|a| a.public.id == account.public.id)
-            .ok_or("Mail account was disconnected.")?;
-        let refreshed = gmail_refresh(
-            &vault.gmail_client_id,
-            vault.gmail_client_secret.as_deref(),
-            &account.refresh_token,
-        )?;
-        self.access_tokens
-            .lock()
-            .map_err(|_| unavailable())?
-            .insert(account.public.id.clone(), refreshed.clone());
+        // The guard clears the in-flight marker even if the refresh fails or
+        // unwinds, so waiters are never stranded.
+        let _refresh_guard = RefreshGuard {
+            service: self,
+            account_id: account_id.clone(),
+        };
+        let (client_id, client_secret, refresh_token) = {
+            let _guard = self.writes.lock().map_err(|_| unavailable())?;
+            let vault = self.read_vault()?;
+            let account = vault
+                .accounts
+                .iter()
+                .find(|a| a.public.id == account_id)
+                .ok_or("Mail account was disconnected.")?;
+            (
+                vault.gmail_client_id.clone(),
+                vault.gmail_client_secret.clone(),
+                account.refresh_token.clone(),
+            )
+        };
+        // No lock is held across the OAuth HTTP call.
+        let refreshed = refresh_fn(&client_id, client_secret.as_deref(), &refresh_token)?;
+        {
+            let _guard = self.writes.lock().map_err(|_| unavailable())?;
+            let vault = self.read_vault()?;
+            if !vault.accounts.iter().any(|a| a.public.id == account_id) {
+                return Err("Mail account was disconnected.".into());
+            }
+            self.access_tokens
+                .lock()
+                .map_err(|_| unavailable())?
+                .insert(account_id.clone(), refreshed.clone());
+        }
         Ok(refreshed.value)
     }
 
@@ -803,23 +914,59 @@ impl MailService {
         code: &str,
         verifier: &str,
         redirect_uri: &str,
-        _state: &str,
+        state: &str,
         initial_client_id: &str,
         attempt: &ConnectAttempt,
     ) -> Result<MailAccount, String> {
-        let _guard = self.writes.lock().map_err(|_| unavailable())?;
-        if attempt.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("Gmail authorization was cancelled.".into());
-        }
-        let mut vault = self.read_vault()?;
-        if vault.gmail_client_id != initial_client_id {
-            return Err(
-                "Gmail OAuth settings changed while authorization was pending. Start again.".into(),
-            );
-        }
-        let token = gmail_exchange(
-            &vault.gmail_client_id,
-            vault.gmail_client_secret.as_deref(),
+        self.exchange_gmail_code_with(
+            code,
+            verifier,
+            redirect_uri,
+            state,
+            initial_client_id,
+            attempt,
+            |client_id, secret, code, verifier, redirect| {
+                gmail_exchange(client_id, secret, code, verifier, redirect)
+            },
+            |token| gmail_email(token),
+        )
+    }
+
+    /// Exchange the authorization code and finish the account connection.
+    /// The blocking OAuth HTTP calls run without the vault lock so mail
+    /// metadata and grant checks stay responsive.
+    fn exchange_gmail_code_with<E, M>(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+        _state: &str,
+        initial_client_id: &str,
+        attempt: &ConnectAttempt,
+        exchange: E,
+        email: M,
+    ) -> Result<MailAccount, String>
+    where
+        E: FnOnce(&str, Option<&str>, &str, &str, &str) -> Result<GmailToken, String>,
+        M: FnOnce(&str) -> Result<String, String>,
+    {
+        let (client_id, client_secret) = {
+            let _guard = self.writes.lock().map_err(|_| unavailable())?;
+            if attempt.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Gmail authorization was cancelled.".into());
+            }
+            let vault = self.read_vault()?;
+            if vault.gmail_client_id != initial_client_id {
+                return Err(
+                    "Gmail OAuth settings changed while authorization was pending. Start again.".into(),
+                );
+            }
+            (vault.gmail_client_id.clone(), vault.gmail_client_secret.clone())
+        };
+        // No lock is held across the OAuth HTTP calls.
+        let token = exchange(
+            &client_id,
+            client_secret.as_deref(),
             code,
             verifier,
             redirect_uri,
@@ -828,17 +975,30 @@ impl MailService {
             return Err("Gmail did not return an access token.".into());
         }
         let access = AccessToken {
-            value: token.access_token,
+            value: token.access_token.clone(),
             expires_at: now() + token.expires_in.max(60) * 1000,
         };
-        let email = gmail_email(&access.value)?;
+        if attempt.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Gmail authorization was cancelled.".into());
+        }
+        let email_address = email(&access.value)?;
         let modify_scope = token.scope.as_deref().map(|scope| {
             scope
                 .split_whitespace()
                 .any(|value| value == "https://www.googleapis.com/auth/gmail.modify")
         }).unwrap_or(true);
+        let _guard = self.writes.lock().map_err(|_| unavailable())?;
+        let mut vault = self.read_vault()?;
+        if attempt.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Gmail authorization was cancelled.".into());
+        }
+        if vault.gmail_client_id != initial_client_id {
+            return Err(
+                "Gmail OAuth settings changed while authorization was pending. Start again.".into(),
+            );
+        }
         let existing = vault.accounts.iter().position(|a| {
-            a.public.provider == "gmail" && a.public.email.eq_ignore_ascii_case(&email)
+            a.public.provider == "gmail" && a.public.email.eq_ignore_ascii_case(&email_address)
         });
         let account = if let Some(index) = existing {
             let existing = &mut vault.accounts[index];
@@ -854,8 +1014,8 @@ impl MailService {
             let account = MailAccount {
                 id: Uuid::new_v4().to_string(),
                 provider: "gmail".into(),
-                email: email.clone(),
-                label: email,
+                email: email_address.clone(),
+                label: email_address,
                 agent_ids: Vec::new(),
                 connected_at: now(),
             };
@@ -1042,6 +1202,29 @@ fn gmail_email(token: &str) -> Result<String, String> {
     )?;
     validate_email(&profile.email_address)
 }
+
+/// Split validated message IDs into `messages/batchModify` sized chunks.
+fn gmail_batch_modify_chunks(ids: &[String]) -> Vec<Vec<String>> {
+    ids.chunks(GMAIL_BATCH_MODIFY_MAX_IDS)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+/// Build the `messages/batchModify` request body.
+fn gmail_batch_modify_body(ids: &[String]) -> Result<Vec<u8>, String> {
+    if ids.is_empty() {
+        return Err("Gmail batch request needs at least one message ID.".into());
+    }
+    let mut body = String::from("{\"ids\":[");
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        body.push_str(&json!(id).to_string());
+    }
+    body.push_str("],\"removeLabelIds\":[\"UNREAD\"]}");
+    Ok(body.into_bytes())
+}
 fn gmail_get<T: for<'de> Deserialize<'de>>(url: &str, token: &str) -> Result<T, String> {
     let bytes = curl_request(
         "GET",
@@ -1221,26 +1404,6 @@ fn collect_part(
     }
 }
 
-struct CurlChild(std::process::Child);
-impl std::ops::Deref for CurlChild {
-    type Target = std::process::Child;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for CurlChild {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl Drop for CurlChild {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
 fn curl_request(
     method: &str,
     url: &str,
@@ -1258,7 +1421,7 @@ fn curl_request_with_headers(
     // Secrets only travel through curl's stdin config. Do not put OAuth forms,
     // bearer tokens, or provider responses in argv, environment, or temp files.
     let result = (|| {
-        let mut child = CurlChild(
+        let mut child = CurlChild::new(
             Command::new("/usr/bin/curl")
                 .args(["--disable", "--config", "-"])
                 .stdin(Stdio::piped())
@@ -1306,7 +1469,7 @@ fn curl_request_with_headers(
             .trim()
             .to_owned();
         output.truncate(marker);
-        if !result.success() || !matches!(status.as_str(), "200" | "201") {
+        if !result.success() || !matches!(status.as_str(), "200" | "201" | "204") {
             return Err(if status == "401" {
                 "Gmail access expired or was revoked. Reconnect the account.".into()
             } else if status == "403" {
@@ -1323,19 +1486,34 @@ fn curl_request_with_headers(
 }
 
 fn callback_parameters(stream: &mut TcpStream) -> Result<HashMap<String, String>, String> {
+    // Sockets accepted from the non-blocking listener can inherit a
+    // non-blocking flag. Restore blocking mode first: a read timeout
+    // cannot be set on a non-blocking socket, and the read would fail
+    // immediately with `WouldBlock`.
+    stream
+        .set_nonblocking(false)
+        .map_err(|_| "Gmail authorization callback failed.")?;
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
         .map_err(|_| "Gmail authorization callback failed.")?;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 512];
     let deadline = Instant::now() + Duration::from_secs(3);
-    while bytes.len() < CALLBACK_MAX_BYTES {
+    loop {
         if Instant::now() >= deadline {
             return Err("Ignore callback.".into());
         }
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|_| "Ignore callback.")?;
+        // Cap the per-read slice so `bytes` can never grow past the cap.
+        let remaining = CALLBACK_MAX_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            return Err("Ignore callback.".into());
+        }
+        let max_read = remaining.min(chunk.len());
+        let n = match stream.read(&mut chunk[..max_read]) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("Ignore callback.".into()),
+        };
         if n == 0 {
             break;
         }
@@ -1343,9 +1521,9 @@ fn callback_parameters(stream: &mut TcpStream) -> Result<HashMap<String, String>
         if bytes.windows(4).any(|item| item == b"\r\n\r\n") {
             break;
         }
-    }
-    if bytes.len() >= CALLBACK_MAX_BYTES {
-        return Err("Ignore callback.".into());
+        if bytes.len() >= CALLBACK_MAX_BYTES {
+            return Err("Ignore callback.".into());
+        }
     }
     let line = String::from_utf8_lossy(&bytes)
         .lines()
@@ -2019,5 +2197,229 @@ mod tests {
         assert_eq!(normalized["body"], "abc");
         assert_eq!(normalized["bodyTruncated"], false);
         assert_eq!(normalized["attachments"][0]["filename"], "hidden.txt");
+    }
+
+    fn seeded_service() -> (Arc<MailService>, String) {
+        let service = Arc::new(MailService::for_test());
+        let id = Uuid::new_v4().to_string();
+        service
+            .seed_test_account(
+                MailAccount {
+                    id: id.clone(),
+                    provider: "gmail".into(),
+                    email: "r@example.com".into(),
+                    label: "R".into(),
+                    agent_ids: vec!["agent".into()],
+                    connected_at: 1,
+                },
+                "private-token".into(),
+            )
+            .unwrap();
+        (service, id)
+    }
+
+    #[test]
+    fn oauth_refresh_never_blocks_mail_metadata_and_coalesces_callers() {
+        let (service, id) = seeded_service();
+        let account = service.authorized_account("agent", &id).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first_calls = Arc::clone(&calls);
+        let first = {
+            let service = Arc::clone(&service);
+            let account = account.clone();
+            thread::spawn(move || {
+                service.access_token_with(&account, |_client_id, _secret, _refresh_token| {
+                    first_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(AccessToken {
+                        value: "fresh-access".into(),
+                        expires_at: now() + 3_600_000,
+                    })
+                })
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("refresh must start");
+        let started = Instant::now();
+        assert!(service.has_agent_access("agent").unwrap());
+        assert!(!service.config().unwrap().accounts.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "mail metadata blocked behind the OAuth refresh"
+        );
+        let second_calls = Arc::clone(&calls);
+        let second = {
+            let service = Arc::clone(&service);
+            let account = account.clone();
+            thread::spawn(move || {
+                service.access_token_with(&account, |_client_id, _secret, _refresh_token| {
+                    second_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(AccessToken {
+                        value: "second-access".into(),
+                        expires_at: now() + 3_600_000,
+                    })
+                })
+            })
+        };
+        thread::sleep(Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        let first_token = first.join().unwrap().unwrap();
+        let second_token = second.join().unwrap().unwrap();
+        assert_eq!(first_token, "fresh-access");
+        assert_eq!(second_token, "fresh-access");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn disconnect_during_refresh_fails_and_leaves_no_cached_token() {
+        let (service, id) = seeded_service();
+        let account = service.authorized_account("agent", &id).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = {
+            let service = Arc::clone(&service);
+            let account = account.clone();
+            thread::spawn(move || {
+                service.access_token_with(&account, |_client_id, _secret, _refresh_token| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(AccessToken {
+                        value: "late-access".into(),
+                        expires_at: now() + 3_600_000,
+                    })
+                })
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("refresh must start");
+        let revision = service.config().unwrap().revision;
+        service.disconnect(revision, id.clone()).unwrap();
+        release_tx.send(()).unwrap();
+        let result = worker.join().unwrap();
+        assert_eq!(result.unwrap_err(), "Mail account was disconnected.");
+        assert!(
+            service.access_tokens.lock().unwrap().get(&id).is_none(),
+            "a disconnected account must not keep a cached token"
+        );
+    }
+
+    #[test]
+    fn gmail_oauth_exchange_never_blocks_mail_metadata() {
+        let service = Arc::new(MailService::for_test());
+        let config = service.config().unwrap();
+        service
+            .configure_gmail(config.revision, "test.apps.googleusercontent.com".into(), None)
+            .unwrap();
+        let attempt = Arc::new(ConnectAttempt {
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(AttemptState::Pending),
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = {
+            let service = Arc::clone(&service);
+            let attempt = Arc::clone(&attempt);
+            thread::spawn(move || {
+                service.exchange_gmail_code_with(
+                    "code",
+                    "verifier",
+                    "http://127.0.0.1:1/",
+                    "state",
+                    "test.apps.googleusercontent.com",
+                    &attempt,
+                    |_client_id, _secret, _code, _verifier, _redirect| {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                        Ok(GmailToken {
+                            access_token: "access".into(),
+                            scope: Some("https://www.googleapis.com/auth/gmail.modify".into()),
+                            refresh_token: Some("refresh".into()),
+                            expires_in: 3600,
+                        })
+                    },
+                    |_token| Ok("reader@example.com".to_string()),
+                )
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("oauth exchange must start");
+        let started = Instant::now();
+        assert!(!service.has_agent_access("agent").unwrap());
+        assert!(service.config().unwrap().accounts.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "mail metadata blocked behind the OAuth exchange"
+        );
+        release_tx.send(()).unwrap();
+        let account = worker.join().unwrap().unwrap();
+        assert_eq!(account.email, "reader@example.com");
+        assert_eq!(service.config().unwrap().accounts.len(), 1);
+    }
+
+    #[test]
+    fn callback_parameters_reads_fragmented_requests_from_nonblocking_sockets() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .write_all(b"GET /?code=abc&state=xyz HTTP/1.1\r\n")
+                .unwrap();
+            thread::sleep(Duration::from_millis(20));
+            socket.write_all(b"Host: localhost\r\n").unwrap();
+            thread::sleep(Duration::from_millis(20));
+            socket.write_all(b"\r\n").unwrap();
+            socket.flush().unwrap();
+            thread::sleep(Duration::from_millis(500));
+        });
+        let accept_deadline = Instant::now() + Duration::from_secs(3);
+        let (mut server, _) = loop {
+            match listener.accept() {
+                Ok(pair) => break pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= accept_deadline {
+                        panic!("listener accept timed out waiting for the callback client");
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("listener accept failed: {error}"),
+            }
+        };
+        server.set_nonblocking(true).unwrap();
+        let params = callback_parameters(&mut server).unwrap();
+        assert_eq!(params.get("code").map(String::as_str), Some("abc"));
+        assert_eq!(params.get("state").map(String::as_str), Some("xyz"));
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn batch_mark_read_validates_grants_and_splits_chunks() {
+        let (service, id) = seeded_service();
+        assert!(service.native_mark_read_batch("agent", &id, &[]).is_ok());
+        assert!(service
+            .native_mark_read_batch("agent", &id, &["bad/id".to_string()])
+            .is_err());
+        assert!(service
+            .native_mark_read_batch("other", &id, &["m1".to_string()])
+            .is_err());
+        assert!(service
+            .native_mark_read_batch("agent", &id, &["m1".to_string()])
+            .is_err());
+        let ids = (0..2001).map(|index| format!("m{index}")).collect::<Vec<_>>();
+        let chunks = gmail_batch_modify_chunks(&ids);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 1000);
+        assert_eq!(chunks[1].len(), 1000);
+        assert_eq!(chunks[2].len(), 1);
+        let body = String::from_utf8(gmail_batch_modify_body(&chunks[0]).unwrap()).unwrap();
+        assert!(body.starts_with("{\"ids\":[\"m0\",\"m1\""));
+        assert!(body.ends_with("\"removeLabelIds\":[\"UNREAD\"]}"));
     }
 }

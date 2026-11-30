@@ -378,6 +378,7 @@ export type ApprovalDecision = 'approve_once' | 'approve_session' | 'approve_alw
 export interface ApprovalRule {
   id: string; agentId: string; hostId: string; provider: Provider; cwd: string; tool: string;
   summary: string; detail: string; createdAt: number; lastUsedAt: number | null; useCount: number;
+  sandbox?: string;
   scopeDescription?: string;
 }
 export interface InteractionInput {

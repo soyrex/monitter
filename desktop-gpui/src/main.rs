@@ -2827,9 +2827,17 @@ impl Desktop {
                 }
                 let history = prepared.histories.remove(id);
                 let boundary = changes.task_boundary_index(id, self.revision.as_deref(), &self.snapshot, self.publication_index.as_ref().unwrap());
+                let records = self.collaboration_records.get(id).cloned().unwrap_or_else(|| {
+                    Arc::new(collaboration::records(&self.snapshot, id))
+                });
+                let transcripts = self.collaboration_transcripts.get(id).cloned().unwrap_or_else(|| {
+                    self.publication_index.as_ref().map_or_else(Default::default, |index| {
+                        collaboration::prepare_child_transcripts_indexed(&self.snapshot, index, &records, None)
+                    })
+                });
                 pane.update(cx, |pane, cx| {
                     let patches = body_only.then(|| prepared.message_updates.remove(id).unwrap_or_default());
-                    pane.publish_indexed(self.snapshot.clone(), self.revision.clone(), self.collaboration_records[id].clone(), self.collaboration_transcripts[id].clone(), unchanged, history, reset && !first_authoritative_publication,
+                    pane.publish_indexed(self.snapshot.clone(), self.revision.clone(), records, transcripts, unchanged, history, reset && !first_authoritative_publication,
                         boundary.map(|boundary| boundary.next_before_id.clone()), self.publication_index.clone(), patches, history_dirty, cx);
                     pane.ensure_latest_history(cx);
                 });
@@ -5575,22 +5583,27 @@ impl Desktop {
         if !self.closing {
             self.restore_preferences(window, cx);
             self.apply_saved_sidebar_width(window, cx);
-            if self.preferences.as_ref().is_some_and(|preferences| {
-                preferences.data.appearance.warm_paper != (self.native_theme_preset == "reference")
-                    || preferences.data.appearance.last_route.as_deref()
-                        != Self::palette_routes()
-                            .into_iter()
-                            .find(|(_, _, surface)| *surface == self.window.sidebar)
-                            .map(|(id, _, _)| id)
-                    || preferences
-                        .data
-                        .appearance
-                        .sidebar_width
-                        .is_some_and(|width| (self.current_sidebar_width(cx) - width).abs() >= 0.5)
-            }) {
-                if !self.preferences_dirty {
-                    self.queue_preferences_save(cx);
-                }
+            // A live resize or sidebar motion owns the width; the release path
+            // persists it. Never queue a save per-frame from this check.
+            let sidebar_width_owned = self.window.sidebar_resize.read(cx).is_resizing()
+                || self.window.sidebar_motion.active();
+            if !sidebar_width_owned
+                && !self.preferences_busy
+                && !self.preferences_dirty
+                && self.preferences.as_ref().is_some_and(|preferences| {
+                    preferences.data.appearance.warm_paper != (self.native_theme_preset == "reference")
+                        || preferences.data.appearance.last_route.as_deref()
+                            != Self::palette_routes()
+                                .into_iter()
+                                .find(|(_, _, surface)| *surface == self.window.sidebar)
+                                .map(|(id, _, _)| id)
+                        || preferences
+                            .data
+                            .appearance
+                            .sidebar_width
+                            .is_some_and(|width| (self.current_sidebar_width(cx) - width).abs() >= 0.5)
+                }) {
+                self.queue_preferences_save(cx);
             }
         }
         let font_ratio = self.snapshot["settings"]["interfaceFontSize"]
@@ -5662,8 +5675,11 @@ impl Desktop {
             if self.window.subagents_context.as_ref() != Some(&context) {
                 let task = self.window.selected.as_deref().unwrap_or_default();
                 pane.update(cx, |pane, cx| {
-                    if let Some(items) = self.collaboration_records.get(task) {
-                        pane.set_prepared_context(self.snapshot.clone(), task, items.clone(), self.collaboration_transcripts[task].clone(), cx);
+                    if let (Some(items), Some(transcripts)) = (
+                        self.collaboration_records.get(task),
+                        self.collaboration_transcripts.get(task),
+                    ) {
+                        pane.set_prepared_context(self.snapshot.clone(), task, items.clone(), transcripts.clone(), cx);
                     } else { pane.set_context(self.snapshot.clone(), task, cx); }
                 });
                 self.window.subagents_context = Some(context.clone());
@@ -5705,7 +5721,10 @@ impl Desktop {
         // Observe communications from the first snapshot, even before Activity opens.
         // Its viewing clock advances only when endpoints paint in the foreground.
         let overview = self.ensure_activity_overview(window, cx);
-        overview.update(cx, |overview, cx| overview.set_snapshot(self.snapshot.clone(), palette, cx));
+        overview.update(cx, |overview, cx| {
+            overview.set_snapshot(self.snapshot.clone(), palette, cx);
+            overview.set_visible(self.window.activity_overview_open, window, cx);
+        });
         let sidebar_snapshot_changed = self.window.sidebar_usage_snapshot
             .as_ref()
             .is_none_or(|snapshot| !Rc::ptr_eq(snapshot, &self.snapshot))
@@ -5727,13 +5746,18 @@ impl Desktop {
             && presentation != SidebarPresentation::Hidden;
         let compact_sidebar = self.window.sidebar_collapsed || (self.sidebar_is_hidden() && self.window.sidebar_motion_compact) || presentation == SidebarPresentation::Rail;
         pane_blur_regions::sidebar_kind(if !sidebar_drawn { None } else if compact_sidebar { Some("sidebar:compact:") } else { Some("sidebar:expanded:") }, window);
-        let sidebar_snapshot = self.snapshot.clone();
-        let agents: Vec<_> = sidebar_snapshot["agents"].as_array().into_iter().flatten()
-            .filter(|a| sidebar_drawn && a["internal"] != true)
-            .collect();
-        let tasks: Vec<_> = sidebar_snapshot["tasks"].as_array().into_iter().flatten()
-            .filter(|t| sidebar_drawn && t["archived"] != true)
-            .collect();
+        let (agents, tasks): (Vec<&Value>, Vec<&Value>) = if sidebar_drawn {
+            (
+                self.snapshot["agents"].as_array().map_or_else(Vec::new, |agents| {
+                    agents.iter().filter(|a| a["internal"] != true).collect()
+                }),
+                self.snapshot["tasks"].as_array().map_or_else(Vec::new, |tasks| {
+                    tasks.iter().filter(|t| t["archived"] != true).collect()
+                }),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         shell::set_task_markers_visible(
             (!self.sidebar_is_hidden() || self.window.sidebar_motion.active())
                 && !self.window.sidebar_collapsed && !(self.sidebar_is_hidden() && self.window.sidebar_motion_compact)
@@ -5888,8 +5912,11 @@ impl Desktop {
                 if self.window.subagents_context.as_ref() != Some(&context) {
                     pane.update(cx, |pane, cx| {
                         let task = self.window.selected.as_deref().unwrap_or_default();
-                        if let Some(items) = self.collaboration_records.get(task) {
-                            pane.set_prepared_context(self.snapshot.clone(), task, items.clone(), self.collaboration_transcripts[task].clone(), cx);
+                        if let (Some(items), Some(transcripts)) = (
+                            self.collaboration_records.get(task),
+                            self.collaboration_transcripts.get(task),
+                        ) {
+                            pane.set_prepared_context(self.snapshot.clone(), task, items.clone(), transcripts.clone(), cx);
                         } else { pane.set_context(self.snapshot.clone(), task, cx); }
                     });
                     self.window.subagents_context = Some(context);

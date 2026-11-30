@@ -65,7 +65,7 @@
 
 use crate::work_log::types::CollectionSettings;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const MINUTE_MS: i64 = 60_000;
 pub const HOUR_MS: i64 = 3_600_000;
@@ -74,6 +74,22 @@ pub const HOUR_MS: i64 = 3_600_000;
 /// the parent passes `max_rows` in via `compact`, but the API also defends
 /// against a runaway caller by clamping internally.
 pub const MAX_BATCH_CAP: usize = 1_000;
+
+/// Bound on the number of bucket starts bound into one `IN (...)` delete.
+/// Well below SQLite's default bind parameter limit.
+const DELETE_MINUTE_CHUNK_SIZE: usize = 450;
+
+/// Retention-owned schema objects. `compact` only re-runs the DDL when one
+/// of them is missing, so a steady-state tick does not execute DDL.
+const RETENTION_SCHEMA_OBJECTS: [&str; 7] = [
+    "resource_buckets",
+    "resource_retention",
+    "resource_buckets_run_idx",
+    "resource_buckets_from_idx",
+    "resource_buckets_through_idx",
+    "resource_buckets_width_idx",
+    "resource_samples_compact_idx",
+];
 
 /// Additive DDL for retention-owned tables. Idempotent. The DDL does not
 /// touch any v1 table; it only creates `resource_buckets` and
@@ -208,8 +224,10 @@ pub fn compact(
     let tx = conn
         .transaction()
         .map_err(|e| format!("compact: open tx: {}", e))?;
-    tx.execute_batch(DDL)
-        .map_err(|_| "compact: retention schema unavailable")?;
+    if !schema_ready(&tx)? {
+        tx.execute_batch(DDL)
+            .map_err(|_| "compact: retention schema unavailable")?;
+    }
     let mut result = CompactionResult::default();
     // Phase 1: raw -> minute buckets.
     let minute_summary = compact_raw_to_minute(&tx, raw_cutoff, max_rows, &mut result)?;
@@ -229,6 +247,29 @@ pub fn compact(
     result.remaining = has_remaining(&tx, raw_cutoff, minute_cutoff)?;
     tx.commit().map_err(|e| format!("compact: commit: {}", e))?;
     Ok(result)
+}
+
+/// True when every retention-owned schema object already exists. A steady
+/// state compaction tick therefore skips the DDL entirely. The probe is per
+/// connection, so fresh or multiple connections stay safe.
+fn schema_ready(tx: &rusqlite::Transaction<'_>) -> Result<bool, String> {
+    let count: i64 = tx
+        .prepare("SELECT COUNT(*) FROM sqlite_master WHERE name IN (?,?,?,?,?,?,?)")
+        .map_err(|e| format!("compact: prepare schema probe: {}", e))?
+        .query_row(
+            params![
+                "resource_buckets",
+                "resource_retention",
+                "resource_buckets_run_idx",
+                "resource_buckets_from_idx",
+                "resource_buckets_through_idx",
+                "resource_buckets_width_idx",
+                "resource_samples_compact_idx",
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("compact: probe schema: {}", e))?;
+    Ok(count as usize == RETENTION_SCHEMA_OBJECTS.len())
 }
 
 fn has_remaining(
@@ -737,21 +778,48 @@ fn delete_minute_buckets(tx: &rusqlite::Transaction<'_>, rows: &[MinuteRow]) -> 
     if rows.is_empty() {
         return Ok(());
     }
-    // Delete by (run_id, bucket_start) pair; minute buckets are unique on
-    // (run_id, width_ms=MINUTE_MS, bucket_start).
-    let mut deletes: Vec<(String, i64)> = Vec::with_capacity(rows.len());
-    for r in rows {
-        deletes.push((r.run_id.clone(), r.bucket_start));
+    // Group by run first so every delete hits the primary key
+    // (run_id, width_ms, bucket_start) directly. No `String` clone is
+    // needed and the per-row statement is prepared once.
+    let mut grouped: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for row in rows {
+        grouped
+            .entry(row.run_id.as_str())
+            .or_default()
+            .push(row.bucket_start);
     }
-    let mut stmt = tx
+    let mut single = tx
         .prepare(
             "DELETE FROM resource_buckets
                 WHERE width_ms = ?1 AND run_id = ?2 AND bucket_start = ?3",
         )
         .map_err(|e| format!("compact: prepare delete minute: {}", e))?;
-    for (run_id, bucket_start) in &deletes {
-        stmt.execute(params![MINUTE_MS, run_id, bucket_start])
-            .map_err(|e| format!("compact: delete minute: {}", e))?;
+    for (run_id, bucket_starts) in grouped.iter() {
+        if bucket_starts.len() == 1 {
+            single
+                .execute(params![MINUTE_MS, run_id, bucket_starts[0]])
+                .map_err(|e| format!("compact: delete minute: {}", e))?;
+            continue;
+        }
+        for chunk in bucket_starts.chunks(DELETE_MINUTE_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM resource_buckets
+                    WHERE width_ms = ? AND run_id = ? AND bucket_start IN ({placeholders})"
+            );
+            let mut values: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(MINUTE_MS));
+            values.push(rusqlite::types::Value::Text((*run_id).to_string()));
+            for start in chunk {
+                values.push(rusqlite::types::Value::Integer(*start));
+            }
+            tx.execute(&sql, params_from_iter(values.iter()))
+                .map_err(|e| format!("compact: delete minute: {}", e))?;
+        }
     }
     Ok(())
 }
@@ -1687,5 +1755,168 @@ mod tests {
         let before = acc.qualities.len();
         acc.add_quality("q0");
         assert_eq!(acc.qualities.len(), before);
+    }
+
+    /// DDL runs once. The first compaction tick installs the retention-owned
+    /// schema objects; later ticks detect the ready schema and skip the DDL
+    /// entirely, so the SQLite schema cookie never moves again.
+    #[test]
+    fn compact_skips_ddl_once_schema_initialized() {
+        let mut conn = open_memory_with_v1();
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(
+                !schema_ready(&tx).unwrap(),
+                "a fresh database has no retention schema yet"
+            );
+        }
+        compact(&mut conn, &settings_with(30, 365), 100_000_000_000, false, 100).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(
+                schema_ready(&tx).unwrap(),
+                "the first tick installs the retention schema"
+            );
+        }
+        let v1: i64 = conn
+            .pragma_query_value(None, "schema_version", |r| r.get(0))
+            .unwrap();
+        compact(&mut conn, &settings_with(30, 365), 100_000_000_000, false, 100).unwrap();
+        compact(&mut conn, &settings_with(30, 365), 100_000_000_000, false, 100).unwrap();
+        let v2: i64 = conn
+            .pragma_query_value(None, "schema_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2, v1, "steady-state ticks must not re-run the DDL");
+    }
+
+    /// Multi-chunk minute deletes: 500 minute buckets for one run exceed
+    /// `DELETE_MINUTE_CHUNK_SIZE`, a lone bucket for another run takes the
+    /// prepared single-row path, and newer minute plus unrelated hourly
+    /// buckets survive the tick untouched.
+    #[test]
+    fn delete_minute_buckets_batches_across_runs_and_chunks() {
+        let mut conn = open_memory_with_v1();
+        ensure_schema(&mut conn).unwrap();
+        let now: i64 = 100_000_000_000;
+        let minute_cutoff: i64 = now - 365_i64 * 86_400_000;
+        let hour_start: i64 = floor_hour(now - 366_i64 * 86_400_000);
+        // 500 old minute buckets for "run-big" span nine hourly buckets and
+        // exceed the 450-row delete chunk size.
+        for i in 0..500i64 {
+            let bucket_start = hour_start + i * MINUTE_MS;
+            conn.execute(
+                "INSERT INTO resource_buckets
+                    (run_id, bucket_start, width_ms, from_at, through_at,
+                     covered_ms, cpu_ms, rss_byte_ms, peak_rss_bytes,
+                     sample_count, missing_cpu, missing_rss, quality_json)
+                    VALUES (?1, ?2, 60000, ?3, ?4, 1000, NULL, NULL, NULL, 1, 1, 1, '[]')",
+                params![
+                    "run-big",
+                    bucket_start,
+                    bucket_start,
+                    bucket_start + 1_000,
+                ],
+            )
+            .unwrap();
+        }
+        // One old minute bucket for "run-one" exercises the single-row path.
+        conn.execute(
+            "INSERT INTO resource_buckets
+                (run_id, bucket_start, width_ms, from_at, through_at,
+                 covered_ms, cpu_ms, rss_byte_ms, peak_rss_bytes,
+                 sample_count, missing_cpu, missing_rss, quality_json)
+                VALUES (?1, ?2, 60000, ?3, ?4, 1000, NULL, NULL, NULL, 1, 1, 1, '[]')",
+            params![
+                "run-one",
+                hour_start,
+                hour_start,
+                hour_start + 1_000,
+            ],
+        )
+        .unwrap();
+        // A newer minute bucket for "run-big" stays inside the minute window.
+        let newer_start: i64 = floor_minute(now - 60_000);
+        conn.execute(
+            "INSERT INTO resource_buckets
+                (run_id, bucket_start, width_ms, from_at, through_at,
+                 covered_ms, cpu_ms, rss_byte_ms, peak_rss_bytes,
+                 sample_count, missing_cpu, missing_rss, quality_json)
+                VALUES (?1, ?2, 60000, ?3, ?4, 1000, NULL, NULL, NULL, 1, 1, 1, '[]')",
+            params![
+                "run-big",
+                newer_start,
+                newer_start,
+                newer_start + 1_000,
+            ],
+        )
+        .unwrap();
+        // An hourly bucket for "run-other" is outside every minute path.
+        let other_hour: i64 = hour_start + 20 * HOUR_MS;
+        conn.execute(
+            "INSERT INTO resource_buckets
+                (run_id, bucket_start, width_ms, from_at, through_at,
+                 covered_ms, cpu_ms, rss_byte_ms, peak_rss_bytes,
+                 sample_count, missing_cpu, missing_rss, quality_json)
+                VALUES (?1, ?2, 3600000, ?3, ?4, 7000, NULL, NULL, NULL, 7, 0, 0, '[]')",
+            params![
+                "run-other",
+                other_hour,
+                other_hour,
+                other_hour + 7_000,
+            ],
+        )
+        .unwrap();
+
+        let result = compact(&mut conn, &settings_with(30, 365), now, false, 1000).unwrap();
+        assert_eq!(result.minute_to_hour_rows, 501);
+        // Every old minute bucket is gone.
+        let old_minutes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_buckets
+                    WHERE width_ms = 60000 AND bucket_start < ?1",
+                params![minute_cutoff],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_minutes, 0, "all 501 old minute buckets are deleted");
+        // The newer minute bucket survives.
+        let newer: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_buckets
+                    WHERE run_id = 'run-big' AND width_ms = 60000 AND bucket_start = ?1",
+                params![newer_start],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(newer, 1, "the newer minute bucket survives");
+        // The unrelated hourly bucket is untouched.
+        let other: (i64, i64) = conn
+            .query_row(
+                "SELECT covered_ms, sample_count FROM resource_buckets
+                    WHERE run_id = 'run-other' AND width_ms = 3600000",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(other, (7_000, 7), "the run-other hourly bucket is untouched");
+        // Hourly rollups carry the exact sample counts.
+        let big: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(sample_count), 0) FROM resource_buckets
+                    WHERE run_id = 'run-big' AND width_ms = 3600000",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(big, 500, "run-big hourly sample counts sum exactly");
+        let one: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(sample_count), 0) FROM resource_buckets
+                    WHERE run_id = 'run-one' AND width_ms = 3600000",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(one, 1, "run-one hourly sample counts sum exactly");
     }
 }

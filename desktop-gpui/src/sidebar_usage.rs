@@ -690,6 +690,134 @@ pub fn project_sidebar_usage_map(
     out
 }
 
+/// The `now` range `(after, until]` over which no source changes staleness,
+/// the only way wall-clock time affects `project_sidebar_usage_map`.
+fn staleness_window(overview: Option<&Value>, now: i64) -> (Option<i64>, Option<i64>) {
+    overview
+        .and_then(|overview| overview.get("subscriptions"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|source| json_int(source, "staleAfter"))
+        .fold(
+            (None::<i64>, None::<i64>),
+            |(after, until), deadline| {
+                if deadline < now {
+                    (after.max(Some(deadline)), until)
+                } else {
+                    (
+                        after,
+                        Some(until.map_or(deadline, |until| until.min(deadline))),
+                    )
+                }
+            },
+        )
+}
+
+/// The newer of the published and directly fetched usage overviews.
+fn newer_overview<'a>(snapshot: &'a Value, fetched: Option<&'a Value>) -> Option<&'a Value> {
+    let published = snapshot
+        .get("usageOverview")
+        .filter(|value| value.is_object());
+    match (published, fetched) {
+        (Some(published), Some(fetched)) => {
+            if published["generatedAt"].as_i64().unwrap_or(0)
+                >= fetched["generatedAt"].as_i64().unwrap_or(0)
+            {
+                Some(published)
+            } else {
+                Some(fetched)
+            }
+        }
+        (published, fetched) => fetched.or(published),
+    }
+}
+
+/// Retained ring projection plus the revisions the title-bar views watch, so a
+/// clock tick does not repaint the rings and a metrics sample repaints neither.
+#[derive(Default)]
+struct RetainedUsage {
+    map: Rc<SidebarUsageMap>,
+    /// False once a projection input changed.
+    current: bool,
+    fresh_after: Option<i64>,
+    fresh_until: Option<i64>,
+    clock_second: i64,
+    clock_revision: u64,
+    rings_revision: u64,
+    #[cfg(test)]
+    projections: usize,
+}
+
+impl RetainedUsage {
+    fn starting_at(now_ms: i64) -> Self {
+        Self {
+            clock_second: now_ms.div_euclid(1_000),
+            ..Default::default()
+        }
+    }
+
+    fn bump_rings(&mut self) {
+        self.rings_revision = self.rings_revision.wrapping_add(1);
+    }
+
+    /// Palette or appearance settings changed: both header views are stale.
+    fn repaint(&mut self) {
+        self.clock_revision = self.clock_revision.wrapping_add(1);
+        self.bump_rings();
+    }
+
+    /// A projection input changed.
+    fn invalidate(&mut self) {
+        self.current = false;
+        self.bump_rings();
+    }
+
+    fn ensure_projected(
+        &mut self,
+        overview: Option<&Value>,
+        loading: bool,
+        request_error: &str,
+        now: i64,
+    ) {
+        if self.current
+            && self.fresh_after.is_none_or(|after| now > after)
+            && self.fresh_until.is_none_or(|until| now <= until)
+        {
+            return;
+        }
+        let next = project_sidebar_usage_map(overview, loading, request_error, now);
+        (self.fresh_after, self.fresh_until) = staleness_window(overview, now);
+        self.current = true;
+        #[cfg(test)]
+        {
+            self.projections += 1;
+        }
+        if *self.map != next {
+            self.map = Rc::new(next);
+            self.bump_rings();
+        }
+    }
+
+    /// Returns true only when the displayed clock second changed.
+    fn tick(
+        &mut self,
+        overview: Option<&Value>,
+        loading: bool,
+        request_error: &str,
+        now: i64,
+    ) -> bool {
+        let second = now.div_euclid(1_000);
+        if second == self.clock_second {
+            return false;
+        }
+        self.clock_second = second;
+        self.clock_revision = self.clock_revision.wrapping_add(1);
+        self.ensure_projected(overview, loading, request_error, now);
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Color helpers — same interpolation as `usageColor` in UsageRings.svelte.
 // ---------------------------------------------------------------------------
@@ -1106,7 +1234,7 @@ pub struct SidebarUsageWidget {
     tile_theme: NativeTileTheme,
     border_opacity: u16,
     sidebar_width: f32,
-    map: SidebarUsageMap,
+    retained: RetainedUsage,
     usage_busy: bool,
     usage_error: Option<String>,
     last_quota_refresh_ms: Option<i64>,
@@ -1147,7 +1275,7 @@ impl SidebarUsageWidget {
             tile_theme: crate::design::tile_theme(),
             border_opacity: crate::design::border_opacity(),
             sidebar_width: 252.,
-            map: SidebarUsageMap::new(),
+            retained: RetainedUsage::starting_at(now),
             usage_busy: false,
             usage_error: None,
             last_quota_refresh_ms: None,
@@ -1215,6 +1343,7 @@ impl SidebarUsageWidget {
             self.sidebar_width = sidebar_width;
             self.tile_theme = tile_theme;
             self.border_opacity = border_opacity;
+            self.retained.repaint();
             cx.notify();
         }
     }
@@ -1245,22 +1374,26 @@ impl SidebarUsageWidget {
         revision: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let next_revision = revision.map(str::to_owned);
+        if Rc::ptr_eq(&self.snapshot, &snapshot) && self.revision == next_revision {
+            return;
+        }
+        let overview_changed = self.snapshot.get("usageOverview") != snapshot.get("usageOverview");
+        let settings_changed = self.snapshot.get("settings") != snapshot.get("settings");
         // Always ingest the latest payload — settings / theme / accent /
         // `usageOverview` must be visible to the very next render.
         self.snapshot = snapshot;
-        let next_revision = revision.map(str::to_owned);
-        if next_revision.is_none() {
-            // Missing revision: ingest state, do not refetch. Render-only
-            // refresh is fine; backend stays idle until the parent emits a
-            // real revision.
-            cx.notify();
-            return;
+        // A missing revision ingests state without replacing the parent's last
+        // one; the backend stays idle until it emits a real revision.
+        if next_revision.is_some() {
+            self.revision = next_revision;
         }
-        if self.revision == next_revision {
-            cx.notify();
-            return;
+        if overview_changed {
+            self.retained.invalidate();
         }
-        self.revision = next_revision;
+        if settings_changed {
+            self.retained.repaint();
+        }
         cx.notify();
     }
 
@@ -1273,7 +1406,7 @@ impl SidebarUsageWidget {
         self.set_snapshot(snapshot, revision, cx);
     }
 
-    /// Refresh the clock and reset countdown; also check quota-cache expiry.
+    /// Refresh the clock and allowance staleness; also check quota-cache expiry.
     pub fn tick_clock(&mut self, cx: &mut Context<Self>) {
         self.now_ms = chrono_now_ms();
         self.clock_pulse = self.clock_pulse.wrapping_add(1);
@@ -1283,7 +1416,23 @@ impl SidebarUsageWidget {
         {
             self.refresh_quota(cx);
         }
-        cx.notify();
+        if self.retained.tick(
+            newer_overview(&self.snapshot, self.quota_overview.as_ref()),
+            self.usage_busy,
+            self.usage_error.as_deref().unwrap_or(""),
+            self.now_ms,
+        ) {
+            cx.notify();
+        }
+    }
+
+    fn ensure_projected_map(&mut self) {
+        self.retained.ensure_projected(
+            newer_overview(&self.snapshot, self.quota_overview.as_ref()),
+            self.usage_busy,
+            self.usage_error.as_deref().unwrap_or(""),
+            self.now_ms,
+        );
     }
 
     /// Issue a metrics read through the named-thread worker, deduplicated by
@@ -1303,6 +1452,7 @@ impl SidebarUsageWidget {
         let request_generation = self.usage_request_generation;
         self.usage_busy = true;
         self.usage_error = None;
+        self.retained.invalidate();
         let service = self.service.clone();
         let worker = cx.background_executor().spawn(async move {
             match start_quota_worker(service, "if-stale") {
@@ -1324,20 +1474,11 @@ impl SidebarUsageWidget {
                     Ok(value) => {
                         widget.last_overview_generated_at =
                             value.get("generatedAt").and_then(Value::as_i64);
-                        widget.map =
-                            project_sidebar_usage_map(Some(&value), false, "", chrono_now_ms());
                         widget.quota_overview = Some(value);
                     }
-                    Err(error) => {
-                        widget.usage_error = Some(error);
-                        widget.map = project_sidebar_usage_map(
-                            None,
-                            false,
-                            widget.usage_error.as_deref().unwrap_or(""),
-                            chrono_now_ms(),
-                        );
-                    }
+                    Err(error) => widget.usage_error = Some(error),
                 }
+                widget.retained.invalidate();
                 cx.notify();
             });
         })
@@ -1431,6 +1572,7 @@ impl SidebarUsageWidget {
         let request_generation = self.usage_request_generation;
         self.usage_busy = true;
         self.usage_error = None;
+        self.retained.invalidate();
         let service = self.service.clone();
         let worker = cx.background_executor().spawn(async move {
             match start_quota_worker(service, "refresh") {
@@ -1452,44 +1594,16 @@ impl SidebarUsageWidget {
                     Ok(value) => {
                         widget.last_overview_generated_at =
                             value.get("generatedAt").and_then(Value::as_i64);
-                        widget.map =
-                            project_sidebar_usage_map(Some(&value), false, "", chrono_now_ms());
                         widget.quota_overview = Some(value);
                     }
-                    Err(error) => {
-                        widget.usage_error = Some(error);
-                        widget.map = project_sidebar_usage_map(
-                            None,
-                            false,
-                            widget.usage_error.as_deref().unwrap_or(""),
-                            chrono_now_ms(),
-                        );
-                    }
+                    Err(error) => widget.usage_error = Some(error),
                 }
+                widget.retained.invalidate();
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
-    }
-
-    fn overview_payload(&self) -> Option<&Value> {
-        let published = self
-            .snapshot
-            .get("usageOverview")
-            .filter(|value| value.is_object());
-        match (published, self.quota_overview.as_ref()) {
-            (Some(published), Some(fetched)) => {
-                if published["generatedAt"].as_i64().unwrap_or(0)
-                    >= fetched["generatedAt"].as_i64().unwrap_or(0)
-                {
-                    Some(published)
-                } else {
-                    Some(fetched)
-                }
-            }
-            (published, fetched) => fetched.or(published),
-        }
     }
 
     /// A collapsed Tern sidebar keeps all providers and resource readings
@@ -1521,16 +1635,10 @@ impl SidebarUsageWidget {
         let palette = palette.unwrap_or_else(|| {
             crate::design::palette(&self.snapshot["settings"], window.appearance())
         });
-        let merged = project_sidebar_usage_map(
-            self.overview_payload(),
-            self.usage_busy,
-            self.usage_error.as_deref().unwrap_or(""),
-            self.now_ms,
-        );
-        self.map = merged.clone();
+        self.ensure_projected_map();
         // Use one diameter for the entire footer, including the clock's
         // exact four-pixel size increment, so resize/account changes agree.
-        let account_controls = merged.get(&SidebarUsageProvider::Codex)
+        let account_controls = self.retained.map.get(&SidebarUsageProvider::Codex)
             .is_some_and(|ring| ring.accounts.len() > 1);
         let ring_layout = if self.compact_tern() {
             let scale = crate::design::interface_scale() as f32 / 100.;
@@ -1589,9 +1697,9 @@ impl SidebarUsageWidget {
         let palette = self.composed_palette.unwrap_or_else(|| {
             crate::design::palette(&self.snapshot["settings"], window.appearance())
         });
-        let merged = project_sidebar_usage_map(self.overview_payload(), self.usage_busy,
-            self.usage_error.as_deref().unwrap_or(""), self.now_ms);
-        let account_controls = merged.get(&SidebarUsageProvider::Codex)
+        self.ensure_projected_map();
+        let map = self.retained.map.clone();
+        let account_controls = map.get(&SidebarUsageProvider::Codex)
             .is_some_and(|ring| ring.accounts.len() > 1);
         let layout = RingRowLayout { diameter: 28., gap: 5., edge_padding: 0. };
         let width = SidebarUsageProvider::ALL.len() as f32 * layout.diameter
@@ -1599,7 +1707,7 @@ impl SidebarUsageWidget {
             + if account_controls { 2.0 * account_arrow_width() } else { 0. };
         div().id("workspace-usage-rings").flex_shrink_0()
             .w(px(width))
-            .child(self.render_rings_row(&merged, layout, palette, true, cx))
+            .child(self.render_rings_row(&map, layout, palette, true, cx))
             .into_any_element()
     }
     fn build_workspace_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2102,7 +2210,8 @@ impl SidebarUsageWidget {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
-        let Some(ring) = self.map.get(&provider) else {
+        self.ensure_projected_map();
+        let Some(ring) = self.retained.map.get(&provider) else {
             return;
         };
         if ring.accounts.len() < 2 {
@@ -2119,13 +2228,14 @@ impl SidebarUsageWidget {
         let next_index = (current_index + delta).rem_euclid(account_count) as usize;
         self.account_selection
             .insert(provider, ring.accounts[next_index].key.clone());
+        self.retained.bump_rings();
         cx.notify();
     }
 
     /// Public access for tests and parent queries. Last projection seen by
     /// the renderer; never fabricated.
     pub fn current_map(&self) -> SidebarUsageMap {
-        self.map.clone()
+        (*self.retained.map).clone()
     }
 
     /// Public access for tests and parent queries. Whether the metrics
@@ -3003,18 +3113,27 @@ fn process_row_icon(process: &Value, is_root: bool) -> AnyElement {
 /// Observing the source keeps account switches and background refreshes visible.
 pub struct WorkspaceUsageRings {
     source: Entity<SidebarUsageWidget>,
+    last_rings_revision: u64,
     _subscription: Subscription,
 }
 /// The title-bar clock is retained separately from the provider rings so the
 /// shell can place it with navigation controls without duplicating polling.
 pub struct WorkspaceClock {
     source: Entity<SidebarUsageWidget>,
+    last_clock_revision: u64,
     _subscription: Subscription,
 }
 impl WorkspaceClock {
     pub fn new(source: Entity<SidebarUsageWidget>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&source, |_, _, cx| cx.notify());
-        Self { source, _subscription: subscription }
+        let last_clock_revision = source.read(cx).retained.clock_revision;
+        let subscription = cx.observe(&source, |view: &mut Self, source, cx| {
+            let revision = source.read(cx).retained.clock_revision;
+            if view.last_clock_revision != revision {
+                view.last_clock_revision = revision;
+                cx.notify();
+            }
+        });
+        Self { source, last_clock_revision, _subscription: subscription }
     }
 }
 impl Render for WorkspaceClock {
@@ -3024,8 +3143,15 @@ impl Render for WorkspaceClock {
 }
 impl WorkspaceUsageRings {
     pub fn new(source: Entity<SidebarUsageWidget>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&source, |_, _, cx| cx.notify());
-        Self { source, _subscription: subscription }
+        let last_rings_revision = source.read(cx).retained.rings_revision;
+        let subscription = cx.observe(&source, |view: &mut Self, source, cx| {
+            let revision = source.read(cx).retained.rings_revision;
+            if view.last_rings_revision != revision {
+                view.last_rings_revision = revision;
+                cx.notify();
+            }
+        });
+        Self { source, last_rings_revision, _subscription: subscription }
     }
 }
 impl Render for WorkspaceUsageRings {
@@ -3565,5 +3691,81 @@ mod tests {
                 provider.id()
             );
         }
+    }
+
+    fn allowance(used: f64, stale_after: i64) -> Value {
+        json!({"subscriptions":[{"provider":"codex","hostId":"local","source":"app",
+            "state":"available","staleAfter":stale_after,
+            "windows":[{"key":"primary","label":"5h","usedPercent":used}]}]})
+    }
+
+    #[::core::prelude::v1::test]
+    fn projected_usage_rebuilds_only_for_new_inputs_or_staleness_changes() {
+        let overview = allowance(10.0, 120_000);
+        let mut usage = RetainedUsage::starting_at(60_000);
+        let status = |usage: &RetainedUsage| usage.map[&SidebarUsageProvider::Codex].status;
+        usage.ensure_projected(Some(&overview), false, "", 60_000);
+        let first = usage.map.clone();
+        let revision = usage.rings_revision;
+        for now in [60_000, 61_000, 119_999, 120_000] {
+            usage.ensure_projected(Some(&overview), false, "", now);
+        }
+        assert_eq!(usage.projections, 1);
+        assert_eq!(usage.rings_revision, revision);
+        assert!(Rc::ptr_eq(&first, &usage.map));
+        assert_eq!(status(&usage), SidebarUsageStatus::Ready);
+
+        usage.ensure_projected(Some(&overview), false, "", 120_001);
+        assert_eq!(status(&usage), SidebarUsageStatus::Stale);
+        assert_eq!(usage.projections, 2);
+        assert_ne!(usage.rings_revision, revision);
+        usage.ensure_projected(Some(&overview), false, "", 600_000);
+        assert_eq!(usage.projections, 2);
+        // A wall clock stepping backwards is honoured too.
+        usage.ensure_projected(Some(&overview), false, "", 60_000);
+        assert_eq!(status(&usage), SidebarUsageStatus::Ready);
+        assert_eq!(usage.projections, 3);
+
+        for (next, loading, error, expected) in [
+            (Some(allowance(50.0, 120_000)), false, "", SidebarUsageStatus::Ready),
+            (None, true, "", SidebarUsageStatus::Loading),
+            (None, false, "offline", SidebarUsageStatus::Error),
+        ] {
+            let (revision, projections) = (usage.rings_revision, usage.projections);
+            usage.invalidate();
+            usage.ensure_projected(next.as_ref(), loading, error, 60_000);
+            assert_eq!(status(&usage), expected);
+            assert_eq!(usage.projections, projections + 1);
+            assert_ne!(usage.rings_revision, revision);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn clock_ticks_do_not_repaint_unchanged_usage_rings() {
+        let overview = allowance(10.0, 62_500);
+        let mut usage = RetainedUsage::starting_at(60_000);
+        usage.ensure_projected(Some(&overview), false, "", 60_000);
+        let (clock, rings) = (usage.clock_revision, usage.rings_revision);
+
+        assert!(!usage.tick(Some(&overview), false, "", 60_999));
+        assert_eq!((usage.clock_revision, usage.rings_revision), (clock, rings));
+        assert!(usage.tick(Some(&overview), false, "", 61_000));
+        assert_eq!((usage.clock_revision, usage.rings_revision), (clock + 1, rings));
+        assert!(!usage.tick(Some(&overview), false, "", 61_500));
+        assert_eq!(usage.projections, 1);
+
+        // Crossing the allowance deadline changes the rings as well.
+        assert!(usage.tick(Some(&overview), false, "", 63_000));
+        assert_eq!(usage.clock_revision, clock + 2);
+        assert_eq!(usage.rings_revision, rings + 1);
+
+        // Account selection repaints rings; palette repaints both.
+        usage.bump_rings();
+        assert_eq!((usage.clock_revision, usage.rings_revision), (clock + 2, rings + 2));
+        usage.repaint();
+        assert_eq!((usage.clock_revision, usage.rings_revision), (clock + 3, rings + 3));
+        // A quota change is visible to the observer before the next render.
+        usage.invalidate();
+        assert_eq!(usage.rings_revision, rings + 4);
     }
 }

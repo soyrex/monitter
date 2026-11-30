@@ -150,6 +150,37 @@ struct OwnerProbe {
     in_flight: bool,
 }
 
+/// Clears `OwnerProbe::in_flight` for owners whose `outcome` never ran, e.g.
+/// when a query panics and unwinds. Poison-tolerant so cleanup always happens.
+struct InFlightGuard<'a> {
+    state: &'a Mutex<ReconciliationState>,
+    pending: Vec<(String, usize)>,
+}
+impl<'a> InFlightGuard<'a> {
+    fn new(state: &'a Mutex<ReconciliationState>, pending: Vec<(String, usize)>) -> Self {
+        Self { state, pending }
+    }
+    fn complete(&mut self, key: &(String, usize)) {
+        self.pending.retain(|pending| pending != key);
+    }
+}
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for key in self.pending.drain(..) {
+            if let Some(owner) = state.owners.get_mut(&key) {
+                owner.in_flight = false;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Probe {
     task_id: String,
@@ -926,6 +957,12 @@ impl Service {
             Err(_) => return 0,
         };
         let mut changed = 0;
+        // `select` marked every owner in flight; if a query or apply panics,
+        // the guard clears the owners whose outcome never ran.
+        let mut in_flight = InFlightGuard::new(
+            &self.subagent_reconciliation,
+            probes.iter().map(Probe::owner_key).collect(),
+        );
         for probe in probes {
             // Earlier owners may have spent the timeout on I/O while this
             // owner accepted a fresh turn. Recheck before issuing each read.
@@ -934,6 +971,7 @@ impl Service {
                     if let Some(owner) = state.owners.get_mut(&probe.owner_key()) {
                         owner.in_flight = false;
                     }
+                    in_flight.complete(&probe.owner_key());
                 }
                 continue;
             }
@@ -946,6 +984,7 @@ impl Service {
             }
             if let Ok(mut state) = self.subagent_reconciliation.lock() {
                 state.outcome(&probe, at, &response);
+                in_flight.complete(&probe.owner_key());
             }
         }
         changed
@@ -1342,6 +1381,46 @@ mod tests {
         worker.join().unwrap();
         assert!(weak.upgrade().is_none());
         assert!(!checks.started.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn in_flight_guard_clears_only_uncompleted_owners_even_when_poisoned() {
+        let state = Mutex::new(ReconciliationState::default());
+        let (done, pending) = (("a".to_string(), 1usize), ("b".to_string(), 2usize));
+        for key in [&done, &pending] {
+            state.lock().unwrap().owners.entry(key.clone()).or_default().in_flight = true;
+        }
+        {
+            let mut guard = InFlightGuard::new(&state, vec![done.clone(), pending.clone()]);
+            guard.complete(&done);
+        }
+        let owners = &state.lock().unwrap().owners;
+        assert!(owners[&done].in_flight, "completed owners are left to outcome()");
+        assert!(!owners[&pending].in_flight);
+        // A poisoned lock must not prevent cleanup.
+        let state = Arc::new(Mutex::new(ReconciliationState::default()));
+        state.lock().unwrap().owners.entry(pending.clone()).or_default().in_flight = true;
+        let poisoner = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        drop(InFlightGuard::new(&state, vec![pending.clone()]));
+        assert!(!state.lock().unwrap_or_else(|p| p.into_inner()).owners[&pending].in_flight);
+    }
+
+    #[test]
+    fn subagent_reconciliation_clears_in_flight_when_query_panics() {
+        let f = Fixture::new("panic-in-flight");
+        let key = f.probe().owner_key();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.service
+                .reconcile_codex_subagents_with(Instant::now(), |_| panic!("query panicked"))
+        }));
+        assert!(result.is_err());
+        let state = f.service.subagent_reconciliation.lock().unwrap();
+        assert!(!state.owners[&key].in_flight);
     }
 
     #[test]

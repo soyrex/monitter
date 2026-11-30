@@ -129,24 +129,73 @@ impl Store {
     }
 
     pub fn save_update(&self, before: StateRef<'_>, after: StateRef<'_>) -> Result<(), String> {
-        self.save_update_work_log(before,after,&[],None)
+        self.save_update_work_log(before, after, &[], None)
     }
-    pub(crate) fn save_update_work_log(&self,before:StateRef<'_>,after:StateRef<'_>,records:&[crate::work_log::PendingRecord],voice:Option<&crate::VoiceAdmissionRecord>)->Result<(),String>{
+
+    pub(crate) fn save_update_work_log(
+        &self,
+        before: StateRef<'_>,
+        after: StateRef<'_>,
+        records: &[crate::work_log::PendingRecord],
+        voice: Option<&crate::VoiceAdmissionRecord>,
+    ) -> Result<(), String> {
+        self.save_update_work_log_removing_usage(before, after, records, voice, &[])
+    }
+
+    /// Commits a state update together with optional task-usage deletions in
+    /// the same SQLite transaction. `Store::usage` is mutated only after the
+    /// SQLite commit succeeds, so failed or aborted mutations never drop usage.
+    pub(crate) fn save_update_work_log_removing_usage(
+        &self,
+        before: StateRef<'_>,
+        after: StateRef<'_>,
+        records: &[crate::work_log::PendingRecord],
+        voice: Option<&crate::VoiceAdmissionRecord>,
+        remove_usage_task_ids: &[String],
+    ) -> Result<(), String> {
         self.require_writable()?;
         let mut usage = self
             .usage
             .lock()
             .map_err(|_| "Monitter usage state lock failed.".to_string())?;
+        let (candidate_staged, candidate_removed) = if remove_usage_task_ids.is_empty() {
+            (None, None)
+        } else {
+            let remove_set: std::collections::HashSet<&str> =
+                remove_usage_task_ids.iter().map(String::as_str).collect();
+            let mut staged = usage.staged.clone();
+            let mut removed = usage.removed.clone();
+            removed.extend(
+                staged
+                    .iter()
+                    .filter(|sample| remove_set.contains(sample.task_id.as_str()))
+                    .cloned(),
+            );
+            staged.retain(|sample| !remove_set.contains(sample.task_id.as_str()));
+            (Some(staged), Some(removed))
+        };
+        let staged_ref = candidate_staged.as_ref().unwrap_or(&usage.staged);
+        let removed_ref = candidate_removed.as_deref().unwrap_or(&usage.removed);
         let captured = usage
             .captured_since
-            .or_else(|| (!usage.staged.is_empty()).then(now));
-        let result =
-            self.database
-                .apply_update_history_usage(before, after, &usage.committed, &usage.staged, captured, records, &usage.removed, voice);
+            .or_else(|| (!staged_ref.is_empty()).then(now));
+        let result = self.database.apply_update_history_usage(
+            before,
+            after,
+            &usage.committed,
+            staged_ref,
+            captured,
+            records,
+            removed_ref,
+            voice,
+        );
         match result {
             Ok(()) => {
                 usage.removed.clear();
-                usage.committed = usage.staged.clone();
+                usage.committed = match candidate_staged {
+                    Some(staged) => staged,
+                    None => usage.staged.clone(),
+                };
                 // Start a new direct lineage for the next usage transaction.
                 usage.staged = usage.committed.clone();
                 usage.captured_since = captured;
@@ -370,4 +419,88 @@ mod tests;
 impl crate::work_log::OutboxSource for Store {
  fn pending(&self,limit:usize)->Result<Vec<crate::work_log::CommittedRecord>,String>{self.database.work_log_pending(limit)}
  fn acknowledge(&self,through:i64)->Result<(),String>{self.require_writable()?;self.database.work_log_acknowledge(through)}
+}
+
+#[cfg(test)]
+mod atomic_usage_tests {
+    use super::*;
+
+    fn sample(sample_id: &str, run_id: &str, task_id: &str) -> RunUsageSample {
+        RunUsageSample {
+            sample_id: sample_id.into(),
+            run_id: run_id.into(),
+            task_id: task_id.into(),
+            provider: "codex".into(),
+            configured_model: Some("gpt-5".into()),
+            started_at: 1_000,
+            observed_at: 2_000,
+            final_sample: true,
+            classification: "cumulative".into(),
+            provider_turn_id: None,
+            counter_epoch: None,
+            tokens: UsageTokens {
+                input: Some(10),
+                output: Some(5),
+                total: Some(15),
+                ..UsageTokens::default()
+            },
+            cost_usd: None,
+            duration_ms: Some(1_000),
+            api_duration_ms: None,
+            provider_turns: Some(1),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn save_update_work_log_removing_usage_is_atomic_with_persistence() {
+        let dir = std::env::temp_dir().join(format!("monitter-store-atomic-usage-{}", uuid::Uuid::new_v4()));
+        let (store, snapshot, hosts, attachments) = Store::open(dir.clone()).unwrap();
+        store.stage_usage(sample("s1", "r1", "task-a")).unwrap();
+        store.stage_usage(sample("s2", "r2", "task-b")).unwrap();
+        store
+            .save_update(
+                (&snapshot, &hosts, &attachments),
+                (&snapshot, &hosts, &attachments),
+            )
+            .unwrap();
+        assert_eq!(store.usage_overview().unwrap().recent_runs.len(), 2);
+
+        // Removing task-a atomically removes only task-a and persists across reopen.
+        store
+            .save_update_work_log_removing_usage(
+                (&snapshot, &hosts, &attachments),
+                (&snapshot, &hosts, &attachments),
+                &[],
+                None,
+                &["task-a".into()],
+            )
+            .unwrap();
+        let remaining = store.usage_overview().unwrap().recent_runs;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].task_id, "task-b");
+
+        // When persistence is rejected (poisoned store), usage is NOT mutated.
+        store.poisoned.store(true, Ordering::Release);
+        assert!(store
+            .save_update_work_log_removing_usage(
+                (&snapshot, &hosts, &attachments),
+                (&snapshot, &hosts, &attachments),
+                &[],
+                None,
+                &["task-b".into()],
+            )
+            .is_err());
+        let still_present = store.usage_overview().unwrap().recent_runs;
+        assert_eq!(still_present.len(), 1);
+        assert_eq!(still_present[0].task_id, "task-b");
+        drop(store);
+
+        let (reopened, _, _, _) = Store::open(dir.clone()).unwrap();
+        let reopened_runs = reopened.usage_overview().unwrap().recent_runs;
+        assert_eq!(reopened_runs.len(), 1);
+        assert_eq!(reopened_runs[0].task_id, "task-b");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

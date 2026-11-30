@@ -2419,6 +2419,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-opener",
  "time",
+ "url",
  "uuid",
  "webkit2gtk",
  "webview2-com",

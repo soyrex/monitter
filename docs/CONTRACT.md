@@ -423,13 +423,24 @@ reconnection and a new authoritative snapshot.
   the local store and is read only after its activity row is expanded. Chunks default to 32 KiB
   and are capped at 64 KiB. Task and event IDs must match; offsets are UTF-8 byte boundaries.
 - `read_markdown_file { taskId: string, href: string, basePath?: string }` ->
-  `{ path: string, title: string, content: string }`. Native desktop only; it is absent from the
-  LAN/controller and visitor surfaces. The task must use a local host. It resolves a relative
+  `{ path: string, title: string, content: string }`. Owner desktop and approved owner LAN/relay
+  only; absent from shared visitor surfaces. The task must use a local host. It resolves a relative
   `href` from `basePath` (when supplied) or the task folder; absolute paths and `file:///` URLs are
   accepted only when they canonicalize under that same folder. The supplied base must also be a validated Markdown
   file under the task folder. Remote URLs, non-Markdown extensions, non-regular files, escaping
   symlinks, invalid UTF-8, and files over 2 MiB reject visibly. `path` is the canonical local path
   for use as a subsequent base; `title` is the first H1 or the file stem.
+- `read_image_file { taskId: string, href: string, basePath?: string }` ->
+  `{ path: string, title: string, mimeType: string, dataUrl: string }`. Owner desktop and approved
+  owner LAN/relay only; absent from shared visitor surfaces. Enforces the same local-host and
+  task-folder containment rules as `read_markdown_file`, accepting `.png`, `.jpg`, `.jpeg`, `.gif`,
+  `.svg`, and `.webp` regular files up to 16 MiB.
+- `read_report_file { taskId: string, href: string, basePath?: string }` ->
+  `{ path: string, title: string, mimeType: string, dataUrl: string }`. Owner desktop and approved
+  owner LAN/relay only; absent from shared visitor surfaces. Enforces the same local-host and
+  task-folder containment rules as `read_markdown_file`, accepting `.pdf`, `.html`, and `.htm`
+  regular files up to 24 MiB (and rejecting encoded payloads over 30 MiB on LAN/relay to stay under
+  the 32 MiB relay ceiling).
 - `get_usage_overview { policy?: "cache-only" | "if-stale" | "refresh" }` -> `UsageOverview`.
   Owner desktop/LAN only. It combines the durable, locally observed per-run usage ledger with
   cached subscription allowance sources. A refresh may perform bounded, read-only local CLI

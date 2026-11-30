@@ -27,6 +27,11 @@ const MAX_HEADER: usize = 16 * 1024;
 /// Attachments are accepted by the ordinary bridge and can be up to 20 MiB;
 /// base64 plus JSON needs headroom while still imposing a hard request cap.
 const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Overall budget for the request head. Per-read socket timeouts alone would
+/// let a slow peer trickle one byte per timeout and hold a worker slot.
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+/// Overall budget for the whole request (head plus an authorized body).
+const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 const MAX_CONNECTIONS: usize = 24;
 const MAX_FAILED_AUTH_ATTEMPTS: usize = 5;
 const AUTH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -582,10 +587,15 @@ fn handle_with_names<S: Read + Write>(
     http_names: &[String],
 ) {
     let result = (|| -> Result<(), String> {
-        let request = read_request(&mut stream)?;
         if !local_ip(peer.ip()) {
             return reply(&mut stream, 403, "text/plain", b"LAN clients only", None);
         }
+        let started = Instant::now();
+        // Only the bounded request head is read before Host, Origin and access
+        // code are checked. The body is read only for an accepted command
+        // request, so unauthenticated peers cannot make the server buffer up to
+        // MAX_BODY or hold a worker while trickling a body.
+        let mut request = read_request_head(&mut stream, started + HEADER_DEADLINE)?;
         // Only local IP literals or the exact self identity reported by the
         // local Tailscale daemon are trusted. Never resolve a request Host.
         let valid_host = if let Some(expected) = tls_hosts {
@@ -693,7 +703,8 @@ fn handle_with_names<S: Read + Write>(
                 }
                 AuthCheck::Authorized => {}
             }
-            let invoke: Invoke = serde_json::from_slice(&request.body)
+            let body = read_request_body(&mut stream, &mut request, started + REQUEST_DEADLINE)?;
+            let invoke: Invoke = serde_json::from_slice(&body)
                 .map_err(|_| "Invalid invoke JSON.".to_string())?;
             let body = match service.lan_invoke(&invoke.command, invoke.args) {
                 Ok(result) => serde_json::json!({"ok":true,"result" : result}),
@@ -795,25 +806,48 @@ impl AuthRateLimiter {
     }
 }
 
+#[derive(Debug)]
 struct Request {
     method: String,
     path: String,
     headers: std::collections::HashMap<String, String>,
-    body: Vec<u8>,
+    /// Bytes read past the head terminator. They are the start of the body and
+    /// are consumed only by `read_request_body`.
+    leftover: Vec<u8>,
 }
-fn read_request<S: Read>(stream: &mut S) -> Result<Request, String> {
+
+fn past_deadline(deadline: Instant) -> bool {
+    Instant::now() >= deadline
+}
+
+/// Reads and parses only the request head (at most `MAX_HEADER` bytes) within
+/// `deadline`. The body is deliberately left unread.
+fn read_request_head<S: Read>(stream: &mut S, deadline: Instant) -> Result<Request, String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut scanned = 0usize;
+    let split = loop {
+        // Resume the terminator scan just before the previous end so a
+        // terminator split across reads is still found without rescanning.
+        if let Some(at) = buf[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scanned + at + 4;
+        }
+        if buf.len() >= MAX_HEADER {
+            return Err("Invalid request headers.".into());
+        }
+        scanned = buf.len().saturating_sub(3);
+        if past_deadline(deadline) {
+            return Err("Request timed out.".into());
+        }
+        let want = chunk.len().min(MAX_HEADER - buf.len());
         let n = stream
-            .read(&mut chunk)
+            .read(&mut chunk[..want])
             .map_err(|_| "Could not read request.".to_string())?;
-        if n == 0 || buf.len() + n > MAX_HEADER {
+        if n == 0 {
             return Err("Invalid request headers.".into());
         }
         buf.extend_from_slice(&chunk[..n]);
-    }
-    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    };
     let head =
         std::str::from_utf8(&buf[..split]).map_err(|_| "Invalid request encoding.".to_string())?;
     let mut lines = head.split("\r\n");
@@ -836,7 +870,24 @@ fn read_request<S: Read>(stream: &mut S) -> Result<Request, String> {
             headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
-    let length = headers
+    let leftover = buf[split..].to_vec();
+    Ok(Request {
+        method,
+        path,
+        headers,
+        leftover,
+    })
+}
+
+/// Reads the declared body (at most `MAX_BODY`) within `deadline`. Call only
+/// after the peer, Host, Origin and access code have been accepted.
+fn read_request_body<S: Read>(
+    stream: &mut S,
+    request: &mut Request,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let length = request
+        .headers
         .get("content-length")
         .map(|v| v.parse::<usize>().map_err(|_| "Invalid content length."))
         .transpose()?
@@ -844,23 +895,24 @@ fn read_request<S: Read>(stream: &mut S) -> Result<Request, String> {
     if length > MAX_BODY {
         return Err("Request body too large.".into());
     }
-    let mut body = buf[split..].to_vec();
+    let mut body = std::mem::take(&mut request.leftover);
+    body.truncate(length);
+    body.reserve((length - body.len()).min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
     while body.len() < length {
+        if past_deadline(deadline) {
+            return Err("Request timed out.".into());
+        }
+        let want = (length - body.len()).min(chunk.len());
         let n = stream
-            .read(&mut chunk)
+            .read(&mut chunk[..want])
             .map_err(|_| "Could not read request body.".to_string())?;
         if n == 0 {
             return Err("Truncated request body.".into());
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(length);
-    Ok(Request {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 fn reply<S: Write>(
     stream: &mut S,
@@ -1051,6 +1103,23 @@ pub(crate) fn save_access_code(path: &Path, code: &str) -> Result<(), String> {
     result
 }
 
+#[cfg(any(not(unix), test))]
+fn append_token_digits_from_uuid_bytes(token: &mut String, raw: [u8; 16]) {
+    // Skip bytes 6 and 8 which carry fixed RFC 4122 version/variant bits, and
+    // use < 250 rejection sampling to avoid modulo bias.
+    for (index, byte) in raw.into_iter().enumerate() {
+        if index == 6 || index == 8 {
+            continue;
+        }
+        if byte < 250 {
+            token.push(char::from(b'0' + byte % 10));
+            if token.len() == 6 {
+                break;
+            }
+        }
+    }
+}
+
 fn random_token() -> Result<String, String> {
     let mut token = String::with_capacity(6);
     #[cfg(unix)]
@@ -1069,6 +1138,15 @@ fn random_token() -> Result<String, String> {
             }
         }
     }
+    #[cfg(not(unix))]
+    {
+        // On non-Unix platforms, draw OS CSPRNG entropy via uuid v4 (getrandom)
+        // instead of returning an empty access code.
+        while token.len() < 6 {
+            append_token_digits_from_uuid_bytes(&mut token, *uuid::Uuid::new_v4().as_bytes());
+        }
+    }
+    validate_access_code(&token)?;
     Ok(token)
 }
 fn lan_addresses() -> Vec<IpAddr> {
@@ -1741,6 +1819,223 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.1 200"));
         assert_eq!(received, large_body);
         let _ = fs::remove_dir_all(root);
+    }
+
+    struct HeaderOnlyStream {
+        head: Vec<u8>,
+        pos: usize,
+        reads: usize,
+        body_reads: usize,
+        written: Vec<u8>,
+    }
+
+    impl HeaderOnlyStream {
+        fn new(head: &str) -> Self {
+            Self {
+                head: head.as_bytes().to_vec(),
+                pos: 0,
+                reads: 0,
+                body_reads: 0,
+                written: Vec::new(),
+            }
+        }
+
+        fn response(&self) -> String {
+            String::from_utf8_lossy(&self.written).into_owned()
+        }
+    }
+
+    impl Read for HeaderOnlyStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.pos >= self.head.len() {
+                self.body_reads += 1;
+                return Err(std::io::Error::other("unexpected body read before auth"));
+            }
+            let count = (self.head.len() - self.pos).min(buf.len());
+            buf[..count].copy_from_slice(&self.head[self.pos..self.pos + count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    impl Write for HeaderOnlyStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pre_auth_rejections_never_read_request_body() {
+        let root = std::env::temp_dir().join(format!("monitter-lan-preauth-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let service = Service::open(None, root.join("state")).unwrap();
+        let local_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 54321));
+        let public_peer = SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 54321));
+        let oversized = MAX_BODY + 1024;
+
+        // 1. Non-local peer is rejected before reading even the headers.
+        let mut stream = HeaderOnlyStream::new(&format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent-Length: {oversized}\r\n\r\n"
+        ));
+        handle(
+            &mut stream,
+            public_peer,
+            Arc::clone(&service),
+            "123456",
+            std::slice::from_ref(&root),
+            &Mutex::new(AuthRateLimiter::default()),
+            true,
+            None,
+            None,
+        );
+        assert!(stream.response().starts_with("HTTP/1.1 403"));
+        assert_eq!(stream.reads, 0);
+
+        // 2. Invalid Host is rejected before reading the body.
+        let mut stream = HeaderOnlyStream::new(&format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: evil.test:{PORT}\r\nContent-Length: {oversized}\r\n\r\n"
+        ));
+        handle(
+            &mut stream,
+            local_peer,
+            Arc::clone(&service),
+            "123456",
+            std::slice::from_ref(&root),
+            &Mutex::new(AuthRateLimiter::default()),
+            true,
+            None,
+            None,
+        );
+        assert!(stream.response().starts_with("HTTP/1.1 421"));
+        assert_eq!(stream.body_reads, 0);
+
+        // 3. Invalid Origin is rejected before reading the body.
+        let mut stream = HeaderOnlyStream::new(&format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nOrigin: http://evil.test:{PORT}\r\nContent-Length: {oversized}\r\n\r\n"
+        ));
+        handle(
+            &mut stream,
+            local_peer,
+            Arc::clone(&service),
+            "123456",
+            std::slice::from_ref(&root),
+            &Mutex::new(AuthRateLimiter::default()),
+            true,
+            None,
+            None,
+        );
+        assert!(stream.response().starts_with("HTTP/1.1 403"));
+        assert_eq!(stream.body_reads, 0);
+
+        // 4. Unauthorized request is rejected with 401 before reading the body.
+        let limiter = Mutex::new(AuthRateLimiter::default());
+        let mut stream = HeaderOnlyStream::new(&format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent-Length: {oversized}\r\n\r\n"
+        ));
+        handle(
+            &mut stream,
+            local_peer,
+            Arc::clone(&service),
+            "123456",
+            std::slice::from_ref(&root),
+            &limiter,
+            true,
+            None,
+            None,
+        );
+        assert!(stream.response().starts_with("HTTP/1.1 401"));
+        assert_eq!(stream.body_reads, 0);
+
+        // 5. Locked auth limiter rejects with 429 before reading the body.
+        {
+            let mut guard = limiter.lock().unwrap();
+            let now = Instant::now();
+            for _ in 0..MAX_FAILED_AUTH_ATTEMPTS {
+                guard.record_failure_at(now);
+            }
+        }
+        let mut stream = HeaderOnlyStream::new(&format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nAuthorization: Bearer 123456\r\nContent-Length: {oversized}\r\n\r\n"
+        ));
+        handle(
+            &mut stream,
+            local_peer,
+            service,
+            "123456",
+            std::slice::from_ref(&root),
+            &limiter,
+            true,
+            None,
+            None,
+        );
+        assert!(stream.response().starts_with("HTTP/1.1 429"));
+        assert_eq!(stream.body_reads, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn request_head_and_body_enforce_limits_and_deadlines() {
+        // Header exceeding MAX_HEADER is rejected.
+        let oversized_head = format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER)
+        );
+        let mut cursor = std::io::Cursor::new(oversized_head.into_bytes());
+        assert_eq!(
+            read_request_head(&mut cursor, Instant::now() + HEADER_DEADLINE).unwrap_err(),
+            "Invalid request headers."
+        );
+
+        // Header near MAX_HEADER with piggybacked body bytes succeeds and
+        // read_request_body reassembles leftover + remaining bytes.
+        let body_text = "payload-".repeat(512);
+        let pad_len = MAX_HEADER - 256;
+        let wire = format!(
+            "POST /api/invoke HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nX-Pad: {}\r\nContent-Length: {}\r\n\r\n{}",
+            "p".repeat(pad_len),
+            body_text.len(),
+            body_text
+        );
+        let mut cursor = std::io::Cursor::new(wire.into_bytes());
+        let mut req = read_request_head(&mut cursor, Instant::now() + HEADER_DEADLINE).unwrap();
+        let body = read_request_body(&mut cursor, &mut req, Instant::now() + REQUEST_DEADLINE).unwrap();
+        assert_eq!(body, body_text.as_bytes());
+
+        // Expired deadlines fail promptly with timeout errors.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut cursor = std::io::Cursor::new(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:19436\r\n\r\n".to_vec());
+        assert_eq!(
+            read_request_head(&mut cursor, expired).unwrap_err(),
+            "Request timed out."
+        );
+
+        let mut req = Request {
+            method: "POST".into(),
+            path: "/api/invoke".into(),
+            headers: std::collections::HashMap::from([("content-length".into(), "8".into())]),
+            leftover: b"ab".to_vec(),
+        };
+        let mut rest = std::io::Cursor::new(b"cdefgh".to_vec());
+        assert_eq!(
+            read_request_body(&mut rest, &mut req, expired).unwrap_err(),
+            "Request timed out."
+        );
+    }
+
+    #[test]
+    fn uuid_byte_token_fallback_skips_fixed_bits_and_rejects_bias() {
+        let mut token = String::new();
+        // Bytes 6 and 8 (version/variant) must be skipped, and >= 250 rejected.
+        let raw = [250, 255, 10, 21, 32, 43, 99, 54, 88, 65, 76, 87, 0, 1, 2, 3];
+        append_token_digits_from_uuid_bytes(&mut token, raw);
+        assert_eq!(token, "012345");
+        assert!(validate_access_code(&token).is_ok());
     }
 }
 

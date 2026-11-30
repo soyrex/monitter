@@ -1174,6 +1174,9 @@ pub struct ChannelMessage {
     pub text: String,
     pub created_at: i64,
     pub task_id: Option<String>,
+    /// Older persisted rows have no attachments; empty is never serialized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::attachments::Attachment>,
 }
 /// Owner-visible project coordination note. Shared visitors receive a
 /// separate projection that does not contain this collection.
@@ -1288,15 +1291,61 @@ pub struct ApprovalRule {
     #[serde(default)]
     pub use_count: u64,
     /// Hash-like canonical scope data. Kept private to the app state and never
-    /// treated as a provider permission grant.
-    #[serde(default)]
+    /// treated as a provider permission grant. These are persisted (empty
+    /// values are omitted and reload as empty) but stripped from UI/LAN
+    /// snapshots by [`ApprovalRule::ui_projection`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_fingerprint: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub launcher_fingerprint: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub action_fingerprint: String,
     #[serde(default)]
     pub sandbox: String,
+    /// Human-readable scope for UI clients. Derived by `ui_projection` when
+    /// empty, so persisted rules need not carry it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope_description: String,
+}
+
+impl ApprovalRule {
+    /// Short description of what this rule is scoped to, without fingerprints.
+    pub fn describe_scope(&self) -> String {
+        let mut parts = Vec::new();
+        for part in [self.tool.as_str(), self.provider.as_str()] {
+            if !part.is_empty() {
+                parts.push(part.to_string());
+            }
+        }
+        if !self.sandbox.is_empty() {
+            parts.push(format!("{} sandbox", self.sandbox));
+        }
+        parts.join(" · ")
+    }
+
+    /// Projection safe to send to UI and LAN clients: private scope
+    /// fingerprints are removed and `scope_description` is populated. The
+    /// stored rule is untouched, so SQLite persistence keeps full matching data.
+    pub fn ui_projection(&self) -> Self {
+        let mut rule = self.clone();
+        rule.host_fingerprint.clear();
+        rule.launcher_fingerprint.clear();
+        rule.action_fingerprint.clear();
+        if rule.scope_description.is_empty() {
+            rule.scope_description = rule.describe_scope();
+        }
+        rule
+    }
+}
+
+impl ApprovalRequest {
+    /// Projection safe to send to UI and LAN clients: drops the private
+    /// durable approval scope (fingerprints). The stored request is untouched.
+    pub fn ui_projection(&self) -> Self {
+        let mut request = self.clone();
+        request.approval_scope = None;
+        request
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2594,6 +2643,66 @@ mod task_migration_tests {
         let agent: Agent = serde_json::from_value(value).unwrap();
         assert!(!agent.terminal_execution_enabled);
         assert!(!default_snapshot().agents[0].terminal_execution_enabled);
+    }
+
+    #[test]
+    fn approval_rule_persists_fingerprints_but_ui_projection_strips_them() {
+        let rule = ApprovalRule {
+            id: "r".into(),
+            agent_id: "a".into(),
+            host_id: "h".into(),
+            provider: "codex".into(),
+            cwd: "/w".into(),
+            tool: "Shell".into(),
+            summary: "s".into(),
+            detail: "d".into(),
+            created_at: 1,
+            last_used_at: None,
+            use_count: 0,
+            host_fingerprint: "hf".into(),
+            launcher_fingerprint: "lf".into(),
+            action_fingerprint: "af".into(),
+            sandbox: "workspace".into(),
+            scope_description: String::new(),
+        };
+        let stored: ApprovalRule =
+            serde_json::from_value(serde_json::to_value(&rule).unwrap()).unwrap();
+        assert_eq!(stored, rule);
+        let ui = serde_json::to_value(rule.ui_projection()).unwrap();
+        assert!(ui.get("hostFingerprint").is_none());
+        assert!(ui.get("launcherFingerprint").is_none());
+        assert!(ui.get("actionFingerprint").is_none());
+        assert_eq!(ui["scopeDescription"], "Shell · codex · workspace sandbox");
+        assert_eq!(rule.host_fingerprint, "hf");
+    }
+
+    #[test]
+    fn approval_request_ui_projection_drops_scope_and_old_channel_messages_load() {
+        let mut request: ApprovalRequest = serde_json::from_value(serde_json::json!({
+            "id":"a","taskId":"t","provider":"codex","runId":"r","tool":"x","summary":"x",
+            "detail":"x","risk":"x","status":"pending","createdAt":0
+        }))
+        .unwrap();
+        request.approval_scope = Some(crate::ApprovalScope {
+            agent_id: "a".into(),
+            host_id: "h".into(),
+            provider: "codex".into(),
+            cwd: "/w".into(),
+            sandbox: "s".into(),
+            host_fingerprint: "hf".into(),
+            launcher_fingerprint: "lf".into(),
+            action_fingerprint: "af".into(),
+        });
+        let restored: ApprovalRequest =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        assert_eq!(restored, request);
+        assert!(request.ui_projection().approval_scope.is_none());
+        let message: ChannelMessage = serde_json::from_value(serde_json::json!({
+            "id":"m","role":"user","agentId":null,"text":"hi","createdAt":1,"taskId":null
+        }))
+        .unwrap();
+        assert!(message.attachments.is_empty());
+        assert!(serde_json::to_value(&message).unwrap().get("attachments").is_none());
     }
 
     #[test]

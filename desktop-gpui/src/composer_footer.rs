@@ -639,8 +639,7 @@ impl ComposerFooterPane {
                         snapshot
                     }
                     SaveOutcome::Deferred => {
-                        queue.working = false;
-                        queue.paused = true;
+                        queue.defer();
                         None
                     }
                     SaveOutcome::Rejected(error) => {

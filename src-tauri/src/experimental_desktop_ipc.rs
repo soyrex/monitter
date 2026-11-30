@@ -88,6 +88,32 @@ mod unix {
         time::{Duration, Instant},
     };
 
+    // async-channel has no timed blocking receive. Poll its receive future with
+    // a thread waker so changes wake immediately and shutdown is checked at
+    // least every 250 ms without a polling sleep.
+    fn wait_for_change(changes: &async_channel::Receiver<()>, timeout: Duration) -> Option<Result<(), async_channel::RecvError>> {
+        use std::{future::Future, sync::Arc, task::{Context, Poll, Wake, Waker}};
+        struct ThreadWake(thread::Thread);
+        impl Wake for ThreadWake {
+            fn wake(self: Arc<Self>) { self.0.unpark(); }
+            fn wake_by_ref(self: &Arc<Self>) { self.0.unpark(); }
+        }
+        let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut receive = std::pin::pin!(changes.recv());
+        let deadline = Instant::now() + timeout;
+        loop {
+            match receive.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return Some(result),
+                Poll::Pending => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() { return None; }
+                    thread::park_timeout(remaining);
+                }
+            }
+        }
+    }
+
     fn owner_metadata(path: &Path, directory: bool) -> Result<std::fs::Metadata, String> {
         let metadata =
             std::fs::symlink_metadata(path).map_err(|_| "Private IPC path is unavailable.")?;
@@ -279,7 +305,9 @@ mod unix {
     // fail: execution never allocates a replacement, so no tombstones are needed.
     const REPLAY_TTL: Duration = Duration::from_secs(600);
     const REPLAY_LIMIT: usize = 64;
-    const REPLAY_ARGS_LIMIT: usize = 16 * 1024 * 1024;
+    // Match MAX_FRAME so valid 20 MiB raw (~26.7 MiB base64) attachments fit
+    // through reserve_replay without failing below the documented attachment cap.
+    const REPLAY_ARGS_LIMIT: usize = MAX_FRAME;
     const REPLAY_RESPONSE_LIMIT: usize = 256 * 1024;
     type ReplayResult = Result<Value, String>;
     enum ReplayStatus { Reserved(Value), Running, Complete(ReplayResult) }
@@ -333,6 +361,22 @@ mod unix {
             drop(entries);
             if let Some(args) = owned_args {
                 drop(status);
+                struct RunningGuard {
+                    entry: Arc<ReplayEntry>,
+                    completed: bool,
+                }
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            *self.entry.status.lock().unwrap_or_else(|e| e.into_inner()) =
+                                ReplayStatus::Complete(Err(
+                                    "Private IPC command failed unexpectedly. Refresh state before retrying.".into(),
+                                ));
+                            self.entry.changed.notify_all();
+                        }
+                    }
+                }
+                let mut guard = RunningGuard { entry: entry.clone(), completed: false };
                 // Move sensitive inputs out of the receipt; completed receipts
                 // retain only the result, never a second copy of arguments.
                 let result = dispatch(&entry.method, args);
@@ -340,6 +384,7 @@ mod unix {
                     Err("Private IPC command completed but its replay receipt is too large. Refresh state before retrying.".into())
                 } else { result.clone() };
                 *entry.status.lock().unwrap_or_else(|e| e.into_inner()) = ReplayStatus::Complete(cached);
+                guard.completed = true;
                 entry.changed.notify_all();
                 return result;
             }
@@ -545,7 +590,17 @@ mod unix {
             )?;
             let mut heartbeat = Instant::now();
             while !state.stopping.load(Ordering::Acquire) {
-                let changed = changes.try_recv().is_ok();
+                let remaining = Duration::from_secs(2).saturating_sub(heartbeat.elapsed());
+                let changed = match wait_for_change(&changes, remaining.min(Duration::from_millis(250))) {
+                    Some(Ok(())) => {
+                        // One wake represents the current state, so coalesce queued wakes.
+                        while changes.try_recv().is_ok() {}
+                        true
+                    }
+                    Some(Err(_)) => break,
+                    None => false,
+                };
+                if state.stopping.load(Ordering::Acquire) { break; }
                 if changed || heartbeat.elapsed() >= Duration::from_secs(2) {
                     write_frame(
                         &mut stream,
@@ -556,7 +611,6 @@ mod unix {
                     )?;
                     heartbeat = Instant::now();
                 }
-                thread::sleep(Duration::from_millis(25));
             }
             return Ok(());
         }
@@ -856,6 +910,20 @@ mod unix {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn change_wait_handles_timeout_wakeup_and_disconnect() {
+            let (sender, receiver) = async_channel::bounded(1);
+            assert!(wait_for_change(&receiver, Duration::ZERO).is_none());
+            let worker = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                sender.send_blocking(()).unwrap();
+            });
+            assert!(matches!(wait_for_change(&receiver, Duration::from_secs(1)), Some(Ok(()))));
+            worker.join().unwrap();
+            assert!(matches!(wait_for_change(&receiver, Duration::from_secs(1)), Some(Err(_))));
+        }
+
         #[test]
         fn pairing_workspace_reads_compact_feed_and_recovers_without_replay_receipts() {
             let root = std::env::temp_dir().join(format!("gpui-pairing-workspace-{}", uuid::Uuid::new_v4()));
@@ -1042,6 +1110,24 @@ mod unix {
             assert_eq!(receipts.execute(&ticket, |_, _| Err("semantic validation error".into())).unwrap_err(), "semantic validation error");
             assert_eq!(receipts.execute(&ticket, |_, _| panic!("semantic failure must be cached")).unwrap_err(), "semantic validation error");
             assert!(receipts.reserve("execute_replay".into(), Value::Null).is_err());
+            assert!(receipts.0.lock().unwrap().len() <= REPLAY_LIMIT);
+        }
+        #[test]
+        fn replay_panic_completes_receipt_and_does_not_leak_running_slot() {
+            let receipts = ReplayReceipts::default();
+            let ticket = receipts.reserve("fixture".into(), Value::Null).unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = receipts.execute(&ticket, |_, _| panic!("boom"));
+            }));
+            assert!(panicked.is_err());
+            // Re-executing must immediately return the completed failure rather than
+            // blocking for 360s on a leaked ReplayStatus::Running entry.
+            let retry = receipts.execute(&ticket, |_, _| panic!("must not dispatch again"));
+            assert!(retry.is_err());
+            // And the completed entry must be evictable once capacity fills.
+            for _ in 0..REPLAY_LIMIT {
+                receipts.reserve("fixture".into(), Value::Null).unwrap();
+            }
             assert!(receipts.0.lock().unwrap().len() <= REPLAY_LIMIT);
         }
         #[test]

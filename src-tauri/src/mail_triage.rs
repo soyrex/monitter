@@ -398,13 +398,15 @@ impl crate::Service {
                 .find(|batch| batch.id == batch_id && batch.task_id == task_id)
                 .cloned().ok_or("Mail batch no longer exists.")?;
             let account_id = self.native_mail_account_id(task_id, &batch)?;
-            for message_id in mark_read {
-                let latest = self.committed_data()?.snapshot.mail_batches.iter()
-                    .find(|current| current.id == batch_id && current.task_id == task_id)
-                    .map(|current| current.sync_count == revision && current.native_account_id.as_deref() == Some(account_id.as_str()))
-                    .unwrap_or(false);
-                if !latest { break; }
-                if let Err(error) = self.mail.native_mark_read(&task.agent_id, &account_id, &message_id) {
+            let latest = self.committed_data()?.snapshot.mail_batches.iter()
+                .find(|current| current.id == batch_id && current.task_id == task_id)
+                .map(|current| current.sync_count == revision && current.native_account_id.as_deref() == Some(account_id.as_str()))
+                .unwrap_or(false);
+            if latest {
+                // One batched provider call instead of one HTTP round trip
+                // per message. A provider failure stays visible in the
+                // event stream; subsequent refreshes retry.
+                if let Err(error) = self.mail.native_mark_read_batch(&task.agent_id, &account_id, &mark_read) {
                     let safe = safe_jev_error(&error);
                     let _ = self.mutate(Some(task_id.into()), |snapshot| {
                         snapshot.events.push(Arc::new(crate::model::RunEvent { id: id(), task_id: task_id.into(), kind: "mail".into(), title: "Gmail mark-read failed".into(), detail: safe.clone().into(), created_at: crate::model::now() }));
@@ -415,7 +417,6 @@ impl crate::Service {
         }
         Ok(())
     }
-
     fn cache_mail_detail(
         &self,
         caller_task: &str,
@@ -2261,6 +2262,155 @@ mod tests {
             .contains(secret_body));
         reopened.cleanup();
         drop(reopened);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finish_jev_enrichment_batches_mark_read_and_skips_stale_revisions() {
+        let root = std::env::temp_dir().join(format!("monitter-mail-batch-mark-read-{}", id()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service
+            .create_task(crate::CreateTaskInput {
+                agent_id,
+                title: "Mail batch mark read test".into(),
+                native_session_id: None,
+                parent_task_id: None,
+                channel_id: None,
+                project_id: None,
+                cwd: None,
+                model_settings: None,
+                sandbox: None,
+            })
+            .unwrap();
+        let native_account_id = id();
+        service
+            .mail
+            .seed_test_account(
+                crate::mail::MailAccount {
+                    id: native_account_id.clone(),
+                    provider: "gmail".into(),
+                    email: "alex@example.com".into(),
+                    label: "Work Gmail".into(),
+                    agent_ids: vec![task.agent_id.clone()],
+                    connected_at: 1,
+                },
+                "test-refresh".into(),
+            )
+            .unwrap();
+
+        // Three distinct automated messages share one batch.
+        let mut source = input();
+        let mut messages = Vec::new();
+        for provider_message_id in ["m-1", "m-2", "m-3"] {
+            let mut message = source.messages[0].clone();
+            message.provider_message_id = provider_message_id.into();
+            messages.push(message);
+        }
+        source.messages = messages;
+        let classifications = source
+            .messages
+            .iter()
+            .map(|_| MailClassification {
+                importance: MailImportance::Low,
+                intent: MailIntent::Information,
+                reply_required: MailReplyState::No,
+                suggested_owner: MailOwner::Unclear,
+                suggested_action: MailSuggestedAction::Archive,
+                confidence: 95,
+                metrics: MailClassificationMetrics {
+                    importance_confidence: 95,
+                    intent_confidence: 95,
+                    reply_confidence: 95,
+                    owner_confidence: 95,
+                    action_confidence: 95,
+                },
+                inbox_fit: Some(MailInboxFit {
+                    work_related: 5,
+                    requires_my_action: 0,
+                    excluded_bulk_or_automated: 100,
+                }),
+            })
+            .collect::<Vec<_>>();
+        let evidence = ClassifierEvidence {
+            provider: "TypeSafe".into(),
+            model: "jev-test".into(),
+            model_version: None,
+            latency_ms: 900,
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cost_usd: None,
+        };
+        let mut batch = build_batch(
+            &task.id,
+            "mail-batch-marker",
+            source.clone(),
+            42,
+            classifications.clone(),
+            MailClassifierTrace {
+                mode: "mock".into(),
+                provider: "local".into(),
+                model: "deterministic".into(),
+                latency_ms: 0,
+                input_tokens: None,
+                output_tokens: None,
+                cost_microusd: None,
+                fallback_reason: Some("test".into()),
+            },
+        );
+        batch.native_account_id = Some(native_account_id);
+        let batch_id = batch.id.clone();
+        let batch_sync_count = batch.sync_count;
+        service
+            .mutate(None, |snapshot| {
+                snapshot.mail_batches.push(batch);
+                Ok(())
+            })
+            .unwrap();
+        let mark_read_failures = |service: &crate::Service| {
+            service
+                .snapshot()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|event| event.title == "Gmail mark-read failed")
+                .count()
+        };
+
+        // A stale revision is discarded and never reaches the mailbox.
+        service
+            .finish_jev_enrichment(
+                &task.id,
+                &batch_id,
+                batch_sync_count + 1,
+                &source,
+                Ok((classifications.clone(), evidence.clone())),
+            )
+            .unwrap();
+        assert_eq!(
+            mark_read_failures(&service),
+            0,
+            "a stale revision must not mark any mail read"
+        );
+
+        // The current revision marks all three messages read with one batched
+        // provider call, so the failure is reported exactly once.
+        service
+            .finish_jev_enrichment(
+                &task.id,
+                &batch_id,
+                batch_sync_count,
+                &source,
+                Ok((classifications, evidence)),
+            )
+            .unwrap();
+        assert_eq!(
+            mark_read_failures(&service),
+            1,
+            "one batched mark-read call must produce one failure event"
+        );
+        service.cleanup();
+        drop(service);
         let _ = fs::remove_dir_all(root);
     }
 

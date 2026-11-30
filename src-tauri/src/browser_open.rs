@@ -41,7 +41,7 @@ impl Service {
         if request_id.trim().is_empty() || request_id.len() > 128 || request_id.chars().any(char::is_control) { return Err("browser_open request_id must be 1-128 bytes without control characters.".into()); }
         let title = title.map(str::trim).map(str::to_owned);
         if title.as_ref().is_some_and(|v| v.is_empty() || v.len() > 240 || v.chars().any(char::is_control)) { return Err("browser_open title must be 1-240 bytes without control characters.".into()); }
-        let local = target.trim().starts_with('/') || tauri::Url::parse(target.trim()).is_ok_and(|url| url.scheme() == "file");
+        let local = target.trim().starts_with('/') || url::Url::parse(target.trim()).is_ok_and(|url| url.scheme() == "file");
         if local {
             let data = self.data.lock().map_err(|_| "Monitter state lock failed.")?;
             if !data.snapshot.hosts.iter().any(|h| h.id == task.host_id && h.kind == "local") { return Err("Remote tasks must supply an HTTP(S) URL; their filesystem paths are not local desktop files.".into()); }

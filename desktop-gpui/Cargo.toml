@@ -28,7 +28,7 @@ gpui-kit = { version = "=0.7.0", features = [
 gpui-wry = { path = "vendor/gpui-wry" }
 wry = "=0.55.1"
 url = "2"
-monitter = { path = "../src-tauri", features = ["experimental-gpui"] }
+monitter = { path = "../src-tauri", default-features = false, features = ["experimental-gpui"] }
 serde_json = "1"
 qrcode = { version = "=0.14.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -95,3 +95,10 @@ opt-level = 2
 
 [profile.dev.package.taffy]
 opt-level = 3
+
+# Enable thin-LTO and symbol stripping for packaged GPUI desktop/server
+# binaries while preserving unwind support for catch_unwind / IPC drop guards.
+[profile.release]
+codegen-units = 16
+lto = "thin"
+strip = true

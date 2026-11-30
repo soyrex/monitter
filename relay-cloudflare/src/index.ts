@@ -29,8 +29,11 @@ const HEARTBEAT_PONG = '{"type":"pong"}';
 const HEARTBEAT_LEASE_MS = 45_000;
 // The DO only owns the rendezvous deadline. The encrypted protocol owns approval.
 const PAIRING_TTL_MS = 5 * 60_000;
+const PERSISTENT_INACTIVITY_TTL_MS = 30 * 24 * 60 * 60_000;
 const PAIRING_REQUEST_BYTES = 4 * 1024;
-const PAIRING_LIMIT = 1_000;
+const EPHEMERAL_PAIRING_LIMIT = 1_000;
+const PERSISTENT_PAIRING_LIMIT = 10_000;
+const PERSISTENT_PER_KEY_LIMIT = 16;
 const PAIRING_POST_LIMIT = 5;
 const PAIRING_LOOKUP_LIMIT = 10;
 const PAIRING_GLOBAL_POST_LIMIT = 100;
@@ -356,7 +359,7 @@ export class RelayRoom extends DurableObject<Env> {
   }
 }
 
-type PairingRow = { code: string; invitation: string; expires_at: number; revocation_token: string; persistent: number };
+type PairingRow = { code: string; invitation: string; expires_at: number; revocation_token: string; persistent: number; owner_key: string };
 
 export class PairingRegistry extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -374,9 +377,17 @@ export class PairingRegistry extends DurableObject<Env> {
         count INTEGER NOT NULL
       );
     `);
-    // Existing reservations remain single-use; adding the opt-in flag is additive.
+    // Existing reservations remain single-use; adding the opt-in flag and owner
+    // key is additive, and legacy persistent rows receive an inactivity deadline.
     const columns = this.ctx.storage.sql.exec<{name: string}>('PRAGMA table_info(pairings)').toArray();
     if (!columns.some(column => column.name === 'persistent')) this.ctx.storage.sql.exec('ALTER TABLE pairings ADD COLUMN persistent INTEGER NOT NULL DEFAULT 0');
+    if (!columns.some(column => column.name === 'owner_key')) this.ctx.storage.sql.exec("ALTER TABLE pairings ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''");
+    this.ctx.storage.sql.exec('UPDATE pairings SET expires_at = ? WHERE persistent = 1 AND expires_at <= 0', Date.now() + PERSISTENT_INACTIVITY_TTL_MS);
+    this.ctx.storage.sql.exec(`
+      CREATE INDEX IF NOT EXISTS pairings_expiry ON pairings(persistent, expires_at);
+      CREATE INDEX IF NOT EXISTS pairings_owner ON pairings(persistent, owner_key);
+      CREATE INDEX IF NOT EXISTS pairings_token ON pairings(persistent, revocation_token);
+    `);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -388,11 +399,15 @@ export class PairingRegistry extends DurableObject<Env> {
     const category = post ? 'post' : 'lookup';
     const limit = post ? PAIRING_POST_LIMIT : PAIRING_LOOKUP_LIMIT;
     if (!this.consumeRate(`${category}:global`, post ? PAIRING_GLOBAL_POST_LIMIT : PAIRING_GLOBAL_LOOKUP_LIMIT) || !this.consumeRate(`${category}:${key}`, limit)) return response(429, 'Too many pairing requests.');
-    if (post) return this.create(request);
+    if (post) return this.create(request, key);
     if (request.method === 'GET' && code) return this.claim(request, code);
     if (request.method === 'DELETE' && code) return this.revoke(request, code);
     if (request.method === 'PUT' && code) return this.renew(request, code);
     return response(404, 'Not found.');
+  }
+
+  private pruneExpired(now: number): void {
+    this.ctx.storage.sql.exec('DELETE FROM pairings WHERE expires_at > 0 AND expires_at <= ?', now);
   }
 
   private consumeRate(key: string, limit: number): boolean {
@@ -409,7 +424,7 @@ export class PairingRegistry extends DurableObject<Env> {
     return true;
   }
 
-  private async create(request: Request): Promise<Response> {
+  private async create(request: Request, ownerKey: string): Promise<Response> {
     const body = await readBoundedText(request, PAIRING_REQUEST_BYTES);
     if (body === null) return response(413, 'Invitation too large.');
     let parsed: unknown;
@@ -426,25 +441,33 @@ export class PairingRegistry extends DurableObject<Env> {
     const managementToken = authorization?.startsWith('Bearer ') ? authorization.slice(7) : '';
     if (persistent && (!BASE64URL.test(managementToken) || managementToken.length !== 43)) return response(400, 'A persistent pairing management token is required.');
     const invitation = JSON.stringify((parsed as { invitation: Invitation }).invitation);
+    const now = Date.now();
+    this.pruneExpired(now);
     if (persistent) {
       // The client persists its management token before POST. A lost response
       // can therefore recover the same locator instead of leaking a reservation.
-      const existing = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent FROM pairings WHERE persistent = 1 AND revocation_token = ?', managementToken).toArray()[0];
+      const existing = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent, owner_key FROM pairings WHERE persistent = 1 AND revocation_token = ?', managementToken).toArray()[0];
       if (existing) {
-        this.ctx.storage.sql.exec('UPDATE pairings SET invitation = ? WHERE code = ?', invitation, existing.code);
+        this.ctx.storage.sql.exec("UPDATE pairings SET invitation = ?, expires_at = ?, owner_key = CASE WHEN owner_key = '' THEN ? ELSE owner_key END WHERE code = ?", invitation, now + PERSISTENT_INACTIVITY_TTL_MS, ownerKey, existing.code);
+        await this.scheduleExpiryAlarm();
         return Response.json({ code: existing.code, expiresAt: null, persistent: true, revocationToken: managementToken });
       }
+      // Persistent pairings have an independent quota and per-source limit so
+      // they cannot exhaust ephemeral one-time rendezvous capacity.
+      const persistentActive = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM pairings WHERE persistent = 1').one().count;
+      if (persistentActive >= PERSISTENT_PAIRING_LIMIT) return response(503, 'Pairing capacity reached.');
+      const ownerActive = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM pairings WHERE persistent = 1 AND owner_key = ?', ownerKey).one().count;
+      if (ownerActive >= PERSISTENT_PER_KEY_LIMIT) return response(429, 'Too many persistent pairings.');
+    } else {
+      const ephemeralActive = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM pairings WHERE persistent = 0').one().count;
+      if (ephemeralActive >= EPHEMERAL_PAIRING_LIMIT) return response(503, 'Pairing capacity reached.');
     }
-    const now = Date.now();
-    this.ctx.storage.sql.exec('DELETE FROM pairings WHERE persistent = 0 AND expires_at <= ?', now);
-    const active = this.ctx.storage.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM pairings').one().count;
-    if (active >= PAIRING_LIMIT) return response(503, 'Pairing capacity reached.');
     const token = persistent ? managementToken : bytesToBase64url(crypto.getRandomValues(new Uint8Array(32)));
-    const expiresAt = persistent ? 0 : now + PAIRING_TTL_MS;
+    const expiresAt = now + (persistent ? PERSISTENT_INACTIVITY_TTL_MS : PAIRING_TTL_MS);
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const code = randomDigits();
       try {
-        this.ctx.storage.sql.exec('INSERT INTO pairings (code, invitation, expires_at, revocation_token, persistent) VALUES (?, ?, ?, ?, ?)', code, invitation, expiresAt, token, persistent ? 1 : 0);
+        this.ctx.storage.sql.exec('INSERT INTO pairings (code, invitation, expires_at, revocation_token, persistent, owner_key) VALUES (?, ?, ?, ?, ?, ?)', code, invitation, expiresAt, token, persistent ? 1 : 0, persistent ? ownerKey : '');
         await this.scheduleExpiryAlarm();
         return Response.json(persistent ? { code, expiresAt: null, persistent: true, revocationToken: token } : { code, expiresAt, revocationToken: token }, { status: 201 });
       } catch { /* A random code collision is retried without exposing data. */ }
@@ -454,15 +477,22 @@ export class PairingRegistry extends DurableObject<Env> {
 
   private async claim(request: Request, code: string): Promise<Response> {
     if ((request.headers.get('Content-Length') && request.headers.get('Content-Length') !== '0') || request.body) return response(400, 'Claim requests cannot have a body.');
-    const row = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent FROM pairings WHERE code = ?', code).toArray()[0];
+    const row = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent, owner_key FROM pairings WHERE code = ?', code).toArray()[0];
     if (!row) return response(404, 'Pairing not found.');
-    if (!row.persistent && row.expires_at <= Date.now()) {
+    const now = Date.now();
+    if (row.expires_at > 0 && row.expires_at <= now) {
       this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+      await this.scheduleExpiryAlarm();
       return response(404, 'Pairing not found.');
     }
     // Legacy claims are consumed synchronously. Opted-in persistent locators
     // reveal only the public invitation; desktop approval still grants access.
-    if (!row.persistent) this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+    if (!row.persistent) {
+      this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+    } else {
+      this.ctx.storage.sql.exec('UPDATE pairings SET expires_at = ? WHERE code = ?', now + PERSISTENT_INACTIVITY_TTL_MS, code);
+    }
+    await this.scheduleExpiryAlarm();
     return Response.json(row.persistent ? { invitation: JSON.parse(row.invitation), expiresAt: null, persistent: true } : { invitation: JSON.parse(row.invitation), expiresAt: row.expires_at });
   }
 
@@ -470,12 +500,17 @@ export class PairingRegistry extends DurableObject<Env> {
     const authorization = request.headers.get('Authorization');
     const token = authorization?.startsWith('Bearer ') ? authorization.slice(7) : '';
     if (!BASE64URL.test(token) || token.length !== 43) return response(404, 'Pairing not found.');
-    const row = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent FROM pairings WHERE code = ?', code).toArray()[0];
-    if (!row || (!row.persistent && row.expires_at <= Date.now()) || row.revocation_token !== token) {
-      if (row && !row.persistent && row.expires_at <= Date.now()) this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+    const row = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent, owner_key FROM pairings WHERE code = ?', code).toArray()[0];
+    const now = Date.now();
+    if (!row || (row.expires_at > 0 && row.expires_at <= now) || row.revocation_token !== token) {
+      if (row && row.expires_at > 0 && row.expires_at <= now) {
+        this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+        await this.scheduleExpiryAlarm();
+      }
       return response(404, 'Pairing not found.');
     }
     this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+    await this.scheduleExpiryAlarm();
     return response(204);
   }
 
@@ -492,19 +527,27 @@ export class PairingRegistry extends DurableObject<Env> {
     const expectedRelay = request.headers.get('X-Monitter-Expected-Relay');
     if (!(expectedRelay?.startsWith('wss:') ? validInvitation(candidate, expectedRelay) : validLocalInvitation(candidate))) return response(400, 'Invalid invitation.');
     // No await between authority check and update: revoke/renew cannot interleave.
-    const row = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent FROM pairings WHERE code = ?', code).toArray()[0];
-    if (!row || !row.persistent || row.revocation_token !== token) return response(404, 'Pairing not found.');
-    this.ctx.storage.sql.exec('UPDATE pairings SET invitation = ? WHERE code = ?', JSON.stringify(candidate), code);
+    const row = this.ctx.storage.sql.exec<PairingRow>('SELECT code, invitation, expires_at, revocation_token, persistent, owner_key FROM pairings WHERE code = ?', code).toArray()[0];
+    const now = Date.now();
+    if (!row || !row.persistent || (row.expires_at > 0 && row.expires_at <= now) || row.revocation_token !== token) {
+      if (row && row.expires_at > 0 && row.expires_at <= now) {
+        this.ctx.storage.sql.exec('DELETE FROM pairings WHERE code = ?', code);
+        await this.scheduleExpiryAlarm();
+      }
+      return response(404, 'Pairing not found.');
+    }
+    this.ctx.storage.sql.exec('UPDATE pairings SET invitation = ?, expires_at = ? WHERE code = ?', JSON.stringify(candidate), now + PERSISTENT_INACTIVITY_TTL_MS, code);
+    await this.scheduleExpiryAlarm();
     return Response.json({ code, expiresAt: null, persistent: true, revocationToken: token });
   }
 
   async alarm(): Promise<void> {
-    this.ctx.storage.sql.exec('DELETE FROM pairings WHERE persistent = 0 AND expires_at <= ?', Date.now());
+    this.pruneExpired(Date.now());
     await this.scheduleExpiryAlarm();
   }
 
   private async scheduleExpiryAlarm(): Promise<void> {
-    const row = this.ctx.storage.sql.exec<{ expires_at: number }>('SELECT expires_at FROM pairings WHERE persistent = 0 ORDER BY expires_at LIMIT 1').toArray()[0];
+    const row = this.ctx.storage.sql.exec<{ expires_at: number }>('SELECT expires_at FROM pairings WHERE expires_at > 0 ORDER BY expires_at LIMIT 1').toArray()[0];
     if (row) await this.ctx.storage.setAlarm(row.expires_at);
     else await this.ctx.storage.deleteAlarm();
   }

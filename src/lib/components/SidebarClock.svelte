@@ -128,11 +128,24 @@
     } catch { /* Keep the expanded default when local storage is unavailable. */ }
 
     void updateMetrics();
-    const clockTimer = window.setInterval(() => { now = new Date(); }, 1_000);
-    const metricsTimer = window.setInterval(() => { void updateMetrics(); }, 2_000);
+    const clockTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      now = new Date();
+    }, 1_000);
+    const metricsTimer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void updateMetrics();
+    }, 2_000);
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+      now = new Date();
+      void updateMetrics();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.clearInterval(clockTimer);
       window.clearInterval(metricsTimer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   });
 

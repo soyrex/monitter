@@ -453,17 +453,74 @@ async function getChannelMessages(channelId: string, beforeId?: string, limit?: 
   const commands = await getCommandCapabilities();
   if (!commands?.has('get_channel_messages')) throw new Error('Earlier channel history is unavailable on this desktop version.');
   if (!cachedSnapshot || !cachedRevision) await getCachedSnapshot();
-  let page = await invokeChannelMessages(channelId, beforeId, limit);
-  if (page.channelId !== channelId) throw new Error('Monitter returned channel history for a different channel.');
-  if (page.revision !== cachedRevision) {
-    await getCachedSnapshot();
-    page = await invokeChannelMessages(channelId, beforeId, limit);
+  if (!commands.has('get_ui_delta')) {
+    let page = await invokeChannelMessages(channelId, beforeId, limit);
     if (page.channelId !== channelId) throw new Error('Monitter returned channel history for a different channel.');
-    if (page.revision !== cachedRevision) throw new Error('Channel history changed while loading. Please try again.');
+    if (page.revision !== cachedRevision) {
+      await getCachedSnapshot();
+      page = await invokeChannelMessages(channelId, beforeId, limit);
+      if (page.channelId !== channelId) throw new Error('Monitter returned channel history for a different channel.');
+      if (page.revision !== cachedRevision) throw new Error('Channel history changed while loading. Please try again.');
+    }
+    if (cachedSnapshot) cachedSnapshot = mergeChannelMessagesPage(cachedSnapshot, page);
+    scheduleSnapshotRefresh();
+    return page;
   }
-  if (cachedSnapshot) cachedSnapshot = mergeChannelMessagesPage(cachedSnapshot, page);
-  scheduleSnapshotRefresh();
-  return page;
+  return withSnapshotCache(async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const base = cachedSnapshot, revision = cachedRevision;
+      const page = await invokeChannelMessages(channelId, beforeId, limit);
+      if (page.channelId !== channelId) throw new Error('Monitter returned channel history for a different channel.');
+      if (cachedSnapshot !== base || cachedRevision !== revision) continue;
+      if (page.revision === revision && base) {
+        cachedSnapshot = mergeChannelMessagesPage(base, page);
+        scheduleSnapshotRefresh();
+        return page;
+      }
+      if (!commands.has('get_ui_delta') || !base || !revision) break;
+      // Global activity advances the workspace revision even when this channel is
+      // unchanged. Stage the page, then replay a delta requested AFTER the page
+      // so newer edits and removals win. Never publish the intermediate cache.
+      const response = await invokeUiDelta(revision);
+      if (cachedSnapshot !== base || cachedRevision !== revision) continue;
+      const hadChannel = base.channels.some(item => item.id === channelId);
+      const staged = hadChannel ? mergeChannelMessagesPage(base, page) : base;
+      const applied = applyUiDelta(staged, revision, response);
+      if (applied.kind === 'gap') {
+        const reset = applyUiDelta(null, undefined, await invokeUiDelta());
+        if (reset.kind === 'snapshot') {
+          cachedSnapshot = reset.snapshot;
+          cachedRevision = reset.revision;
+        }
+        continue;
+      }
+      cachedSnapshot = applied.snapshot;
+      cachedRevision = applied.revision;
+      // A reset (or a delta that did not retain this channel's staged rows) has
+      // no journal proving whether a paged row was removed. Keep the authoritative
+      // snapshot and request a fresh page from that base.
+      const change = response.delta?.channelMessageChanges?.find(item => item.channelId === channelId);
+      const preserved = hadChannel && (
+        applied.kind === 'unchanged'
+        || (change ? !change.reset : (response.delta?.retainedChannelIds.includes(channelId) ?? false))
+      );
+      if (applied.kind === 'snapshot' || !preserved) continue;
+      const channel = applied.snapshot.channels.find(item => item.id === channelId);
+      if (!channel) return { ...page, revision: applied.revision, messages: [], nextBeforeId: null };
+      const current = new Map(channel.messages.map(message => [message.id, message]));
+      const reconciled = { ...page, revision: applied.revision, messages: page.messages.flatMap(message => {
+        const row = current.get(message.id);
+        return row ? [row] : [];
+      }) };
+      // A deleted whole page is not the end of older history. Re-read from
+      // the same requested boundary instead of losing the remaining cursor.
+      if (page.nextBeforeId && reconciled.messages.length === 0) continue;
+      if (reconciled.nextBeforeId) reconciled.nextBeforeId = reconciled.messages[0]?.id ?? null;
+      scheduleSnapshotRefresh();
+      return reconciled;
+    }
+    throw new Error('Channel history changed while loading. Please try again.');
+  });
 }
 
 function scheduleSnapshotRefresh() {
@@ -634,8 +691,20 @@ const nativeBridge: MonitterBridge = {
       const unlisten = await listen("monitter:changed", changed);
       return () => { changedSubscribers.delete(handler); unlisten(); };
     }
-    const timer = setInterval(changed, 1500);
-    return () => { changedSubscribers.delete(handler); clearInterval(timer); };
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      changed();
+    }, 1500);
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+      changed();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      changedSubscribers.delete(handler);
+      clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   },
 };
 

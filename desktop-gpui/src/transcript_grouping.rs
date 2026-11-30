@@ -48,21 +48,134 @@ impl EventTitle for Value {
 }
 
 fn parse_detail(detail: &str) -> Option<Value> {
-    let mut current = detail.trim().to_owned();
-    // Some harness adapters retain the provider payload as a JSON string
-    // inside the event JSON. Unwrap up to 2 transport layers so the
-    // projection can recognise the activity type.
-    for _ in 0..3 {
+    ParsedDetail::parse(detail).into_value()
+}
+
+#[cfg(test)]
+thread_local! {
+    static DETAIL_PARSES: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+/// One decode of an event `detail` string.
+#[derive(Debug, Default)]
+struct ParsedDetail {
+    /// The trimmed detail string was empty.
+    blank: bool,
+    /// Single-layer decode, as used by reasoning summaries.
+    first: Option<Value>,
+    /// Decode of the transport layers; only set when `first` is a JSON string.
+    unboxed: Option<Value>,
+}
+
+impl ParsedDetail {
+    fn parse(detail: &str) -> Self {
+        #[cfg(test)]
+        DETAIL_PARSES.with(|count| count.set(count.get() + 1));
+        let trimmed = detail.trim();
+        if trimmed.is_empty() {
+            return Self { blank: true, ..Self::default() };
+        }
+        let first = serde_json::from_str::<Value>(trimmed).ok();
+        // Some harness adapters retain the provider payload as a JSON string
+        // inside the event JSON. Unwrap up to 2 transport layers so the
+        // projection can recognise the activity type.
+        let unboxed = match &first {
+            Some(Value::String(boxed)) => unbox_detail(boxed, 2),
+            _ => None,
+        };
+        Self { blank: false, first, unboxed }
+    }
+
+    fn from_value(value: Value) -> Self {
+        Self { blank: false, first: Some(value), unboxed: None }
+    }
+
+    /// The payload after transport layers have been removed.
+    fn value(&self) -> Option<&Value> {
+        match &self.first {
+            Some(Value::String(_)) => self.unboxed.as_ref(),
+            other => other.as_ref(),
+        }
+    }
+
+    fn into_value(self) -> Option<Value> {
+        match self.first {
+            Some(Value::String(_)) => self.unboxed,
+            other => other,
+        }
+    }
+}
+
+fn unbox_detail(boxed: &str, layers: usize) -> Option<Value> {
+    let mut current = boxed.trim().to_owned();
+    for _ in 0..layers {
         if current.is_empty() {
             return None;
         }
         match serde_json::from_str::<Value>(&current) {
-            Ok(Value::String(boxed)) => current = boxed.trim().to_owned(),
+            Ok(Value::String(next)) => current = next.trim().to_owned(),
             Ok(value) => return Some(value),
             Err(_) => return None,
         }
     }
     None
+}
+
+/// Per-projection-pass memo so every event `detail` is decoded at most once.
+/// Each entry retains its event `Rc`, so a keyed address cannot be reused by
+/// another allocation (or mutated in place) while the cache is alive.
+#[derive(Default)]
+struct DetailCache {
+    entries: RefCell<HashMap<*const Value, (Rc<Value>, Rc<ParsedDetail>)>>,
+}
+
+impl DetailCache {
+    fn get(&self, event: &Rc<Value>) -> Rc<ParsedDetail> {
+        let key = Rc::as_ptr(event);
+        if let Some((_, parsed)) = self.entries.borrow().get(&key) {
+            return parsed.clone();
+        }
+        let detail = field_opt(event, "detail").unwrap_or_default();
+        let parsed = Rc::new(ParsedDetail::parse(detail));
+        self.insert(event, parsed.clone());
+        parsed
+    }
+
+    fn insert(&self, event: &Rc<Value>, parsed: Rc<ParsedDetail>) {
+        self.entries
+            .borrow_mut()
+            .insert(Rc::as_ptr(event), (event.clone(), parsed));
+    }
+
+    /// Carry a decode over to a rewritten row whose `detail` is unchanged.
+    fn alias(&self, source: &Rc<Value>, target: &Rc<Value>) {
+        let parsed = self.get(source);
+        self.insert(target, parsed);
+    }
+
+    fn is_context_compaction(&self, event: &Rc<Value>) -> bool {
+        has_compaction_title(event) || is_compaction_detail(self.get(event).value())
+    }
+
+    fn compaction_id(&self, event: &Rc<Value>) -> Option<String> {
+        context_compaction_id_with_detail(event, self.get(event).value())
+    }
+
+    fn compaction_turn(&self, event: &Rc<Value>) -> Option<String> {
+        context_compaction_turn_with_detail(self.get(event).value())
+    }
+
+    fn compaction_phase(&self, event: &Rc<Value>) -> Option<String> {
+        context_compaction_phase_with_detail(self.get(event).value())
+    }
+
+    fn acp_update(&self, event: &Rc<Value>) -> Option<Value> {
+        acp_update_with_detail(self.get(event).value())
+    }
+
+    fn tool_identity(&self, event: &Rc<Value>) -> String {
+        tool_identity_with_detail(event, self.get(event).value())
+    }
 }
 
 /// Native collaboration items are kept distinct from Monitter-routed delegations.
@@ -81,14 +194,17 @@ pub struct NativeSubagentActivity {
     pub reasoning_effort: Option<String>,
 }
 
-fn native_subagent_activity(event: &Value) -> Option<NativeSubagentActivity> {
+fn native_subagent_activity(
+    event: &Rc<Value>,
+    details: &DetailCache,
+) -> Option<NativeSubagentActivity> {
     let kind = field(event, "kind");
     if kind != "tool" && kind != "subagent" {
         return None;
     }
-    let detail = field(event, "detail");
-    let parsed = parse_detail(&detail)?;
-    let record = as_record(&parsed)?;
+    let detail = details.get(event);
+    let parsed = detail.value()?;
+    let record = as_record(parsed)?;
     let activity = match record.get("activity").and_then(as_record) {
         Some(activity) => Value::Object(activity.clone()),
         None => parsed.clone(),
@@ -166,8 +282,11 @@ fn native_subagent_activity(event: &Value) -> Option<NativeSubagentActivity> {
 }
 
 fn acp_update(event: &Value) -> Option<Value> {
-    let parsed = parse_detail(&field(event, "detail"))?;
-    let record = as_record(&parsed)?;
+    acp_update_with_detail(parse_detail(&field(event, "detail")).as_ref())
+}
+
+fn acp_update_with_detail(parsed: Option<&Value>) -> Option<Value> {
+    let record = as_record(parsed?)?;
     let update = record.get("update")?.clone();
     let update_record = as_record(&update)?;
     let session_update = update_record
@@ -182,7 +301,11 @@ fn acp_update(event: &Value) -> Option<Value> {
 }
 
 fn tool_identity(event: &Value) -> String {
-    if let Some(update) = acp_update(event) {
+    tool_identity_with_detail(event, parse_detail(&field(event, "detail")).as_ref())
+}
+
+fn tool_identity_with_detail(event: &Value, parsed: Option<&Value>) -> String {
+    if let Some(update) = acp_update_with_detail(parsed) {
         if let Some(record) = as_record(&update) {
             let session_update = record
                 .get("sessionUpdate")
@@ -215,8 +338,8 @@ fn tool_identity(event: &Value) -> String {
         title_lower.as_str(),
         "tool activity" | "acp tool activity" | "tool result" | "tool" | "tool_result" | ""
     );
-    if let Some(detail) = parse_detail(&field(event, "detail")) {
-        if let Some(record) = as_record(&detail) {
+    if let Some(detail) = parsed {
+        if let Some(record) = as_record(detail) {
             if let Some(kind) = record.get("type").and_then(Value::as_str) {
                 let kind = normalize_tool_label(kind);
                 if matches!(
@@ -339,9 +462,11 @@ fn normalize_compaction_label(value: &str) -> String {
 }
 
 fn context_compaction_id(event: &Value) -> Option<String> {
-    let detail = parse_detail(&field(event, "detail"));
+    context_compaction_id_with_detail(event, parse_detail(&field(event, "detail")).as_ref())
+}
+
+fn context_compaction_id_with_detail(event: &Value, detail: Option<&Value>) -> Option<String> {
     let type_label = detail
-        .as_ref()
         .and_then(|value| as_record(value).and_then(|record| record.get("type")))
         .and_then(Value::as_str)
         .map(normalize_compaction_label)
@@ -350,7 +475,6 @@ fn context_compaction_id(event: &Value) -> Option<String> {
         return None;
     }
     let id = detail
-        .as_ref()
         .and_then(|value| as_record(value))
         .and_then(|record| record.get("id"))
         .and_then(Value::as_str)
@@ -360,14 +484,21 @@ fn context_compaction_id(event: &Value) -> Option<String> {
 }
 
 fn context_compaction_turn(event: &Value) -> Option<String> {
-    parse_detail(&field(event, "detail"))
+    context_compaction_turn_with_detail(parse_detail(&field(event, "detail")).as_ref())
+}
+
+fn context_compaction_turn_with_detail(detail: Option<&Value>) -> Option<String> {
+    detail
         .and_then(|detail| detail["monitterTurnId"].as_str().map(str::to_owned))
         .filter(|turn| !turn.trim().is_empty())
 }
 
 fn context_compaction_phase(event: &Value) -> Option<String> {
-    parse_detail(&field(event, "detail"))
-        .and_then(|detail| detail["monitterPhase"].as_str().map(str::to_owned))
+    context_compaction_phase_with_detail(parse_detail(&field(event, "detail")).as_ref())
+}
+
+fn context_compaction_phase_with_detail(detail: Option<&Value>) -> Option<String> {
+    detail.and_then(|detail| detail["monitterPhase"].as_str().map(str::to_owned))
 }
 
 /// Person and peer user inputs may start/steer a run. Local system notices
@@ -385,11 +516,16 @@ pub(crate) fn context_compaction_boundary_at(message: &Value) -> Option<i64> {
 }
 
 pub(crate) fn is_context_compaction(event: &Value) -> bool {
-    if normalize_compaction_label(&field(event, "title")) == "contextcompaction" {
-        return true;
-    }
-    parse_detail(&field(event, "detail"))
-        .as_ref()
+    has_compaction_title(event)
+        || is_compaction_detail(parse_detail(&field(event, "detail")).as_ref())
+}
+
+fn has_compaction_title(event: &Value) -> bool {
+    normalize_compaction_label(&field(event, "title")) == "contextcompaction"
+}
+
+fn is_compaction_detail(detail: Option<&Value>) -> bool {
+    detail
         .and_then(|value| as_record(value))
         .and_then(|record| record.get("type"))
         .and_then(Value::as_str)
@@ -497,20 +633,29 @@ fn extract_text(value: &Value, depth: usize) -> String {
     }
 }
 
-fn is_blank_reasoning(event: &Value) -> bool {
-    field(event, "kind") == "reasoning" && reasoning_summary(event).is_empty()
+/// Cached equivalent of `reasoning_summary(event).is_empty()` for reasoning rows.
+fn is_blank_reasoning(event: &Rc<Value>, details: &DetailCache) -> bool {
+    if field(event, "kind") != "reasoning" {
+        return false;
+    }
+    let parsed = details.get(event);
+    parsed.blank
+        || parsed
+            .first
+            .as_ref()
+            .is_some_and(|value| extract_text(value, 0).is_empty())
 }
 
 /// Codex app-server lifecycle echoes for conversation items are not tool work.
 /// Their completed counterparts are persisted as ordinary bubbles by the
 /// adapter; only a structured native item type is safe to hide here.
-fn is_native_message_transport_artifact(event: &Value) -> bool {
+fn is_native_message_transport_artifact(event: &Rc<Value>, details: &DetailCache) -> bool {
     if field(event, "kind") != "tool" {
         return false;
     }
-    let parsed = parse_detail(&field(event, "detail"));
+    let parsed = details.get(event);
     let detail_type = parsed
-        .as_ref()
+        .value()
         .and_then(|value| as_record(value))
         .and_then(|record| record.get("type"))
         .and_then(Value::as_str)
@@ -789,11 +934,11 @@ fn first_id(values: &[Rc<Value>]) -> String {
 }
 
 /// Coalesce native subagent start/completion envelopes that share an item id.
-fn coalesce_native_subagent(events: Vec<Rc<Value>>) -> Vec<Rc<Value>> {
+fn coalesce_native_subagent(events: Vec<Rc<Value>>, details: &DetailCache) -> Vec<Rc<Value>> {
     let mut result: Vec<Rc<Value>> = Vec::with_capacity(events.len());
     let mut positions: HashMap<String, usize> = HashMap::new();
     for event in events {
-        let activity = match native_subagent_activity(&event) {
+        let activity = match native_subagent_activity(&event, details) {
             Some(activity) => activity,
             None => {
                 result.push(event);
@@ -811,6 +956,7 @@ fn coalesce_native_subagent(events: Vec<Rc<Value>>) -> Vec<Rc<Value>> {
                 if let Some(existing) = result.get_mut(index) {
                     let prior_at = existing["createdAt"].as_i64().unwrap_or(0);
                     let prior_id = existing["id"].clone();
+                    let source = event.clone();
                     let mut next = event;
                     if let Some(map) = Rc::make_mut(&mut next).as_object_mut() {
                         map.insert("id".to_owned(), prior_id);
@@ -821,6 +967,7 @@ fn coalesce_native_subagent(events: Vec<Rc<Value>>) -> Vec<Rc<Value>> {
                         };
                         map.insert("createdAt".to_owned(), Value::Number(replacement_at.into()));
                     }
+                    details.alias(&source, &next);
                     *existing = next;
                 }
             }
@@ -833,9 +980,8 @@ fn coalesce_native_subagent(events: Vec<Rc<Value>>) -> Vec<Rc<Value>> {
     result
 }
 
-fn acp_tool_call_id(event: &Value) -> Option<String> {
-    let update = acp_update(event)?;
-    let record = as_record(&update)?;
+fn acp_tool_call_id(update: &Value) -> Option<String> {
+    let record = as_record(update)?;
     if record.get("sessionUpdate").and_then(Value::as_str) == Some("plan") {
         return Some("plan".to_owned());
     }
@@ -848,37 +994,66 @@ fn acp_tool_call_id(event: &Value) -> Option<String> {
     }
 }
 
-/// Collapse old lifecycle echoes without rewriting the diagnostic journal.
-fn coalesce_acp_activity(events: Vec<Rc<Value>>, messages: &[Rc<Value>]) -> Vec<Rc<Value>> {
-    let mut result: Vec<Rc<Value>> = Vec::with_capacity(events.len());
-    let mut positions: HashMap<String, usize> = HashMap::new();
-    let boundaries: Vec<(String, i64)> = messages
+/// Sorted user/system message times per task; these delimit ACP tool identity.
+fn index_message_boundaries(messages: &[Rc<Value>]) -> HashMap<String, Vec<i64>> {
+    let mut boundaries: HashMap<String, Vec<i64>> = HashMap::new();
+    for message in messages
         .iter()
         .filter(|message| matches!(field(message, "role").as_str(), "user" | "system"))
-        .map(|message| {
-            (
-                field(message, "taskId"),
-                message["createdAt"].as_i64().unwrap_or(0),
-            )
+    {
+        boundaries
+            .entry(field(message, "taskId"))
+            .or_default()
+            .push(message["createdAt"].as_i64().unwrap_or(0));
+    }
+    for times in boundaries.values_mut() {
+        times.sort_unstable();
+    }
+    boundaries
+}
+
+/// Latest boundary at or before `event_at`, or `-1` when there is none.
+fn boundary_for_event(
+    boundaries: &HashMap<String, Vec<i64>>,
+    task_id: &str,
+    event_at: i64,
+) -> i64 {
+    boundaries
+        .get(task_id)
+        .and_then(|times| {
+            let index = times.partition_point(|&at| at <= event_at);
+            index.checked_sub(1).map(|last| times[last].max(-1))
         })
-        .collect();
+        .unwrap_or(-1)
+}
+
+/// Collapse old lifecycle echoes without rewriting the diagnostic journal.
+fn coalesce_acp_activity(
+    events: Vec<Rc<Value>>,
+    messages: &[Rc<Value>],
+    details: &DetailCache,
+) -> Vec<Rc<Value>> {
+    let mut result: Vec<Rc<Value>> = Vec::with_capacity(events.len());
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let boundaries = index_message_boundaries(messages);
     for event in events {
-        let update = match acp_update(&event) {
+        let update = match details.acp_update(&event) {
             Some(update) => update,
             None => {
                 result.push(event);
                 continue;
             }
         };
-        let call_id = match acp_tool_call_id(&event) {
+        let call_id = match acp_tool_call_id(&update) {
             Some(id) => id,
             None => {
                 result.push(event);
                 continue;
             }
         };
-        let session_id = parse_detail(&field(&event, "detail"))
-            .as_ref()
+        let session_id = details
+            .get(&event)
+            .value()
             .and_then(|value| as_record(value))
             .and_then(|record| record.get("sessionId"))
             .and_then(Value::as_str)
@@ -886,11 +1061,7 @@ fn coalesce_acp_activity(events: Vec<Rc<Value>>, messages: &[Rc<Value>]) -> Vec<
             .to_owned();
         let task_id = field(&event, "taskId");
         let event_at = event["createdAt"].as_i64().unwrap_or(0);
-        let boundary = boundaries
-            .iter()
-            .filter(|(tid, at)| tid == &task_id && *at <= event_at)
-            .map(|(_, at)| *at)
-            .fold(-1i64, i64::max);
+        let boundary = boundary_for_event(&boundaries, &task_id, event_at);
         let is_plan = call_id == "plan";
         let key = format!(
             "{}|{}|{}|{}|{}",
@@ -913,7 +1084,7 @@ fn coalesce_acp_activity(events: Vec<Rc<Value>>, messages: &[Rc<Value>]) -> Vec<
                     .unwrap_or_default();
                 let prior_update_record = result
                     .get(index)
-                    .and_then(|value| acp_update(value))
+                    .and_then(|value| details.acp_update(value))
                     .and_then(|value| as_record(&value).cloned())
                     .unwrap_or_default();
                 let mut merged = serde_json::Map::new();
@@ -932,9 +1103,10 @@ fn coalesce_acp_activity(events: Vec<Rc<Value>>, messages: &[Rc<Value>]) -> Vec<
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .unwrap_or(prior_title);
-                let envelope_object = parse_detail(&field(&event, "detail"))
-                    .unwrap_or(Value::Null)
-                    .as_object()
+                let envelope_object = details
+                    .get(&event)
+                    .value()
+                    .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
                 let mut envelope_value = Value::Object(envelope_object);
@@ -949,6 +1121,11 @@ fn coalesce_acp_activity(events: Vec<Rc<Value>>, messages: &[Rc<Value>]) -> Vec<
                     }
                     map.insert("title".to_owned(), Value::String(title));
                     map.insert("detail".to_owned(), Value::String(detail));
+                    // The merged payload is already decoded; never re-parse it.
+                    details.insert(
+                        &replacement,
+                        Rc::new(ParsedDetail::from_value(envelope_value)),
+                    );
                 }
                 if let Some(slot) = result.get_mut(index) {
                     *slot = replacement;
@@ -987,15 +1164,20 @@ pub fn projection_with_options<'a>(
             TimelineRow::Activity(value) => events.push(value.clone()),
         }
     }
+    let details = DetailCache::default();
     // Keep the same user-facing kind filter as Tauri's AppSurface. In
     // particular, usage/context accounting must not become a visible tool
     // leaf or inflate process-tree counts. Preserve the cancellation marker.
     let events: Vec<Rc<Value>> = events
         .into_iter()
         .filter(|event| is_displayable_conversation_activity(event))
-        .filter(|event| !is_native_message_transport_artifact(event))
+        .filter(|event| !is_native_message_transport_artifact(event, &details))
         .collect();
-    let events = coalesce_acp_activity(coalesce_native_subagent(events), &messages);
+    let events = coalesce_acp_activity(
+        coalesce_native_subagent(events, &details),
+        &messages,
+        &details,
+    );
     let mut ordered: Vec<OrderedItem> =
         Vec::with_capacity(messages.len() + events.len() + approvals.len());
     for value in &messages {
@@ -1030,21 +1212,21 @@ pub fn projection_with_options<'a>(
             }
         }
         match item {
-            OrderedItem::Activity(value) if is_context_compaction(&value) => {
+            OrderedItem::Activity(value) if details.is_context_compaction(&value) => {
                 let task_id = field(&value, "taskId");
-                let key = context_compaction_id(&value).map(|id| (
-                    task_id.clone(), id, context_compaction_turn(&value),
-                    if context_compaction_turn(&value).is_some() { String::new() }
+                let key = details.compaction_id(&value).map(|id| (
+                    task_id.clone(), id, details.compaction_turn(&value),
+                    if details.compaction_turn(&value).is_some() { String::new() }
                     else { compaction_boundaries.get(&task_id).cloned().unwrap_or_default() },
                 ));
                 let existing = key.as_ref().and_then(|key| compaction_positions.get(key)).copied()
                     .filter(|index| {
                         // A new start after a completed legacy item is another
                         // lifecycle even if the provider reused its native ID.
-                        context_compaction_turn(&value).is_some()
-                            || context_compaction_phase(&value).as_deref() != Some("started")
+                        details.compaction_turn(&value).is_some()
+                            || details.compaction_phase(&value).as_deref() != Some("started")
                             || !matches!(&grouped[*index], ConversationItem::ToolGroup(values)
-                                if values.iter().any(|event| context_compaction_phase(event).as_deref() == Some("completed")))
+                                if values.iter().any(|event| details.compaction_phase(event).as_deref() == Some("completed")))
                     });
                 if let Some(index) = existing {
                     if let Some(ConversationItem::ToolGroup(values)) = grouped.get_mut(index) {
@@ -1078,32 +1260,34 @@ pub fn projection_with_options<'a>(
                     && match previous {
                         Some(ConversationItem::ToolGroup(values)) => {
                             let last = values.last().cloned().unwrap_or_else(|| tool_value.clone());
-                            let last_compaction = is_context_compaction(&last);
-                            let current_compaction = is_context_compaction(&tool_value);
-                            let last_id = context_compaction_id(&last);
-                            let current_id = context_compaction_id(&tool_value);
+                            let last_compaction = details.is_context_compaction(&last);
+                            let current_compaction = details.is_context_compaction(&tool_value);
+                            let last_id = details.compaction_id(&last);
+                            let current_id = details.compaction_id(&tool_value);
                             let compaction = last_compaction || current_compaction;
-                            let last_subagent = native_subagent_activity(&last);
-                            let current_subagent = native_subagent_activity(&tool_value);
+                            let last_subagent = native_subagent_activity(&last, &details);
+                            let current_subagent = native_subagent_activity(&tool_value, &details);
                             if last_subagent.is_some() || current_subagent.is_some() {
                                 false
                             } else if compaction {
                                 last_id.is_some() && last_id == current_id
                             } else {
-                                let failed_last = acp_update(&last)
+                                let failed_last = details
+                                    .acp_update(&last)
                                     .as_ref()
                                     .and_then(as_record)
                                     .is_some_and(|r| {
                                         r.get("status").and_then(Value::as_str) == Some("failed")
                                     });
-                                let failed_now = acp_update(&tool_value)
+                                let failed_now = details
+                                    .acp_update(&tool_value)
                                     .as_ref()
                                     .and_then(as_record)
                                     .is_some_and(|r| {
                                         r.get("status").and_then(Value::as_str) == Some("failed")
                                     });
-                                tool_family(&tool_identity(&last))
-                                    == tool_family(&tool_identity(&tool_value))
+                                tool_family(&details.tool_identity(&last))
+                                    == tool_family(&details.tool_identity(&tool_value))
                                     && failed_last == failed_now
                             }
                         }
@@ -1130,12 +1314,12 @@ pub fn projection_with_options<'a>(
     }
 
     // Empty reasoning is a temporary waiting indicator, not transcript content.
-    let latest_replacement_at = latest_replacement_at(&messages, &events, approvals);
+    let latest_replacement_at = latest_replacement_at(&messages, &events, approvals, &details);
     let visible: Vec<ConversationItem> = grouped
         .into_iter()
         .filter(|item| match item {
             ConversationItem::ReasoningGroup(values) => {
-                values.iter().any(|value| !is_blank_reasoning(value))
+                values.iter().any(|value| !is_blank_reasoning(value, &details))
                     || values.last().map_or(false, |value| {
                         let task_id = field(value, "taskId");
                         latest_replacement_at
@@ -1149,13 +1333,14 @@ pub fn projection_with_options<'a>(
         })
         .collect();
 
-    combine_process_groups(visible, compress_tools)
+    combine_process_groups(visible, compress_tools, &details)
 }
 
 fn latest_replacement_at(
     messages: &[Rc<Value>],
     events: &[Rc<Value>],
     approvals: &[ApprovalRow],
+    details: &DetailCache,
 ) -> HashMap<String, i64> {
     let mut latest: HashMap<String, i64> = HashMap::new();
     for message in messages {
@@ -1174,7 +1359,9 @@ fn latest_replacement_at(
         }
     }
     for event in events {
-        if is_native_message_transport_artifact(event) || is_blank_reasoning(event) {
+        if is_native_message_transport_artifact(event, details)
+            || is_blank_reasoning(event, details)
+        {
             continue;
         }
         let task_id = field(event, "taskId");
@@ -1266,6 +1453,7 @@ fn reorder_final_answer(ordered: Vec<OrderedItem>) -> Vec<OrderedItem> {
 fn combine_process_groups(
     items: Vec<ConversationItem>,
     compress_tools: bool,
+    details: &DetailCache,
 ) -> Vec<ConversationItem> {
     let mut result: Vec<ConversationItem> = Vec::with_capacity(items.len());
     let mut pending: Option<ProcessBuilder> = None;
@@ -1279,7 +1467,7 @@ fn combine_process_groups(
                         continue;
                     }
                 }
-                flush(&mut pending, &mut result, compress_tools);
+                flush(&mut pending, &mut result, compress_tools, details);
                 result.push(ConversationItem::Approval(row));
             }
             ConversationItem::ReasoningGroup(values) => {
@@ -1292,15 +1480,17 @@ fn combine_process_groups(
                     }
                     _ => {}
                 }
-                flush(&mut pending, &mut result, compress_tools);
+                flush(&mut pending, &mut result, compress_tools, details);
                 pending = Some(ProcessBuilder::new(task_id));
                 if let Some(builder) = pending.as_mut() {
                     builder.groups.push(NestedGroup::Reasoning(values.clone()));
                     builder.values.extend(values);
                 }
             }
-            ConversationItem::ToolGroup(values) if values.iter().any(|event| is_context_compaction(event)) => {
-                flush(&mut pending, &mut result, compress_tools);
+            ConversationItem::ToolGroup(values)
+                if values.iter().any(|event| details.is_context_compaction(event)) =>
+            {
+                flush(&mut pending, &mut result, compress_tools, details);
                 result.push(ConversationItem::ToolGroup(values));
             }
             ConversationItem::ToolGroup(values) => {
@@ -1309,7 +1499,7 @@ fn combine_process_groups(
                     .as_ref()
                     .is_some_and(|builder| builder.task_id == task_id)
                 {
-                    flush(&mut pending, &mut result, compress_tools);
+                    flush(&mut pending, &mut result, compress_tools, details);
                     pending = Some(ProcessBuilder::new(task_id));
                 }
                 if let Some(builder) = pending.as_mut() {
@@ -1318,12 +1508,12 @@ fn combine_process_groups(
                 }
             }
             other => {
-                flush(&mut pending, &mut result, compress_tools);
+                flush(&mut pending, &mut result, compress_tools, details);
                 result.push(other);
             }
         }
     }
-    flush(&mut pending, &mut result, compress_tools);
+    flush(&mut pending, &mut result, compress_tools, details);
     result
 }
 
@@ -1331,6 +1521,7 @@ fn flush(
     builder: &mut Option<ProcessBuilder>,
     sink: &mut Vec<ConversationItem>,
     compress_tools: bool,
+    details: &DetailCache,
 ) {
     if let Some(builder) = builder.take() {
         let ProcessBuilder {
@@ -1341,7 +1532,7 @@ fn flush(
         } = builder;
         let has_reasoning = values
             .iter()
-            .any(|value| field(value, "kind") == "reasoning" && !is_blank_reasoning(value));
+            .any(|value| field(value, "kind") == "reasoning" && !is_blank_reasoning(value, details));
         let has_tools = values
             .iter()
             .any(|value| matches!(field(value, "kind").as_str(), "tool" | "subagent"));
@@ -2518,5 +2709,139 @@ mod tests {
         ));
         let family = tool_family(&identity);
         assert_eq!(family, "gbrain");
+    }
+
+    fn message_value(task_id: &str, role: &str, created_at: i64) -> Rc<Value> {
+        Rc::new(json!({"taskId": task_id, "role": role, "createdAt": created_at}))
+    }
+
+    #[::core::prelude::v1::test]
+    fn message_boundaries_binary_search_matches_latest_prior_input() {
+        // Deliberately unsorted, with non-boundary roles and a second task.
+        let messages = vec![
+            message_value("task-1", "user", 300),
+            message_value("task-2", "system", 150),
+            message_value("task-1", "system", 100),
+            message_value("task-1", "assistant", 250),
+            message_value("task-1", "user", 200),
+            message_value("task-3", "user", -20),
+        ];
+        let boundaries = index_message_boundaries(&messages);
+        assert_eq!(boundaries["task-1"], vec![100, 200, 300]);
+        assert_eq!(boundary_for_event(&boundaries, "task-1", 99), -1);
+        assert_eq!(boundary_for_event(&boundaries, "task-1", 100), 100);
+        assert_eq!(boundary_for_event(&boundaries, "task-1", 199), 100);
+        assert_eq!(boundary_for_event(&boundaries, "task-1", 260), 200);
+        assert_eq!(boundary_for_event(&boundaries, "task-1", 9_000), 300);
+        assert_eq!(boundary_for_event(&boundaries, "task-2", 149), -1);
+        assert_eq!(boundary_for_event(&boundaries, "task-2", 150), 150);
+        assert_eq!(boundary_for_event(&boundaries, "missing", 500), -1);
+        assert_eq!(boundary_for_event(&boundaries, "task-3", 0), -1);
+    }
+
+    fn acp_rows(encode: impl Fn(Value) -> String) -> Vec<TimelineRow> {
+        let update = |id: &str, at: i64, kind: &str, body: Value| {
+            let mut body = body;
+            body["sessionUpdate"] = json!(kind);
+            body["toolCallId"] = json!("call-1");
+            row_event(event(
+                id,
+                "tool",
+                "task-1",
+                at,
+                "ACP tool activity",
+                &encode(json!({"sessionId": "session-1", "update": body})),
+            ))
+        };
+        vec![
+            row_message("m1", 5, "user", "task-1"),
+            update("a", 10, "tool_call", json!({"title": "Read", "status": "pending"})),
+            update("b", 11, "tool_call_update", json!({"status": "in_progress"})),
+            update("c", 12, "tool_call_update", json!({"status": "completed"})),
+            row_message("m2", 20, "user", "task-1"),
+            update("d", 30, "tool_call", json!({"title": "Read again"})),
+        ]
+    }
+
+    fn tool_rows(items: &[ConversationItem]) -> Vec<Rc<Value>> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolGroup(values) => Some(values.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn coalesced_acp_updates_respect_boundaries_and_ignore_transport_encoding() {
+        let single = tool_rows(&projection(&acp_rows(|value| value.to_string()), &[]));
+        let double = tool_rows(&projection(
+            &acp_rows(|value| Value::String(value.to_string()).to_string()),
+            &[],
+        ));
+        for rows in [&single, &double] {
+            assert_eq!(
+                rows.iter().map(|row| field(row, "id")).collect::<Vec<_>>(),
+                vec!["c", "d"]
+            );
+            assert_eq!(rows[0]["createdAt"].as_i64(), Some(10));
+            assert_eq!(field(&rows[0], "title"), "Read");
+            let update = acp_update(&rows[0]).unwrap();
+            assert_eq!(update["status"], "completed");
+            assert_eq!(update["title"], "Read");
+        }
+        // The merged row is rebuilt from the decoded payload in both cases.
+        assert_eq!(single[0], double[0]);
+        assert_eq!(
+            parse_detail(&field(&single[1], "detail")),
+            parse_detail(&field(&double[1], "detail"))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn projection_decodes_each_event_detail_once() {
+        let mut rows = acp_rows(|value| Value::String(value.to_string()).to_string());
+        rows.push(row_event(event(
+            "r",
+            "reasoning",
+            "task-1",
+            40,
+            "Thinking",
+            r#"{"summary":"why"}"#,
+        )));
+        for (id, at, status) in [("s1", 50, "started"), ("s2", 51, "completed")] {
+            rows.push(row_event(event(
+                id,
+                "subagent",
+                "task-1",
+                at,
+                "Subagent",
+                &json!({"type":"collabAgentToolCall","id":"native","status":status}).to_string(),
+            )));
+        }
+        rows.push(row_event(compaction_event("x", "c1", Some("started"), 60)));
+        let event_rows = rows
+            .iter()
+            .filter(|row| matches!(row, TimelineRow::Activity(_)))
+            .count();
+        DETAIL_PARSES.with(|count| count.set(0));
+        let items = projection(&rows, &[]);
+        assert!(!items.is_empty());
+        assert_eq!(DETAIL_PARSES.with(|count| count.get()), event_rows);
+    }
+
+    #[::core::prelude::v1::test]
+    fn detail_cache_reuses_a_decode_for_the_same_row() {
+        let details = DetailCache::default();
+        let row = Rc::new(event("a", "tool", "task-1", 1, "Read", r#"{"type":"x"}"#));
+        let first = details.get(&row);
+        assert!(Rc::ptr_eq(&first, &details.get(&row)));
+        let mut rewritten = row.clone();
+        Rc::make_mut(&mut rewritten)["createdAt"] = json!(2);
+        assert!(!Rc::ptr_eq(&row, &rewritten));
+        details.alias(&row, &rewritten);
+        assert!(Rc::ptr_eq(&first, &details.get(&rewritten)));
     }
 }

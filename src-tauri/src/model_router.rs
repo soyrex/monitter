@@ -4,14 +4,15 @@
 //! A routing decision can select a model tier, but it cannot turn a read-only
 //! task into a writable one or approve a consequential action.
 
+use crate::runtime_io::CurlChild;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -337,12 +338,119 @@ impl AgentProvider for CodexCliProvider {
         }
         // Do not add --approve-for-me or either dangerous bypass flag. Codex's
         // sandbox and its own approval model remain authoritative.
-        let output = command
-            .arg(prompt)
-            .output()
-            .map_err(|error| format!("Could not start local Codex CLI: {error}"))?;
+        command.arg(prompt);
+        let output = run_command_bounded(
+            &mut command,
+            CODEX_CLI_TIMEOUT,
+            MAX_CODEX_STDOUT_BYTES,
+            MAX_CODEX_STDERR_BYTES,
+        )?;
         Ok(codex_evidence(&output, request.max_steps))
     }
+}
+
+const CODEX_CLI_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_CODEX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CODEX_STDERR_BYTES: usize = 512 * 1024;
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+struct ProcessGroupChild(std::process::Child);
+
+impl Drop for ProcessGroupChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            crate::runner::terminate_bounded(&mut self.0);
+        }
+    }
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let remaining = max_bytes.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&buffer[..count.min(remaining)]);
+                    }
+                    // Continue draining past `max_bytes` so a chatty child
+                    // cannot deadlock on a full pipe before exiting.
+                }
+            }
+        }
+        let _ = tx.send(captured);
+    });
+    rx
+}
+
+fn run_command_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<std::process::Output, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ProcessGroupChild(
+        command
+            .spawn()
+            .map_err(|error| format!("Could not start local Codex CLI: {error}"))?,
+    );
+    let stdout_rx = child
+        .0
+        .stdout
+        .take()
+        .map(|pipe| spawn_bounded_reader(pipe, max_stdout));
+    let stderr_rx = child
+        .0
+        .stderr
+        .take()
+        .map(|pipe| spawn_bounded_reader(pipe, max_stderr));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child
+            .0
+            .try_wait()
+            .map_err(|error| format!("Could not wait for local Codex CLI: {error}"))?
+        {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                crate::runner::terminate_bounded(&mut child.0);
+                let budget = if timeout >= Duration::from_secs(1) {
+                    format!("{} seconds", timeout.as_secs())
+                } else {
+                    format!("{} ms", timeout.as_millis())
+                };
+                return Err(format!("Local Codex CLI timed out after {budget}."));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(PIPE_DRAIN_GRACE).ok())
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(PIPE_DRAIN_GRACE).ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn codex_sandbox(permission: PermissionTier) -> Result<&'static str, String> {
@@ -747,6 +855,19 @@ const MAX_JEV_COMMAND_ID_BYTES: usize = 128;
 const MAX_JEV_COMMAND_LABEL_BYTES: usize = 160;
 const MAX_JEV_COMMAND_DESCRIPTION_BYTES: usize = 280;
 const MAX_JEV_COMMAND_REASON_BYTES: usize = 240;
+const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("response exceeded the {max_bytes} byte limit"));
+    }
+    Ok(bytes)
+}
 
 pub trait JevHttpClient: Send + Sync {
     fn post_system_one(
@@ -780,15 +901,17 @@ impl JevHttpClient for CurlJevHttpClient {
         write_private_file(&response_path, b"")?;
         let started = Instant::now();
         let result = (|| {
-            let mut child = Command::new("curl")
-                .args(["--config", "-"])
-                .arg("--data-binary")
-                .arg(format!("@{}", request_path.display()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| format!("Could not start the Jev HTTPS client: {error}"))?;
+            let mut child = CurlChild::new(
+                Command::new("curl")
+                    .args(["--config", "-"])
+                    .arg("--data-binary")
+                    .arg(format!("@{}", request_path.display()))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|error| format!("Could not start the Jev HTTPS client: {error}"))?,
+            );
             let config = curl_config(JEV_ENDPOINT, Some(api_key), &response_path);
             child
                 .stdin
@@ -797,9 +920,9 @@ impl JevHttpClient for CurlJevHttpClient {
                 .write_all(config.as_bytes())
                 .map_err(|error| format!("Could not authenticate Jev HTTPS request: {error}"))?;
             let output = child
-                .wait_with_output()
+                .wait_for_output()
                 .map_err(|error| format!("Could not complete Jev HTTPS request: {error}"))?;
-            let response = fs::read(&response_path)
+            let response = read_bounded_file(&response_path, MAX_HTTP_RESPONSE_BYTES)
                 .map_err(|error| format!("Could not read Jev response: {error}"))?;
             let timing = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let mut timing_fields = timing.split_whitespace();
@@ -866,10 +989,11 @@ fn curl_config(endpoint: &str, api_key: Option<&str>, response_path: &Path) -> S
         })
         .unwrap_or_default();
     format!(
-        "url = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n{}output = {}\nwrite-out = \"%{{http_code}} %{{time_namelookup}} %{{time_connect}} %{{time_appconnect}} %{{time_starttransfer}} %{{time_total}}\"\nsilent\nshow-error\nconnect-timeout = 5\nmax-time = 10\n",
+        "url = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n{}output = {}\nwrite-out = \"%{{http_code}} %{{time_namelookup}} %{{time_connect}} %{{time_appconnect}} %{{time_starttransfer}} %{{time_total}}\"\nsilent\nshow-error\nconnect-timeout = 5\nmax-time = 10\nmax-filesize = {}\n",
         curl_config_value(endpoint),
         authorization,
         curl_config_value(&response_path.display().to_string()),
+        MAX_HTTP_RESPONSE_BYTES,
     )
 }
 
@@ -964,15 +1088,17 @@ impl LayaHttpClient for CurlLayaHttpClient {
         write_private_file(&response_path, b"")?;
         let started = Instant::now();
         let result = (|| {
-            let mut child = Command::new("curl")
-                .args(["-q", "--config", "-", "--noproxy", "*", "--proto", "=http"])
-                .arg("--data-binary")
-                .arg(format!("@{}", request_path.display()))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| format!("Could not start the local Laya HTTP client: {error}"))?;
+            let mut child = CurlChild::new(
+                Command::new("curl")
+                    .args(["-q", "--config", "-", "--noproxy", "*", "--proto", "=http"])
+                    .arg("--data-binary")
+                    .arg(format!("@{}", request_path.display()))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|error| format!("Could not start the local Laya HTTP client: {error}"))?,
+            );
             let config = curl_config(LAYA_SYSTEM_ONE_ENDPOINT, api_key, &response_path);
             child
                 .stdin
@@ -981,9 +1107,9 @@ impl LayaHttpClient for CurlLayaHttpClient {
                 .write_all(config.as_bytes())
                 .map_err(|error| format!("Could not prepare local Laya request: {error}"))?;
             let output = child
-                .wait_with_output()
+                .wait_for_output()
                 .map_err(|error| format!("Could not complete local Laya request: {error}"))?;
-            let response = fs::read(&response_path)
+            let response = read_bounded_file(&response_path, MAX_HTTP_RESPONSE_BYTES)
                 .map_err(|error| format!("Could not read local Laya response: {error}"))?;
             if !output.status.success() {
                 return Err(format!(
@@ -2773,5 +2899,105 @@ mod tests {
             Ok("workspace-write")
         );
         assert!(codex_sandbox(PermissionTier::HumanReviewRequired).is_err());
+    }
+
+    #[test]
+    fn curl_config_includes_max_filesize_bound() {
+        let config = curl_config(
+            "https://example.invalid/v1/systemone",
+            Some("secret-token"),
+            Path::new("/tmp/response.json"),
+        );
+        assert!(
+            config.contains(&format!("max-filesize = {MAX_HTTP_RESPONSE_BYTES}\n")),
+            "expected max-filesize directive in curl config: {config}"
+        );
+    }
+
+    #[test]
+    fn read_bounded_file_enforces_exact_byte_limit() {
+        let exact_path = secure_temp_path("bounded-exact");
+        let over_path = secure_temp_path("bounded-over");
+        let _ = write_private_file(&exact_path, b"12345678");
+        let _ = write_private_file(&over_path, b"123456789");
+
+        let exact = read_bounded_file(&exact_path, 8);
+        let over = read_bounded_file(&over_path, 8);
+
+        let _ = fs::remove_file(&exact_path);
+        let _ = fs::remove_file(&over_path);
+
+        assert_eq!(exact.unwrap(), b"12345678");
+        assert!(over.unwrap_err().contains("8 byte limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_child_drop_kills_and_reaps_running_child() {
+        let child = CurlChild::new(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let pid = child.id() as i32;
+        drop(child);
+        let probe = unsafe { libc::kill(pid, 0) };
+        assert_ne!(probe, 0, "dropped CurlChild must be killed and reaped");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_enforces_timeout_and_kills_process_group() {
+        let pid_path = secure_temp_path("pg-child");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"sleep 30 & printf "%s" "$!" > "$1"; wait"#, "_"])
+            .arg(&pid_path);
+        let error = run_command_bounded(&mut command, Duration::from_millis(350), 1024, 1024)
+            .unwrap_err();
+        let grandchild = fs::read_to_string(&pid_path).ok();
+        let _ = fs::remove_file(&pid_path);
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        if let Some(pid) = grandchild.and_then(|text| text.trim().parse::<i32>().ok()) {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let probe = unsafe { libc::kill(pid, 0) };
+                if probe != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "grandchild process {pid} survived process-group kill"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_caps_stdout_and_stderr_capture() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "head -c 2048 /dev/zero | tr '\\0' 'a'; head -c 2048 /dev/zero | tr '\\0' 'b' >&2",
+        ]);
+        let output =
+            run_command_bounded(&mut command, Duration::from_secs(5), 128, 64).expect("bounded run");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 128);
+        assert!(output.stdout.iter().all(|byte| *byte == b'a'));
+        assert_eq!(output.stderr.len(), 64);
+        assert!(output.stderr.iter().all(|byte| *byte == b'b'));
     }
 }

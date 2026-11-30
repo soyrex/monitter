@@ -64,6 +64,8 @@ pub enum MetadataFieldPatch {
 impl MetadataPatch {
     fn between(before: &Snapshot, after: &Snapshot) -> Result<Self, serde_json::Error> {
         let mut fields = BTreeMap::new();
+        // Compare first, then serialize: unchanged collections (including the
+        // large event/task/channel lists) never cross into JSON or a patch.
         macro_rules! field {
             ($name:ident) => {
                 if before.$name != after.$name {
@@ -418,14 +420,14 @@ impl Journal {
             })
             .collect();
         if let Some(revision) = self.revisions.back_mut() {
-            let extra = serde_json::to_vec(&channel_changes)
-                .map_or(MAX_JOURNAL_BYTES + 1, |value| value.len())
-                .saturating_add(
-                    metadata_patch
-                        .as_ref()
-                        .and_then(|patch| serde_json::to_vec(patch).ok())
-                        .map_or(MAX_JOURNAL_BYTES + 1, |value| value.len()),
-                );
+            let channel_bytes = serde_json::to_vec(&channel_changes)
+                .map_or(MAX_JOURNAL_BYTES + 1, |value| value.len());
+            let patch_bytes = match &metadata_patch {
+                Some(patch) => serde_json::to_vec(patch)
+                    .map_or(MAX_JOURNAL_BYTES + 1, |value| value.len()),
+                None => 0,
+            };
+            let extra = channel_bytes.saturating_add(patch_bytes);
             if revision.bytes.saturating_add(extra) > MAX_JOURNAL_BYTES {
                 self.bytes -= revision.bytes;
                 revision.bytes = 0;
@@ -717,6 +719,17 @@ pub fn projection(snapshot: &Snapshot, include_messages: bool) -> Snapshot {
         channel.messages = channel_tail(&channel.messages).into();
     }
     output.events = compact_events(snapshot);
+    // Private approval scope fingerprints stay in durable state only.
+    output.approval_requests = snapshot
+        .approval_requests
+        .iter()
+        .map(|request| request.ui_projection())
+        .collect();
+    output.approval_rules = snapshot
+        .approval_rules
+        .iter()
+        .map(|rule| rule.ui_projection())
+        .collect();
     output
 }
 
@@ -908,10 +921,6 @@ impl crate::Service {
         before_id: Option<&str>,
         limit: Option<u32>,
     ) -> Result<ChannelMessagesPage, String> {
-        let _writer = self
-            .state_writes
-            .lock()
-            .map_err(|_| "Monitter state writer lock failed.")?;
         let data = self.committed_data()?;
         if !data
             .snapshot
@@ -1039,7 +1048,6 @@ impl crate::Service {
         before_id: Option<&str>,
         limit: Option<u32>,
     ) -> Result<TaskMessagesPage, String> {
-        let _writer = self.state_writes.lock().map_err(|_| "Monitter state writer lock failed.")?;
         let data = self.committed_data()?;
         if !data.snapshot.tasks.iter().any(|task| task.id == task_id) {
             return Err("Task was not found.".into());
@@ -1087,6 +1095,7 @@ mod tests {
                 text: text.into(),
                 created_at: 1,
                 task_id: None,
+                attachments: Vec::new(),
             }]
             .into(),
             agent_conversation_enabled: false,
@@ -1227,6 +1236,7 @@ mod tests {
                 role: "assistant".into(),
                 agent_id: None,
                 task_id: None,
+                attachments: Vec::new(),
             })
             .collect();
         before.channels.push(large);
@@ -1485,6 +1495,129 @@ mod tests {
             .is_some());
         drop(reopened);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn paging_reads_do_not_wait_on_the_state_writer_lock() {
+        let directory = std::env::temp_dir().join(format!(
+            "monitter-ui-sync-paging-lock-{}",
+            crate::model::id()
+        ));
+        let service = std::sync::Arc::new(crate::Service::open(None, directory.clone()).unwrap());
+        let agent_id = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service
+            .create_task(crate::CreateTaskInput {
+                agent_id,
+                title: "Paging lock fixture".into(),
+                native_session_id: None,
+                parent_task_id: None,
+                channel_id: None,
+                project_id: None,
+                cwd: None,
+                model_settings: None,
+                sandbox: None,
+            })
+            .unwrap();
+        service
+            .mutate(None, |state| {
+                state.messages.clear();
+                for index in 0..10 {
+                    let mut row = message(&format!("paged-{index}"), "history");
+                    row.task_id = task.id.clone();
+                    row.created_at = index;
+                    state.messages.push(row);
+                }
+                state.channels.push(channel("paged-channel", "channel body"));
+                Ok(())
+            })
+            .unwrap();
+
+        // Hold the mutation lock for the whole read. Before paging stopped
+        // taking it, these calls would block until this guard was dropped.
+        let writer = service.state_writes.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_service = std::sync::Arc::clone(&service);
+        let task_id = task.id.clone();
+        let reader = std::thread::spawn(move || {
+            let task_page = reader_service.task_messages(&task_id, None, Some(5));
+            let channel_page = reader_service.channel_messages("paged-channel", None, Some(5));
+            let _ = sender.send((task_page, channel_page));
+        });
+        let pages = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        drop(writer);
+        let (task_page, channel_page) =
+            pages.expect("paging blocked on the state writer lock");
+        reader.join().unwrap();
+        assert_eq!(task_page.unwrap().messages.len(), 5);
+        assert_eq!(channel_page.unwrap().messages.len(), 1);
+
+        drop(service);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn metadata_patch_skips_unchanged_fields_and_serializes_only_changes() {
+        let before = crate::model::default_snapshot();
+        let identical = MetadataPatch::between(&before, &before.clone()).unwrap();
+        assert!(identical.fields.is_empty());
+        assert_eq!(
+            serde_json::to_value(&identical).unwrap(),
+            serde_json::json!({"fields": {}})
+        );
+
+        let mut after = before.clone();
+        after.settings.user_name = "Patch Owner".into();
+        let patch = MetadataPatch::between(&before, &after).unwrap();
+        assert_eq!(
+            patch.fields.keys().cloned().collect::<Vec<_>>(),
+            vec!["settings".to_string()]
+        );
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            serde_json::json!({
+                "fields": {
+                    "settings": {
+                        "kind": "map",
+                        "upserts": {
+                            "userName": "Patch Owner"
+                        },
+                        "removed": []
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn metadata_patch_collections_emit_only_keyed_upserts() {
+        let before = crate::model::default_snapshot();
+        let mut after = before.clone();
+        after.agents[0].name = "Renamed agent".into();
+        let patch = MetadataPatch::between(&before, &after).unwrap();
+        match patch.fields.get("agents") {
+            Some(MetadataFieldPatch::Rows {
+                upserts,
+                removed,
+                order,
+            }) => {
+                assert_eq!(upserts.len(), 1);
+                assert!(removed.is_empty());
+                assert!(order.is_none());
+                let row = upserts.get(&after.agents[0].id).unwrap();
+                assert_eq!(row["name"], serde_json::json!("Renamed agent"));
+            }
+            other => panic!("expected a keyed rows patch, got {other:?}"),
+        }
+        for unchanged in ["tasks", "channels", "events", "projects"] {
+            assert!(
+                !patch.fields.contains_key(unchanged),
+                "unchanged collection {unchanged} must not be serialized"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(patch.apply(&before).unwrap()).unwrap(),
+            serde_json::to_value(&after).unwrap()
+        );
     }
 }
 

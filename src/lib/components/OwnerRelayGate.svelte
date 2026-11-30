@@ -158,10 +158,19 @@
         if (!closed) error = reason instanceof Error ? reason.message : String(reason);
       }
     })();
-    const appearancePoll = setInterval(() => {
+    const refreshAppearanceNow = () => {
       const current = session, epoch = authorizationEpoch;
       if (current && ready) void refreshAppearance(current).catch(reason => { if (!closed && epoch === authorizationEpoch && session === current && current.getStatus() === 'connected') error = `Could not refresh appearance: ${String(reason)}`; });
+    };
+    const appearancePoll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      refreshAppearanceNow();
     }, 10_000);
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'hidden') return;
+      refreshAppearanceNow();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange);
     const stopReconnectEvents = watchReconnectEvents(() => {
       const current = session;
       // Reopen even apparently-connected transports: Wi-Fi/cellular changes
@@ -172,7 +181,7 @@
         });
       }
     });
-    return () => { closed = true; ready = false; setOwnerRelayInvoker(null); if (appearanceTimer) clearTimeout(appearanceTimer); stopReconnectEvents(); clearInterval(appearancePoll); appearanceStops.forEach(stop => stop()); stop?.(); session?.close(); };
+    return () => { closed = true; ready = false; setOwnerRelayInvoker(null); if (appearanceTimer) clearTimeout(appearanceTimer); if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange); stopReconnectEvents(); clearInterval(appearancePoll); appearanceStops.forEach(stop => stop()); stop?.(); session?.close(); };
   });
 </script>
 

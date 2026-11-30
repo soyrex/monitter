@@ -1,6 +1,6 @@
 //! Shared policy for native browser presentation targets.
 use std::path::{Path, PathBuf};
-use tauri::Url;
+use url::Url;
 const MAX_URL: usize = 8192;
 fn parsed(value: &str) -> Result<Url, String> {
     if value.is_empty() || value.len() > MAX_URL || value.chars().any(char::is_control) { return Err("Browser URL is empty, too long, or contains control characters.".into()); }

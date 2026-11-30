@@ -5144,6 +5144,103 @@ fn cleanup_remote_helper(host: &Host, helper_dir: &str) {
     }
 }
 
+/// Largest provider stdout record retained in memory. Matches the Codex
+/// app-server JSON-RPC convention so large tool results remain readable.
+const PROVIDER_STDOUT_LINE_MAX: usize = 256 * 1024 * 1024;
+/// Stderr is diagnostic only; matches the Codex app-server stderr limit.
+const PROVIDER_STDERR_LINE_MAX: usize = 64 * 1024;
+/// Raw provider text quoted in a recorded error is clipped to this many bytes.
+const PROVIDER_ERROR_PREVIEW_MAX: usize = 512;
+
+pub(crate) use crate::runtime_io::BoundedLineOutcome as ProviderLine;
+
+/// Reads one newline-terminated record while retaining at most `max` bytes.
+/// Unlike `BufRead::lines`, a child that never emits a newline cannot make the
+/// reader allocate without bound; the oversized record is skipped instead.
+fn read_provider_line<R: Read>(
+    reader: &mut BufReader<R>,
+    max: usize,
+) -> std::io::Result<Option<ProviderLine>> {
+    crate::runtime_io::read_bounded_line_draining(reader, max)
+}
+
+/// Clips raw provider text before it is interpolated into a durable error.
+fn provider_error_preview(text: &str) -> String {
+    if text.len() <= PROVIDER_ERROR_PREVIEW_MAX {
+        return text.to_string();
+    }
+    let mut end = PROVIDER_ERROR_PREVIEW_MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes total)", &text[..end], text.len())
+}
+
+/// Couples a stdout reader's in-flight approval wait to provider process exit.
+/// Once the child is reaped no decision can be delivered to it, so the runner
+/// must wake the waiter before joining the reader. This is a stop reason, not
+/// user cancellation: it never touches `RunControl::cancelled`.
+#[derive(Default)]
+struct ProviderApprovalExit {
+    exited: AtomicBool,
+    pending: Mutex<Option<String>>,
+}
+
+impl ProviderApprovalExit {
+    fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
+    fn keep_waiting(&self, control: &RunControl) -> bool {
+        !control.is_cancelled() && !self.has_exited()
+    }
+
+    /// Waits for a decision unless the run is cancelled or its process exits.
+    /// An undecided request is expired so it cannot remain pending in the UI.
+    fn wait(
+        &self,
+        service: &Service,
+        control: &RunControl,
+        approval_id: &str,
+    ) -> Result<ApprovalDecision, String> {
+        // Registration and `signal_exit` share this lock: either the exit is
+        // already visible here, or `signal_exit` sees this ID and expires it.
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.exited.load(Ordering::SeqCst) {
+                drop(pending);
+                let _ = service.expire_approval_request(approval_id);
+                return Err("Provider exited before an approval decision.".into());
+            }
+            *pending = Some(approval_id.to_string());
+        }
+        let decision = service.wait_for_approval(approval_id, || self.keep_waiting(control));
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.as_deref() == Some(approval_id) {
+                *pending = None;
+            }
+        }
+        if decision.is_err() {
+            let _ = service.expire_approval_request(approval_id);
+        }
+        decision
+    }
+
+    /// Marks the provider process as exited and promptly wakes any waiter by
+    /// expiring its pending request (which notifies approval waiters).
+    fn signal_exit(&self, service: &Service) {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.exited.store(true, Ordering::SeqCst);
+            pending.take()
+        };
+        if let Some(approval_id) = pending {
+            let _ = service.expire_approval_request(&approval_id);
+        }
+    }
+}
+
 pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Arc<RunControl>) {
     service.work_log_register_run(&task_id,&control);
     thread::spawn(move || {
@@ -5470,6 +5567,7 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
         let failed_event = Arc::new(AtomicBool::new(false));
         let assistant_seen = Arc::new(AtomicBool::new(false));
         let task_provider = task.provider.clone();
+        let approval_exit = Arc::new(ProviderApprovalExit::default());
         let stdout_thread = stdout.map(|stdout| {
             let service = service.clone();
             let task = task_id.clone();
@@ -5477,9 +5575,12 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
             let control = control.clone();
             let failed_event = failed_event.clone();
             let assistant_seen = assistant_seen.clone();
+            let approval_exit = approval_exit.clone();
             thread::spawn(move || {
                 let mut seen_claude_inputs = HashSet::new();
-                for line in BufReader::new(stdout).lines() {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let read = read_provider_line(&mut reader, PROVIDER_STDOUT_LINE_MAX);
                     // `retire_owned` can reap the process before this reader
                     // has drained its final pipe buffer. Those late records
                     // belong to the retired owner and must never be applied
@@ -5489,6 +5590,26 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                     }
                     let Some(_event_permit) = control.begin_event_processing() else {
                         break;
+                    };
+                    let line = match read {
+                        Ok(None) => break,
+                        Ok(Some(ProviderLine::Line(line))) => Ok(line),
+                        Ok(Some(ProviderLine::Oversized { limit })) => Err(format!(
+                            "Provider emitted an output line larger than {limit} bytes; it was skipped."
+                        )),
+                        Ok(Some(ProviderLine::NonUtf8)) => Err(
+                            "Provider emitted non-UTF-8 output; the line was skipped.".to_string(),
+                        ),
+                        Err(error) => {
+                            failed_event.store(true, Ordering::SeqCst);
+                            service.record(
+                                &task,
+                                "error",
+                                "Could not read provider output",
+                                error.to_string(),
+                            );
+                            break;
+                        }
                     };
                     match line {
                         Ok(line) => match serde_json::from_str::<Value>(&line) {
@@ -5543,36 +5664,33 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                             }
                                         }
                                         let allow = match request.and_then(|request| {
-                                            let decision = service
-                                                .wait_for_approval(&request.id, || {
-                                                    !control.cancelled.load(Ordering::SeqCst)
-                                                });
-                                            if decision.is_err() {
-                                                let _ =
-                                                    service.expire_approval_request(&request.id);
-                                            }
-                                            decision
+                                            approval_exit.wait(&service, &control, &request.id)
                                         }) {
                                             Ok(ApprovalDecision::ApproveOnce)
                                             | Ok(ApprovalDecision::ApproveSession)
                                             | Ok(ApprovalDecision::ApproveAlways) => true,
                                             Ok(ApprovalDecision::Deny) | Err(_) => false,
                                         };
-                                        let frame = adapters::claude::permission_response(
-                                            &request_id,
-                                            allow,
-                                            &input,
-                                        );
-                                        if let Err(error) = control.send_control(&frame.to_string())
-                                        {
-                                            if !control.cancelled.load(Ordering::SeqCst) {
-                                                failed_event.store(true, Ordering::SeqCst);
-                                                service.record(
-                                                    &task,
-                                                    "error",
-                                                    "Could not apply Claude approval",
-                                                    error,
-                                                );
+                                        if !approval_exit.has_exited() {
+                                            let frame = adapters::claude::permission_response(
+                                                &request_id,
+                                                allow,
+                                                &input,
+                                            );
+                                            if let Err(error) =
+                                                control.send_control(&frame.to_string())
+                                            {
+                                                if !control.cancelled.load(Ordering::SeqCst)
+                                                    && !approval_exit.has_exited()
+                                                {
+                                                    failed_event.store(true, Ordering::SeqCst);
+                                                    service.record(
+                                                        &task,
+                                                        "error",
+                                                        "Could not apply Claude approval",
+                                                        error,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -5600,55 +5718,61 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                                 },
                                             );
                                             match request.and_then(|request| {
-                                                let decision = service
-                                                    .wait_for_approval(&request.id, || {
-                                                        !control.cancelled.load(Ordering::SeqCst)
-                                                    });
-                                                if decision.is_err() {
-                                                    let _ = service
-                                                        .expire_approval_request(&request.id);
-                                                }
-                                                decision
+                                                approval_exit.wait(&service, &control, &request.id)
                                             }) {
                                                 Ok(ApprovalDecision::ApproveOnce)
                                                 | Ok(ApprovalDecision::ApproveSession)
                                                 | Ok(ApprovalDecision::ApproveAlways) => {
-                                                    let frame = serde_json::json!({
-                                                        "type": "approval_response",
-                                                        "request_id": request_id,
-                                                        "decision": "approve_once",
-                                                    });
-                                                    if let Err(error) =
-                                                        control.send_control(&frame.to_string())
-                                                    {
-                                                        failed_event.store(true, Ordering::SeqCst);
-                                                        service.record(
-                                                            &task,
-                                                            "error",
-                                                            "Could not apply approval",
-                                                            error,
-                                                        );
+                                                    if !approval_exit.has_exited() {
+                                                        let frame = serde_json::json!({
+                                                            "type": "approval_response",
+                                                            "request_id": request_id,
+                                                            "decision": "approve_once",
+                                                        });
+                                                        if let Err(error) =
+                                                            control.send_control(&frame.to_string())
+                                                        {
+                                                            if !control
+                                                                .cancelled
+                                                                .load(Ordering::SeqCst)
+                                                                && !approval_exit.has_exited()
+                                                            {
+                                                                failed_event
+                                                                    .store(true, Ordering::SeqCst);
+                                                                service.record(
+                                                                    &task,
+                                                                    "error",
+                                                                    "Could not apply approval",
+                                                                    error,
+                                                                );
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 Ok(ApprovalDecision::Deny) | Err(_) => {
-                                                    let frame = serde_json::json!({
-                                                        "type": "approval_response",
-                                                        "request_id": request_id,
-                                                        "decision": "deny",
-                                                    });
-                                                    if let Err(error) =
-                                                        control.send_control(&frame.to_string())
-                                                    {
-                                                        if !control.cancelled.load(Ordering::SeqCst)
+                                                    if !approval_exit.has_exited() {
+                                                        let frame = serde_json::json!({
+                                                            "type": "approval_response",
+                                                            "request_id": request_id,
+                                                            "decision": "deny",
+                                                        });
+                                                        if let Err(error) =
+                                                            control.send_control(&frame.to_string())
                                                         {
-                                                            failed_event
-                                                                .store(true, Ordering::SeqCst);
-                                                            service.record(
-                                                                &task,
-                                                                "error",
-                                                                "Could not deny approval",
-                                                                error,
-                                                            );
+                                                            if !control
+                                                                .cancelled
+                                                                .load(Ordering::SeqCst)
+                                                                && !approval_exit.has_exited()
+                                                            {
+                                                                failed_event
+                                                                    .store(true, Ordering::SeqCst);
+                                                                service.record(
+                                                                    &task,
+                                                                    "error",
+                                                                    "Could not deny approval",
+                                                                    error,
+                                                                );
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -5698,7 +5822,7 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                     &task,
                                     "error",
                                     "Invalid provider JSON event",
-                                    format!("{error}: {line}"),
+                                    format!("{error}: {}", provider_error_preview(&line)),
                                 )
                             }
                         },
@@ -5708,7 +5832,7 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                 &task,
                                 "error",
                                 "Could not read provider output",
-                                error.to_string(),
+                                error,
                             )
                         }
                     }
@@ -5721,15 +5845,19 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
             let control = control.clone();
             thread::spawn(move || {
                 let mut diagnostic_recorded = false;
-                for line in BufReader::new(stderr).lines() {
+                let mut read_error_recorded = false;
+                let mut reader = BufReader::new(stderr);
+                loop {
+                    let read = read_provider_line(&mut reader, PROVIDER_STDERR_LINE_MAX);
                     if control.is_planned_retirement() {
                         break;
                     }
                     let Some(_event_permit) = control.begin_event_processing() else {
                         break;
                     };
-                    match line {
-                        Ok(line) => {
+                    match read {
+                        Ok(None) => break,
+                        Ok(Some(ProviderLine::Line(line))) => {
                             if !diagnostic_recorded {
                                 if let Some(detail) = provider_stderr_diagnostic(&line) {
                                     diagnostic_recorded = true;
@@ -5737,12 +5865,43 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                                 }
                             }
                         }
-                        Err(error) => service.record(
-                            &task,
-                            "error",
-                            "Could not read provider stderr",
-                            error.to_string(),
-                        ),
+                        Ok(Some(ProviderLine::Oversized { limit })) => {
+                            if !read_error_recorded {
+                                read_error_recorded = true;
+                                service.record(
+                                    &task,
+                                    "error",
+                                    "Could not read provider stderr",
+                                    format!(
+                                        "Provider emitted a stderr line larger than {limit} bytes; it was skipped."
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(Some(ProviderLine::NonUtf8)) => {
+                            if !read_error_recorded {
+                                read_error_recorded = true;
+                                service.record(
+                                    &task,
+                                    "error",
+                                    "Could not read provider stderr",
+                                    "Provider emitted non-UTF-8 stderr output; it was skipped."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            if !read_error_recorded {
+                                read_error_recorded = true;
+                                service.record(
+                                    &task,
+                                    "error",
+                                    "Could not read provider stderr",
+                                    error.to_string(),
+                                );
+                            }
+                            break;
+                        }
                     }
                 }
             })
@@ -5752,6 +5911,10 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
         // Close steer admission as soon as the native process is reaped, even
         // while the reader drains its last replay/result records.
         if task.provider == "claude" { control.resident.store(false, Ordering::SeqCst); }
+        // Wake any stdout approval waiter before joining `stdout_thread` so a
+        // process exit during an unapproved prompt cannot deadlock the runner
+        // or misclassify exit as user cancellation.
+        approval_exit.signal_exit(&service);
         if let Some(handle) = stdout_thread {
             let _ = handle.join();
         }
@@ -8258,5 +8421,193 @@ for line in sys.stdin.buffer:
             .unwrap();
         assert_eq!(output, input);
         assert_pid_gone(pid);
+    }
+
+    #[test]
+    fn read_provider_line_enforces_limit_drains_oversized_and_preserves_subsequent_lines() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"12345678\n"); // exact limit with LF
+        payload.extend_from_slice(b"abcdefgh\r\n"); // exact limit with CRLF
+        payload.extend_from_slice(b"123456789\n"); // limit + 1
+        payload.extend_from_slice(&vec![b'x'; 256]); // multi-chunk oversized line
+        payload.push(b'\n');
+        payload.extend_from_slice(&[0xff, 0xfe, b'\n']); // non-UTF-8 within limit
+        payload.extend_from_slice(b"after\n"); // next valid line must survive
+        payload.extend_from_slice(b"tail"); // final line without trailing LF
+
+        // Small buffer capacity forces multi-refill draining across oversized data.
+        let mut reader = BufReader::with_capacity(8, std::io::Cursor::new(payload));
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::Line("12345678".into()))
+        );
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::Line("abcdefgh".into()))
+        );
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::Oversized { limit: 8 })
+        );
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::Oversized { limit: 8 })
+        );
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::NonUtf8)
+        );
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::Line("after".into()))
+        );
+        assert_eq!(
+            read_provider_line(&mut reader, 8).unwrap(),
+            Some(ProviderLine::Line("tail".into()))
+        );
+        assert_eq!(read_provider_line(&mut reader, 8).unwrap(), None);
+
+        // Oversized line at EOF without any trailing newline must still drain cleanly.
+        let mut no_newline = BufReader::with_capacity(4, std::io::Cursor::new(vec![b'z'; 64]));
+        assert_eq!(
+            read_provider_line(&mut no_newline, 8).unwrap(),
+            Some(ProviderLine::Oversized { limit: 8 })
+        );
+        assert_eq!(read_provider_line(&mut no_newline, 8).unwrap(), None);
+
+        // Error previews stay bounded and respect UTF-8 character boundaries.
+        assert_eq!(provider_error_preview("short"), "short");
+        let giant = "🦀".repeat(PROVIDER_ERROR_PREVIEW_MAX);
+        let preview = provider_error_preview(&giant);
+        assert!(preview.len() < PROVIDER_ERROR_PREVIEW_MAX + 64);
+        assert!(preview.contains(&format!("({} bytes total)", giant.len())));
+    }
+
+    #[test]
+    fn provider_approval_exit_wakes_waiter_promptly_without_setting_cancelled() {
+        let scratch = BootstrapScratch(
+            std::env::temp_dir().join(format!("monitter-approval-exit-{}", crate::id())),
+        );
+        let service = Service::open(None, scratch.0.clone()).unwrap();
+        service
+            .mutate(None, |snapshot| {
+                snapshot.agents[0].provider = "claude".into();
+                snapshot.agents[0].sandbox = "harness-configured".into();
+                Ok(())
+            })
+            .unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service
+            .create_task(crate::model::CreateTaskInput {
+                agent_id: agent,
+                title: "Approval exit fixture".into(),
+                native_session_id: None,
+                parent_task_id: None,
+                channel_id: None,
+                project_id: None,
+                cwd: None,
+                model_settings: None,
+                sandbox: None,
+            })
+            .unwrap();
+        let request = service
+            .create_approval_request(CreateApprovalRequest {
+                task_id: task.id.clone(),
+                provider: "claude".into(),
+                run_id: "req-1".into(),
+                tool: "Bash".into(),
+                summary: "Run command".into(),
+                detail: "ls".into(),
+                risk: "low".into(),
+                raw_input: None,
+            })
+            .unwrap();
+
+        let control = RunControl::new(false);
+        let approval_exit = Arc::new(ProviderApprovalExit::default());
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter_thread = {
+            let service = service.clone();
+            let control = control.clone();
+            let approval_exit = approval_exit.clone();
+            let request_id = request.id.clone();
+            thread::spawn(move || {
+                let result = approval_exit.wait(&service, &control, &request_id);
+                let _ = done_tx.send(result);
+            })
+        };
+
+        // Wait until the waiter has subscribed in `service.approval_waiters`.
+        let subscribe_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < subscribe_deadline {
+            if service
+                .approval_waiters
+                .lock()
+                .unwrap()
+                .contains_key(&request.id)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            service
+                .approval_waiters
+                .lock()
+                .unwrap()
+                .contains_key(&request.id),
+            "approval waiter did not register in time"
+        );
+
+        let wake_start = Instant::now();
+        approval_exit.signal_exit(&service);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("approval waiter deadlocked after signal_exit");
+        let wake_elapsed = wake_start.elapsed();
+        waiter_thread.join().unwrap();
+
+        assert!(result.is_err());
+        assert!(
+            wake_elapsed < Duration::from_millis(200),
+            "approval waiter took {:?}; expected immediate wake via expiration notification",
+            wake_elapsed
+        );
+        assert!(!control.is_cancelled());
+        assert!(approval_exit.has_exited());
+        let stored = service
+            .snapshot()
+            .unwrap()
+            .approval_requests
+            .into_iter()
+            .find(|item| item.id == request.id)
+            .unwrap();
+        assert_eq!(stored.status, "expired");
+
+        // A second approval request arriving after process exit must fail
+        // immediately without blocking or flipping `cancelled`.
+        let late_request = service
+            .create_approval_request(CreateApprovalRequest {
+                task_id: task.id.clone(),
+                provider: "claude".into(),
+                run_id: "req-2".into(),
+                tool: "Bash".into(),
+                summary: "Late command".into(),
+                detail: "pwd".into(),
+                risk: "low".into(),
+                raw_input: None,
+            })
+            .unwrap();
+        let late_result = approval_exit.wait(&service, &control, &late_request.id);
+        assert!(late_result.is_err());
+        assert!(!control.is_cancelled());
+        let late_stored = service
+            .snapshot()
+            .unwrap()
+            .approval_requests
+            .into_iter()
+            .find(|item| item.id == late_request.id)
+            .unwrap();
+        assert_eq!(late_stored.status, "expired");
     }
 }

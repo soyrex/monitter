@@ -43,6 +43,14 @@ fn actual_settings(snapshot: &Value, task: &str, sent: &Value) -> Option<Value> 
         task_settings(snapshot, task)
     }
 }
+fn task_running(snapshot: &Value, task_id: &str) -> bool {
+    snapshot["tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|task| task["id"].as_str() == Some(task_id)))
+        .is_some_and(|task| {
+            task["status"].as_str() == Some("running") || task["busy"].as_bool() == Some(true)
+        })
+}
 #[derive(Default, Debug)]
 pub(super) struct ModelSaveQueue {
     pub epoch: u64,
@@ -50,6 +58,7 @@ pub(super) struct ModelSaveQueue {
     pub sandbox: Option<Value>,
     pub working: bool,
     pub paused: bool,
+    deferred: bool,
     resume_at: Option<Instant>,
     pub attempts: u8,
     pub error: Option<String>,
@@ -66,6 +75,7 @@ impl ModelSaveQueue {
         self.desired = Some(normalized(&settings));
         self.error = None;
         self.paused = false;
+        self.deferred = false;
         self.resume_at = None;
         self.attempts = 0;
     }
@@ -73,6 +83,7 @@ impl ModelSaveQueue {
         self.sandbox = Some(json!({"sandbox": sandbox}));
         self.error = None;
         self.paused = false;
+        self.deferred = false;
         self.resume_at = None;
         self.attempts = 0;
     }
@@ -91,6 +102,7 @@ impl ModelSaveQueue {
         self.working = false;
         self.attempts = 0;
         self.paused = false;
+        self.deferred = false;
         self.resume_at = None;
         if self.sandbox.as_ref() == Some(sent) {
             self.sandbox = None;
@@ -102,6 +114,12 @@ impl ModelSaveQueue {
     pub fn rejected(&mut self, sent: &Value) {
         self.saved(sent);
     }
+    pub fn defer(&mut self) {
+        self.working = false;
+        self.paused = true;
+        self.deferred = true;
+        self.resume_at = None;
+    }
     pub fn interrupted(&mut self) {
         self.interrupted_at(Instant::now());
     }
@@ -109,6 +127,7 @@ impl ModelSaveQueue {
         self.working = false;
         self.attempts = self.attempts.saturating_add(1);
         self.paused = self.attempts >= 3;
+        self.deferred = false;
         self.resume_at = self.paused.then_some(now + Duration::from_secs(2));
     }
     pub fn reconcile(&mut self, snapshot: &Value, task: &str) {
@@ -128,11 +147,15 @@ impl ModelSaveQueue {
                 self.desired = None;
             }
             // Equal snapshots are fresh authority too, but must not turn an
-            // outage into an immediate repeated mutation loop.
-            if self.pending().is_none()
-                || self.paused && self.resume_at.is_none_or(|resume| now >= resume)
-            {
+            // outage or busy deferral into an immediate repeated mutation loop.
+            let can_resume = if self.deferred {
+                !task_running(snapshot, task)
+            } else {
+                self.resume_at.is_none_or(|resume| now >= resume)
+            };
+            if self.pending().is_none() || (self.paused && can_resume) {
                 self.paused = false;
+                self.deferred = false;
                 self.resume_at = None;
                 self.attempts = 0;
             }
@@ -333,6 +356,21 @@ mod tests {
         assert!(
             task_settings(&json!({"tasks":[{"id":"other","modelSettings":a}]}), "task").is_none()
         );
+    }
+    #[test]
+    fn deferred_sandbox_stays_paused_while_running_and_resumes_when_idle() {
+        let now = Instant::now();
+        let running = json!({"tasks":[{"id":"task","model":"m","sandbox":"read-only","status":"running"}]});
+        let idle = json!({"tasks":[{"id":"task","model":"m","sandbox":"read-only","status":"idle"}]});
+        let mut queue = ModelSaveQueue::default();
+        queue.enqueue_sandbox("yolo".into());
+        assert_eq!(queue.begin(), Some(json!({"sandbox":"yolo"})));
+        queue.defer();
+        assert!(queue.begin().is_none());
+        queue.reconcile_at(&running, "task", now + Duration::from_secs(10));
+        assert!(queue.begin().is_none());
+        queue.reconcile_at(&idle, "task", now + Duration::from_secs(11));
+        assert_eq!(queue.begin(), Some(json!({"sandbox":"yolo"})));
     }
     #[test]
     fn model_availability_ignores_runtime_busy_and_provider_but_rejects_archived_missing() {

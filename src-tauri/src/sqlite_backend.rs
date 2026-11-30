@@ -479,18 +479,20 @@ impl Database {
     }
     pub(crate) fn task_event(&self,task_id:&str,event_id:&str)->Result<RunEvent,String> {
         let connection=self.lock()?;
-        let payload:String=connection.query_row("SELECT payload FROM entities WHERE collection='events' AND task_id=?1 AND id=?2",params![task_id,event_id],|row|row.get(0)).optional().map_err(|e|e.to_string())?.ok_or("Task event was not found.")?;
+        let payload:String=connection.prepare("SELECT payload FROM entities WHERE collection='events' AND task_id=?1 AND id=?2").map_err(|e|e.to_string())?.query_row(params![task_id,event_id],|row|row.get(0)).optional().map_err(|e|e.to_string())?.ok_or("Task event was not found.")?;
         serde_json::from_str(&payload).map_err(|e|e.to_string())
     }
     pub(crate) fn event_page(&self,task_id:&str,before:Option<i64>,limit:Option<u32>)->Result<crate::lan_sync::TaskEventsPage,String> {
         let connection=self.lock()?;
-        let count:i64=connection.query_row("SELECT count(*) FROM entities WHERE collection='events' AND task_id=?1",[task_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        let count:i64=connection.prepare("SELECT count(*) FROM entities WHERE collection='events' AND task_id=?1").map_err(|e|e.to_string())?.query_row([task_id],|row|row.get(0)).map_err(|e|e.to_string())?;
         let before=before.unwrap_or(count).clamp(0,count);
         let limit=limit.unwrap_or(60).clamp(1,crate::lan_sync::MAX_EVENT_PAGE as u32);
+        if before == 0 { return Ok(crate::lan_sync::TaskEventsPage { events: Vec::new(), next_before: None }); }
+        let limit = i64::from(limit).min(before);
         let mut statement = connection.prepare(
-            "SELECT payload FROM entities WHERE collection='events' AND task_id=?1 ORDER BY position DESC LIMIT ?2 OFFSET ?3",
+            "SELECT payload FROM entities WHERE collection='events' AND task_id=?1 AND position <= (SELECT position FROM entities WHERE collection='events' AND task_id=?1 ORDER BY position LIMIT 1 OFFSET ?3) ORDER BY position DESC LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![task_id, i64::from(limit), count-before], |row| row.get::<_, String>(0))
+        let rows = statement.query_map(params![task_id, limit, before-1], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut events = Vec::new();
         let mut used = 0;
@@ -513,13 +515,15 @@ impl Database {
     }
     pub(crate) fn captured_event_page(&self,task_id:&str,before:Option<i64>,limit:Option<u32>)->Result<crate::lan_sync::TaskEventsPage,String> {
         let connection=self.lock()?;
-        let count:i64=connection.query_row("SELECT count(*) FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation'",[task_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        let count:i64=connection.prepare("SELECT count(*) FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation'").map_err(|e|e.to_string())?.query_row([task_id],|row|row.get(0)).map_err(|e|e.to_string())?;
         let before=before.unwrap_or(count).clamp(0,count);
         let limit=limit.unwrap_or(60).clamp(1,crate::lan_sync::MAX_EVENT_PAGE as u32);
+        if before == 0 { return Ok(crate::lan_sync::TaskEventsPage { events: Vec::new(), next_before: None }); }
+        let limit = i64::from(limit).min(before);
         let mut statement = connection.prepare(
-            "SELECT payload FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation' ORDER BY position DESC LIMIT ?2 OFFSET ?3",
+            "SELECT payload FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation' AND position <= (SELECT position FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation' ORDER BY position LIMIT 1 OFFSET ?3) ORDER BY position DESC LIMIT ?2",
         ).map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![task_id, i64::from(limit), count-before], |row| row.get::<_, String>(0))
+        let rows = statement.query_map(params![task_id, limit, before-1], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         let mut events = Vec::new();
         let mut used = 0;
@@ -624,6 +628,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), String> {
              );
              CREATE INDEX entities_collection_position ON entities(collection, position);
              CREATE INDEX entities_task_created ON entities(collection, task_id, created_at DESC);
+             CREATE INDEX entities_collection_task_position ON entities(collection, task_id, position);
              CREATE TABLE usage_samples (
                  sample_id TEXT PRIMARY KEY,
                  position INTEGER NOT NULL,
@@ -712,12 +717,26 @@ fn read_schema_version(connection: &Connection) -> Result<i64, String> {
 fn migrate_schema(connection: &Connection) -> Result<(), String> {
     validate_schema_layout(connection)?;
     match read_schema_version(connection)? {
-        SCHEMA_VERSION => Ok(()),
+        SCHEMA_VERSION => {
+            connection
+                .execute(
+                    "CREATE INDEX IF NOT EXISTS entities_collection_task_position ON entities(collection, task_id, position)",
+                    [],
+                )
+                .map_err(|e| format!("Cannot ensure SQLite task-position index: {e}"))?;
+            Ok(())
+        }
         2 | LEGACY_SCHEMA_VERSION => {
             let transaction = connection
                 .unchecked_transaction()
                 .map_err(|error| error.to_string())?;
             if read_schema_version(&transaction)? == LEGACY_SCHEMA_VERSION { migrate_channels_v1_to_v2(&transaction)?; }
+            transaction
+                .execute(
+                    "CREATE INDEX IF NOT EXISTS entities_collection_task_position ON entities(collection, task_id, position)",
+                    [],
+                )
+                .map_err(|e| format!("Cannot ensure SQLite task-position index: {e}"))?;
             transaction.execute_batch(crate::work_log::outbox::DDL).map_err(|e|e.to_string())?;
             transaction
                 .execute(
@@ -1187,14 +1206,14 @@ fn write_vec<T: Serialize>(
     values: &[T],
     key: impl Fn(&T) -> (&str, Option<&str>, Option<i64>),
 ) -> Result<(), String> {
+    let mut statements = EntityStatements::new(transaction);
     let mut ids = HashSet::with_capacity(values.len());
     for (position, value) in values.iter().enumerate() {
         let (id, task_id, created_at) = key(value);
         if !ids.insert(id) {
             return Err(format!("Duplicate {collection} id {id}"));
         }
-        put(
-            transaction,
+        statements.put(
             collection,
             id,
             position,
@@ -1226,6 +1245,7 @@ fn diff_history<T: HistoryRecord + Clone + Serialize + PartialEq>(
     after: &History<T>,
     key: impl Fn(&T) -> (&str, Option<&str>, Option<i64>),
 ) -> Result<(), String> {
+    let mut statements = EntityStatements::new(transaction);
     if let HistoryDelta::Incremental { changes, .. } = after.delta_since(before) {
         let mut touched = std::collections::BTreeSet::new();
         let mut truncated = None::<usize>;
@@ -1252,10 +1272,9 @@ fn diff_history<T: HistoryRecord + Clone + Serialize + PartialEq>(
         if stable {
             if let Some(start) = truncated {
                 transaction
-                    .execute(
-                        "DELETE FROM entities WHERE collection=?1 AND position>=?2",
-                        params![collection, start as i64],
-                    )
+                    .prepare("DELETE FROM entities WHERE collection=?1 AND position>=?2")
+                    .map_err(|error| error.to_string())?
+                    .execute(params![collection, start as i64])
                     .map_err(|error| error.to_string())?;
             }
             for index in touched {
@@ -1269,8 +1288,7 @@ fn diff_history<T: HistoryRecord + Clone + Serialize + PartialEq>(
                     return Err(format!("Invalid {collection} identity index"));
                 }
                 if index >= before.len() || truncated.is_some_and(|start| index >= start) {
-                    insert_new(
-                        transaction,
+                    statements.insert_new(
                         collection,
                         id,
                         index,
@@ -1279,8 +1297,7 @@ fn diff_history<T: HistoryRecord + Clone + Serialize + PartialEq>(
                         value,
                     )?;
                 } else if before.get(index) != Some(value) {
-                    put_history(
-                        transaction,
+                    statements.put_history(
                         collection,
                         id,
                         index,
@@ -1309,6 +1326,7 @@ fn diff_vec<T: Serialize + PartialEq>(
     after: &[T],
     key: impl Fn(&T) -> (&str, Option<&str>, Option<i64>),
 ) -> Result<(), String> {
+    let mut statements = EntityStatements::new(transaction);
     // The committed before view has unique IDs. Stable-order edits need no
     // temporary history index; SQLite validates appended IDs with strict INSERT.
     if after.len() >= before.len()
@@ -1320,8 +1338,7 @@ fn diff_vec<T: Serialize + PartialEq>(
         for (position, (old, new)) in before.iter().zip(after).enumerate() {
             if old != new {
                 let (id, task_id, created_at) = key(new);
-                put(
-                    transaction,
+                statements.put(
                     collection,
                     id,
                     position,
@@ -1333,8 +1350,7 @@ fn diff_vec<T: Serialize + PartialEq>(
         }
         for (offset, value) in after[before.len()..].iter().enumerate() {
             let (id, task_id, created_at) = key(value);
-            insert_new(
-                transaction,
+            statements.insert_new(
                 collection,
                 id,
                 before.len() + offset,
@@ -1362,10 +1378,9 @@ fn diff_vec<T: Serialize + PartialEq>(
             Some((old_position, old_value)) if *old_value == value && *old_position == position => {
             }
             Some((old_position, old_value)) if *old_value == value => {
-                update_position(transaction, collection, id, position)?
+                statements.update_position(collection, id, position)?
             }
-            _ => put(
-                transaction,
+            _ => statements.put(
                 collection,
                 id,
                 position,
@@ -1377,67 +1392,73 @@ fn diff_vec<T: Serialize + PartialEq>(
     }
     for id in old.keys() {
         if !seen.contains(*id) {
-            delete_entity(transaction, collection, id)?;
+            statements.delete_entity(collection, id)?;
         }
     }
     Ok(())
 }
 
-fn put<T: Serialize>(
-    transaction: &Transaction<'_>,
-    collection: &str,
-    id: &str,
-    position: usize,
-    task_id: Option<&str>,
-    created_at: Option<i64>,
-    value: &T,
-) -> Result<(), String> {
-    let payload = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    transaction.execute("INSERT INTO entities(collection,id,position,task_id,created_at,payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collection,id) DO UPDATE SET position=excluded.position,task_id=excluded.task_id,created_at=excluded.created_at,payload=excluded.payload", params![collection, id, position as i64, task_id, created_at, payload]).map_err(|e| e.to_string())?;
-    Ok(())
+struct EntityStatements<'conn> {
+    transaction: &'conn Transaction<'conn>,
+    put: Option<rusqlite::Statement<'conn>>,
+    insert_new: Option<rusqlite::Statement<'conn>>,
+    update_position: Option<rusqlite::Statement<'conn>>,
+    delete_entity: Option<rusqlite::Statement<'conn>>,
+    select_payload: Option<rusqlite::Statement<'conn>>,
 }
 
-fn insert_new<T: Serialize>(
-    transaction: &Transaction<'_>,
-    collection: &str,
-    id: &str,
-    position: usize,
-    task_id: Option<&str>,
-    created_at: Option<i64>,
-    value: &T,
-) -> Result<(), String> {
-    let payload = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    transaction.execute("INSERT INTO entities(collection,id,position,task_id,created_at,payload) VALUES(?1,?2,?3,?4,?5,?6)", params![collection, id, position as i64, task_id, created_at, payload]).map_err(|e| format!("Cannot append {collection} record to SQLite state: {e}"))?;
-    Ok(())
+impl<'conn> EntityStatements<'conn> {
+    fn new(transaction: &'conn Transaction<'conn>) -> Self {
+        Self { transaction, put: None, insert_new: None, update_position: None, delete_entity: None, select_payload: None }
+    }
+
+    fn put<T: Serialize>(&mut self, collection: &str, id: &str, position: usize,
+        task_id: Option<&str>, created_at: Option<i64>, value: &T) -> Result<(), String> {
+        let payload = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        if self.put.is_none() {
+            self.put = Some(self.transaction.prepare("INSERT INTO entities(collection,id,position,task_id,created_at,payload) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(collection,id) DO UPDATE SET position=excluded.position,task_id=excluded.task_id,created_at=excluded.created_at,payload=excluded.payload").map_err(|e| e.to_string())?);
+        }
+        self.put.as_mut().unwrap().execute(params![collection, id, position as i64, task_id, created_at, payload]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn insert_new<T: Serialize>(&mut self, collection: &str, id: &str, position: usize,
+        task_id: Option<&str>, created_at: Option<i64>, value: &T) -> Result<(), String> {
+        let payload = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        if self.insert_new.is_none() {
+            self.insert_new = Some(self.transaction.prepare("INSERT INTO entities(collection,id,position,task_id,created_at,payload) VALUES(?1,?2,?3,?4,?5,?6)").map_err(|e| e.to_string())?);
+        }
+        self.insert_new.as_mut().unwrap().execute(params![collection, id, position as i64, task_id, created_at, payload]).map_err(|e| format!("Cannot append {collection} record to SQLite state: {e}"))?;
+        Ok(())
+    }
+
+    fn update_position(&mut self, collection: &str, id: &str, position: usize) -> Result<(), String> {
+        if self.update_position.is_none() {
+            self.update_position = Some(self.transaction.prepare("UPDATE entities SET position=?1 WHERE collection=?2 AND id=?3").map_err(|e| e.to_string())?);
+        }
+        self.update_position.as_mut().unwrap().execute(params![position as i64, collection, id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn delete_entity(&mut self, collection: &str, id: &str) -> Result<(), String> {
+        if self.delete_entity.is_none() {
+            self.delete_entity = Some(self.transaction.prepare("DELETE FROM entities WHERE collection=?1 AND id=?2").map_err(|e| e.to_string())?);
+        }
+        self.delete_entity.as_mut().unwrap().execute(params![collection, id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
-fn update_position(
-    transaction: &Transaction<'_>,
-    collection: &str,
-    id: &str,
-    position: usize,
-) -> Result<(), String> {
-    transaction
-        .execute(
-            "UPDATE entities SET position=?1 WHERE collection=?2 AND id=?3",
-            params![position as i64, collection, id],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-fn delete_entity(transaction: &Transaction<'_>, collection: &str, id: &str) -> Result<(), String> {
-    transaction
-        .execute(
-            "DELETE FROM entities WHERE collection=?1 AND id=?2",
-            params![collection, id],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
+fn put<T: Serialize>(transaction: &Transaction<'_>, collection: &str, id: &str,
+    position: usize, task_id: Option<&str>, created_at: Option<i64>, value: &T) -> Result<(), String> {
+    EntityStatements::new(transaction).put(collection, id, position, task_id, created_at, value)
 }
 
 fn delete_collection(transaction: &Transaction<'_>, collection: &str) -> Result<(), String> {
     transaction
-        .execute("DELETE FROM entities WHERE collection=?1", [collection])
+        .prepare("DELETE FROM entities WHERE collection=?1")
+        .map_err(|e| e.to_string())?
+        .execute([collection])
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -1447,8 +1468,9 @@ fn write_map<T: Serialize>(
     collection: &str,
     values: &HashMap<String, T>,
 ) -> Result<(), String> {
+    let mut statements = EntityStatements::new(transaction);
     for (id, value) in values {
-        put(transaction, collection, id, 0, None, None, value)?;
+        statements.put(collection, id, 0, None, None, value)?;
     }
     Ok(())
 }
@@ -1458,32 +1480,40 @@ fn diff_map<T: Serialize + PartialEq>(
     before: &HashMap<String, T>,
     after: &HashMap<String, T>,
 ) -> Result<(), String> {
+    let mut statements = EntityStatements::new(transaction);
     for (id, value) in after {
         if before.get(id) != Some(value) {
-            put(transaction, collection, id, 0, None, None, value)?;
+            statements.put(collection, id, 0, None, None, value)?;
         }
     }
     for id in before.keys() {
         if !after.contains_key(id) {
-            delete_entity(transaction, collection, id)?;
+            statements.delete_entity(collection, id)?;
         }
     }
     Ok(())
 }
 
 /// Shell payloads must never erase durable bodies, even on reorder/delete fallback.
-fn put_history<T: Serialize>(transaction: &Transaction<'_>, collection: &str, id: &str,
+impl EntityStatements<'_> {
+fn put_history<T: Serialize>(&mut self, collection: &str, id: &str,
     position: usize, task_id: Option<&str>, created_at: Option<i64>, value: &T, cold: bool) -> Result<(), String> {
-    if !cold { return put(transaction, collection, id, position, task_id, created_at, value); }
-    let original: String = transaction.query_row("SELECT payload FROM entities WHERE collection=?1 AND id=?2", params![collection,id], |row|row.get(0)).map_err(|e|format!("Cold history is missing its durable body: {e}"))?;
+    if !cold { return self.put(collection, id, position, task_id, created_at, value); }
+    if self.select_payload.is_none() {
+        self.select_payload = Some(self.transaction.prepare("SELECT payload FROM entities WHERE collection=?1 AND id=?2").map_err(|e|e.to_string())?);
+    }
+    let original: String = self.select_payload.as_mut().unwrap().query_row(params![collection,id], |row|row.get(0)).map_err(|e|format!("Cold history is missing its durable body: {e}"))?;
     let original: serde_json::Value = serde_json::from_str(&original).map_err(|e|e.to_string())?;
     let mut payload = serde_json::to_value(value).map_err(|e|e.to_string())?;
     let field = if collection == "events" { "detail" } else { "text" };
     payload[field] = original[field].clone();
-    put(transaction, collection, id, position, task_id, created_at, &payload)
+    self.put(collection, id, position, task_id, created_at, &payload)
 }
+}
+
 fn diff_cold_history<T: HistoryRecord + Clone + Serialize + PartialEq>(transaction: &Transaction<'_>, collection: &str,
     before: &History<T>, after: &History<T>, key: impl Fn(&T)->(&str,Option<&str>,Option<i64>)) -> Result<(),String> {
+    let mut statements = EntityStatements::new(transaction);
     let old: HashMap<_,_> = before.iter().enumerate().map(|(index,row)|(row.id(),(index,row))).collect();
     let mut seen = HashSet::new();
     for (position,value) in after.iter().enumerate() {
@@ -1491,12 +1521,12 @@ fn diff_cold_history<T: HistoryRecord + Clone + Serialize + PartialEq>(transacti
         if !seen.insert(id) { return Err(format!("Duplicate {collection} id {id}")); }
         match old.get(id) {
             Some((old_position,old_value)) if *old_value == value => {
-                if *old_position != position { update_position(transaction,collection,id,position)?; }
+                if *old_position != position { statements.update_position(collection,id,position)?; }
             }
-            _ => put_history(transaction,collection,id,position,task_id,created_at,value,after.payload_is_cold(id))?,
+            _ => statements.put_history(collection,id,position,task_id,created_at,value,after.payload_is_cold(id))?,
         }
     }
-    for id in old.keys() { if !seen.contains(*id) { delete_entity(transaction,collection,id)?; } }
+    for id in old.keys() { if !seen.contains(*id) { statements.delete_entity(collection,id)?; } }
     Ok(())
 }
 fn read_history<T: DeserializeOwned + HistoryRecord + HasId>(connection: &Connection, collection: &str, resident: bool) -> Result<History<T>,String> {
@@ -1560,37 +1590,50 @@ fn read_vec<T: DeserializeOwned + HasId>(
 
 fn read_channels(connection: &Connection, resident: bool) -> Result<Vec<Channel>, String> {
     let mut channels = read_vec::<Channel>(connection, "channels")?;
-    let known_collections = channels
-        .iter()
-        .map(|channel| channel_message_collection(&channel.id))
-        .collect::<HashSet<_>>();
-    let mut statement = connection
-        .prepare(
-            "SELECT DISTINCT collection FROM entities WHERE collection GLOB 'channel_messages:*'",
-        )
-        .map_err(|error| error.to_string())?;
-    for row in statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| error.to_string())?
-    {
-        let collection = row.map_err(|error| error.to_string())?;
-        if !known_collections.contains(&collection) {
-            return Err(format!(
-                "SQLite channel message collection {collection} has no channel metadata."
-            ));
-        }
-    }
-    for channel in &mut channels {
+    let mut indices = HashMap::new();
+    for (index, channel) in channels.iter().enumerate() {
         if !channel.messages.is_empty() {
-            return Err(format!(
-                "SQLite channel {} has embedded messages in the normalized schema.",
-                channel.id
-            ));
+            return Err(format!("SQLite channel {} has embedded messages in the normalized schema.", channel.id));
         }
-        channel.messages = read_history(connection, &channel_message_collection(&channel.id),resident)?;
+        indices.insert(channel_message_collection(&channel.id), index);
+    }
+    // Rank only row identifiers for resident reads, then join the payloads;
+    // a full read needs no window function or JSON transformation.
+    let sql = if resident {
+        "WITH ranked AS (SELECT collection,id,position,ROW_NUMBER() OVER (PARTITION BY collection,task_id ORDER BY position DESC) AS rank FROM entities WHERE collection GLOB 'channel_messages:*') SELECT ranked.collection,ranked.id,ranked.position,CASE WHEN rank>?1 THEN json_set(entities.payload,'$.text','') ELSE entities.payload END, rank>?1 FROM ranked JOIN entities ON entities.collection=ranked.collection AND entities.id=ranked.id ORDER BY ranked.collection,ranked.position"
+    } else {
+        "SELECT collection,id,position,payload,0 FROM entities WHERE collection GLOB 'channel_messages:*' ORDER BY collection,position"
+    };
+    let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
+    let arguments = resident.then_some(crate::resident_history::HOT_MESSAGES as i64);
+    let rows = statement.query_map(rusqlite::params_from_iter(arguments), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, bool>(4)?))
+    }).map_err(|e| e.to_string())?;
+    let mut values: Vec<Vec<ChannelMessage>> = (0..channels.len()).map(|_| Vec::new()).collect();
+    let mut cold: Vec<Vec<usize>> = (0..channels.len()).map(|_| Vec::new()).collect();
+    for row in rows {
+        let (collection, id, position, payload, is_cold) = row.map_err(|e| e.to_string())?;
+        let index = *indices.get(&collection).ok_or_else(|| format!("SQLite channel message collection {collection} has no channel metadata."))?;
+        if position != values[index].len() as i64 { return Err(format!("SQLite {collection} positions are malformed.")); }
+        let message: ChannelMessage = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        if message.id != id {
+            return Err(if resident {
+                format!("SQLite {collection} payload identity mismatch.")
+            } else {
+                format!("SQLite {collection} row ID does not match its payload.")
+            });
+        }
+        if is_cold { cold[index].push(values[index].len()); }
+        values[index].push(message);
+    }
+    for (index, (channel, messages)) in channels.iter_mut().zip(values).enumerate() {
+        let mut history: History<ChannelMessage> = messages.into_iter().collect();
+        for &position in &cold[index] { history.evict_payload(position, history[position].clone()); }
+        channel.messages = history;
     }
     Ok(channels)
 }
+
 fn read_map<T: DeserializeOwned>(
     connection: &Connection,
     collection: &str,
@@ -2004,6 +2047,7 @@ mod tests {
             text: text.into(),
             created_at,
             task_id: Some("task-channel".into()),
+            attachments: Vec::new(),
         }
     }
 
@@ -2052,6 +2096,59 @@ mod tests {
             EMPTY_HOSTS.get_or_init(HashMap::new),
             EMPTY_ATTACHMENTS.get_or_init(HashMap::new),
         )
+    }
+
+    #[test]
+    fn grouped_channel_reads_preserve_scope_and_validate_rows() {
+        let (directory, path) = temp_path("grouped-channels");
+        let database = Database::create(&path).unwrap();
+        let mut snapshot = default_snapshot();
+        let mut messages: Vec<_> = (0..70).map(|i| channel_message(&format!("a-{i}"), &format!("body {i}"), i)).collect();
+        // A different task in the same channel has its own hot window.
+        messages[0].task_id = Some("another-task".into());
+        snapshot.channels = vec![channel("a", messages), channel("empty", vec![]), channel("b", vec![channel_message("b-0", "other", 0)])].into();
+        database.replace_all(state(&snapshot), &[], None).unwrap();
+        let connection = database.lock().unwrap();
+        let loaded = read_channels(&connection, true).unwrap();
+        assert_eq!(loaded[1].messages.len(), 0);
+        assert_eq!(loaded[0].messages[0].text, "body 0");
+        assert!(loaded[0].messages.payload_is_cold("a-1"));
+        assert_eq!(loaded[2].messages[0].text, "other");
+        let full = read_channels(&connection, false).unwrap();
+        assert_eq!(full[0].messages[1].text, "body 1");
+        connection.execute("UPDATE entities SET position=999 WHERE collection='channel_messages:b'", []).unwrap();
+        assert!(read_channels(&connection, true).unwrap_err().contains("positions are malformed"));
+        connection.execute("UPDATE entities SET position=0 WHERE collection='channel_messages:b'", []).unwrap();
+        let mismatched = serde_json::to_string(&channel_message("wrong-id", "other", 0)).unwrap();
+        connection.execute("UPDATE entities SET payload=?1 WHERE collection='channel_messages:b'", [&mismatched]).unwrap();
+        assert_eq!(read_channels(&connection, false).unwrap_err(), "SQLite channel_messages:b row ID does not match its payload.");
+        connection.execute("UPDATE entities SET payload='{}' WHERE collection='channel_messages:b'", []).unwrap();
+        assert!(read_channels(&connection, false).is_err());
+        connection.execute("DELETE FROM entities WHERE collection='channel_messages:b'", []).unwrap();
+        connection.execute("INSERT INTO entities(collection,id,position,payload) VALUES('channel_messages:orphan','x',0,'{}')", []).unwrap();
+        assert!(read_channels(&connection, false).unwrap_err().contains("no channel metadata"));
+        drop(connection);
+        drop(database);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn event_pages_before_zero_are_empty() {
+        let (directory, path) = temp_path("event-page-zero");
+        let database = Database::create(&path).unwrap();
+        let mut snapshot = default_snapshot();
+        snapshot.events.push(history_event("e", "task-a", "detail"));
+        database.replace_all(state(&snapshot), &[], None).unwrap();
+        for before in [0, -1] {
+            let page = database.event_page("task-a", Some(before), Some(10)).unwrap();
+            assert!(page.events.is_empty());
+            assert!(page.next_before.is_none());
+            let page = database.captured_event_page("task-a", Some(before), Some(10)).unwrap();
+            assert!(page.events.is_empty());
+            assert!(page.next_before.is_none());
+        }
+        drop(database);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -2900,10 +2997,14 @@ mod tests {
         let database = Database::create(&path).unwrap();
         let snapshot = default_snapshot();
         database.replace_all(state(&snapshot), &[], None).unwrap();
+        let unsupported_version = (SCHEMA_VERSION + 1).to_string();
         {
             let connection = database.lock().unwrap();
             connection
-                .execute("UPDATE meta SET value='3' WHERE key='schema_version'", [])
+                .execute(
+                    "UPDATE meta SET value=?1 WHERE key='schema_version'",
+                    [&unsupported_version],
+                )
                 .unwrap();
         }
         drop(database);
@@ -2916,7 +3017,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "3");
+        assert_eq!(version, unsupported_version);
         drop(raw);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -3035,6 +3136,34 @@ mod tests {
         let c=Connection::open(&backup).unwrap();assert_eq!(read_schema_version(&c).unwrap(),2);
         assert_eq!(c.query_row("SELECT count(*) FROM sqlite_master WHERE name='work_log_outbox'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         drop(c);fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn task_position_index_is_created_on_init_and_reopen() {
+        let (directory, path) = temp_path("task-pos-index");
+        let database = Database::create(&path).unwrap();
+        let has_index = |db: &Database| -> bool {
+            let conn = db.lock().unwrap();
+            conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='entities_collection_task_position'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+        assert!(has_index(&database));
+        {
+            let conn = database.lock().unwrap();
+            conn.execute("DROP INDEX entities_collection_task_position", [])
+                .unwrap();
+        }
+        assert!(!has_index(&database));
+        drop(database);
+        let reopened = Database::open(&path).unwrap();
+        assert!(has_index(&reopened));
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
     }
 
 }

@@ -425,6 +425,7 @@ mod tests {
             text: id.into(),
             created_at: time,
             task_id: None,
+            attachments: Vec::new(),
         }
     }
     fn fixture() -> Snapshot {

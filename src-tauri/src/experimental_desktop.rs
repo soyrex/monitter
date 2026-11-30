@@ -547,7 +547,7 @@ pub fn valid_native_workspace_icon(value: &str) -> bool {
 /// Workspace URLs are presentation metadata; they never grant browser authority.
 pub fn validate_native_workspace_url(value: &str) -> Result<(), String> {
     let valid = value.len() <= 8192 && !value.chars().any(char::is_control)
-        && tauri::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https")
+        && url::Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some() && url.username().is_empty() && url.password().is_none());
     if valid { Ok(()) } else { Err("Enter an HTTP(S) website URL without credentials.".into()) }
 }
@@ -1520,7 +1520,7 @@ impl BackendService {
                 let start = service.mail.start_connect()?;
                 // The callback/token handling remains in MailService. Opening
                 // its generated Google URL is an explicit local UI action.
-                let opened = tauri_plugin_opener::open_url(&start.authorization_url, None::<&str>);
+                let opened = open_external_url(&start.authorization_url);
                 if opened.is_err() {
                     let _ = service.mail.cancel_connect(&start.attempt_id);
                     return Err(
@@ -2006,6 +2006,42 @@ fn validate_profile(dir: &std::path::Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    #[cfg(feature = "tauri-app")]
+    {
+        tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+    }
+    #[cfg(not(feature = "tauri-app"))]
+    {
+        use std::process::{Command, Stdio};
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut cmd = Command::new("open");
+            cmd.arg(url);
+            cmd
+        };
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "start", "", url]);
+            cmd
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = {
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(url);
+            cmd
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+#![cfg(feature = "tauri-app")]
 //! Native navigation-history bridge for Wry webviews outside macOS.
 //!
 //! Every function here must be called synchronously from

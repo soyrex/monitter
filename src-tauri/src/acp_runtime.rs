@@ -10,6 +10,7 @@ use crate::{
     ApprovalDecision, CreateApprovalRequest, Service, acp_discovery, acp_protocol,
     model::AssistantResponseMetadata,
     runner::{self, Parsed, RunControl},
+    runtime_io::OwnedRun,
     outbound_transport::OutboundWriter,
 };
 use serde_json::{Value, json};
@@ -333,27 +334,6 @@ mod tests {
                 Some("ACP prompt stopped with tool_use.".to_string())
             )
         );
-    }
-}
-
-struct OwnedRun {
-    service: Arc<Service>,
-    task_id: String,
-    control: Arc<RunControl>,
-}
-
-impl Drop for OwnedRun {
-    fn drop(&mut self) {
-        // The collector owns a planned retirement through reaping and the
-        // pointer-checked registry release. Do not turn that deliberate EOF
-        // into ordinary cancellation or let this stale reader release a
-        // successor that is waking the same task.
-        if self.control.is_planned_retirement() {
-            return;
-        }
-        self.control.terminate_owned();
-        self.service
-            .release_app_server_run(&self.task_id, &self.control);
     }
 }
 

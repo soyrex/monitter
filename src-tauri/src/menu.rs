@@ -1,3 +1,4 @@
+#![cfg(feature = "tauri-app")]
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem as Native, Submenu},
     AppHandle, Wry,
