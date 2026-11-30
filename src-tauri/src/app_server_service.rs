@@ -1177,6 +1177,15 @@ impl Service {
         approval_id: &str,
         response: Value,
     ) -> Result<Snapshot, String> {
+        self.resolve_input_request_with(approval_id, response, |_, _| Ok(()))
+    }
+
+    pub(crate) fn resolve_input_request_with(
+        &self,
+        approval_id: &str,
+        response: Value,
+        authorize: impl FnOnce(&mut Snapshot, &ApprovalRequest) -> Result<(), String>,
+    ) -> Result<Snapshot, String> {
         if response.to_string().len() > 64 * 1024 {
             return Err("Input response is too large.".into());
         }
@@ -1196,6 +1205,8 @@ impl Service {
                 .as_ref()
                 .ok_or("This request needs an approval decision, not input.")?;
             validate_response(input, &response)?;
+            let request = request.clone();
+            authorize(snapshot, &request)?;
             let request = &mut snapshot.approval_requests[index];
             request.status = "approved".into();
             request.decision = Some("approve_once".into());
@@ -1247,7 +1258,7 @@ fn validate_mcp_approval(request: &ApprovalRequest, decision: &str) -> Result<()
     }
 }
 
-fn validate_response(input: &InteractionInput, response: &Value) -> Result<(), String> {
+pub(crate) fn validate_response(input: &InteractionInput, response: &Value) -> Result<(), String> {
     match input.kind.as_str() {
         "questions" => {
             let answers = response

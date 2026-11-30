@@ -1,5 +1,6 @@
 //! Narrow projections for external MCP. The caller must authenticate the current
 //! grant on every call; a previously authenticated client is not a lease.
+use crate::external_mcp_interactions::project_interaction;
 use crate::external_mcp_store::{ExternalMcpClient, ExternalMcpPreset};
 use crate::external_mcp_tasks::{self, project_allowed, ExternalTaskSource};
 use crate::model::{Snapshot, Task};
@@ -21,7 +22,7 @@ fn project<'a>(
         .ok_or_else(|| "Project not found or not permitted.".into())
 }
 
-fn visible_task(snapshot: &Snapshot, client: &ExternalMcpClient, task: &Task) -> bool {
+pub(crate) fn visible_task(snapshot: &Snapshot, client: &ExternalMcpClient, task: &Task) -> bool {
     task.project_id
         .as_deref()
         .is_some_and(|id| project(snapshot, client, id).is_ok())
@@ -308,13 +309,12 @@ pub(crate) fn dispatch_read(
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             let visible_ids: std::collections::HashSet<_> =
                 tasks.iter().map(|t| t.id.as_str()).collect();
-            let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && a.input.is_none() && visible_ids.contains(a.task_id.as_str())).map(|a| json!({"id":a.id,"taskId":a.task_id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
-            let inputs: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str())).filter_map(|a| {
-                let input = a.input.as_ref()?;
-                if input.kind != "questions" { return None; }
-                let secret = input.questions.iter().any(|q| q.is_secret);
-                Some(json!({"id":a.id,"taskId":a.task_id,"createdAt":a.created_at,"requiresOwner":true,"questions":if secret { json!(null) } else { json!(input.questions) }}))
-            }).collect();
+            let pending = snapshot.approval_requests.iter()
+                .filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str()));
+            let approvals: Vec<_> = pending.clone().filter(|a| a.input.is_none())
+                .map(project_interaction).collect();
+            let inputs: Vec<_> = pending.filter(|a| a.input.is_some())
+                .map(project_interaction).collect();
             let plans: Vec<_> = snapshot
                 .work_plans
                 .iter()
@@ -423,16 +423,9 @@ pub(crate) fn dispatch_read(
                 .filter(|t| visible_task(&snapshot, client, t))
                 .map(|t| t.id.as_str())
                 .collect();
-            let mut interactions: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible.contains(a.task_id.as_str())).take(101).map(|a| {
-                match a.input.as_ref() {
-                    Some(input) if input.kind == "questions" => {
-                        let secret = input.questions.iter().any(|q| q.is_secret);
-                        json!({"id":a.id,"taskId":a.task_id,"kind":"questions","createdAt":a.created_at,"requiresOwner":true,"questions":if secret { json!(null) } else { json!(input.questions) }})
-                    },
-                    Some(_) => json!({"id":a.id,"taskId":a.task_id,"kind":"input","createdAt":a.created_at,"requiresOwner":true}),
-                    None => json!({"id":a.id,"taskId":a.task_id,"kind":"approval","tool":a.tool,"summary":a.summary,"createdAt":a.created_at}),
-                }
-            }).collect();
+            let mut interactions: Vec<_> = snapshot.approval_requests.iter()
+                .filter(|a| a.status == "pending" && visible.contains(a.task_id.as_str()))
+                .take(101).map(project_interaction).collect();
             let has_more = interactions.len() > 100;
             interactions.truncate(100);
             Ok(json!({"interactions":interactions, "hasMore":has_more}))
@@ -478,13 +471,12 @@ pub(crate) fn dispatch_read(
                 .iter()
                 .find(|t| t.id == id && visible_task(&snapshot, client, t))
                 .ok_or("Task not found or not permitted.")?;
-            let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.task_id == id && a.status == "pending" && a.input.is_none()).map(|a| json!({"id":a.id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
-            let inputs: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.task_id == id && a.status == "pending").filter_map(|a| {
-                let input = a.input.as_ref()?;
-                if input.kind != "questions" { return None; }
-                let secret = input.questions.iter().any(|q| q.is_secret);
-                Some(json!({"id":a.id,"requiresOwner":true,"questions":if secret { json!(null) } else { json!(input.questions) }}))
-            }).collect();
+            let pending = snapshot.approval_requests.iter()
+                .filter(|a| a.task_id == id && a.status == "pending");
+            let approvals: Vec<_> = pending.clone().filter(|a| a.input.is_none())
+                .map(project_interaction).collect();
+            let inputs: Vec<_> = pending.filter(|a| a.input.is_some())
+                .map(project_interaction).collect();
             let events: Vec<_> = snapshot
                 .events
                 .iter()
@@ -1071,7 +1063,7 @@ pub(crate) fn wait_for_task(
         let approvals: Vec<_> = pending
             .iter()
             .filter(|a| a.input.is_none())
-            .map(|a| json!({"id":a.id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at}))
+            .map(|a| project_interaction(a))
             .collect();
         if !approvals.is_empty() {
             return Ok(Some(
@@ -1081,7 +1073,7 @@ pub(crate) fn wait_for_task(
         let inputs: Vec<_> = pending
             .iter()
             .filter(|a| a.input.is_some())
-            .map(|a| json!({"id":a.id,"requiresOwner":true,"createdAt":a.created_at}))
+            .map(|a| project_interaction(a))
             .collect();
         if !inputs.is_empty() {
             return Ok(Some(

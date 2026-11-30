@@ -367,6 +367,14 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
     use serde_json::json;
     let (properties, required) = match name {
         "monitter_list_projects" | "monitter_list_pending_interactions" => (json!({}), vec![]),
+        "monitter_answer_question" => (
+            json!({"task_id":{"type":"string"},"question_id":{"type":"string"},"response":{"type":"object","properties":{"answers":{"type":"object","additionalProperties":{"type":"object","properties":{"answers":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["answers"],"additionalProperties":false}}},"required":["answers"],"additionalProperties":false},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "question_id", "response", "request_id"],
+        ),
+        "monitter_resolve_approval" => (
+            json!({"task_id":{"type":"string"},"approval_id":{"type":"string"},"decision":{"type":"string","enum":["approve_once","approve_session","approve_always","deny"]},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "approval_id", "decision", "request_id"],
+        ),
         "monitter_list_agents" => (json!({"project_id":{"type":"string"}}), vec![]),
         "monitter_get_project_overview"
         | "monitter_project_ideas_list"
@@ -512,6 +520,7 @@ pub(crate) fn handle_authenticated_with_wait(
         "monitter_orchestrator_get",
     ];
     let request_key = request.get("id").and_then(rpc_wait_key);
+    use crate::external_mcp_interactions::{ANSWER, RESOLVE};
     use crate::external_mcp_ops::TASK_MUTATIONS;
     let mut available = READS.to_vec();
     available.extend_from_slice(TASK_MUTATIONS);
@@ -521,6 +530,8 @@ pub(crate) fn handle_authenticated_with_wait(
         "monitter_project_ideas_update",
     ];
     journaled.extend_from_slice(TASK_MUTATIONS);
+    available.extend([ANSWER, RESOLVE]);
+    journaled.extend([ANSWER, RESOLVE]);
     if supports_wait {
         available.push("monitter_wait_for_task");
     }
@@ -606,6 +617,23 @@ fn dispatch_journaled(
         .ok_or_else(|| DispatchError::Invalid("A request_id of 1–128 bytes is required".into()))?
         .to_owned();
     let bytes = serde_json::to_vec(&args).map_err(|e| DispatchError::Invalid(e.to_string()))?;
+    let is_interaction = crate::external_mcp_interactions::is_resolution(name);
+    let request = if is_interaction {
+        crate::external_mcp_interactions::request_id_digest(&request)
+    } else {
+        request
+    };
+    let check_interaction_scope = || {
+        service.external_mcp_store.with_active_client(&client.id, crate::model::now(), |current| {
+            if !current.matches_token_hash(&client.token_hash) {
+                return Err("Client token was rotated.".into());
+            }
+            crate::external_mcp_interactions::authorize_replay(service, current, name, &args)
+        })
+    };
+    if is_interaction {
+        check_interaction_scope().map_err(DispatchError::Domain)?;
+    }
     match service
         .external_mcp_store
         .replay_begin(&client.id, name, &request, &bytes, crate::model::now())
@@ -647,6 +675,9 @@ fn dispatch_journaled(
                     })
                     .map_err(DispatchError::Domain)?;
             }
+            if is_interaction {
+                check_interaction_scope().map_err(DispatchError::Domain)?;
+            }
             if let Some(message) = value.get("error").and_then(serde_json::Value::as_str) {
                 return Err(DispatchError::Domain(message.to_owned()));
             }
@@ -671,7 +702,15 @@ fn dispatch_journaled(
     } else {
         service
             .external_mcp_store
-            .with_active_client(&client.id, crate::model::now(), |current| {
+            .with_active_client_revision(&client.id, crate::model::now(), |current, revision| {
+                if is_interaction {
+                    if !current.matches_token_hash(&client.token_hash) {
+                        return Err("Client token was rotated.".into());
+                    }
+                    return crate::external_mcp_interactions::resolve(
+                        service, current, revision, name, &args,
+                    );
+                }
                 crate::external_mcp_ops::external_mcp_dispatch(service, current, name, args)
             })
     };

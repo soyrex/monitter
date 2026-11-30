@@ -1450,6 +1450,9 @@ impl BackendService {
         }
         let service = &self.0.service;
         match command {
+            crate::external_mcp_interactions::OWNER_COMMAND => {
+                crate::external_mcp_interactions::owner_grant(service, args)
+            }
             "external_mcp_read_audit" => {
                 let limit = args["limit"].as_u64().unwrap_or(50).min(500) as usize;
                 encode(service.external_mcp_audit.read_recent(limit)?)
@@ -1485,6 +1488,7 @@ impl BackendService {
                 capabilities.commands.extend(crate::neovim::COMMANDS.iter().map(|name| name.to_string()));
                 capabilities.commands.extend(crate::external_mcp_owner::COMMANDS.iter().map(|name| name.to_string()));
                 capabilities.commands.push("external_mcp_read_audit".to_owned());
+                capabilities.commands.push(crate::external_mcp_interactions::OWNER_COMMAND.to_owned());
                 capabilities.commands.sort();
                 capabilities.commands.dedup();
                 encode(capabilities)
@@ -2336,7 +2340,7 @@ mod tests {
             let error = desktop.0.service.lan_invoke(command, json!({})).unwrap_err();
             assert!(error.contains("not available"), "owner settings escaped into LAN: {command}: {error}");
         }
-        for command in crate::external_mcp_owner::COMMANDS.iter().copied().chain(["external_mcp_read_audit"]) {
+        for command in crate::external_mcp_owner::COMMANDS.iter().copied().chain(["external_mcp_read_audit", crate::external_mcp_interactions::OWNER_COMMAND]) {
             assert!(commands.iter().any(|value| value == command), "owner capability missing: {command}");
             assert!(desktop.0.service.lan_invoke(command, json!({})).is_err(), "owner command escaped into LAN: {command}");
         }
