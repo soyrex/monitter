@@ -232,3 +232,29 @@ pub(crate) fn handle_authenticated(
         crate::external_mcp_ops::external_mcp_dispatch(service, &client, name, args)
     }))
 }
+
+#[cfg(all(test, feature = "experimental-gpui"))]
+mod authenticated_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn rechecks_disabled_and_revoked_grants_before_dispatch() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        let root = std::env::temp_dir().join(format!("external-mcp-in-process-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let store = &service.external_mcp_store;
+        let projection = store.projection().unwrap();
+        let mut settings = projection.settings;
+        settings.enabled = true;
+        let projection = store.save_settings(&settings.revision.clone(), settings).unwrap();
+        let input = ExternalMcpClientInput { name:"fixture".into(), public_key:None, enabled:true, project_scope:ProjectScope::AllProjects, preset:ExternalMcpPreset::ReadOnly, can_answer_questions:false, can_resolve_approvals:false, allow_permanent_rules:false, allowed_agent_ids:None, allowed_sandboxes:None, max_concurrent_tasks:Some(1), expires_at:None };
+        let created = store.create_client(&projection.settings.revision, input, crate::model::now()).unwrap();
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitter_list_projects"}});
+        assert!(handle_authenticated(&service, &created.token, "2025-06-18", req.clone()).unwrap().unwrap()["result"].is_object());
+        let id = &created.config.clients[0].id;
+        store.delete_client(&created.config.settings.revision, id).unwrap();
+        assert!(handle_authenticated(&service, &created.token, "2025-06-18", req).is_err());
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
