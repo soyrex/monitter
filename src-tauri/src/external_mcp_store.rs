@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -464,6 +465,22 @@ impl ExternalMcpStore {
         }
         result
     }
+    /// Returns the current grant, never a previously captured authorization snapshot.
+    pub fn revalidate_client(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<ExternalMcpClient>, String> {
+        let state = self.state.lock().map_err(|e| e.to_string())?;
+        if !state.settings.enabled || state.settings.paused_all {
+            return Ok(None);
+        }
+        Ok(state
+            .clients
+            .iter()
+            .find(|c| c.id == id && c.enabled && c.expires_at.map_or(true, |exp| now < exp))
+            .cloned())
+    }
     pub fn authenticate(&self, token: &str, now: i64) -> Result<Option<ExternalMcpClient>, String> {
         let state = self.state.lock().map_err(|e| e.to_string())?;
         if !state.settings.enabled || state.settings.paused_all {
@@ -490,6 +507,163 @@ impl ExternalMcpStore {
         let hash = digest(&token);
         let prefix = token[..14].to_string();
         (token, hash, prefix)
+    }
+}
+
+/// One instance per listener/service. The peer key must be transport-derived, never a
+/// client-supplied header. Time is monotonic milliseconds supplied by the caller.
+#[derive(Default)]
+pub struct ExternalMcpAuthThrottle {
+    peers: Mutex<HashMap<String, AuthFailures>>,
+}
+struct AuthFailures {
+    count: u8,
+    blocked_until: u64,
+    last_seen: u64,
+}
+#[derive(Debug)]
+pub enum ThrottledAuth {
+    Allowed(ExternalMcpClient),
+    Invalid,
+    Throttled { retry_after_seconds: u64 },
+}
+impl ExternalMcpAuthThrottle {
+    pub fn attempt(
+        &self,
+        peer: &str,
+        now_ms: u64,
+        authenticate: impl FnOnce() -> Result<Option<ExternalMcpClient>, String>,
+    ) -> Result<ThrottledAuth, String> {
+        let mut peers = self.peers.lock().map_err(|e| e.to_string())?;
+        peers.retain(|_, v| {
+            v.blocked_until > now_ms || now_ms.saturating_sub(v.last_seen) < 300_000
+        });
+        if let Some(f) = peers.get(peer) {
+            if f.blocked_until > now_ms {
+                return Ok(ThrottledAuth::Throttled {
+                    retry_after_seconds: (f.blocked_until - now_ms).saturating_add(999) / 1000,
+                });
+            }
+        }
+        if !peers.contains_key(peer) && peers.len() >= 4096 {
+            return Ok(ThrottledAuth::Throttled {
+                retry_after_seconds: 300,
+            });
+        }
+        match authenticate()? {
+            Some(c) => {
+                peers.remove(peer);
+                Ok(ThrottledAuth::Allowed(c))
+            }
+            None => {
+                let f = peers.entry(peer.to_owned()).or_insert(AuthFailures {
+                    count: 0,
+                    blocked_until: 0,
+                    last_seen: now_ms,
+                });
+                if f.blocked_until != 0 && f.blocked_until <= now_ms {
+                    f.count = 0;
+                    f.blocked_until = 0;
+                }
+                f.last_seen = now_ms;
+                f.count = f.count.saturating_add(1);
+                if f.count >= 5 {
+                    f.blocked_until = now_ms.saturating_add(300_000);
+                    Ok(ThrottledAuth::Throttled {
+                        retry_after_seconds: 300,
+                    })
+                } else {
+                    Ok(ThrottledAuth::Invalid)
+                }
+            }
+        }
+    }
+}
+
+/// Metadata only: callers must never populate these fields with credentials, prompts or transcripts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalMcpAuditEntry {
+    pub ts: i64,
+    pub client_id: Option<String>,
+    pub client_name: Option<String>,
+    pub transport: String,
+    pub tool: String,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub request_id: Option<String>,
+    pub outcome: String,
+    pub duration_ms: u64,
+}
+pub struct ExternalMcpAudit {
+    profile: PathBuf,
+    lock: Mutex<()>,
+}
+impl ExternalMcpAudit {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            lock: Mutex::new(()),
+        }
+    }
+    pub fn append(&self, entry: &ExternalMcpAuditEntry) -> Result<(), String> {
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let mut bytes = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
+        if bytes.len() > 8192 {
+            return Err("audit entry too large".into());
+        }
+        bytes.push(b'\n');
+        fs::create_dir_all(&self.profile).map_err(|e| e.to_string())?;
+        let path = self.profile.join("external-mcp-audit.jsonl");
+        let rotated = self.profile.join("external-mcp-audit.1.jsonl");
+        let size = match fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.to_string()),
+        };
+        if size.saturating_add(bytes.len() as u64) > 5 * 1024 * 1024 {
+            fs::rename(&path, &rotated).map_err(|e| e.to_string())?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        fs::File::open(&self.profile)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| e.to_string())
+    }
+    pub fn read_recent(&self, limit: usize) -> Result<Vec<ExternalMcpAuditEntry>, String> {
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let mut entries = Vec::new();
+        for name in ["external-mcp-audit.1.jsonl", "external-mcp-audit.jsonl"] {
+            let path = self.profile.join(name);
+            let data = match fs::read(path) {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            if data.len() > 5 * 1024 * 1024 {
+                return Err("audit log exceeds size bound".into());
+            }
+            for line in data.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+                entries.push(serde_json::from_slice(line).map_err(|e| e.to_string())?);
+            }
+        }
+        let start = entries.len().saturating_sub(limit.min(500));
+        Ok(entries.drain(start..).rev().collect())
     }
 }
 
@@ -635,6 +809,113 @@ mod tests {
                 .count(),
             1
         );
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn current_grant_revocation_and_expiration() {
+        let (path, store) = fixture();
+        let revision = store.projection().unwrap().settings.revision;
+        let created = store.create_client(&revision, input(), 1).unwrap();
+        let id = created.config.clients[0].id.clone();
+        let mut settings = created.config.settings.clone();
+        settings.enabled = true;
+        let config = store
+            .save_settings(&settings.revision, settings.clone())
+            .unwrap();
+        assert!(store.revalidate_client(&id, 2).unwrap().is_some());
+        let mut grant = input();
+        grant.expires_at = Some(4);
+        let config = store
+            .update_client(&config.settings.revision, &id, grant, 3)
+            .unwrap();
+        assert!(store.revalidate_client(&id, 4).unwrap().is_none());
+        let mut paused = config.settings;
+        paused.paused_all = true;
+        store
+            .save_settings(&paused.revision, paused.clone())
+            .unwrap();
+        assert!(store.revalidate_client(&id, 3).unwrap().is_none());
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn throttle_blocks_fifth_failure_and_expires() {
+        let throttle = ExternalMcpAuthThrottle::default();
+        for _ in 0..4 {
+            assert!(matches!(
+                throttle.attempt("peer", 0, || Ok(None)).unwrap(),
+                ThrottledAuth::Invalid
+            ));
+        }
+        assert!(matches!(
+            throttle.attempt("peer", 0, || Ok(None)).unwrap(),
+            ThrottledAuth::Throttled {
+                retry_after_seconds: 300
+            }
+        ));
+        assert!(matches!(
+            throttle
+                .attempt("peer", 10, || panic!("auth must not run while blocked"))
+                .unwrap(),
+            ThrottledAuth::Throttled { .. }
+        ));
+        assert!(matches!(
+            throttle.attempt("peer", 300_000, || Ok(None)).unwrap(),
+            ThrottledAuth::Invalid
+        ));
+        assert!(matches!(
+            throttle.attempt("another", 0, || Ok(None)).unwrap(),
+            ThrottledAuth::Invalid
+        ));
+    }
+    #[test]
+    fn audit_is_private_bounded_rotated_and_ordered() {
+        let (path, _) = fixture();
+        let audit = ExternalMcpAudit::new(&path);
+        let mut e = ExternalMcpAuditEntry {
+            ts: 1,
+            client_id: None,
+            client_name: None,
+            transport: "loopback_http".into(),
+            tool: "ping".into(),
+            project_id: None,
+            task_id: None,
+            request_id: None,
+            outcome: "ok".into(),
+            duration_ms: 1,
+        };
+        audit.append(&e).unwrap();
+        e.ts = 2;
+        audit.append(&e).unwrap();
+        assert_eq!(audit.read_recent(1).unwrap()[0].ts, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path.join("external-mcp-audit.jsonl"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        // Force rollover without filling disk with records; rollover itself does not parse prior bytes.
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path.join("external-mcp-audit.jsonl"))
+            .unwrap();
+        file.set_len(5 * 1024 * 1024).unwrap();
+        e.ts = 3;
+        audit.append(&e).unwrap();
+        assert!(path.join("external-mcp-audit.1.jsonl").exists());
+        assert!(
+            fs::metadata(path.join("external-mcp-audit.jsonl"))
+                .unwrap()
+                .len()
+                < 8192
+        );
+        e.tool = "x".repeat(9000);
+        assert!(audit.append(&e).is_err());
         fs::remove_dir_all(path).unwrap();
     }
 }
