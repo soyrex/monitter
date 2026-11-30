@@ -1,8 +1,19 @@
 //! Local stdio-to-HTTP adapter for the external MCP gateway.
-//! Direct and relay transports fail closed until their authenticated implementation exists.
+//! Supports loopback HTTP and opt-in paired remote transports.
+#[path = "../../../src-tauri/src/external_mcp_private_file.rs"]
+mod external_mcp_private_file;
+#[path = "../../../src-tauri/src/external_mcp_remote.rs"]
+#[allow(dead_code)]
+mod external_mcp_remote;
+#[path = "monitter-mcp/mode_c.rs"]
+mod mode_c;
+#[path = "../pairing_crypto.rs"]
+mod pairing_crypto;
+#[path = "monitter-mcp/ssh.rs"]
+mod ssh;
+
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
@@ -31,89 +42,6 @@ fn endpoint(raw: &str) -> Result<url::Url, &'static str> {
     Ok(url)
 }
 
-fn valid_ssh_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 128
-        && !host.starts_with('-')
-        && host
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c))
-        && host.matches('@').count() <= 1
-        && !host.starts_with('@')
-        && !host.ends_with('@')
-}
-
-struct Tunnel(Child);
-impl Drop for Tunnel {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start_ssh(host: &str, token: &str) -> Result<(url::Url, Tunnel), Box<dyn std::error::Error>> {
-    if !valid_ssh_host(host) {
-        return Err("invalid SSH host".into());
-    }
-    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    let forward = format!("127.0.0.1:{port}:127.0.0.1:19439");
-    let child = Command::new("ssh")
-        .args([
-            "-N",
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-L",
-            &forward,
-            "--",
-            host,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut tunnel = Tunnel(child);
-    let url = endpoint(&format!("http://127.0.0.1:{port}/mcp"))?;
-    let probe = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if tunnel.0.try_wait()?.is_some() {
-            return Err("SSH tunnel exited before authentication".into());
-        }
-        let reply = probe.post(url.clone()).bearer_auth(token).json(&serde_json::json!({"jsonrpc":"2.0","id":"monitter-ssh-probe","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"monitter-mcp","version":"1"}}})).send();
-        if let Ok(reply) = reply {
-            if reply.status().is_success() {
-                let mut body = Vec::new();
-                reply
-                    .take((MAX_RESPONSE + 1) as u64)
-                    .read_to_end(&mut body)?;
-                if body.len() <= MAX_RESPONSE {
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
-                        if value["id"] == "monitter-ssh-probe"
-                            && value["result"]["serverInfo"]["name"] == "monitter-external-mcp"
-                        {
-                            return Ok((url, tunnel));
-                        }
-                    }
-                }
-            }
-            return Err("SSH tunnel authentication probe failed".into());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Err("SSH tunnel timed out".into())
-}
-
 fn forward(
     client: &reqwest::blocking::Client,
     url: url::Url,
@@ -139,64 +67,118 @@ fn forward(
     Ok(body)
 }
 
+fn verify_initialize(
+    reply: &serde_json::Value,
+    id: &serde_json::Value,
+) -> Result<String, &'static str> {
+    if reply.get("id") != Some(id) {
+        return Err("Invalid initialize response ID.");
+    }
+    let version = reply
+        .pointer("/result/protocolVersion")
+        .and_then(|v| v.as_str())
+        .ok_or("Initialize did not negotiate a protocol.")?;
+    if !matches!(version, "2025-03-26" | "2025-06-18") {
+        return Err("Unsupported negotiated protocol.");
+    }
+    Ok(version.to_owned())
+}
+
+fn http_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(timeout)
+}
+
+fn probe_http(
+    client: &reqwest::blocking::Client,
+    url: &url::Url,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{json, Value};
+    let id = json!("monitter-transport-probe");
+    let message = mode_c::initialize(&id, "2025-06-18");
+    let result = forward(
+        client,
+        url.clone(),
+        token,
+        serde_json::to_vec(&message)?,
+        None,
+    )?;
+    let result: Value = serde_json::from_slice(&result)?;
+    verify_initialize(&result, &id)?;
+    if result
+        .pointer("/result/serverInfo/name")
+        .and_then(Value::as_str)
+        != Some("monitter-external-mcp")
+    {
+        return Err("Unexpected authenticated MCP server.".into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut args = std::env::args().skip(1);
     let mut ssh_host = None;
-    let ssh_env = std::env::var("MONITTER_MCP_ALLOW_SSH").unwrap_or_default();
-    let mut allow_ssh = ssh_env == "1";
-    let mut ssh_allow = if ssh_env.is_empty() || ssh_env == "1" {
-        None
-    } else {
-        Some(ssh_env)
-    };
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--allow-ssh" => allow_ssh = true,
-            "--ssh-allow" if ssh_allow.is_none() => {
-                ssh_allow = Some(args.next().ok_or("--ssh-allow requires a host list")?)
-            }
-            "--ssh" if ssh_host.is_none() => {
-                ssh_host = Some(args.next().ok_or("--ssh requires a host")?)
-            }
-            _ => return Err("unsupported or duplicate option".into()),
+    let mut pin = None;
+    let mut remote = false;
+    let mut ssh = ssh::Policy::default();
+    if let Ok(value) = std::env::var("MONITTER_MCP_ALLOW_SSH") {
+        if value == "1" {
+            ssh.all = true;
+        } else if !value.is_empty() {
+            ssh.allow(&value)?;
         }
     }
-    if let Some(host) = &ssh_host {
-        let listed = if let Some(list) = &ssh_allow {
-            let hosts: Vec<_> = list.split(',').collect();
-            if hosts.iter().any(|h| !valid_ssh_host(h)) {
-                return Err("invalid SSH allowlist".into());
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--remote" => remote = true,
+            "--pin" if pin.is_none() => {
+                pin = Some(args.next().ok_or("--pin requires nine digits.")?)
             }
-            hosts.contains(&host.as_str())
-        } else {
-            false
-        };
-        if !valid_ssh_host(host) || (!allow_ssh && !listed) {
-            return Err("SSH host is invalid or not explicitly allowed".into());
+            "--allow-ssh" => ssh.all = true,
+            "--ssh-allow" => ssh.allow(&args.next().ok_or("--ssh-allow requires a host list.")?)?,
+            "--ssh" if ssh_host.is_none() => {
+                ssh_host = Some(args.next().ok_or("--ssh requires a host.")?)
+            }
+            _ => return Err("Unsupported or duplicate option.".into()),
         }
+    }
+    let token =
+        std::env::var("MONITTER_MCP_TOKEN").map_err(|_| "MONITTER_MCP_TOKEN is required.")?;
+    if !token.starts_with("mnt_ext_")
+        || !(9..=512).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("Invalid MCP token format.".into());
+    }
+    if let Some(pin) = pin {
+        if ssh_host.is_some() {
+            return Err("Pairing uses the secure relay.".into());
+        }
+        return mode_c::pair(&pin, &token);
     }
     let url = endpoint(
         &std::env::var("MONITTER_MCP_URL").unwrap_or_else(|_| "http://127.0.0.1:19439/mcp".into()),
     )?;
-    let token =
-        std::env::var("MONITTER_MCP_TOKEN").map_err(|_| "MONITTER_MCP_TOKEN is required")?;
-    if !token.starts_with("mnt_ext_") || !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("invalid MCP token format".into());
+    if remote {
+        if ssh_host.is_some() {
+            return Err("Use --ssh-allow for automatic SSH routing.".into());
+        }
+        return mode_c::run(url, token, ssh);
     }
-    // Fail closed: the local-forward port cannot yet be bound atomically by
-    // this process and transferred to ssh. A competing local listener could
-    // receive the bearer token during the authentication probe.
-    if ssh_host.is_some() {
-        return Err(
-            "SSH transport is unavailable pending local port ownership verification".into(),
-        );
-    }
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(75))
-        .build()?;
+    let (client, _tunnel) = if let Some(host) = ssh_host {
+        if !ssh.permits(&host) {
+            return Err("SSH host must be explicitly allowed.".into());
+        }
+        let (client, tunnel) = ssh::open(&host, url.port().ok_or("SSH port required.")?, &token)?;
+        (client, Some(tunnel))
+    } else {
+        (http_builder(Duration::from_secs(75)).build()?, None)
+    };
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let stdin = io::stdin();
     let mut input = stdin.lock();
@@ -223,17 +205,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let body = forward(&client, url.clone(), &token, line, None)?;
             let reply: serde_json::Value = serde_json::from_slice(&body)?;
-            if reply.get("id") != id.as_ref() {
-                return Err("invalid initialize response id".into());
-            }
-            let version = reply
-                .pointer("/result/protocolVersion")
-                .and_then(|v| v.as_str())
-                .ok_or("initialize did not negotiate a protocol")?;
-            if !matches!(version, "2025-03-26" | "2025-06-18") {
-                return Err("unsupported negotiated protocol".into());
-            }
-            protocol = Some(version.to_owned());
+            protocol = Some(verify_initialize(
+                &reply,
+                id.as_ref().ok_or("Initialize requires an ID.")?,
+            )?);
             let mut out = stdout.lock().map_err(|_| "stdout lock failed")?;
             serde_json::to_writer(&mut *out, &reply)?;
             out.write_all(b"\n")?;
@@ -282,7 +257,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{endpoint, forward, valid_ssh_host};
+    use super::{endpoint, forward};
+    use crate::ssh::valid_host as valid_ssh_host;
     #[test]
     fn forwards_json_and_bearer_to_loopback_fixture() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -303,16 +279,12 @@ mod tests {
             }
             let request = String::from_utf8_lossy(&input);
             assert!(request.starts_with("POST /mcp HTTP/1.1"));
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer mnt_ext_fixture")
-            );
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains("mcp-protocol-version: 2025-06-18")
-            );
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer mnt_ext_fixture"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("mcp-protocol-version: 2025-06-18"));
             let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
             write!(
                 stream,
