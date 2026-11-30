@@ -428,6 +428,11 @@ impl ExternalMcpStore {
                 return Err("replay conflict".into());
             }
             r.response = Some(response);
+            r.created_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
             Ok(())
         })
         .map(|_| ())
