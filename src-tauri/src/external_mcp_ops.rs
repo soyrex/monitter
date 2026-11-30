@@ -627,6 +627,20 @@ mod tests {
         .unwrap();
         assert!(!pending.to_string().contains("private text"));
         assert_eq!(pending["interactions"][0]["requiresOwner"], true);
+        assert!(external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_answer_question",
+            json!({"request_id":"q", "response":"secret"})
+        )
+        .is_err());
+        assert!(external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_resolve_approval",
+            json!({"approval_id":"q", "decision":"approve_once"})
+        )
+        .is_err());
     }
     #[test]
     fn board_replay_is_durable_scoped_and_attributed() {
