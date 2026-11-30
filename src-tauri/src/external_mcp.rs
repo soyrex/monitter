@@ -733,6 +733,62 @@ mod authenticated_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn authenticated_cancellation_is_client_scoped() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-cancel-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = service
+            .external_mcp_store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::TaskRunner,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = service
+            .external_mcp_store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let id = client.config.clients[0].id.clone();
+        let worker_service = service.clone();
+        let worker_id = id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker_service.external_mcp_wait.wait(
+                &worker_id,
+                "s:request",
+                std::time::Duration::from_secs(5),
+                || {
+                    let _ = tx.send(());
+                    Ok(None)
+                },
+            )
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"request"}});
+        assert!(
+            handle_authenticated(&service, &client.token, "2025-06-18", notification)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(worker.join().unwrap().unwrap_err(), "Wait cancelled");
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn rechecks_disabled_and_revoked_grants_before_dispatch() {
         use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
         let root =
