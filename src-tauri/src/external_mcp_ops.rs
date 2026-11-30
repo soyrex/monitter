@@ -114,7 +114,7 @@ pub(crate) fn dispatch_read(
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             let visible_ids: std::collections::HashSet<_> =
                 tasks.iter().map(|t| t.id.as_str()).collect();
-            let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str())).map(|a| json!({"id":a.id,"taskId":a.task_id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
+            let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && a.input.is_none() && visible_ids.contains(a.task_id.as_str())).map(|a| json!({"id":a.id,"taskId":a.task_id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
             let inputs: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str())).filter_map(|a| {
                 let input = a.input.as_ref()?;
                 if input.kind != "questions" { return None; }
