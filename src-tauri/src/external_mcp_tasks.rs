@@ -720,10 +720,10 @@ mod tests {
         let completed = wait(3);
         assert_eq!(completed["outcome"], "completed", "{completed}");
         assert!(
-            completed["latest_assistant_message"]["text"]
+            completed["latestAssistantMessage"]["text"]
                 .as_str()
-                .unwrap()
-                .contains("fixture response")
+                .is_some_and(|text| text.contains("fixture response")),
+            "{completed}"
         );
         let snapshot = f.service().snapshot().unwrap();
         assert!(snapshot.events.iter().any(|e| e.task_id == task
