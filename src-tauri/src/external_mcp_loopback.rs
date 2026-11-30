@@ -43,10 +43,13 @@ pub(crate) fn read_request(stream: &mut TcpStream, port: u16) -> Result<(String,
 }
 
 pub(crate) fn write_response(stream: &mut TcpStream, status: u16, body: Option<Value>) -> std::io::Result<()> {
-    let mut bytes = body.map(|value| serde_json::to_vec(&value).unwrap_or_default()).unwrap_or_default();
-    if bytes.len() > MAX_RESPONSE {
-        bytes = serde_json::to_vec(&json!({"error":"Response exceeds limit"})).unwrap_or_default();
-    }
+    let mut bytes = body.map(|value| {
+        let serialized = serde_json::to_vec(&value).unwrap_or_default();
+        if serialized.len() <= MAX_RESPONSE { return serialized; }
+        let id = value.get("id").cloned().unwrap_or(Value::Null);
+        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"Response exceeds limit"}})).unwrap_or_default()
+    }).unwrap_or_default();
+    if bytes.len() > MAX_RESPONSE { bytes.clear(); }
     let reason = match status { 200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 411 => "Length Required", 413 => "Payload Too Large", 415 => "Unsupported Media Type", 429 => "Too Many Requests", _ => "Error" };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
