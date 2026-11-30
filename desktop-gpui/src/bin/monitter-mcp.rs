@@ -119,14 +119,16 @@ fn forward(
     url: url::Url,
     token: &str,
     line: Vec<u8>,
+    protocol: Option<&str>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let response = client
+    let mut request = client
         .post(url)
         .bearer_auth(token)
-        .header("content-type", "application/json")
-        .body(line)
-        .send()?
-        .error_for_status()?;
+        .header("content-type", "application/json");
+    if let Some(protocol) = protocol {
+        request = request.header("MCP-Protocol-Version", protocol);
+    }
+    let response = request.body(line).send()?.error_for_status()?;
     let mut body = Vec::new();
     response
         .take((MAX_RESPONSE + 1) as u64)
@@ -199,6 +201,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut workers = Vec::new();
+    let mut protocol: Option<String> = None;
     loop {
         let mut line = Vec::new();
         let count = input
@@ -213,10 +216,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let value: serde_json::Value = serde_json::from_slice(&line)?;
         let id = value.get("id").cloned();
-        let initialize = matches!(
-            value.get("method").and_then(|v| v.as_str()),
-            Some("initialize" | "notifications/initialized")
-        );
+        let method = value.get("method").and_then(|v| v.as_str());
+        if method == Some("initialize") {
+            if protocol.is_some() || id.is_none() {
+                return Err("invalid repeated initialize".into());
+            }
+            let body = forward(&client, url.clone(), &token, line, None)?;
+            let reply: serde_json::Value = serde_json::from_slice(&body)?;
+            if reply.get("id") != id.as_ref() {
+                return Err("invalid initialize response id".into());
+            }
+            let version = reply
+                .pointer("/result/protocolVersion")
+                .and_then(|v| v.as_str())
+                .ok_or("initialize did not negotiate a protocol")?;
+            if !matches!(version, "2025-03-26" | "2025-06-18") {
+                return Err("unsupported negotiated protocol".into());
+            }
+            protocol = Some(version.to_owned());
+            let mut out = stdout.lock().map_err(|_| "stdout lock failed")?;
+            serde_json::to_writer(&mut *out, &reply)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            continue;
+        }
+        let Some(version) = protocol.clone() else {
+            return Err("initialize required before requests".into());
+        };
+        if method == Some("notifications/initialized") {
+            forward(&client, url.clone(), &token, line, Some(&version))?;
+            continue;
+        }
         // Bound the number of concurrent long polls and preserve cancellation handling.
         workers.retain(|worker: &std::thread::JoinHandle<()>| !worker.is_finished());
         if workers.len() >= 32 {
@@ -227,7 +257,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let token = token.clone();
         let stdout = stdout.clone();
         workers.push(std::thread::spawn(move || {
-            let result = forward(&client, url, &token, line);
+            let result = forward(&client, url, &token, line, Some(&version));
             if let Some(id) = id {
                 let body = match result {
                     Ok(body) if serde_json::from_slice::<serde_json::Value>(&body).ok().is_some_and(|v| v.get("id") == Some(&id)) => serde_json::to_vec(&serde_json::from_slice::<serde_json::Value>(&body).unwrap()).unwrap(),
@@ -236,11 +266,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Ok(mut out) = stdout.lock() { let _ = out.write_all(&body); let _ = out.write_all(b"\n"); let _ = out.flush(); }
             }
         }));
-        if initialize {
-            if let Some(worker) = workers.pop() {
-                let _ = worker.join();
-            }
-        }
     }
     for worker in workers {
         let _ = worker.join();
@@ -297,7 +322,14 @@ mod tests {
             .build()
             .unwrap();
         let url = endpoint(&format!("http://127.0.0.1:{port}/mcp")).unwrap();
-        let body = forward(&client, url, "mnt_ext_fixture", b"{}".to_vec()).unwrap();
+        let body = forward(
+            &client,
+            url,
+            "mnt_ext_fixture",
+            b"{}".to_vec(),
+            Some("2025-06-18"),
+        )
+        .unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"],
             1
