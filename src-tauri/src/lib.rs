@@ -3914,6 +3914,13 @@ impl Service {
             .data
             .lock()
             .map_err(|_| "Monitter state lock failed.".to_string())?;
+        // Wait allows already accepted sends to finish but must not admit a
+        // newly marked internal task across the restart fence.
+        if self.restart_mode.lock().map_err(|_| "Restart lock failed.")?.is_some()
+            && !data.accepted_turns.contains_key(task_id)
+        {
+            return Err("Server restart is pending; new agent turns are paused.".into());
+        }
         let task = data
             .snapshot
             .tasks
@@ -10313,12 +10320,18 @@ fn send_channel_message_accepted(
                 "An attachment does not belong to any selected recipient host and folder.".into(),
             );
         }
+        // Preserve the admission across the gap before a runtime is claimed.
+        // Restart sees these process-local receipts even if the task status is
+        // otherwise stale; its fence also lets these accepted turns drain.
+        let runs = runs.into_iter().map(|(task_id, prompt)| {
+            let accepted = AcceptedTurn { receipt: id(), prompt, slash_command: None };
+            data.accepted_turns.insert(task_id.clone(), accepted.clone());
+            (task_id, accepted)
+        }).collect::<Vec<_>>();
         Ok(runs)
     })?;
-    for (task_id, prompt) in runs {
-        if let Err(error) = service.launch(task_id.clone(), prompt) {
-            service.finish(&task_id, "error", Some(error));
-        }
+    for (task_id, accepted) in runs {
+        service.launch_accepted(task_id, Some(accepted));
     }
     Ok(())
 }

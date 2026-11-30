@@ -3047,6 +3047,14 @@ impl RunControl {
 
     /// A resident transport may be retained after an interrupted durable task
     /// while its replacement session/resume handshake is still active.
+    /// Restart admission must fail closed if lifecycle state cannot be read.
+    pub(crate) fn restart_has_active_work(&self) -> Result<bool, String> {
+        let lifecycle = self.lifecycle.lock()
+            .map_err(|_| "Monitter runtime lifecycle lock failed.".to_string())?;
+        Ok(lifecycle.phase == RuntimePhase::Active
+            || self.acp_permission_waits.load(Ordering::SeqCst) != 0)
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.lifecycle
             .lock()

@@ -57,36 +57,40 @@ impl Service {
     fn restart_agents_locked(&self) -> Result<Vec<RestartAgent>, String> {
         let data = self.data.lock().map_err(|_| "State lock failed.")?;
         let runs = self.runs.lock().map_err(|_| "Run registry lock failed.")?;
-        Ok(data
-            .snapshot
-            .tasks
-            .iter()
-            .filter(|task| {
-                task.status == "running"
-                    || data.accepted_turns.contains_key(&task.id)
-                    || data
-                        .snapshot
-                        .queued_messages
-                        .iter()
-                        .any(|message| message.task_id == task.id && message.status == "sending")
-                    || runs
-                        .tasks
-                        .get(&task.id)
-                        .is_some_and(|control| control.is_active())
-            })
-            .map(|task| RestartAgent {
-                task_id: task.id.clone(),
-                title: task.title.clone(),
-                agent_id: task.agent_id.clone(),
-                agent_name: data
-                    .snapshot
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == task.agent_id)
-                    .map(|agent| agent.name.clone())
-                    .unwrap_or_else(|| "Agent".into()),
-            })
-            .collect())
+        // An owned run without a task cannot be described or safely resumed.
+        for (task_id, control) in &runs.tasks {
+            if !data.snapshot.tasks.iter().any(|task| &task.id == task_id)
+                && control.restart_has_active_work()?
+            {
+                return Err("Active agent has no matching task; restart activity is unknown.".into());
+            }
+        }
+        let mut agents = Vec::new();
+        for task in &data.snapshot.tasks {
+            let runtime_active = match runs.tasks.get(&task.id) {
+                Some(control) => control.restart_has_active_work()?,
+                None => false,
+            };
+            // Durable task status can outlive a process. Accepted turns and
+            // in-flight queue sends cover the admission gap before a runtime
+            // exists; resident idle transports alone are not active work.
+            if data.accepted_turns.contains_key(&task.id)
+                || data.snapshot.queued_messages.iter().any(|message|
+                    message.task_id == task.id && message.status == "sending")
+                || runtime_active
+            {
+                agents.push(RestartAgent {
+                    task_id: task.id.clone(),
+                    title: task.title.clone(),
+                    agent_id: task.agent_id.clone(),
+                    agent_name: data.snapshot.agents.iter()
+                        .find(|agent| agent.id == task.agent_id)
+                        .map(|agent| agent.name.clone())
+                        .unwrap_or_else(|| "Agent".into()),
+                });
+            }
+        }
+        Ok(agents)
     }
     pub(crate) fn restart_active_agents(&self) -> Result<Vec<RestartAgent>, String> {
         let _writer = self
@@ -408,6 +412,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let _control = service.reserve_run(&task).unwrap();
         assert!(!service.begin_restart(RestartMode::Wait).unwrap().ready);
         let status = service.begin_restart(RestartMode::Force).unwrap();
         assert!(service.begin_restart(RestartMode::Wait).is_err());
@@ -454,7 +459,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let control = service.reserve_run(&task).unwrap();
         assert!(!service.begin_restart(RestartMode::Wait).unwrap().ready);
+        control.mark_idle();
         service
             .mutate(Some(task.clone()), |snapshot| {
                 snapshot
@@ -482,6 +489,41 @@ mod tests {
         drop(service);
         let _ = fs::remove_dir_all(dir);
     }
+    #[test]
+    fn stale_running_status_and_idle_resident_are_not_active_but_permission_wait_is() {
+        let (dir, service, task) = fixture();
+        service.mutate(Some(task.clone()), |snapshot| {
+            snapshot.tasks.iter_mut().find(|item| item.id == task).unwrap().status = "running".into();
+            Ok(())
+        }).unwrap();
+        assert!(service.restart_active_agents().unwrap().is_empty());
+        let control = service.reserve_run(&task).unwrap();
+        assert_eq!(service.restart_active_agents().unwrap().len(), 1);
+        control.mark_idle();
+        assert!(service.restart_active_agents().unwrap().is_empty());
+        control.acp_permission_wait_started();
+        assert_eq!(service.restart_active_agents().unwrap().len(), 1);
+        control.acp_permission_wait_finished();
+        assert!(service.restart_active_agents().unwrap().is_empty());
+        service.release_run(&task);
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_activity_does_not_admit_restart() {
+        let (dir, service, _) = fixture();
+        let other = service.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = other.runs.lock().unwrap();
+            panic!("poison fixture run registry");
+        }).join();
+        assert!(service.begin_restart(RestartMode::Wait).is_err());
+        assert!(service.restart_mode.lock().unwrap().is_none());
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn invalid_journal_is_rejected_without_dispatch_or_orphan_messages() {
         let (dir, service, task) = fixture();
@@ -521,8 +563,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let control = service.reserve_run(&task).unwrap();
         service.begin_restart(RestartMode::Wait).unwrap();
         assert!(service.prepare_replacement().is_err());
+        control.mark_idle();
+        service.release_run(&task);
         service
             .mutate(Some(task.clone()), |snapshot| {
                 snapshot
