@@ -7,7 +7,7 @@
       "id": "external_mcp_orchestration_20261130",
       "sourcePaths": ["src-tauri/src/external_mcp.rs", "src-tauri/src/external_mcp_store.rs", "src-tauri/src/external_mcp_ops.rs", "desktop-gpui/src/settings_extensions/external_mcp.rs", "desktop-gpui/src/bin/monitter-mcp.rs"],
       "status": "implemented_partial",
-      "evidence": "Partial integration only: owner grant storage and IPC, scoped read handlers, protocol and loopback framing foundations, and a stdio bridge are present. A backend cargo check passed at an earlier integration commit; newer code and end-to-end paths are not yet verified. Listener activation and remote rendezvous are blocked. Lifecycle, audited authenticated transport, mutation replay wiring, task operations, remote E2EE, packaging and full acceptance remain incomplete. Not shipped or platform-verified."
+      "evidence": "Partial integration only: owner grant storage and IPC, scoped read handlers, protocol and loopback framing foundations, and a stdio bridge are present. Offline component tests cover gated loopback authentication, durable board/idea replay, wait and cancellation foundations, and synthetic owner pairing/direct/relay fixtures. A separately built stdio bridge passed a disposable scoped-read gateway fixture. Listener activation and remote rendezvous remain blocked. Persistent lifecycle, disconnect handling, task operations, live E2EE transport, packaging and full acceptance remain incomplete. Not shipped or platform-verified."
     },
     {
       "id": "project_orchestrator_20261114",
