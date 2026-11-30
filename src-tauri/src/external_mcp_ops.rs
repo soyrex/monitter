@@ -911,7 +911,7 @@ pub(crate) fn wait_for_task(
                 .map(|e| json!({"id":e.id,"title":e.title,"createdAt":e.created_at}));
             drop(data);
             let page = service.task_messages(task_id, None, Some(100))?;
-            let latest = page.messages.iter().rev().find(|m| m.role == "assistant").map(|m| json!({"id":m.id,"text":m.text.chars().take(1000).collect::<String>(),"createdAt":m.created_at}));
+            let latest = page.messages.iter().rev().find(|m| m.role == "assistant").map(|m| json!({"id":m.id,"text":m.text.chars().take(1000).collect::<String>(),"truncated":m.text.chars().count() > 1000,"createdAt":m.created_at}));
             let current = service
                 .external_mcp_store
                 .revalidate_client(client_id, crate::model::now())?
