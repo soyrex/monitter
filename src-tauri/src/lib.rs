@@ -463,6 +463,8 @@ pub(crate) struct Service {
     #[cfg(feature = "experimental-gpui")]
     external_mcp_store: external_mcp_store::ExternalMcpStore,
     #[cfg(feature = "experimental-gpui")]
+    external_mcp_audit: external_mcp_store::ExternalMcpAudit,
+    #[cfg(feature = "experimental-gpui")]
     native_preferences: experimental_desktop::NativePreferenceStore,
     #[cfg(feature = "experimental-gpui")]
     device_preferences: interface_settings::DeviceQueue,
@@ -970,6 +972,8 @@ impl Service {
         let service = Arc::new(Self {
             #[cfg(feature = "experimental-gpui")]
             external_mcp_store: external_mcp_store::ExternalMcpStore::open(&dir)?,
+            #[cfg(feature = "experimental-gpui")]
+            external_mcp_audit: external_mcp_store::ExternalMcpAudit::new(&dir),
             #[cfg(feature = "experimental-gpui")]
             native_preferences: experimental_desktop::NativePreferenceStore::new(dir.clone()),
             #[cfg(feature = "experimental-gpui")]

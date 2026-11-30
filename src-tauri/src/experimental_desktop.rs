@@ -1450,6 +1450,10 @@ impl BackendService {
         }
         let service = &self.0.service;
         match command {
+            "external_mcp_read_audit" => {
+                let limit = args["limit"].as_u64().unwrap_or(50).min(500) as usize;
+                encode(service.external_mcp_audit.read_recent(limit)?)
+            }
             name if crate::external_mcp_owner::COMMANDS.contains(&name) => {
                 crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now())
             }
