@@ -387,6 +387,48 @@ mod tests {
         assert!(!visible_task(&snapshot, &c, &task));
     }
     #[test]
+    fn board_replay_is_durable_scoped_and_attributed() {
+        let dir = std::env::temp_dir().join(format!("monitter-ext-ops-{}", crate::model::id()));
+        let service = Service::open(None, dir).unwrap();
+        service
+            .mutate(None, |s| {
+                s.settings.project_board_enabled = true;
+                s.projects.push(
+                    serde_json::from_value(json!({"id":"p", "name":"P", "description":""}))
+                        .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let mut c = client(ProjectScope::AllowList {
+            project_ids: vec!["p".into()],
+        });
+        c.preset = ExternalMcpPreset::TaskRunner;
+        let args = json!({"project_id":"p", "request_id":"r", "text":"hello"});
+        let first =
+            external_mcp_dispatch(&service, &c, "monitter_project_board_post", args.clone())
+                .unwrap();
+        let replay =
+            external_mcp_dispatch(&service, &c, "monitter_project_board_post", args).unwrap();
+        assert_eq!(first["idempotent_replay"], false);
+        assert_eq!(replay["idempotent_replay"], true);
+        assert_eq!(replay["message"]["authorName"], "External MCP (test)");
+        assert!(external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_project_board_post",
+            json!({"project_id":"p", "request_id":"r", "text":"changed"})
+        )
+        .is_err());
+        assert!(external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_project_board_post",
+            json!({"project_id":"other", "request_id":"x", "text":"hello"})
+        )
+        .is_err());
+    }
+    #[test]
     fn limits_are_strict_and_bounded() {
         assert_eq!(limit(&json!({}), 30, 100).unwrap(), 30);
         assert!(limit(&json!({"limit":0}), 30, 100).is_err());
