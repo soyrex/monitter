@@ -126,6 +126,12 @@ where
     if !request.is_object() || request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(error(id.unwrap_or(Value::Null), -32600, "Invalid Request"));
     }
+    if id.as_ref().is_some_and(|id| !id.is_null() && !id.is_string() && !id.is_number()) {
+        return Some(error(Value::Null, -32600, "Invalid Request"));
+    }
+    if !matches!(version, "2025-03-26" | "2025-06-18") {
+        return Some(error(id.unwrap_or(Value::Null), -32602, "Unsupported protocol version"));
+    }
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
         None => return Some(error(id.unwrap_or(Value::Null), -32600, "Invalid Request")),
