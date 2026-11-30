@@ -177,7 +177,7 @@ pub(crate) fn dispatch_read(
                 .map(|t| task_summary(t))
                 .collect();
             Ok(
-                json!({"project":{"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}, "agents":agents,"tasks":selected,"pendingApprovals":approvals,"workPlans":work_plans,"recentBoardNotes":board,"ideasSummary":ideas,"buildQueue":builds,"orchestrator":service.project_orchestrator_get(id)?}),
+                json!({"project":{"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}, "agents":agents,"tasks":selected,"pendingApprovals":approvals,"workPlans":work_plans,"recentBoardNotes":board,"ideasSummary":ideas,"buildQueue":builds,"orchestrator":service.project_orchestrator_get(id)?.map(|o| json!({"enabled":o.enabled,"pending":o.pending,"cyclesUsed":o.cycles_used,"maxCycles":o.max_cycles}))}),
             )
         }
         "monitter_list_agents" => {
