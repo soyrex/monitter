@@ -621,6 +621,84 @@ mod authenticated_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn idea_mutations_are_scoped_journaled_and_revision_checked() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-ideas-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        service
+            .mutate(None, |snapshot| {
+                snapshot.projects.push(
+                    serde_json::from_value(json!({"id":"p","name":"P","description":""})).unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let store = &service.external_mcp_store;
+        let mut settings = store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllowList {
+                project_ids: vec!["p".into()],
+            },
+            preset: ExternalMcpPreset::TaskRunner,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitter_project_ideas_add","arguments":{"project_id":"p","request_id":"r","title":"Idea","body":"Details"}}});
+        let first = handle_authenticated(&service, &client.token, "2025-06-18", request.clone())
+            .unwrap()
+            .unwrap();
+        let idea = &first["result"]["structuredContent"]["idea"];
+        assert_eq!(idea["authorKind"], "external_mcp");
+        let id = idea["id"].as_str().unwrap();
+        let replay = handle_authenticated(&service, &client.token, "2025-06-18", request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replay["result"]["structuredContent"]["idempotent_replay"],
+            true
+        );
+        let stale = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"monitter_project_ideas_update","arguments":{"project_id":"p","idea_id":id,"request_id":"u","title":"Changed","expected_updated_at":-1}}});
+        let result = handle_authenticated(&service, &client.token, "2025-06-18", stale)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["result"]["isError"], true);
+        let denied = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"monitter_project_ideas_add","arguments":{"project_id":"other","request_id":"x","title":"Idea","body":"Details"}}});
+        let result = handle_authenticated(&service, &client.token, "2025-06-18", denied)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["result"]["isError"], true);
+        assert_eq!(
+            service
+                .snapshot()
+                .unwrap()
+                .projects
+                .iter()
+                .find(|p| p.id == "p")
+                .unwrap()
+                .ideas
+                .len(),
+            1
+        );
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn rechecks_disabled_and_revoked_grants_before_dispatch() {
         use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
         let root =
