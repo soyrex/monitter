@@ -76,7 +76,7 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     #[test]
-    fn authenticated_fixture_http_dispatch_and_revocation() {
+    fn authenticated_fixture_http_dispatch() {
         use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
         let root = std::env::temp_dir().join(format!("external-mcp-http-{}", uuid::Uuid::new_v4()));
         let service = crate::Service::open(None, root.clone()).unwrap();
