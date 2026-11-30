@@ -831,3 +831,128 @@ mod tests {
         assert!(limit(&json!({"limit":"1"}), 30, 100).is_err());
     }
 }
+
+/// Internal long-poll foundation. It is not advertised until transport
+/// disconnect handling is also wired and tested.
+pub(crate) fn wait_for_task(
+    service: &std::sync::Arc<Service>,
+    client_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let task_id = required(args, "task_id")?;
+    let timeout = match args.get("timeout_seconds") {
+        Some(value) => value
+            .as_u64()
+            .ok_or("Invalid timeout_seconds.")?
+            .clamp(5, 60),
+        None => 30,
+    };
+    let inspect = || -> Result<Option<Value>, String> {
+        if service.stopping.load(Ordering::Acquire) {
+            return Err("Server stopping.".into());
+        }
+        let client = service
+            .external_mcp_store
+            .revalidate_client(client_id, crate::model::now())?
+            .ok_or("Client disabled or External MCP paused.")?;
+        require_runner(&client)?;
+        let data = service.committed_data()?;
+        let snapshot = &data.snapshot;
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id && visible_task(snapshot, &client, task))
+            .ok_or("Task not found or not permitted.")?;
+        let pending: Vec<_> = snapshot
+            .approval_requests
+            .iter()
+            .filter(|a| a.task_id == task_id && a.status == "pending")
+            .collect();
+        let approvals: Vec<_> = pending
+            .iter()
+            .filter(|a| a.input.is_none())
+            .map(|a| json!({"id":a.id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at}))
+            .collect();
+        if !approvals.is_empty() {
+            return Ok(Some(
+                json!({"outcome":"needs_approval","approvals":approvals,"revision":data.revision}),
+            ));
+        }
+        let inputs: Vec<_> = pending
+            .iter()
+            .filter(|a| a.input.is_some())
+            .map(|a| json!({"id":a.id,"requiresOwner":true,"createdAt":a.created_at}))
+            .collect();
+        if !inputs.is_empty() {
+            return Ok(Some(
+                json!({"outcome":"needs_input","inputs":inputs,"revision":data.revision}),
+            ));
+        }
+        let queued = snapshot
+            .queued_messages
+            .iter()
+            .filter(|m| m.task_id == task_id && matches!(m.status.as_str(), "queued" | "sending"))
+            .count();
+        if queued == 0 && matches!(task.status.as_str(), "completed" | "error" | "cancelled") {
+            let status = task.status.clone();
+            let revision = data.revision;
+            let last_error = snapshot
+                .events
+                .iter()
+                .rev()
+                .find(|e| e.task_id == task_id && e.kind == "error")
+                .map(|e| json!({"id":e.id,"title":e.title,"createdAt":e.created_at}));
+            drop(data);
+            let page = service.task_messages(task_id, None, Some(100))?;
+            let latest = page.messages.iter().rev().find(|m| m.role == "assistant").map(|m| json!({"id":m.id,"text":m.text.chars().take(1000).collect::<String>(),"createdAt":m.created_at}));
+            let current = service
+                .external_mcp_store
+                .revalidate_client(client_id, crate::model::now())?
+                .ok_or("Client disabled or External MCP paused.")?;
+            let fresh = service.snapshot()?;
+            if !fresh
+                .tasks
+                .iter()
+                .any(|t| t.id == task_id && visible_task(&fresh, &current, t))
+            {
+                return Err("Task not found or not permitted.".into());
+            }
+            return Ok(Some(
+                json!({"outcome":status,"revision":revision,"latestAssistantMessage":latest,"lastErrorEvent":last_error}),
+            ));
+        }
+        Ok(None)
+    };
+    if let Some(result) = service.external_mcp_wait.wait(
+        client_id,
+        request_id,
+        Duration::from_secs(timeout),
+        inspect,
+    )? {
+        return Ok(result);
+    }
+    let client = service
+        .external_mcp_store
+        .revalidate_client(client_id, crate::model::now())?
+        .ok_or("Client disabled or External MCP paused.")?;
+    require_runner(&client)?;
+    let data = service.committed_data()?;
+    let task = data
+        .snapshot
+        .tasks
+        .iter()
+        .find(|task| task.id == task_id && visible_task(&data.snapshot, &client, task))
+        .ok_or("Task not found or not permitted.")?;
+    let queued = data
+        .snapshot
+        .queued_messages
+        .iter()
+        .filter(|m| m.task_id == task_id && matches!(m.status.as_str(), "queued" | "sending"))
+        .count();
+    Ok(
+        json!({"outcome":"timeout","taskStatus":task.status,"revision":data.revision,"queuedCount":queued}),
+    )
+}
