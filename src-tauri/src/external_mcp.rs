@@ -531,7 +531,15 @@ fn dispatch_journaled(
         }
         ReplayDecision::Started => {}
     }
-    let result = crate::external_mcp_ops::external_mcp_dispatch(service, client, name, args);
+    // Serialize the side-effect admission against owner revocation and grant
+    // changes; the bounded closure does not re-enter this store or do I/O over
+    // the network. The operation itself rechecks its current project scope.
+    let result =
+        service
+            .external_mcp_store
+            .with_active_client(&client.id, crate::model::now(), |current| {
+                crate::external_mcp_ops::external_mcp_dispatch(service, current, name, args)
+            });
     let receipt = match &result {
         Ok(value) => json!({"ok":value}),
         Err(message) => json!({"error":message}),
