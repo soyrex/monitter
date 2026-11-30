@@ -956,3 +956,69 @@ pub(crate) fn wait_for_task(
         json!({"outcome":"timeout","taskStatus":task.status,"revision":data.revision,"queuedCount":queued}),
     )
 }
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+    #[test]
+    fn scoped_wait_wakes_for_completion_and_rechecks_revocation() {
+        let root = std::env::temp_dir().join(format!("external-mcp-wait-{}", uuid::Uuid::new_v4()));
+        let service = Service::open(None, root.clone()).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        service.mutate(None, |s| {
+            s.projects.push(serde_json::from_value(json!({"id":"p","name":"P","description":""})).unwrap());
+            s.tasks.push(serde_json::from_value(json!({"id":"t","agentId":agent,"title":"T","nativeSessionId":null,"status":"running","createdAt":0,"updatedAt":0,"parentTaskId":null,"channelId":null,"hostId":"h","cwd":"/tmp","provider":"codex","model":"","sandbox":"read-only","projectId":"p"})).unwrap());
+            Ok(())
+        }).unwrap();
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = service
+            .external_mcp_store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::TaskRunner,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = service
+            .external_mcp_store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let id = client.config.clients[0].id.clone();
+        let worker_service = service.clone();
+        let worker_id = id.clone();
+        let worker = std::thread::spawn(move || {
+            wait_for_task(
+                &worker_service,
+                &worker_id,
+                "request",
+                &json!({"task_id":"t","timeout_seconds":5}),
+            )
+        });
+        service
+            .mutate(Some("t".into()), |s| {
+                s.tasks.iter_mut().find(|t| t.id == "t").unwrap().status = "completed".into();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(worker.join().unwrap().unwrap()["outcome"], "completed");
+        service
+            .external_mcp_store
+            .delete_client(&client.config.settings.revision, &id)
+            .unwrap();
+        assert!(wait_for_task(&service, &id, "revoked", &json!({"task_id":"t"})).is_err());
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
