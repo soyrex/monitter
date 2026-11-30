@@ -666,8 +666,12 @@ fn is_native_message_transport_artifact(event: &Rc<Value>, details: &DetailCache
     )
 }
 
+pub(crate) fn is_cancellation_title(title: &str) -> bool {
+    title == CANCELLATION_EVENT_TITLE || title.starts_with("Run cancelled via External MCP (")
+}
+
 fn is_cancellation_event(event: &Value) -> bool {
-    field(event, "kind") == "status" && field(event, "title") == CANCELLATION_EVENT_TITLE
+    field(event, "kind") == "status" && is_cancellation_title(&field(event, "title"))
 }
 
 /// Match the events AppSurface exposes to its conversation grouping. Status,
@@ -1672,7 +1676,7 @@ pub fn is_request_boundary(item: &ConversationItem) -> bool {
             role == "system"
                 && sender.is_empty()
                 && !attachments
-                && (text == CANCELLATION_EVENT_TITLE
+                && (is_cancellation_title(&text)
                     || text == "Context Cleared"
                     || text.starts_with("[Monitter fork] ")
                     || text.starts_with("[Monitter settings change] "))

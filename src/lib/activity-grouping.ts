@@ -143,14 +143,18 @@ export const CANCELLATION_EVENT_TITLE = 'You cancelled this run.';
 export const CONTEXT_CLEARED_TITLE = 'Context Cleared';
 const MODEL_SETTINGS_CHANGE_PREFIX = '[Monitter settings change] ';
 
+function isCancellationTitle(title: string): boolean {
+  return title === CANCELLATION_EVENT_TITLE || title.startsWith('Run cancelled via External MCP (');
+}
+
 /** Only this concise status record belongs in the ordinary chat transcript. */
 export function isCancellationEvent(event: RunEvent): boolean {
-  return event.kind === 'status' && event.title === CANCELLATION_EVENT_TITLE;
+  return event.kind === 'status' && isCancellationTitle(event.title);
 }
 
 /** The transcript companion to the diagnostic cancellation event. */
 export function isCancellationMessage(message: Pick<Message, 'role' | 'text' | 'senderAgentId' | 'attachments'>): boolean {
-  return message.role === 'system' && message.text === CANCELLATION_EVENT_TITLE &&
+  return message.role === 'system' && isCancellationTitle(message.text) &&
     !message.senderAgentId && !message.attachments?.length;
 }
 

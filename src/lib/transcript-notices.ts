@@ -1,5 +1,5 @@
 import type { Collaboration, RunEvent } from './types';
-import type { ConversationActivityItem } from './activity-grouping';
+import { isCancellationEvent, type ConversationActivityItem } from './activity-grouping';
 
 /** User requests and durable turn endings delimit activity ownership; assistant output does not. */
 export function liveTranscriptActivity(events: RunEvent[], items: ConversationActivityItem[], running: boolean, boundaries: RunEvent[] = [], transientIds: string[] = []): boolean {
@@ -7,7 +7,7 @@ export function liveTranscriptActivity(events: RunEvent[], items: ConversationAc
   const transient = new Set(transientIds);
   const requests = items.flatMap(item => item.type === 'message' && item.value.role === 'user' && !transient.has(item.value.id) && !item.value.senderAgentId && !item.value.collaborationId ? [item.value.createdAt] : []);
   const lifecycle = [...boundaries, ...items.flatMap(item => item.type === 'activity' ? [item.value] : [])].filter(event => event.taskId === events[0].taskId);
-  const endings = lifecycle.flatMap(event => ['turn.completed', 'turn.failed', 'You cancelled this run.'].includes(event.title) ? [event.createdAt] : []);
+  const endings = lifecycle.flatMap(event => (['turn.completed', 'turn.failed'].includes(event.title) || isCancellationEvent(event)) ? [event.createdAt] : []);
   const starts = lifecycle.flatMap(event => event.title === 'turn.started' ? [event.createdAt] : []);
   const started = Math.max(-Infinity, ...starts);
   // A recorded provider turn start is stronger than a later steering message.
