@@ -99,6 +99,87 @@ pub(crate) fn dispatch_read(
                 .collect();
             Ok(json!({"projects":projects}))
         }
+        "monitter_get_project_overview" => {
+            let id = required(args, "project_id")?;
+            let p = project(&snapshot, client, id)?;
+            let mut tasks: Vec<_> = snapshot
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.project_id.as_deref() == Some(id)
+                        && !t.archived
+                        && visible_task(&snapshot, client, t)
+                })
+                .collect();
+            tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+            let visible_ids: std::collections::HashSet<_> =
+                tasks.iter().map(|t| t.id.as_str()).collect();
+            let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str())).map(|a| json!({"id":a.id,"taskId":a.task_id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
+            let plans: Vec<_> = snapshot
+                .work_plans
+                .iter()
+                .filter(|p| visible_ids.contains(p.task_id.as_str()))
+                .collect();
+            let agents: Vec<_> = snapshot
+                .agents
+                .iter()
+                .filter(|a| {
+                    !a.internal
+                        && client
+                            .allowed_agent_ids
+                            .as_ref()
+                            .map_or(true, |ids| ids.contains(&a.id))
+                })
+                .map(|a| json!({"id":a.id,"name":a.name,"provider":a.provider,"model":a.model}))
+                .collect();
+            // Project coordination content belongs to TaskRunner capability.
+            // ReadOnly overviews omit board, ideas, plans and build queue.
+            let (board, ideas, work_plans, builds) = if client.preset == ExternalMcpPreset::ReadOnly
+            {
+                (json!(null), json!(null), json!(null), json!(null))
+            } else {
+                let notes: Vec<_> = snapshot
+                    .project_board_messages
+                    .iter()
+                    .rev()
+                    .filter(|m| {
+                        m.project_id == id
+                            && m.task_id
+                                .as_ref()
+                                .map_or(true, |tid| visible_ids.contains(tid.as_str()))
+                    })
+                    .take(10)
+                    .collect();
+                let summaries: Vec<_> = p.ideas.iter().map(|i| json!({"id":i.id,"title":i.title,"status":i.status,"updatedAt":i.updated_at})).collect();
+                let requests: Vec<_> = snapshot
+                    .build_requests
+                    .iter()
+                    .filter(|r| r.project_id == id && visible_ids.contains(r.task_id.as_str()))
+                    .collect();
+                let runs: Vec<_> = snapshot
+                    .build_runs
+                    .iter()
+                    .filter(|r| {
+                        r.project_id == id && visible_ids.contains(r.owner_task_id.as_str())
+                    })
+                    .collect();
+                (
+                    json!(notes),
+                    json!(summaries),
+                    json!(plans),
+                    json!({"buildRequests":requests,"buildRuns":runs}),
+                )
+            };
+            let selected: Vec<_> = tasks
+                .iter()
+                .filter(|t| t.status == "running")
+                .chain(tasks.iter().filter(|t| t.status != "running").take(20))
+                .map(|t| task_summary(t))
+                .collect();
+            Ok(
+                json!({"project":{"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}, "agents":agents,"tasks":selected,"pendingApprovals":approvals,"workPlans":work_plans,"recentBoardNotes":board,"ideasSummary":ideas,"buildQueue":builds,"orchestrator":service.project_orchestrator_get(id)?}),
+            )
+        }
         "monitter_list_agents" => {
             if let Some(id) = args.get("project_id") {
                 project(&snapshot, client, id.as_str().ok_or("Invalid project_id.")?)?;
