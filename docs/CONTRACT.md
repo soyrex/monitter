@@ -1058,6 +1058,12 @@ adapters safely queue. The next queued item starts only after its owned native r
 restart changes an uncertain `sending` item to `error` and never replays it automatically. Cancelling, kicking,
 archiving or deleting prevents queued follow-ups from launching; task deletion removes their records.
 
+External MCP queued sends carry an optional `externalMcpClientId` for durable attribution.
+The backend rechecks the current grant, project, agent and sandbox before dequeuing and again
+when claiming the runtime. The task limit counts running tasks in the client's visible projects.
+External task cancel and archive also require a `request_id`. Successful retries return the original
+receipt, and an interrupted operation with an uncertain outcome is never automatically repeated.
+
 ## Agent identity
 
 `Agent.avatar` is a nullable embedded PNG/JPEG/WebP Base64 data URL. Missing avatars migrate to null.

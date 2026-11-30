@@ -1,6 +1,7 @@
 //! Owner-controlled, bounded project coordinator. This state is deliberately not
 //! part of the LAN snapshot or any agent-callable mutation API.
 use crate::{
+    external_mcp_tasks::{self, ExternalTaskSource},
     model::{CreateTaskInput, ModelSettings, Snapshot},
     Service,
 };
@@ -51,7 +52,17 @@ pub struct ProjectOrchestrator {
     creating_task: bool,
     #[serde(default, skip_serializing)]
     observing: bool,
+    #[serde(default, skip_serializing)]
+    external_client_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    external_action: Option<String>,
 }
+impl ProjectOrchestrator {
+    pub(crate) fn external_attribution(&self) -> Option<&str> {
+        self.external_action.as_deref()
+    }
+}
+
 // Disk representation must retain private bookkeeping omitted from IPC.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +72,10 @@ struct Stored {
     creating_task: bool,
     #[serde(default)]
     observing: bool,
+    #[serde(default)]
+    external_client_id: Option<String>,
+    #[serde(default)]
+    external_action: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,7 +93,10 @@ impl Orchestrators {
     pub(crate) fn is_coordinator_task(&self, task_id: &str) -> Result<bool, String> {
         self.rows
             .lock()
-            .map(|rows| rows.iter().any(|row| row.task_id.as_deref() == Some(task_id)))
+            .map(|rows| {
+                rows.iter()
+                    .any(|row| row.task_id.as_deref() == Some(task_id))
+            })
             .map_err(|_| "Orchestrator lock failed.".into())
     }
 
@@ -93,6 +111,8 @@ impl Orchestrators {
                     r.fingerprint = s.fingerprint;
                     r.creating_task = s.creating_task;
                     r.observing = s.observing;
+                    r.external_client_id = s.external_client_id;
+                    r.external_action = s.external_action;
                     r
                 })
                 .collect(),
@@ -122,6 +142,8 @@ impl Orchestrators {
                 fingerprint: r.fingerprint.clone(),
                 creating_task: r.creating_task,
                 observing: r.observing,
+                external_client_id: r.external_client_id.clone(),
+                external_action: r.external_action.clone(),
             })
             .collect();
         let bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
@@ -330,7 +352,27 @@ impl Service {
         &self,
         input: ProjectOrchestratorInput,
     ) -> Result<ProjectOrchestrator, String> {
+        self.project_orchestrator_configure_as(input, None)
+    }
+
+    pub(crate) fn project_orchestrator_configure_as(
+        &self,
+        input: ProjectOrchestratorInput,
+        source: Option<&ExternalTaskSource>,
+    ) -> Result<ProjectOrchestrator, String> {
+        let authorize =
+            |snapshot: &Snapshot, client: &crate::external_mcp_store::ExternalMcpClient| {
+                external_mcp_tasks::authorize_project(snapshot, client, &input.project_id)?;
+                external_mcp_tasks::authorize_agent(snapshot, client, &input.agent_id, None)?;
+                if input.max_cycles > 50 {
+                    return Err("External MCP cycle cap must be between 1 and 50.".into());
+                }
+                Ok(())
+            };
         let snapshot = self.snapshot()?;
+        self.with_external_task_source(source, |client| {
+            client.map_or(Ok(()), |client| authorize(&snapshot, client))
+        })?;
         validate(&input, &snapshot)?;
         if let Some(model) = input.model_id.as_deref() {
             let agent = snapshot
@@ -388,152 +430,214 @@ impl Service {
             .rows
             .lock()
             .map_err(|_| "Orchestrator lock failed.")?;
-        let snapshot = self.snapshot()?; // Re-read after the coordinator lock; dispatch uses the same lock.
-        validate(&input, &snapshot)?;
-        let previous = rows
-            .iter()
-            .find(|r| r.project_id == input.project_id)
-            .cloned();
-        if previous
-            .as_ref()
-            .and_then(|r| r.task_id.as_ref())
-            .is_some_and(|id| {
-                snapshot
+        self.with_external_task_source(source, |client| {
+            let _writer = self.state_writes.lock().map_err(|_| "State writer lock failed.")?;
+            let snapshot = self.snapshot()?; // Re-read after the coordinator lock; dispatch uses the same lock.
+            if let Some(client) = client {
+                authorize(&snapshot, client)?;
+            }
+            validate(&input, &snapshot)?;
+            let previous = rows
+                .iter()
+                .find(|r| r.project_id == input.project_id)
+                .cloned();
+            if previous
+                .as_ref()
+                .and_then(|r| r.task_id.as_ref())
+                .is_some_and(|id| {
+                    snapshot
+                        .tasks
+                        .iter()
+                        .any(|t| &t.id == id && t.status == "running")
+                })
+            {
+                return Err(
+                    "Wait for the coordinator turn to finish before changing its configuration.".into(),
+                );
+            }
+            let recovered = if let Some(old) = previous.as_ref().filter(|r| r.creating_task) {
+                let title = format!("Project coordinator ({})", old.project_id);
+                let matches: Vec<_> = snapshot
                     .tasks
                     .iter()
-                    .any(|t| &t.id == id && t.status == "running")
-            })
-        {
-            return Err(
-                "Wait for the coordinator turn to finish before changing its configuration.".into(),
-            );
-        }
-        let recovered = if let Some(old) = previous.as_ref().filter(|r| r.creating_task) {
-            let title = format!("Project coordinator ({})", old.project_id);
-            let matches: Vec<_> = snapshot
-                .tasks
-                .iter()
-                .filter(|t| {
-                    t.title == title
-                        && t.project_id.as_deref() == Some(old.project_id.as_str())
-                        && t.agent_id == old.agent_id
-                })
-                .collect();
-            if matches.len() > 1 {
-                return Err("More than one coordinator conversation matches the interrupted creation; inspect them before recovery.".into());
-            }
-            matches.first().map(|t| t.id.clone())
-        } else {
-            None
-        };
-        let same = previous.as_ref().is_some_and(|r| {
-            if r.agent_id != input.agent_id || r.model_id != input.model_id {
-                return false;
-            }
-            let agent = snapshot
-                .agents
-                .iter()
-                .find(|a| a.id == input.agent_id)
-                .unwrap();
-            r.task_id
-                .as_ref()
-                .and_then(|id| snapshot.tasks.iter().find(|t| &t.id == id))
-                // Per-chat provider/model selections are authoritative. Saving
-                // the same coordinator assignment must retain its conversation.
-                .map_or(true, |t| t.host_id == agent.host_id)
-        });
-        let row = ProjectOrchestrator {
-            project_id: input.project_id,
-            agent_id: input.agent_id,
-            model_id: input.model_id,
-            mandate: input.mandate,
-            interval_seconds: input.interval_seconds,
-            max_cycles: input.max_cycles,
-            enabled: false,
-            task_id: if same {
-                previous
-                    .as_ref()
-                    .and_then(|r| r.task_id.clone())
-                    .or(recovered)
+                    .filter(|t| {
+                        t.title == title
+                            && t.project_id.as_deref() == Some(old.project_id.as_str())
+                            && t.agent_id == old.agent_id
+                    })
+                    .collect();
+                if matches.len() > 1 {
+                    return Err("More than one coordinator conversation matches the interrupted creation; inspect them before recovery.".into());
+                }
+                matches.first().map(|t| t.id.clone())
             } else {
                 None
-            },
-            cycles_used: 0,
-            last_run_at: None,
-            last_error: None,
-            pending: false,
-            fingerprint: None,
-            creating_task: false,
-            observing: false,
-        };
-        let mut next = rows.clone();
-        next.retain(|r| r.project_id != row.project_id);
-        next.push(row.clone());
-        self.project_orchestrators.save(&next)?;
-        *rows = next;
-        Ok(row)
+            };
+            let same = previous.as_ref().is_some_and(|r| {
+                if r.agent_id != input.agent_id || r.model_id != input.model_id {
+                    return false;
+                }
+                let agent = snapshot
+                    .agents
+                    .iter()
+                    .find(|a| a.id == input.agent_id)
+                    .unwrap();
+                r.task_id
+                    .as_ref()
+                    .and_then(|id| snapshot.tasks.iter().find(|t| &t.id == id))
+                    // Per-chat provider/model selections are authoritative. Saving
+                    // the same coordinator assignment must retain its conversation.
+                    .map_or(true, |t| t.host_id == agent.host_id)
+            });
+            let row = ProjectOrchestrator {
+                project_id: input.project_id,
+                agent_id: input.agent_id,
+                model_id: input.model_id,
+                mandate: input.mandate,
+                interval_seconds: input.interval_seconds,
+                max_cycles: input.max_cycles,
+                enabled: false,
+                task_id: if same {
+                    previous
+                        .as_ref()
+                        .and_then(|r| r.task_id.clone())
+                        .or(recovered)
+                } else {
+                    None
+                },
+                cycles_used: 0,
+                last_run_at: None,
+                last_error: None,
+                pending: false,
+                fingerprint: None,
+                creating_task: false,
+                observing: false,
+                external_client_id: None,
+                external_action: client.map(|client| format!("Configured via {}", external_mcp_tasks::actor_name(client))),
+            };
+            let mut next = rows.clone();
+            next.retain(|r| r.project_id != row.project_id);
+            next.push(row.clone());
+            self.project_orchestrators.save(&next)?;
+            *rows = next;
+            Ok(row)
+        })
     }
     pub(crate) fn project_orchestrator_control(
         self: &Arc<Self>,
         id: &str,
         action: ProjectOrchestratorAction,
     ) -> Result<ProjectOrchestrator, String> {
+        self.project_orchestrator_control_as(id, action, None)
+    }
+
+    pub(crate) fn project_orchestrator_control_as(
+        self: &Arc<Self>,
+        id: &str,
+        action: ProjectOrchestratorAction,
+        source: Option<&ExternalTaskSource>,
+    ) -> Result<ProjectOrchestrator, String> {
         let mut rows = self
             .project_orchestrators
             .rows
             .lock()
             .map_err(|_| "Orchestrator lock failed.")?;
-        let index = rows
-            .iter()
-            .position(|r| r.project_id == id)
-            .ok_or("Orchestrator is not configured.")?;
-        let mut next = rows.clone();
-        let r = &mut next[index];
-        if r.creating_task {
-            return Err(
-                "Task creation was interrupted; inspect conversations before proceeding.".into(),
-            );
-        }
-        let old_error = r
-            .task_id
-            .as_ref()
-            .and_then(|id| {
-                self.snapshot()
-                    .ok()
-                    .and_then(|s| s.tasks.into_iter().find(|t| &t.id == id))
-            })
-            .is_some_and(|t| t.status == "error");
-        match action {
-            ProjectOrchestratorAction::Pause => {
-                r.enabled = false;
-                r.pending = false;
+        self.with_external_task_source(source, |client| {
+            let _writer = self
+                .state_writes
+                .lock()
+                .map_err(|_| "State writer lock failed.")?;
+            let snapshot = self.snapshot()?;
+            if let Some(client) = client {
+                external_mcp_tasks::authorize_project(&snapshot, client, id)?;
             }
-            ProjectOrchestratorAction::Start => {
-                if r.cycles_used >= r.max_cycles {
-                    return Err(
-                        "Cycle cap reached; save a new mandate or cap before starting.".into(),
-                    );
+            let index = rows
+                .iter()
+                .position(|r| r.project_id == id)
+                .ok_or("Orchestrator is not configured.")?;
+            let mut next = rows.clone();
+            let r = &mut next[index];
+            if let Some(client) = client {
+                if !matches!(action, ProjectOrchestratorAction::Pause) {
+                    self.check_external_restart()?;
+                    if r.max_cycles > 50 {
+                        return Err("External MCP cycle cap must be between 1 and 50.".into());
+                    }
+                    if let Some(task_id) = &r.task_id {
+                        let task = external_mcp_tasks::authorize_task(&snapshot, client, task_id)?;
+                        if task.project_id.as_deref() != Some(id) || task.agent_id != r.agent_id {
+                            return Err(
+                                "Coordinator conversation no longer matches its assignment.".into(),
+                            );
+                        }
+                        external_mcp_tasks::authorize_agent(
+                            &snapshot,
+                            client,
+                            &task.agent_id,
+                            Some(&task.sandbox),
+                        )?;
+                    } else {
+                        external_mcp_tasks::authorize_agent(&snapshot, client, &r.agent_id, None)?;
+                    }
+                    external_mcp_tasks::authorize_quota(&snapshot, client, None)?;
                 }
-                if old_error {
-                    r.observing = false;
-                }
-                r.enabled = true;
-                r.pending = true;
-                r.last_error = None;
             }
-            ProjectOrchestratorAction::RunNow => {
-                if r.cycles_used >= r.max_cycles {
-                    return Err("Cycle cap reached.".into());
-                }
-                if old_error {
-                    r.observing = false;
-                }
-                r.pending = true;
-                r.last_error = None;
+            if r.creating_task {
+                return Err(
+                    "Task creation was interrupted; inspect conversations before proceeding."
+                        .into(),
+                );
             }
-        }
-        self.project_orchestrators.save(&next)?;
-        *rows = next;
+            let old_error = r
+                .task_id
+                .as_ref()
+                .and_then(|id| snapshot.tasks.iter().find(|t| &t.id == id))
+                .is_some_and(|t| t.status == "error");
+            match action {
+                ProjectOrchestratorAction::Pause => {
+                    r.enabled = false;
+                    r.pending = false;
+                }
+                ProjectOrchestratorAction::Start => {
+                    if r.cycles_used >= r.max_cycles {
+                        return Err(
+                            "Cycle cap reached; save a new mandate or cap before starting.".into(),
+                        );
+                    }
+                    if old_error {
+                        r.observing = false;
+                    }
+                    r.enabled = true;
+                    r.pending = true;
+                    r.last_error = None;
+                }
+                ProjectOrchestratorAction::RunNow => {
+                    if r.cycles_used >= r.max_cycles {
+                        return Err("Cycle cap reached.".into());
+                    }
+                    if old_error {
+                        r.observing = false;
+                    }
+                    r.pending = true;
+                    r.last_error = None;
+                }
+            }
+            r.external_client_id = match action {
+                ProjectOrchestratorAction::Pause => None,
+                _ => client.map(|client| client.id.clone()),
+            };
+            r.external_action = client.map(|client| {
+                let action = match action {
+                    ProjectOrchestratorAction::Start => "Started",
+                    ProjectOrchestratorAction::RunNow => "Run requested",
+                    ProjectOrchestratorAction::Pause => "Paused",
+                };
+                format!("{action} via {}", external_mcp_tasks::actor_name(client))
+            });
+            self.project_orchestrators.save(&next)?;
+            *rows = next;
+            Ok(())
+        })?;
         drop(rows);
         if matches!(action, ProjectOrchestratorAction::RunNow) {
             self.project_orchestrator_tick_one(id, true);
@@ -562,7 +666,10 @@ impl Service {
     /// are left alone.
     fn archive_finished_coordinator_chats(self: &Arc<Self>) {
         let coordinators = match self.project_orchestrators.rows.lock() {
-            Ok(rows) => rows.iter().filter_map(|r| r.task_id.clone()).collect::<Vec<_>>(),
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|r| r.task_id.clone())
+                .collect::<Vec<_>>(),
             Err(_) => return,
         };
         if coordinators.is_empty() {
@@ -582,7 +689,7 @@ impl Service {
         };
         let mut next = rows.clone();
         let r = &mut next[index];
-        if (!r.enabled && !r.pending && !r.observing && !force) || r.creating_task {
+        if (!r.enabled && !r.pending && !r.observing) || r.creating_task {
             return;
         }
         let snap = match self.snapshot() {
@@ -626,7 +733,7 @@ impl Service {
             }
         }
         let r = &mut next[index];
-        if !r.enabled && !r.pending && !force {
+        if !r.enabled && !r.pending {
             return;
         }
         let problem = if !snap.projects.iter().any(|p| p.id == id) {
@@ -645,9 +752,7 @@ impl Service {
                         .agents
                         .iter()
                         .find(|a| a.id == r.agent_id)
-                        .is_some_and(|a| {
-                            t.host_id != a.host_id
-                        })
+                        .is_some_and(|a| t.host_id != a.host_id)
                         || t.agent_id != r.agent_id
                         || t.project_id.as_deref() != Some(id) =>
                 {
@@ -680,6 +785,10 @@ impl Service {
         {
             return;
         }
+        let source = r
+            .external_client_id
+            .as_ref()
+            .map(|id| ExternalTaskSource::persisted(id.clone(), true));
         if r.task_id.is_none() {
             r.creating_task = true;
             if self.project_orchestrators.save(&next).is_err() {
@@ -687,21 +796,24 @@ impl Service {
             }
             *rows = next.clone();
             let r = &next[index];
-            let created = self.create_task(CreateTaskInput {
-                agent_id: r.agent_id.clone(),
-                title: format!("Project coordinator ({id})"),
-                native_session_id: None,
-                parent_task_id: None,
-                channel_id: None,
-                project_id: Some(id.into()),
-                cwd: None,
-                model_settings: r.model_id.as_ref().map(|m| ModelSettings {
-                    model: m.clone(),
-                    reasoning_effort: None,
-                    fast_mode: None,
-                }),
-                sandbox: None,
-            });
+            let created = self.create_task_with_source(
+                CreateTaskInput {
+                    agent_id: r.agent_id.clone(),
+                    title: format!("Project coordinator ({id})"),
+                    native_session_id: None,
+                    parent_task_id: None,
+                    channel_id: None,
+                    project_id: Some(id.into()),
+                    cwd: None,
+                    model_settings: r.model_id.as_ref().map(|m| ModelSettings {
+                        model: m.clone(),
+                        reasoning_effort: None,
+                        fast_mode: None,
+                    }),
+                    sandbox: None,
+                },
+                source.as_ref(),
+            );
             let r = &mut next[index];
             match created {
                 Ok(task) => {
@@ -741,7 +853,7 @@ impl Service {
         }
         *rows = next.clone();
         let sent = self
-            .accept_send_inner(
+            .accept_send_with_source(
                 task.clone(),
                 prompt,
                 vec![],
@@ -749,8 +861,9 @@ impl Service {
                 Some("orchestrator_idle"),
                 None,
                 None,
+                source,
             )
-            .map(|accepted| self.launch_accepted(task, accepted));
+            .map(|(accepted, _)| self.launch_accepted(task, accepted));
         if let Err(error) = sent {
             let r = &mut next[index];
             r.enabled = false;
@@ -791,9 +904,9 @@ pub(crate) fn finished_coordinator_chats(
             .iter()
             .filter(|c| c.to_task_id == task.id)
             .collect();
-        let created_by_coordinator = into.iter().any(|c| {
-            c.kind == "delegation" && coordinator_task_ids.contains(&c.from_task_id)
-        });
+        let created_by_coordinator = into
+            .iter()
+            .any(|c| c.kind == "delegation" && coordinator_task_ids.contains(&c.from_task_id));
         let completed = into
             .iter()
             .any(|c| c.kind == "delegation" && c.status == "completed");
@@ -813,36 +926,60 @@ mod tests {
 
     #[test]
     fn manual_coordinator_turn_preserves_user_text_and_sends_delegation_role() {
-        let dir = std::env::temp_dir().join(format!("monitter-coordinator-role-{}", crate::model::id()));
+        let dir =
+            std::env::temp_dir().join(format!("monitter-coordinator-role-{}", crate::model::id()));
         let service = Service::open(None, dir.clone()).unwrap();
         let agent_id = service.snapshot().unwrap().agents[0].id.clone();
         let make_task = |title: &str| {
-            service.create_task(CreateTaskInput {
-                agent_id: agent_id.clone(),
-                title: title.into(),
-                native_session_id: None,
-                parent_task_id: None,
-                channel_id: None,
-                project_id: None,
-                cwd: None,
-                model_settings: None,
-                sandbox: None,
-            }).unwrap().id
+            service
+                .create_task(CreateTaskInput {
+                    agent_id: agent_id.clone(),
+                    title: title.into(),
+                    native_session_id: None,
+                    parent_task_id: None,
+                    channel_id: None,
+                    project_id: None,
+                    cwd: None,
+                    model_settings: None,
+                    sandbox: None,
+                })
+                .unwrap()
+                .id
         };
         let coordinator = make_task("Coordinator");
         let normal = make_task("Other chat with the same agent");
         let mut config = row();
         config.agent_id = agent_id.clone();
         config.task_id = Some(coordinator.clone());
-        service.project_orchestrators.rows.lock().unwrap().push(config);
+        service
+            .project_orchestrators
+            .rows
+            .lock()
+            .unwrap()
+            .push(config);
 
         let input = "Implement the requested work";
         for (task_id, is_coordinator) in [(coordinator, true), (normal, false)] {
-            let accepted = service.accept_send_inner(task_id.clone(), input.into(), vec![], None, None, None, None).unwrap().unwrap();
+            let accepted = service
+                .accept_send_inner(
+                    task_id.clone(),
+                    input.into(),
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
             assert_eq!(accepted.prompt.contains(COORDINATOR_ROLE), is_coordinator);
             assert!(accepted.prompt.contains(input));
             let snapshot = service.snapshot().unwrap();
-            let message = snapshot.messages.iter().find(|m| m.task_id == task_id && m.role == "user").unwrap();
+            let message = snapshot
+                .messages
+                .iter()
+                .find(|m| m.task_id == task_id && m.role == "user")
+                .unwrap();
             assert_eq!(message.text, input);
         }
         drop(service);
@@ -852,7 +989,8 @@ mod tests {
     #[test]
     fn finished_coordinator_chats_selects_only_completed_idle_delegations() {
         use crate::model::{Collaboration, CreateTaskInput};
-        let dir = std::env::temp_dir().join(format!("monitter-coord-archive-{}", crate::model::id()));
+        let dir =
+            std::env::temp_dir().join(format!("monitter-coord-archive-{}", crate::model::id()));
         let service = Service::open(None, dir.clone()).unwrap();
         let agent = service.snapshot().unwrap().agents[0].clone();
         let make = |title: &str| {
@@ -884,9 +1022,15 @@ mod tests {
         for task in &mut snap.tasks {
             task.status = "completed".into();
             task.updated_at = old;
-            if task.id == busy { task.status = "running".into(); }
-            if task.id == pinned { task.pinned = true; }
-            if task.id == fresh { task.updated_at = now - 1_000; }
+            if task.id == busy {
+                task.status = "running".into();
+            }
+            if task.id == pinned {
+                task.pinned = true;
+            }
+            if task.id == fresh {
+                task.updated_at = now - 1_000;
+            }
         }
         let collab = |from: &str, to: &str, kind: &str, status: &str| Collaboration {
             model_selection: None,
@@ -905,12 +1049,19 @@ mod tests {
             updated_at: 0,
         };
         for to in [&done, &busy, &waiting, &pinned, &fresh] {
-            snap.collaborations.push(collab(&coordinator, to, "delegation", "completed"));
+            snap.collaborations
+                .push(collab(&coordinator, to, "delegation", "completed"));
         }
-        snap.collaborations.push(collab(&coordinator, &waiting, "message", "queued"));
-        snap.collaborations.push(collab(&done, &peer, "delegation", "completed"));
+        snap.collaborations
+            .push(collab(&coordinator, &waiting, "message", "queued"));
+        snap.collaborations
+            .push(collab(&done, &peer, "delegation", "completed"));
         let selected = finished_coordinator_chats(&snap, &[coordinator.clone()], now);
-        assert_eq!(selected, vec![done.clone()], "only the idle, completed, unprotected coordinator chat");
+        assert_eq!(
+            selected,
+            vec![done.clone()],
+            "only the idle, completed, unprotected coordinator chat"
+        );
         drop(service);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -931,6 +1082,8 @@ mod tests {
             fingerprint: Some("old".into()),
             creating_task: false,
             observing: false,
+            external_client_id: None,
+            external_action: None,
         }
     }
     #[test]

@@ -357,6 +357,7 @@ export interface QueuedMessage {
   id: string; taskId: string; channelId: string | null; text: string;
   attachmentIds: string[]; createdAt: number; status: 'queued' | 'sending' | 'error'; error?: string | null;
   senderAgentId?: string | null; origin?: string | null;
+  externalMcpClientId?: string;
 }
 export interface ApprovalRequest {
   id: string; taskId: string; provider: Provider; runId: string; tool: string;

@@ -279,6 +279,7 @@ fn queued_delivery_blocks_collection() {
                 error: None,
                 sender_agent_id: None,
                 origin: None,
+                external_mcp_client_id: None,
             });
             Ok(())
         })
@@ -402,6 +403,7 @@ fn sending_queue_entry_blocks_collection() {
                 error: None,
                 sender_agent_id: None,
                 origin: None,
+                external_mcp_client_id: None,
             });
             Ok(())
         })
