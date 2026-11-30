@@ -88,10 +88,16 @@ pub(crate) fn write_response(
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
+    let retry = if status == 429 {
+        "Retry-After: 300\r\n"
+    } else {
+        ""
+    };
+    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{retry}Connection: close\r\n\r\n", bytes.len())?;
     stream.write_all(&bytes)
 }
 
@@ -100,7 +106,7 @@ pub(crate) fn write_response(
 /// not a listener and does not expose itself over a network.
 pub(crate) fn serve_connection<F>(mut stream: TcpStream, port: u16, handler: F)
 where
-    F: FnOnce(&str, Option<&str>, Value) -> Result<Option<Value>, String>,
+    F: FnOnce(&str, Option<&str>, Value) -> Result<Option<Value>, (u16, &'static str)>,
 {
     match read_request(&mut stream, port) {
         Ok((token, version, request)) => match handler(&token, version.as_deref(), request) {
@@ -110,12 +116,8 @@ where
             Ok(None) => {
                 let _ = write_response(&mut stream, 202, None);
             }
-            Err(_) => {
-                let _ = write_response(
-                    &mut stream,
-                    401,
-                    Some(json!({"error":"Authentication failed"})),
-                );
+            Err((status, message)) => {
+                let _ = write_response(&mut stream, status, Some(json!({"error":message})));
             }
         },
         Err((status, message)) => {
@@ -168,6 +170,7 @@ mod tests {
                     version.unwrap_or("2025-03-26"),
                     value,
                 )
+                .map_err(|_| (401, "Authentication failed"))
             });
         });
         let mut socket = TcpStream::connect(addr).unwrap();
@@ -364,26 +367,46 @@ impl LoopbackServer {
                             std::thread::spawn(move || {
                                 serve_connection(stream, port, |token, version, request| {
                                     if !live.load(Ordering::Acquire) {
-                                        return Err("Server stopping".into());
+                                        return Err((503, "Server stopping"));
                                     }
-                                    let svc = weak.upgrade().ok_or("Server stopped")?;
+                                    let svc = weak.upgrade().ok_or((503, "Server stopped"))?;
                                     let now = crate::model::now();
                                     let ms =
                                         origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                                    let client = match throttle.attempt(
-                                        &peer.ip().to_string(),
-                                        ms,
-                                        || svc.external_mcp_store.authenticate(token, now),
-                                    )? {
+                                    let client = match throttle
+                                        .attempt(&peer.ip().to_string(), ms, || {
+                                            svc.external_mcp_store.authenticate(token, now)
+                                        })
+                                        .map_err(|_| (503, "Authentication unavailable"))?
+                                    {
                                         ThrottledAuth::Allowed(client) => client,
-                                        ThrottledAuth::Invalid
-                                        | ThrottledAuth::Throttled { .. } => {
-                                            return Err("Authentication failed".into())
+                                        failure => {
+                                            let audit = ExternalMcpAuditEntry {
+                                                ts: now,
+                                                client_id: None,
+                                                client_name: None,
+                                                transport: "loopback_http".into(),
+                                                tool: "authentication".into(),
+                                                project_id: None,
+                                                task_id: None,
+                                                request_id: None,
+                                                outcome: "failed_auth".into(),
+                                                duration_ms: 0,
+                                            };
+                                            svc.external_mcp_audit
+                                                .append(&audit)
+                                                .map_err(|_| (503, "Audit unavailable"))?;
+                                            return Err(match failure {
+                                                ThrottledAuth::Throttled { .. } => {
+                                                    (429, "Authentication temporarily throttled")
+                                                }
+                                                _ => (401, "Authentication failed"),
+                                            });
                                         }
                                     };
                                     let _permit = limits
                                         .admit(&client.id, client.max_concurrent_tasks.unwrap_or(8))
-                                        .ok_or("Client busy")?;
+                                        .ok_or((503, "Client busy"))?;
                                     let started = Instant::now();
                                     let tool = request
                                         .pointer("/params/name")
@@ -418,8 +441,10 @@ impl LoopbackServer {
                                             as u64,
                                     };
                                     // Audit failure keeps the request from being reported as successful.
-                                    svc.external_mcp_audit.append(&audit)?;
-                                    outcome
+                                    svc.external_mcp_audit
+                                        .append(&audit)
+                                        .map_err(|_| (503, "Audit unavailable"))?;
+                                    outcome.map_err(|_| (401, "Client unavailable"))
                                 });
                                 active.fetch_sub(1, Ordering::AcqRel);
                             });
