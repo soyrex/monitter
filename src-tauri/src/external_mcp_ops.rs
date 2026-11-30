@@ -282,7 +282,39 @@ pub(crate) fn dispatch_read(
                 .iter()
                 .find(|t| t.id == id && visible_task(&snapshot, client, t))
                 .ok_or("Task not found or not permitted.")?;
-            Ok(json!({"task":task_summary(task)}))
+            let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.task_id == id && a.status == "pending" && a.input.is_none()).map(|a| json!({"id":a.id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
+            let inputs: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.task_id == id && a.status == "pending").filter_map(|a| {
+                let input = a.input.as_ref()?;
+                if input.kind != "questions" { return None; }
+                let secret = input.questions.iter().any(|q| q.is_secret);
+                Some(json!({"id":a.id,"requiresOwner":secret,"questions":if secret { json!(null) } else { json!(input.questions) }}))
+            }).collect();
+            let events: Vec<_> = snapshot
+                .events
+                .iter()
+                .rev()
+                .filter(|e| e.task_id == id)
+                .take(20)
+                .map(|e| json!({"id":e.id,"kind":e.kind,"title":e.title,"createdAt":e.created_at}))
+                .collect();
+            let queued: Vec<_> = snapshot
+                .queued_messages
+                .iter()
+                .filter(|m| m.task_id == id && (m.status == "queued" || m.status == "sending"))
+                .map(|m| json!({"id":m.id,"status":m.status,"createdAt":m.created_at}))
+                .collect();
+            let plan = if client.preset == ExternalMcpPreset::ReadOnly {
+                json!(null)
+            } else {
+                json!(snapshot
+                    .work_plans
+                    .iter()
+                    .filter(|p| p.task_id == id)
+                    .max_by_key(|p| p.updated_at))
+            };
+            Ok(
+                json!({"task":task_summary(task),"pendingApprovals":approvals,"pendingInputs":inputs,"recentEvents":events,"queuedMessages":queued,"workPlan":plan}),
+            )
         }
         "monitter_project_board_post" => {
             require_runner(client)?;
