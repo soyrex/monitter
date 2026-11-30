@@ -584,6 +584,15 @@ mod tests {
         assert!(!result.to_string().contains("private text"));
         assert_eq!(result["pendingInputs"][0]["requiresOwner"], true);
         assert!(result["pendingInputs"][0]["questions"].is_null());
+        let pending = external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_list_pending_interactions",
+            json!({}),
+        )
+        .unwrap();
+        assert!(!pending.to_string().contains("private text"));
+        assert_eq!(pending["interactions"][0]["requiresOwner"], true);
     }
     #[test]
     fn board_replay_is_durable_scoped_and_attributed() {
