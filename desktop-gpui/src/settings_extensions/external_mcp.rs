@@ -182,12 +182,12 @@ impl ExtensionsPane {
         }
         let agents = ids(&self.external.agents.read(cx).value());
         let sandboxes = ids(&self.external.sandboxes.read(cx).value());
-        draft["allowedAgentIds"] = if agents.is_empty() {
+        draft["allowedAgentIds"] = if draft["allowedAgentIds"].is_null() {
             Value::Null
         } else {
             json!(agents)
         };
-        draft["allowedSandboxes"] = if sandboxes.is_empty() {
+        draft["allowedSandboxes"] = if draft["allowedSandboxes"].is_null() {
             Value::Null
         } else {
             json!(sandboxes)
@@ -607,10 +607,26 @@ impl ExtensionsPane {
                     palette,
                 ));
             }
+            for (key, label) in [
+                ("allowedAgentIds", "Restrict agents to allowlist"),
+                ("allowedSandboxes", "Restrict sandboxes to allowlist"),
+            ] {
+                card = card.child(
+                    Checkbox::new(format!("external-restrict-{key}"))
+                        .label(label)
+                        .checked(!draft[key].is_null())
+                        .on_change(cx.listener(move |p, v, _, cx| {
+                            if let Some(d) = &mut p.external.draft {
+                                d[key] = if *v { json!([]) } else { Value::Null };
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
             card = card
                 .child(ui::field(
                     "Allowed agent IDs",
-                    "One per line; blank allows any agent.",
+                    "One per line. An enabled empty allowlist permits no agents.",
                     ui::textarea(&self.external.agents, palette)
                         .aria_label("Allowed agent IDs")
                         .h(px(72.)),
@@ -618,7 +634,7 @@ impl ExtensionsPane {
                 ))
                 .child(ui::field(
                     "Allowed sandboxes",
-                    "One per line; blank allows any sandbox.",
+                    "One per line. An enabled empty allowlist permits no sandboxes.",
                     ui::textarea(&self.external.sandboxes, palette)
                         .aria_label("Allowed sandboxes")
                         .h(px(72.)),
