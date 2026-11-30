@@ -14,6 +14,8 @@ pub(super) struct ExternalState {
     sandboxes: Entity<TextareaState>,
     max_tasks: Entity<InputState>,
     ssh_hint: Entity<InputState>,
+    port: Entity<InputState>,
+    direct_port: Entity<InputState>,
 }
 impl ExternalState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ExtensionsPane>) -> Self {
@@ -32,6 +34,8 @@ impl ExternalState {
             sandboxes: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("One sandbox per line")),
             max_tasks: cx.new(|cx| InputState::new(window, cx).placeholder("8")),
+            port: cx.new(|cx| InputState::new(window, cx).placeholder("19439")),
+            direct_port: cx.new(|cx| InputState::new(window, cx).placeholder("19440")),
             ssh_hint: cx.new(|cx| InputState::new(window, cx).placeholder("user@host")),
         }
     }
@@ -254,6 +258,36 @@ impl ExtensionsPane {
             ),
             palette,
         ));
+        card = card
+            .child(ui::field(
+                "Loopback port",
+                "Enter a port to change it.",
+                ui::input(&self.external.port, palette).aria_label("Loopback port"),
+                palette,
+            ))
+            .child(ui::field(
+                "Direct WebSocket port",
+                "Enter a port to change it.",
+                ui::input(&self.external.direct_port, palette).aria_label("Direct WebSocket port"),
+                palette,
+            ))
+            .child(
+                ui::button("external-save-ports")
+                    .label("Save ports")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        let port = p.external.port.read(cx).value().parse::<u16>();
+                        let direct = p.external.direct_port.read(cx).value().parse::<u16>();
+                        if let (Ok(port @ 1..), Ok(direct @ 1..)) = (port, direct) {
+                            if port != direct {
+                                p.ext_patch(json!({"port":port,"directWsPort":direct}), cx);
+                                return;
+                            }
+                        }
+                        p.external.error = Some("Enter two distinct ports from 1 to 65535.".into());
+                        cx.notify();
+                    })),
+            );
         card = card
             .child(ui::field(
                 "SSH host hint",
