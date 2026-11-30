@@ -71,8 +71,9 @@ mod external_mcp_wait;
 mod external_mcp_disconnect;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_loopback;
-#[cfg(feature = "experimental-gpui")]
+#[cfg_attr(not(feature = "experimental-gpui"), allow(dead_code))]
 mod external_mcp_store;
+mod external_mcp_tasks;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_owner;
 #[cfg(feature = "experimental-gpui")]
@@ -302,6 +303,7 @@ struct AcceptedTurn {
     receipt: String,
     prompt: String,
     slash_command: Option<String>,
+    external_source: Option<external_mcp_tasks::ExternalTaskSource>,
 }
 
 #[derive(Default)]
@@ -4432,6 +4434,21 @@ impl Service {
     }
 
     fn set_task_archived(&self, task_id: &str, archived: bool) -> Result<Snapshot, String> {
+        self.set_task_archived_as(task_id, archived, None)
+    }
+
+    fn set_task_archived_as(
+        &self,
+        task_id: &str,
+        archived: bool,
+        source: Option<&external_mcp_tasks::ExternalTaskSource>,
+    ) -> Result<Snapshot, String> {
+        self.with_external_task_source(source, |client| {
+            if let Some(client) = client {
+                external_mcp_tasks::authorize_task(&self.committed_data()?.snapshot, client, task_id)?;
+            }
+            Ok(())
+        })?;
         let stop_resident = archived && self.has_resident_run(task_id);
         if stop_resident {
             let task = self
@@ -4448,13 +4465,29 @@ impl Service {
                     // it before removing the directory it owns as its cwd.
                     agent_worktree::can_retire(task_id, &task.cwd, worktree)?;
                     if let Some(control) = self.resident_control(task_id)? {
+                        self.with_external_task_source(source, |client| {
+                            if let Some(client) = client {
+                                let _writer = self.state_writes.lock().map_err(|_| "State writer lock failed.")?;
+                                let data = self.committed_data()?;
+                                let current = external_mcp_tasks::authorize_task(&data.snapshot, client, task_id)?;
+                                if current.status == "running" || current.agent_worktree.as_ref() != Some(worktree)
+                                    || !self.resident_control(task_id)?.is_some_and(|owner| Arc::ptr_eq(&owner, &control)) {
+                                    return Err("Task changed before archiving; refresh and retry.".into());
+                                }
+                                control.reserve_cancellation();
+                            }
+                            Ok(())
+                        })?;
                         control.terminate_owned();
                         self.release_app_server_run(task_id, &control);
                     }
                 }
             }
         }
-        let snapshot = self.mutate(Some(task_id.into()), |snapshot| {
+        let snapshot = self.with_external_task_source(source, |client| self.mutate(Some(task_id.into()), |snapshot| {
+            if let Some(client) = client {
+                external_mcp_tasks::authorize_task(snapshot, client, task_id)?;
+            }
             {
                 let task_index = snapshot
                     .tasks
@@ -4505,15 +4538,21 @@ impl Service {
             }
             if archived {
                 for message in &mut snapshot.queued_messages {
-                    if message.task_id == task_id && message.status == "queued" {
+                    if message.task_id == task_id
+                        && (message.status == "queued"
+                            || (message.status == "sending" && message.external_mcp_client_id.is_some())) {
                         message.status = "error".into();
                         message.error =
                             Some("Task was archived before this queued message was sent.".into());
                     }
                 }
             }
+            if let Some(client) = client {
+                let action = if archived { "Task archived" } else { "Task restored" };
+                external_mcp_tasks::record_action(snapshot, task_id, client, action);
+            }
             Ok(snapshot.clone())
-        })?;
+        }))?;
         if stop_resident {
             self.abort_run(task_id);
         }
@@ -6049,6 +6088,40 @@ impl Service {
     }
 
     fn create_task(&self, input: CreateTaskInput) -> Result<Task, String> {
+        self.create_task_with_source(input, None)
+    }
+
+    fn create_task_with_source(
+        &self,
+        input: CreateTaskInput,
+        source: Option<&external_mcp_tasks::ExternalTaskSource>,
+    ) -> Result<Task, String> {
+        let commit = |input: CreateTaskInput| {
+            self.with_external_task_source(source, |client| self.mutate_data(None, |data| {
+                if let Some(client) = client {
+                    let project = input.project_id.as_deref().ok_or("Project is required.")?;
+                    external_mcp_tasks::authorize_project(&data.snapshot, client, project)?;
+                    external_mcp_tasks::authorize_agent(&data.snapshot, client, &input.agent_id, input.sandbox.as_deref())?;
+                    external_mcp_tasks::authorize_quota(&data.snapshot, client, None)?;
+                }
+                let task = create_task_in_data_with_cwd(data, input, client.is_some())?;
+                if let Some(client) = client {
+                    external_mcp_tasks::record_action(&mut data.snapshot, &task.id, client, "Task created");
+                }
+                Ok(task)
+            }))
+        };
+        if let Some(source) = source {
+            // Reject out-of-scope selections before probing a model catalogue.
+            self.with_external_task_source(Some(source), |client| {
+                let client = client.expect("external source has a grant");
+                let data = self.committed_data()?;
+                let project = input.project_id.as_deref().ok_or("Project is required.")?;
+                external_mcp_tasks::authorize_project(&data.snapshot, client, project)?;
+                external_mcp_tasks::authorize_agent(&data.snapshot, client, &input.agent_id, input.sandbox.as_deref())?;
+                external_mcp_tasks::authorize_quota(&data.snapshot, client, None)
+            })?;
+        }
         if let Some(settings) = input.model_settings.as_ref() {
             let reset = settings.model.trim().is_empty()
                 && settings.reasoning_effort.is_none()
@@ -6057,7 +6130,7 @@ impl Service {
                 return Err("Choose a model before setting reasoning effort or Fast mode.".into());
             }
             if reset {
-                return self.mutate_data(None, |data| create_task_in_data(data, input));
+                return commit(input);
             }
             let (host, provider, cwd, codex_home, acp_launch) = {
                 let data = self
@@ -6139,7 +6212,7 @@ impl Service {
                 return Err("Fast mode is not supported by this model.".into());
             }
         }
-        self.mutate_data(None, |data| create_task_in_data(data, input))
+        commit(input)
     }
 
     /// A handoff starts a new task; provider-native state stays with its source.
@@ -6349,6 +6422,22 @@ impl Service {
         voice_identity: Option<(&str, &str, &str, &str)>,
         queued_dispatch: Option<(&str, bool)>,
     ) -> Result<Option<AcceptedTurn>, String> {
+        self.accept_send_with_source(task_id, text, attachment_ids, slash_command, delivery_mode, voice_identity, queued_dispatch, None)
+            .map(|(accepted, _)| accepted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_send_with_source(
+        self: &Arc<Self>,
+        task_id: String,
+        text: String,
+        attachment_ids: Vec<String>,
+        slash_command: Option<String>,
+        delivery_mode: Option<&str>,
+        voice_identity: Option<(&str, &str, &str, &str)>,
+        queued_dispatch: Option<(&str, bool)>,
+        source: Option<external_mcp_tasks::ExternalTaskSource>,
+    ) -> Result<(Option<AcceptedTurn>, &'static str), String> {
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return Err("Message cannot be empty.".into());
         }
@@ -6373,7 +6462,18 @@ impl Service {
         let acp_steering = self
             .available_runtime(&task_id)?
             .is_some_and(|control| control.supports_acp_steer());
-        let (execution_prompt, pending_steer) = self.mutate_data(Some(task_id.clone()), |data| {
+        let (execution_prompt, pending_steer) =
+            self.with_external_task_source(source.as_ref(), |client| self.mutate_data(Some(task_id.clone()), |data| {
+            if let Some(client) = client {
+                let task = external_mcp_tasks::authorize_task(&data.snapshot, client, &task_id)?;
+                external_mcp_tasks::authorize_agent(&data.snapshot, client, &task.agent_id, Some(&task.sandbox))?;
+                if task.status != "running" || delivery_mode == Some("steer") {
+                    self.check_external_restart()?;
+                }
+                if task.status != "running" {
+                    external_mcp_tasks::authorize_quota(&data.snapshot, client, None)?;
+                }
+            }
             if voice_identity.is_some() {
                 let task = data.snapshot.tasks.iter().find(|task| task.id == task_id).ok_or("Task was not found.")?;
                 let local = data.task_hosts.get(&task_id).is_some_and(|host| host.kind == "local");
@@ -6381,7 +6481,8 @@ impl Service {
             }
             if let Some((queued_id, _)) = queued_dispatch {
                 let queued = data.snapshot.queued_messages.iter().find(|row| row.id == queued_id && row.task_id == task_id && row.status == "sending" && row.channel_id.is_none()).ok_or("Queued message is no longer available.")?;
-                if queued.text != user_text || queued.attachment_ids != attachment_ids { return Err("Queued message changed before dispatch.".into()); }
+                if queued.external_mcp_client_id.as_deref() != source.as_ref().map(|source| source.client_id.as_str())
+                    || queued.text != user_text || queued.attachment_ids != attachment_ids { return Err("Queued message changed before dispatch.".into()); }
             }
             let ix = data.snapshot.tasks.iter().position(|task| task.id == task_id)
                 .ok_or("Task was not found.")?;
@@ -6431,6 +6532,9 @@ impl Service {
                     None => state.settings.busy_message_mode == "steer",
                     Some(_) => unreachable!("delivery mode validated before mutation"),
                 };
+                if client.is_some() && wants_steer {
+                    self.check_external_restart()?;
+                }
                 let steer = wants_steer.then(|| {
                     match state.tasks[ix].provider.as_str() {
                         "codex" => Some("codex"),
@@ -6461,7 +6565,12 @@ impl Service {
                     // a FIFO fallback so the same bubble can change state
                     // without moving or being duplicated in the queue dock.
                     origin: steer.is_some().then(|| "steering".into()),
+                    external_mcp_client_id: source.as_ref().map(|source| source.client_id.clone()),
                 });
+                if let Some(client) = client {
+                    let action = if steer.is_some() { "Message accepted for steering" } else { "Message queued" };
+                    external_mcp_tasks::record_action(state, &task_id, client, action);
+                }
                 if let Some(steer) = steer {
                     let prompt = match coordinator_instruction {
                         Some(role) => format!("{role}\n\nUser request:\n{user_text}"),
@@ -6505,6 +6614,14 @@ impl Service {
             }
             state.tasks[ix].status = "running".into();
             state.tasks[ix].updated_at = now();
+            if let Some(client) = client {
+                let action = match (delivery_mode, queued_dispatch) {
+                    (Some("orchestrator_idle"), _) => "Orchestrator cycle accepted",
+                    (_, Some(_)) => "Queued message accepted",
+                    _ => "Message accepted",
+                };
+                external_mcp_tasks::record_action(state, &task_id, client, action);
+            }
             let prompt = if slash_command.is_some() {
                 user_text.clone()
             } else { match instructions {
@@ -6525,11 +6642,34 @@ impl Service {
                 receipt: id(),
                 prompt: append_attachment_paths(prompt, &attachments),
                 slash_command: slash_command.clone(),
+                external_source: source.clone(),
             };
             data.accepted_turns.insert(task_id.clone(), accepted.clone());
             Ok((Some(accepted), None))
-        })?;
+        }))?;
+        let status = if execution_prompt.is_some() { "accepted" } else if pending_steer.is_some() { "steering" } else { "queued" };
         if let Some((prompt, queued_message_id, provider)) = pending_steer {
+            if let Err(error) = self.with_external_task_source(source.as_ref(), |client| {
+                if let Some(client) = client {
+                    let data = self.committed_data()?;
+                    let task = external_mcp_tasks::authorize_task(&data.snapshot, client, &task_id)?;
+                    external_mcp_tasks::authorize_agent(&data.snapshot, client, &task.agent_id, Some(&task.sandbox))?;
+                    self.check_external_restart()?;
+                    if !data.snapshot.queued_messages.iter().any(|row| row.id == queued_message_id && row.status == "sending") {
+                        return Err("Steering delivery is no longer current.".into());
+                    }
+                }
+                Ok(())
+            }) {
+                self.mutate(Some(task_id.clone()), |snapshot| {
+                    if let Some(row) = snapshot.queued_messages.iter_mut().find(|row| row.id == queued_message_id && row.status == "sending") {
+                        row.status = "error".into();
+                        row.error = Some(error.clone());
+                    }
+                    Ok(())
+                })?;
+                return Err(error);
+            }
             if provider == "claude" {
                 self.send_claude_steer(&task_id, &prompt, &queued_message_id);
             } else if provider == "acp" {
@@ -6538,7 +6678,7 @@ impl Service {
                 self.steer_accepted(task_id, prompt, queued_message_id);
             }
         }
-        Ok(execution_prompt)
+        Ok((execution_prompt, status))
     }
 
     fn launch_accepted(self: &Arc<Self>, task_id: String, accepted: Option<AcceptedTurn>) {
@@ -6555,11 +6695,22 @@ impl Service {
             Ok(lock) => lock,
             Err(_) => return self.fail_accepted(&task_id, &accepted.receipt, "Model settings save lock failed.".into()),
         };
+        if let Err(error) = self.with_external_task_source(accepted.external_source.as_ref(), |client| {
+            if let Some(client) = client {
+                let data = self.committed_data()?;
+                let task = external_mcp_tasks::authorize_task(&data.snapshot, client, &task_id)?;
+                external_mcp_tasks::authorize_agent(&data.snapshot, client, &task.agent_id, Some(&task.sandbox))?;
+                self.check_external_restart()?;
+            }
+            Ok(())
+        }) {
+            return self.fail_accepted(&task_id, &accepted.receipt, error);
+        }
         let existing = match self.runtime_for_model(&task_id) {
             Ok(value) => value,
             Err(error) => return self.fail_accepted(&task_id, &accepted.receipt, error),
         };
-        let claimed = (|| -> Result<(Arc<runner::RunControl>, Task, bool), String> {
+        let claimed = self.with_external_task_source(accepted.external_source.as_ref(), |client| {
             let _writer = self.state_writes.lock()
                 .map_err(|_| "Monitter state writer lock failed.".to_string())?;
             if self.replacement_preparing.load(std::sync::atomic::Ordering::Acquire) || self.restart_mode.lock().map_err(|_| "Restart lock failed.")?.as_ref() == Some(&server_restart::RestartMode::Force) {
@@ -6585,6 +6736,15 @@ impl Service {
                 .find(|task| task.id == task_id)
                 .cloned()
                 .ok_or("Task was not found.")?;
+            if let Some(client) = client {
+                self.check_external_restart()?;
+                external_mcp_tasks::authorize_task(&data.snapshot, client, &task_id)?;
+                external_mcp_tasks::authorize_agent(&data.snapshot, client, &task.agent_id, Some(&task.sandbox))?;
+                if task.archived {
+                    return Err("Task was archived before launch.".into());
+                }
+                external_mcp_tasks::authorize_quota(&data.snapshot, client, Some(&task_id))?;
+            }
             let host = data
                 .task_hosts
                 .get(&task_id)
@@ -6632,7 +6792,7 @@ impl Service {
                 (control, true)
             };
             Ok((control.0, task, control.1))
-        })();
+        });
         let (control, task, first) = match claimed {
             Ok(value) => value,
             Err(error) => return self.fail_accepted(&task_id, &accepted.receipt, error),
@@ -7050,7 +7210,10 @@ impl Service {
 
     fn accept_queued_user(self: &Arc<Self>, queued: &QueuedMessage) -> Result<Option<AcceptedTurn>, String> {
         let voice_linked = self.store.voice_queue_linked(&queued.task_id, &queued.id)?;
-        self.accept_send_inner(
+        let source = queued.external_mcp_client_id.as_ref().map(|id| {
+            external_mcp_tasks::ExternalTaskSource::persisted(id.clone(), false)
+        });
+        self.accept_send_with_source(
             queued.task_id.clone(),
             queued.text.clone(),
             queued.attachment_ids.clone(),
@@ -7058,7 +7221,8 @@ impl Service {
             None,
             None,
             Some((queued.id.as_str(), voice_linked)),
-        )
+            source,
+        ).map(|(accepted, _)| accepted)
     }
 
     fn send_queued_user(self: &Arc<Self>, queued: &QueuedMessage) -> Result<Snapshot, String> {
@@ -7293,6 +7457,7 @@ impl Service {
                 receipt: id(),
                 prompt: append_attachment_paths(prompt, &attachments),
                 slash_command: None,
+                external_source: None,
             };
             data.accepted_turns
                 .insert(queued.task_id.clone(), accepted.clone());
@@ -7358,8 +7523,19 @@ impl Service {
     }
 
     pub(crate) fn cancel_single_task(&self, task_id: &str) -> Result<(), String> {
+        self.cancel_single_task_as(task_id, None)
+    }
+
+    fn cancel_single_task_as(
+        &self,
+        task_id: &str,
+        source: Option<&external_mcp_tasks::ExternalTaskSource>,
+    ) -> Result<(), String> {
         let (expired_approvals, cancelled_control) =
-            self.mutate_data(Some(task_id.into()), |data| {
+            self.with_external_task_source(source, |client| self.mutate_data(Some(task_id.into()), |data| {
+                if let Some(client) = client {
+                    external_mcp_tasks::authorize_task(&data.snapshot, client, task_id)?;
+                }
                 // A delayed send waiting behind retirement must never attach its
                 // already-accepted prompt after this cancellation.
                 data.accepted_turns.remove(task_id);
@@ -7416,6 +7592,10 @@ impl Service {
                 // Unlike activity, messages are never compacted out of the chat
                 // transcript. This system record preserves the user's Stop action
                 // without fabricating assistant content.
+                let cancellation = client.map_or_else(
+                    || "You cancelled this run.".into(),
+                    |client| format!("Run cancelled via {}.", external_mcp_tasks::actor_name(client)),
+                );
                 state.messages.push(Message {
                     stream_status: None,
                     phase: None,
@@ -7423,7 +7603,7 @@ impl Service {
                     id: id(),
                     task_id: task_id.into(),
                     role: "system".into(),
-                    text: "You cancelled this run.".into(),
+                    text: cancellation.clone(),
                     created_at: cancelled_at,
                     sender_agent_id: None,
                     collaboration_id: None,
@@ -7435,12 +7615,17 @@ impl Service {
                     kind: "status".into(),
                     // This is a durable user decision, not fabricated agent text.
                     // It remains available in the diagnostic timeline.
-                    title: "You cancelled this run.".into(),
+                    title: cancellation,
                     detail: String::new().into(),
                     created_at: cancelled_at,
                 }));
+                if let Some(client) = client {
+                    external_mcp_tasks::record_action(state, task_id, client, "Task cancelled");
+                }
                 for message in &mut state.queued_messages {
-                    if message.task_id == task_id && message.status == "queued" {
+                    if message.task_id == task_id
+                        && (message.status == "queued"
+                            || (message.status == "sending" && message.external_mcp_client_id.is_some())) {
                         message.status = "error".into();
                         message.error = Some(
                             "Cancelled with the active task; retry it manually if still needed."
@@ -7464,7 +7649,7 @@ impl Service {
                 }
                 drop(runs);
                 Ok((expired, control))
-            })?;
+            }))?;
         for approval_id in expired_approvals {
             self.notify_input_waiter(&approval_id, Err("Request cancelled.".into()));
             self.notify_approval_waiters(
@@ -8228,6 +8413,7 @@ fn prepare_channel_mention_routes(
             error: None,
             sender_agent_id: Some(origin.id.clone()),
             origin: Some("channel-agent-mention".into()),
+            external_mcp_client_id: None,
         });
         routes.push((target_task_id, String::new()));
         let current = data
@@ -8332,6 +8518,14 @@ fn is_model_settings_change_message(message: &Message) -> bool {
 }
 
 fn create_task_in_data(data: &mut ServiceData, input: CreateTaskInput) -> Result<Task, String> {
+    create_task_in_data_with_cwd(data, input, false)
+}
+
+fn create_task_in_data_with_cwd(
+    data: &mut ServiceData,
+    input: CreateTaskInput,
+    prefer_explicit_cwd: bool,
+) -> Result<Task, String> {
     let state = &mut data.snapshot;
     if input.title.trim().is_empty() {
         return Err("Task title is required.".into());
@@ -8381,13 +8575,13 @@ fn create_task_in_data(data: &mut ServiceData, input: CreateTaskInput) -> Result
         })
         .transpose()?;
     let mut task = task_from_agent(&agent, &input);
-    if let Some(workspace) = project.as_ref().and_then(|project| {
-        project
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.host_id == agent.host_id)
-    }) {
-        task.cwd = workspace.cwd.clone();
+    let explicit_cwd = prefer_explicit_cwd && input.cwd.as_ref().is_some_and(|cwd| !cwd.trim().is_empty());
+    if !explicit_cwd {
+        if let Some(workspace) = project.as_ref().and_then(|project| {
+            project.workspaces.iter().find(|workspace| workspace.host_id == agent.host_id)
+        }) {
+            task.cwd = workspace.cwd.clone();
+        }
     }
     if task.cwd.trim().is_empty() {
         task.cwd = host.default_cwd.clone();
@@ -9351,6 +9545,7 @@ fn send_channel_message_accepted(
                         text: user_text.clone(), attachment_ids: attachment_ids.clone(), created_at: now(),
                         status: "queued".into(), error: None,
                         sender_agent_id: None, origin: None,
+                        external_mcp_client_id: None,
                     });
                     if state.settings.busy_message_mode == "steer" {
                         state.events.push(Arc::new(RunEvent {
@@ -9481,7 +9676,7 @@ fn send_channel_message_accepted(
         // Restart sees these process-local receipts even if the task status is
         // otherwise stale; its fence also lets these accepted turns drain.
         let runs = runs.into_iter().map(|(task_id, prompt)| {
-            let accepted = AcceptedTurn { receipt: id(), prompt, slash_command: None };
+            let accepted = AcceptedTurn { receipt: id(), prompt, slash_command: None, external_source: None };
             data.accepted_turns.insert(task_id.clone(), accepted.clone());
             (task_id, accepted)
         }).collect::<Vec<_>>();
@@ -13401,6 +13596,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         error: None,
                         sender_agent_id: None,
                         origin: None,
+                        external_mcp_client_id: None,
                     },
                     QueuedMessage {
                         id: "error".into(),
@@ -13413,6 +13609,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         error: Some("Previous send failed.".into()),
                         sender_agent_id: None,
                         origin: None,
+                        external_mcp_client_id: None,
                     },
                     QueuedMessage {
                         id: "sending".into(),
@@ -13425,6 +13622,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         error: None,
                         sender_agent_id: None,
                         origin: None,
+                        external_mcp_client_id: None,
                     },
                 ]);
                 Ok(())
@@ -13501,6 +13699,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     error: None,
                     sender_agent_id: None,
                     origin: None,
+                    external_mcp_client_id: None,
                 });
                 Ok(())
             })
@@ -14260,6 +14459,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         error: None,
                         sender_agent_id: None,
                         origin: None,
+                        external_mcp_client_id: None,
                     },
                     QueuedMessage {
                         id: "q-next".into(),
@@ -14272,6 +14472,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         error: None,
                         sender_agent_id: None,
                         origin: None,
+                        external_mcp_client_id: None,
                     },
                 ]);
                 Ok(())

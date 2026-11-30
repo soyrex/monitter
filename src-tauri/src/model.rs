@@ -1231,6 +1231,9 @@ pub struct QueuedMessage {
     pub sender_agent_id: Option<String>,
     #[serde(default)]
     pub origin: Option<String>,
+    /// The grant that admitted this follow-up, rechecked when it launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) external_mcp_client_id: Option<String>,
 }
 
 /// A durable user decision requested by a harness tool. Runtime waiters are

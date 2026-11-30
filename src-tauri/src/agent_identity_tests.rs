@@ -445,6 +445,7 @@ fn queued_channel_first_turn_passes_complete_profile_to_real_harness_prompt() {
                 error: None,
                 sender_agent_id: None,
                 origin: None,
+                external_mcp_client_id: None,
             });
             Ok(())
         })

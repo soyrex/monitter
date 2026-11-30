@@ -1606,6 +1606,7 @@ mod tests {
                         receipt: crate::id(),
                         prompt: "Accepted send".into(),
                         slash_command: None,
+                        external_source: None,
                     },
                 );
                 Ok(())
@@ -1778,6 +1779,7 @@ mod tests {
                                             receipt: crate::id(),
                                             prompt: "New accepted request".into(),
                                             slash_command: None,
+                                            external_source: None,
                                         },
                                     );
                                     Ok(())
