@@ -2334,6 +2334,10 @@ mod tests {
             let error = desktop.0.service.lan_invoke(command, json!({})).unwrap_err();
             assert!(error.contains("not available"), "owner settings escaped into LAN: {command}: {error}");
         }
+        for command in crate::external_mcp_owner::COMMANDS.iter().copied().chain(["external_mcp_read_audit"]) {
+            assert!(commands.iter().any(|value| value == command), "owner capability missing: {command}");
+            assert!(desktop.0.service.lan_invoke(command, json!({})).is_err(), "owner command escaped into LAN: {command}");
+        }
         assert!(!commands.iter().any(|command| command == "browser_open"));
         assert!(desktop.invoke("browser_open", json!({})).is_err());
         let settings = next["snapshot"]["settings"].clone();
