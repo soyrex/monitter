@@ -429,6 +429,18 @@ pub(crate) fn handle_authenticated(
         .external_mcp_store
         .authenticate(token, crate::model::now())?
         .ok_or("External MCP client is unavailable")?;
+    if request.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+        && request.get("method").and_then(serde_json::Value::as_str)
+            == Some("notifications/cancelled")
+        && request.get("id").is_none()
+    {
+        let id = request
+            .pointer("/params/requestId")
+            .and_then(rpc_wait_key)
+            .ok_or("Invalid cancellation identifier")?;
+        service.external_mcp_wait.cancel(&client.id, &id);
+        return Ok(None);
+    }
     let preset = match client.preset {
         ExternalMcpPreset::ReadOnly => Preset::ReadOnly,
         ExternalMcpPreset::TaskRunner => Preset::TaskRunner,
@@ -483,6 +495,20 @@ pub(crate) fn handle_authenticated(
             dispatch_journaled(service, &client, name, args)
         },
     ))
+}
+
+#[cfg(feature = "experimental-gpui")]
+fn rpc_wait_key(id: &serde_json::Value) -> Option<String> {
+    if let Some(value) = id.as_str() {
+        if value.is_empty() || value.len() > 120 {
+            return None;
+        }
+        return Some(format!("s:{value}"));
+    }
+    if id.is_number() {
+        return Some(format!("n:{id}"));
+    }
+    None
 }
 
 #[cfg(feature = "experimental-gpui")]
