@@ -142,6 +142,79 @@ pub(crate) fn dispatch_read(
                 .ok_or("Task not found or not permitted.")?;
             Ok(json!({"task":task_summary(task)}))
         }
+        "monitter_project_board_post" => {
+            require_runner(client)?;
+            let id = required(args, "project_id")?;
+            let request = required(args, "request_id")?;
+            let text = required(args, "text")?.trim();
+            if request.len() > 128 || text.is_empty() || text.len() > 2000 {
+                return Err("Invalid request_id or board note.".into());
+            }
+            // Namespace caller-supplied request IDs by client so two clients
+            // cannot replay or overwrite each other's messages.
+            use sha2::{Digest, Sha256};
+            let key = format!(
+                "ext:{:x}",
+                Sha256::digest(format!("{}\0{}", client.id, request).as_bytes())
+            );
+            let author = format!(
+                "External MCP ({})",
+                client
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+            );
+            service.mutate_data(None, |data| {
+                let state = &mut data.snapshot;
+                project(state, client, id)?;
+                if !state.settings.project_board_enabled {
+                    return Err("Project board is disabled in Settings.".into());
+                }
+                if let Some(existing) = state
+                    .project_board_messages
+                    .iter()
+                    .find(|m| m.request_id.as_deref() == Some(key.as_str()))
+                {
+                    if existing.project_id != id || existing.text != text {
+                        return Err("Request ID already belongs to a different board note.".into());
+                    }
+                    return Ok(json!({"message":existing,"idempotent_replay":true}));
+                }
+                if state
+                    .project_board_messages
+                    .iter()
+                    .filter(|m| m.project_id == id)
+                    .count()
+                    >= 2000
+                {
+                    return Err("Project board is full.".into());
+                }
+                let sequence = state
+                    .project_board_messages
+                    .iter()
+                    .filter(|m| m.project_id == id)
+                    .map(|m| m.sequence)
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("Project board sequence limit reached.")?;
+                let message = crate::model::ProjectBoardMessage {
+                    id: crate::model::id(),
+                    project_id: id.into(),
+                    task_id: None,
+                    agent_id: None,
+                    author_name: author,
+                    text: text.into(),
+                    request_id: Some(key),
+                    created_at: crate::model::now(),
+                    sequence,
+                };
+                state.project_board_messages.push(message.clone());
+                Ok(json!({"message":message,"idempotent_replay":false}))
+            })
+        }
         "monitter_project_board_read" => {
             require_runner(client)?;
             let id = required(args, "project_id")?;
