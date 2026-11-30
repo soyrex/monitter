@@ -616,7 +616,7 @@ mod tests {
         use crate::external_mcp_interactions::{ANSWER, RESOLVE, owner_grant};
         use std::sync::atomic::AtomicBool;
         let f = Fixture::new(ExternalMcpPreset::Orchestrator);
-        let store = f.service().external_mcp_store;
+        let store = &f.service().external_mcp_store;
         let current = store.projection().unwrap();
         let mut client_grant = current.clients[0].grant.clone();
         client_grant.can_answer_questions = true;
@@ -662,18 +662,24 @@ mod tests {
             f.ok("monitter_orchestrator_control", now)["idempotent_replay"],
             true
         );
-        let wait =
-            |operation_id| {
-                let reply = crate::external_mcp::handle_authenticated_with_wait(
-                f.service(), &f.grant.token, "2025-06-18",
-                json!({"jsonrpc":"2.0","id":operation_id,"method":"tools/call","params":{
-                    "name":"monitter_wait_for_task","arguments":{"task_id":task,"timeout_seconds":5}
-                }}),
-                true, Some(Arc::new(AtomicBool::new(false))), Some(Arc::new(AtomicBool::new(true))),
-            ).unwrap().unwrap();
-                assert_eq!(reply["result"]["isError"], false, "{reply}");
-                reply["result"]["structuredContent"].clone()
-            };
+        let wait = |operation_id| {
+            let request = json!({"jsonrpc":"2.0","id":operation_id,"method":"tools/call","params":{
+                "name":"monitter_wait_for_task","arguments":{"task_id":task,"timeout_seconds":5}
+            }});
+            let reply = crate::external_mcp::handle_authenticated_with_wait(
+                f.service(),
+                &f.grant.token,
+                "2025-06-18",
+                request,
+                true,
+                Some(Arc::new(AtomicBool::new(false))),
+                Some(Arc::new(AtomicBool::new(true))),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            reply["result"]["structuredContent"].clone()
+        };
 
         for (step, expected) in ["needs_approval", "needs_approval", "needs_input"]
             .into_iter()
