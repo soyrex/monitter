@@ -310,7 +310,12 @@ mod tests {
         let listener = LoopbackServer::start(&service, 0).unwrap();
         for attempt in 1..=5 {
             let mut socket = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
-            write!(socket, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAuthorization: Bearer invalid\r\n\r\n{{}}", listener.port).unwrap();
+            let authorization = if attempt == 1 {
+                ""
+            } else {
+                "Authorization: Bearer invalid\r\n"
+            };
+            write!(socket, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n{}\r\n{{}}", listener.port, authorization).unwrap();
             let mut response = String::new();
             socket.read_to_string(&mut response).unwrap();
             if attempt < 5 {

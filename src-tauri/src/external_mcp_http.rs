@@ -73,7 +73,7 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
                     value
                         .strip_prefix("Bearer ")
                         .filter(|v| !v.is_empty())
-                        .ok_or((401, "Bearer token required"))?
+                        .unwrap_or("")
                         .to_owned(),
                 );
             }
@@ -106,7 +106,9 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
         return Err((415, "Content-Type must be application/json"));
     }
     Ok(RequestHead {
-        token: token.ok_or((401, "Bearer token required"))?,
+        // Missing and malformed credentials reach the common authentication
+        // path so they are throttled and audited like invalid bearer tokens.
+        token: token.unwrap_or_default(),
         length: length.ok_or((411, "Content-Length is required"))?,
         version,
     })
