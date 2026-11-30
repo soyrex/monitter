@@ -399,6 +399,135 @@ pub(crate) fn dispatch_read(
                 Ok(json!({"message":message,"idempotent_replay":false}))
             })
         }
+        "monitter_project_ideas_add" | "monitter_project_ideas_update" => {
+            require_runner(client)?;
+            let project_id = required(args, "project_id")?;
+            if !project_allowed(client, project_id) {
+                return Err("Project not found or not permitted.".into());
+            }
+            let adding = tool == "monitter_project_ideas_add";
+            let idea_id = if adding {
+                None
+            } else {
+                Some(required(args, "idea_id")?.to_owned())
+            };
+            let title = args
+                .get("title")
+                .map(|v| v.as_str().ok_or("Invalid title."))
+                .transpose()?
+                .map(str::to_owned);
+            let body = args
+                .get("body")
+                .map(|v| v.as_str().ok_or("Invalid body."))
+                .transpose()?
+                .map(str::to_owned);
+            if adding && (title.is_none() || body.is_none()) {
+                return Err("title and body are required.".into());
+            }
+            let status = args
+                .get("status")
+                .map(|v| {
+                    serde_json::from_value::<crate::model::ProjectIdeaStatus>(v.clone())
+                        .map_err(|_| "Invalid status.")
+                })
+                .transpose()?;
+            let expected = args
+                .get("expected_updated_at")
+                .map(|v| v.as_i64().ok_or("Invalid expected_updated_at."))
+                .transpose()?;
+            let actor = crate::model::ProjectIdeaActor {
+                kind: "external_mcp".into(),
+                id: Some(client.id.clone()),
+                name: Some(format!(
+                    "External MCP ({})",
+                    client
+                        .name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(120)
+                        .collect::<String>()
+                )),
+            };
+            service.mutate_data(None, |data| {
+                let project = data
+                    .snapshot
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.id == project_id)
+                    .ok_or("Project not found or not permitted.")?;
+                let now = crate::model::now();
+                let mut ideas = project.ideas.clone();
+                let result = if let Some(id) = idea_id {
+                    let idea = ideas
+                        .iter_mut()
+                        .find(|idea| idea.id == id)
+                        .ok_or("Idea not found.")?;
+                    if expected.is_some_and(|value| value != idea.updated_at) {
+                        return Err("Idea changed; refresh before updating.".into());
+                    }
+                    let mut next = idea.clone();
+                    if let Some(title) = title {
+                        next.title = title;
+                    }
+                    if let Some(body) = body {
+                        next.markdown = body;
+                    }
+                    if let Some(status) = status {
+                        next.status = status;
+                    }
+                    if next.title != idea.title
+                        || next.markdown != idea.markdown
+                        || next.status != idea.status
+                    {
+                        next.history.push(crate::model::ProjectIdeaEdit {
+                            edited_at: now,
+                            edited_by: actor.clone(),
+                            title: idea.title.clone(),
+                            markdown: idea.markdown.clone(),
+                            status: idea.status.clone(),
+                            tags: idea.tags.clone(),
+                        });
+                        while next.history.len() > 8
+                            || next
+                                .history
+                                .iter()
+                                .map(|e| e.title.len() + e.markdown.len())
+                                .sum::<usize>()
+                                > 128 * 1024
+                        {
+                            next.history.remove(0);
+                        }
+                        next.updated_at = now;
+                        next.updated_by = Some(actor.clone());
+                    }
+                    *idea = next.clone();
+                    next
+                } else {
+                    let idea = crate::model::ProjectIdea {
+                        id: crate::model::id(),
+                        title: title.unwrap(),
+                        markdown: body.unwrap(),
+                        created_at: now,
+                        updated_at: now,
+                        author_kind: actor.kind.clone(),
+                        author_id: actor.id.clone(),
+                        author_name: actor.name.clone(),
+                        updated_by: Some(actor.clone()),
+                        status: status.unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    ideas.push(idea.clone());
+                    idea
+                };
+                crate::project_ideas::validate_ideas(&ideas)?;
+                project.ideas_revision = project
+                    .ideas_revision
+                    .checked_add(1)
+                    .ok_or("Idea revision limit reached.")?;
+                project.ideas = ideas;
+                Ok(json!({"idea":result, "revision":project.ideas_revision}))
+            })
+        }
         "monitter_project_board_read" => {
             require_runner(client)?;
             let id = required(args, "project_id")?;

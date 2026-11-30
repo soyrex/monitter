@@ -391,6 +391,14 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
             json!({"project_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec!["project_id"],
         ),
+        "monitter_project_ideas_add" => (
+            json!({"project_id":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"status":{"type":"string","enum":["open","inPlan","done","dropped"]},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["project_id", "title", "body", "request_id"],
+        ),
+        "monitter_project_ideas_update" => (
+            json!({"project_id":{"type":"string"},"idea_id":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"},"status":{"type":"string","enum":["open","inPlan","done","dropped"]},"expected_updated_at":{"type":"integer"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["project_id", "idea_id", "request_id"],
+        ),
         "monitter_project_ideas_read" => (
             json!({"project_id":{"type":"string"},"idea_id":{"type":"string"}}),
             vec!["project_id", "idea_id"],
@@ -444,6 +452,8 @@ pub(crate) fn handle_authenticated(
         "monitter_project_board_post",
         "monitter_project_ideas_list",
         "monitter_project_ideas_read",
+        "monitter_project_ideas_add",
+        "monitter_project_ideas_update",
         "monitter_work_plan_list",
         "monitter_build_queue_list",
         "monitter_orchestrator_get",
@@ -452,10 +462,19 @@ pub(crate) fn handle_authenticated(
         &grants,
         version,
         READS,
-        &["monitter_project_board_post"],
+        &[
+            "monitter_project_board_post",
+            "monitter_project_ideas_add",
+            "monitter_project_ideas_update",
+        ],
         request,
         |name, args| {
-            if name != "monitter_project_board_post" {
+            if !matches!(
+                name,
+                "monitter_project_board_post"
+                    | "monitter_project_ideas_add"
+                    | "monitter_project_ideas_update"
+            ) {
                 return crate::external_mcp_ops::external_mcp_dispatch(
                     service, &client, name, args,
                 )
