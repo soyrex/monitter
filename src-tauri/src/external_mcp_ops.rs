@@ -54,7 +54,7 @@ fn limit(args: &Value, default: usize, maximum: usize) -> Result<usize, String> 
     }
 }
 fn task_summary(snapshot: &Snapshot, task: &Task) -> Value {
-    let pending = snapshot
+    let mut pending = snapshot
         .approval_requests
         .iter()
         .filter(|a| a.task_id == task.id && a.status == "pending");
