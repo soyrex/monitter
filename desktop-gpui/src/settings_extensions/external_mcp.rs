@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct ExternalState {
     config: Option<Value>,
+    audit: Option<Vec<Value>>,
     busy: bool,
     error: Option<String>,
     token: Option<String>,
@@ -21,6 +22,7 @@ impl ExternalState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ExtensionsPane>) -> Self {
         Self {
             config: None,
+            audit: None,
             busy: false,
             error: None,
             token: None,
@@ -76,6 +78,12 @@ impl ExtensionsPane {
             let _ = pane.update(cx, |pane, cx| {
                 pane.external.busy = false;
                 match result {
+                    Ok(value) if command == "external_mcp_read_audit" => {
+                        pane.external.audit = value.as_array().cloned();
+                        if pane.external.audit.is_none() {
+                            pane.external.error = Some("Invalid activity response.".into());
+                        }
+                    }
                     Ok(value)
                         if command == "external_mcp_create_client"
                             || command == "external_mcp_rotate_token" =>
@@ -324,9 +332,37 @@ impl ExtensionsPane {
             palette,
         ));
         card = card.child(super::super::note(
-            "External MCP serving, remote rendezvous, and the activity feed are unavailable until their backend services are ready. Client grants can be prepared now.",
+            "External MCP serving and remote rendezvous are unavailable until their backend services are ready. Client grants can be prepared now.",
             palette,
         ));
+        card = card.child(
+            ui::button("external-audit")
+                .label("Load recent external activity")
+                .disabled(self.external.busy)
+                .on_click(cx.listener(|p, _, _, cx| {
+                    p.ext_call("external_mcp_read_audit", json!({"limit":50}), cx)
+                })),
+        );
+        if let Some(entries) = &self.external.audit {
+            if entries.is_empty() {
+                card = card.child(super::super::note("No recent external activity.", palette));
+            }
+            for entry in entries {
+                card = card.child(super::super::note(
+                    format!(
+                        "{} · {} · {} · {}",
+                        entry["ts"]
+                            .as_i64()
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        text(entry, "clientName"),
+                        text(entry, "tool"),
+                        text(entry, "outcome")
+                    ),
+                    palette,
+                ));
+            }
+        }
         if let Some(token) = &self.external.token {
             let http = json!({"url":format!("http://127.0.0.1:{}/mcp", settings["port"].as_u64().unwrap_or(19439)),"headers":{"Authorization":format!("Bearer {token}")}}).to_string();
             let stdio =
