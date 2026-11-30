@@ -31,7 +31,7 @@ fn merge(base: &mut Value, patch: &Value, allowed: &[&str]) -> Result<(), String
     }
     Ok(())
 }
-fn valid_ssh_hint(hint: &str) -> bool {
+pub(crate) fn valid_ssh_hint(hint: &str) -> bool {
     !hint.is_empty()
         && hint.len() <= 128
         && !hint.starts_with('-')
@@ -70,11 +70,6 @@ pub(crate) fn invoke(
             )?;
             let settings: ExternalMcpSettings =
                 serde_json::from_value(settings).map_err(|e| format!("invalid settings: {e}"))?;
-            // The listener lifecycle is not integrated yet. Never claim that enabling
-            // a persisted switch starts a service or opens a remote transport.
-            if settings.enabled || settings.relay_rendezvous_enabled {
-                return Err("External MCP transport is not available yet".into());
-            }
             if settings.port == settings.direct_ws_port {
                 return Err("Ports must differ".into());
             }
@@ -90,6 +85,9 @@ pub(crate) fn invoke(
         "external_mcp_create_client" => {
             let input: ExternalMcpClientInput = serde_json::from_value(args["input"].clone())
                 .map_err(|e| format!("invalid client: {e}"))?;
+            if input.public_key.is_some() {
+                return Err("Use owner-approved pairing to pin a device.".into());
+            }
             encode(store.create_client(revision, input, now)?)
         }
         "external_mcp_update_client" => {
@@ -106,7 +104,6 @@ pub(crate) fn invoke(
                 &args["patch"],
                 &[
                     "name",
-                    "publicKey",
                     "enabled",
                     "projectScope",
                     "preset",

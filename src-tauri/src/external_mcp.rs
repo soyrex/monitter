@@ -441,11 +441,64 @@ pub(crate) fn handle_authenticated_with_wait(
     disconnect: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     transport_running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    use crate::external_mcp_store::ExternalMcpPreset;
     let client = service
         .external_mcp_store
         .authenticate(token, crate::model::now())?
         .ok_or("External MCP client is unavailable")?;
+    dispatch_authenticated(service, client, version, request, supports_wait, disconnect, transport_running)
+}
+
+#[cfg(feature = "experimental-gpui")]
+pub(crate) fn handle_remote_authenticated(
+    service: &std::sync::Arc<crate::Service>,
+    client_id: &str,
+    peer_key: &str,
+    token: &str,
+    transport: &str,
+    version: &str,
+    request: serde_json::Value,
+    disconnect: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Option<serde_json::Value>, String> {
+    use crate::external_mcp_store::ExternalMcpAuditEntry;
+    use std::sync::atomic::Ordering;
+    if disconnect.load(Ordering::Acquire) || !running.load(Ordering::Acquire) {
+        return Err("External MCP transport is closed.".into());
+    }
+    let started = std::time::Instant::now();
+    let now = crate::model::now();
+    let client = service.external_mcp_store.authenticate_remote(client_id, peer_key, token, now)?
+        .ok_or("External MCP client is unavailable")?;
+    let tool = request.pointer("/params/name").and_then(serde_json::Value::as_str)
+        .filter(|name| TOOLS.iter().any(|tool| tool.name == *name)).unwrap_or("protocol");
+    let mut audit = ExternalMcpAuditEntry {
+        ts: now, client_id: Some(client.id.clone()), client_name: Some(client.name.clone()),
+        transport: transport.to_owned(), tool: tool.to_owned(),
+        project_id: None, task_id: None, request_id: None,
+        outcome: String::new(), duration_ms: 0,
+    };
+    let outcome = dispatch_authenticated(service, client, version, request, true, Some(disconnect), Some(running));
+    audit.outcome = match &outcome {
+        Err(_) => "error",
+        Ok(Some(response)) if response.get("error").is_some() || response.pointer("/result/isError").and_then(serde_json::Value::as_bool) == Some(true) => "error",
+        _ => "handled",
+    }.into();
+    audit.duration_ms = started.elapsed().as_millis() as u64;
+    service.external_mcp_audit.append(&audit)?;
+    outcome
+}
+
+#[cfg(feature = "experimental-gpui")]
+fn dispatch_authenticated(
+    service: &std::sync::Arc<crate::Service>,
+    client: crate::external_mcp_store::ExternalMcpClient,
+    version: &str,
+    request: serde_json::Value,
+    supports_wait: bool,
+    disconnect: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    transport_running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Option<serde_json::Value>, String> {
+    use crate::external_mcp_store::ExternalMcpPreset;
     if request.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
         && request.get("method").and_then(serde_json::Value::as_str)
             == Some("notifications/cancelled")

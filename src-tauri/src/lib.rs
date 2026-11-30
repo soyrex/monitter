@@ -84,6 +84,10 @@ mod pairing_crypto;
 mod external_mcp_remote;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_pairing;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_mode_c;
+#[cfg(feature = "experimental-gpui")]
+mod external_mcp_private_file;
 mod interface_settings;
 pub mod custom_themes;
 mod interface_themes;
@@ -475,6 +479,8 @@ pub(crate) struct Service {
     external_mcp_wait: external_mcp_wait::WaitRegistry,
     #[cfg(feature = "experimental-gpui")]
     external_mcp_audit: external_mcp_store::ExternalMcpAudit,
+    #[cfg(feature = "experimental-gpui")]
+    external_mcp_mode_c: external_mcp_mode_c::ModeC,
     #[cfg(feature = "experimental-gpui")]
     native_preferences: experimental_desktop::NativePreferenceStore,
     #[cfg(feature = "experimental-gpui")]
@@ -987,6 +993,8 @@ impl Service {
             external_mcp_wait: external_mcp_wait::WaitRegistry::default(),
             #[cfg(feature = "experimental-gpui")]
             external_mcp_audit: external_mcp_store::ExternalMcpAudit::new(&dir),
+            #[cfg(feature = "experimental-gpui")]
+            external_mcp_mode_c: external_mcp_mode_c::ModeC::default(),
             #[cfg(feature = "experimental-gpui")]
             native_preferences: experimental_desktop::NativePreferenceStore::new(dir.clone()),
             #[cfg(feature = "experimental-gpui")]
@@ -7911,7 +7919,10 @@ impl Service {
     fn cleanup(&self) {
         self.stopping.store(true,std::sync::atomic::Ordering::Release);
         #[cfg(feature = "experimental-gpui")]
-        self.external_mcp_wait.notify();
+        {
+            self.external_mcp_mode_c.stop();
+            self.external_mcp_wait.notify();
+        }
         self.stop_work_log_exports();
         if let Ok(mut server) = self.lan.lock() {
             server.take();

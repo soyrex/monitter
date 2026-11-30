@@ -118,6 +118,7 @@ pub struct ExternalMcpConfigProjection {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateExternalMcpClientResult {
+    pub client_id: String,
     pub config: ExternalMcpConfigProjection,
     pub token: String,
 }
@@ -281,7 +282,7 @@ impl ExternalMcpStore {
     ) -> Result<CreateExternalMcpClientResult, String> {
         validate(&input)?;
         let (token, hash, prefix) = Self::new_token();
-        let (_, config) = self.mutate(Some(expected), |s| {
+        let (client_id, config) = self.mutate(Some(expected), |s| {
             let mut c = ExternalMcpClient {
                 id: Uuid::new_v4().to_string(),
                 name: String::new(),
@@ -306,10 +307,11 @@ impl ExternalMcpStore {
                 expires_at: None,
             };
             c.apply(input, now);
+            let id = c.id.clone();
             s.clients.push(c);
-            Ok(())
+            Ok(id)
         })?;
-        Ok(CreateExternalMcpClientResult { config, token })
+        Ok(CreateExternalMcpClientResult { client_id, config, token })
     }
     pub fn update_client(
         &self,
@@ -347,7 +349,7 @@ impl ExternalMcpStore {
             c.updated_at = now;
             Ok(())
         })?;
-        Ok(CreateExternalMcpClientResult { config, token })
+        Ok(CreateExternalMcpClientResult { client_id: id.to_owned(), config, token })
     }
     pub fn delete_client(
         &self,
@@ -524,6 +526,24 @@ impl ExternalMcpStore {
             })
             .cloned())
     }
+    pub(crate) fn authenticate_remote(
+        &self,
+        id: &str,
+        peer_key: &str,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<ExternalMcpClient>, String> {
+        let state = self.state.lock().map_err(|_| "External MCP grant lock failed.")?;
+        if !state.settings.enabled || !state.settings.relay_rendezvous_enabled || state.settings.paused_all {
+            return Ok(None);
+        }
+        let hash = digest(token);
+        Ok(state.clients.iter().find(|c| c.id == id
+            && c.public_key.as_deref() == Some(peer_key)
+            && equal_hash(&c.token_hash, &hash)
+            && c.enabled && c.expires_at.is_none_or(|expiry| now < expiry)).cloned())
+    }
+
     /// Generate a fresh bearer; only the hash and a short prefix belong in the store.
     pub fn new_token() -> (String, String, String) {
         let token = format!(
