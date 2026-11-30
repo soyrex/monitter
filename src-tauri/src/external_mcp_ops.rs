@@ -880,7 +880,7 @@ pub(crate) fn wait_for_task(
             .collect();
         if !approvals.is_empty() {
             return Ok(Some(
-                json!({"outcome":"needs_approval","approvals":approvals,"revision":data.revision}),
+                json!({"outcome":"needs_approval","approvals":approvals,"revision":format!("{}:{}", service.revision_epoch, data.revision)}),
             ));
         }
         let inputs: Vec<_> = pending
@@ -890,7 +890,7 @@ pub(crate) fn wait_for_task(
             .collect();
         if !inputs.is_empty() {
             return Ok(Some(
-                json!({"outcome":"needs_input","inputs":inputs,"revision":data.revision}),
+                json!({"outcome":"needs_input","inputs":inputs,"revision":format!("{}:{}", service.revision_epoch, data.revision)}),
             ));
         }
         let queued = snapshot
@@ -900,7 +900,7 @@ pub(crate) fn wait_for_task(
             .count();
         if queued == 0 && matches!(task.status.as_str(), "completed" | "error" | "cancelled") {
             let status = task.status.clone();
-            let revision = data.revision;
+            let revision = format!("{}:{}", service.revision_epoch, data.revision);
             let last_error = snapshot
                 .events
                 .iter()
@@ -956,7 +956,7 @@ pub(crate) fn wait_for_task(
         .filter(|m| m.task_id == task_id && matches!(m.status.as_str(), "queued" | "sending"))
         .count();
     Ok(
-        json!({"outcome":"timeout","taskStatus":task.status,"revision":data.revision,"queuedCount":queued}),
+        json!({"outcome":"timeout","taskStatus":task.status,"revision":format!("{}:{}", service.revision_epoch, data.revision),"queuedCount":queued}),
     )
 }
 
