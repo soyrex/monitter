@@ -4538,7 +4538,9 @@ impl Service {
             }
             if archived {
                 for message in &mut snapshot.queued_messages {
-                    if message.task_id == task_id && message.status == "queued" {
+                    if message.task_id == task_id
+                        && (message.status == "queued"
+                            || (message.status == "sending" && message.external_mcp_client_id.is_some())) {
                         message.status = "error".into();
                         message.error =
                             Some("Task was archived before this queued message was sent.".into());
@@ -7621,7 +7623,9 @@ impl Service {
                     external_mcp_tasks::record_action(state, task_id, client, "Task cancelled");
                 }
                 for message in &mut state.queued_messages {
-                    if message.task_id == task_id && message.status == "queued" {
+                    if message.task_id == task_id
+                        && (message.status == "queued"
+                            || (message.status == "sending" && message.external_mcp_client_id.is_some())) {
                         message.status = "error".into();
                         message.error = Some(
                             "Cancelled with the active task; retry it manually if still needed."

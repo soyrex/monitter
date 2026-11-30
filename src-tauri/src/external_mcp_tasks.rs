@@ -51,6 +51,12 @@ pub(crate) fn authorize_project(
     client: &ExternalMcpClient,
     project_id: &str,
 ) -> Result<(), String> {
+    if client
+        .expires_at
+        .is_some_and(|expiry| model::now() >= expiry)
+    {
+        return Err("External MCP client expired before admission.".into());
+    }
     if !project_allowed(client, project_id) || !snapshot.projects.iter().any(|p| p.id == project_id)
     {
         return Err("Project not found or not permitted.".into());
@@ -474,6 +480,49 @@ mod tests {
             .any(|event| event.task_id == task
                 && event.title == "Accepted message could not start"
                 && event.detail.contains("Client disabled")));
+    }
+
+    #[test]
+    fn external_mcp_rechecks_quota_after_an_owner_starts_another_task() {
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let task = f.create("target");
+        let owner_task = f.create("owner-task");
+        let source = ExternalTaskSource::persisted(f.client_id().into(), false);
+        let (turn, _) = f
+            .service
+            .accept_send_with_source(
+                task.clone(),
+                "blocked at quota".into(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                Some(source),
+            )
+            .unwrap();
+        f.service
+            .mutate(None, |snapshot| {
+                snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == owner_task)
+                    .unwrap()
+                    .status = "running".into();
+                Ok(())
+            })
+            .unwrap();
+        f.service.deliver_accepted(task.clone(), turn.unwrap());
+        assert!(!f.service.runs.lock().unwrap().tasks.contains_key(&task));
+        assert!(f
+            .service
+            .snapshot()
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event.task_id == task
+                && event.title == "Accepted message could not start"
+                && event.detail.contains("concurrency limit")));
     }
 
     #[test]
