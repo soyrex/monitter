@@ -140,18 +140,38 @@ fn forward(
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut ssh_host = None;
-    let mut allow_ssh = std::env::var("MONITTER_MCP_ALLOW_SSH").unwrap_or_default() == "1";
+    let ssh_env = std::env::var("MONITTER_MCP_ALLOW_SSH").unwrap_or_default();
+    let mut allow_ssh = ssh_env == "1";
+    let mut ssh_allow = if ssh_env.is_empty() || ssh_env == "1" {
+        None
+    } else {
+        Some(ssh_env)
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--allow-ssh" => allow_ssh = true,
+            "--ssh-allow" if ssh_allow.is_none() => {
+                ssh_allow = Some(args.next().ok_or("--ssh-allow requires a host list")?)
+            }
             "--ssh" if ssh_host.is_none() => {
                 ssh_host = Some(args.next().ok_or("--ssh requires a host")?)
             }
             _ => return Err("unsupported or duplicate option".into()),
         }
     }
-    if ssh_host.is_some() && !allow_ssh {
-        return Err("SSH requires explicit --allow-ssh or MONITTER_MCP_ALLOW_SSH=1".into());
+    if let Some(host) = &ssh_host {
+        let listed = if let Some(list) = &ssh_allow {
+            let hosts: Vec<_> = list.split(',').collect();
+            if hosts.iter().any(|h| !valid_ssh_host(h)) {
+                return Err("invalid SSH allowlist".into());
+            }
+            hosts.contains(&host.as_str())
+        } else {
+            false
+        };
+        if !valid_ssh_host(host) || (!allow_ssh && !listed) {
+            return Err("SSH host is invalid or not explicitly allowed".into());
+        }
     }
     let mut url = endpoint(
         &std::env::var("MONITTER_MCP_URL").unwrap_or_else(|_| "http://127.0.0.1:19439/mcp".into()),
