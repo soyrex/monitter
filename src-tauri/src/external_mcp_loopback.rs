@@ -185,6 +185,50 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn gated_listener_accepts_authenticated_disposable_client() {
+        use crate::external_mcp_store::{ExternalMcpClientInput, ExternalMcpPreset, ProjectScope};
+        let root =
+            std::env::temp_dir().join(format!("external-mcp-listener-{}", uuid::Uuid::new_v4()));
+        let service = crate::Service::open(None, root.clone()).unwrap();
+        let store = &service.external_mcp_store;
+        let mut settings = store.projection().unwrap().settings;
+        settings.enabled = true;
+        let config = store
+            .save_settings(&settings.revision.clone(), settings)
+            .unwrap();
+        let input = ExternalMcpClientInput {
+            name: "fixture".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::ReadOnly,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(1),
+            expires_at: None,
+        };
+        let client = store
+            .create_client(&config.settings.revision, input, crate::model::now())
+            .unwrap();
+        let listener = LoopbackServer::start(&service, 0).unwrap();
+        let mut socket = TcpStream::connect(("127.0.0.1", listener.port)).unwrap();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitter_list_projects"}}).to_string();
+        write!(socket, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\n\r\n{}", listener.port, body.len(), client.token, body).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let payload: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(payload["id"], 1);
+        assert!(payload["result"]["content"].is_array());
+        drop(listener);
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn parses_disposable_loopback_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
