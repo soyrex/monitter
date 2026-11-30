@@ -1,0 +1,139 @@
+//! Notification-driven external MCP wait registry. The caller owns scoped state
+//! inspection and grant revalidation; no service lock is held while sleeping.
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    waits: HashMap<(String, String), Arc<AtomicBool>>,
+}
+#[derive(Default)]
+pub(crate) struct WaitRegistry {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+struct Registration<'a> {
+    registry: &'a WaitRegistry,
+    key: (String, String),
+    cancelled: Arc<AtomicBool>,
+}
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.registry.state.lock() {
+            state.waits.remove(&self.key);
+        }
+    }
+}
+impl WaitRegistry {
+    pub(crate) fn notify(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            self.changed.notify_all();
+        }
+    }
+    pub(crate) fn cancel(&self, client: &str, request: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(cancelled) = state.waits.get(&(client.to_owned(), request.to_owned())) {
+                cancelled.store(true, Ordering::Release);
+            }
+            state.generation = state.generation.wrapping_add(1);
+            self.changed.notify_all();
+        }
+    }
+    pub(crate) fn wait<F>(
+        &self,
+        client: &str,
+        request: &str,
+        timeout: Duration,
+        inspect: F,
+    ) -> Result<Option<Value>, String>
+    where
+        F: Fn() -> Result<Option<Value>, String>,
+    {
+        if client.is_empty() || request.is_empty() || request.len() > 128 {
+            return Err("Invalid wait identifier".into());
+        }
+        let key = (client.to_owned(), request.to_owned());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = self.state.lock().map_err(|_| "Wait state unavailable")?;
+            if state.waits.contains_key(&key) {
+                return Err("Wait already active".into());
+            }
+            state.waits.insert(key.clone(), cancelled.clone());
+        }
+        let registration = Registration {
+            registry: self,
+            key,
+            cancelled,
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let generation = self
+                .state
+                .lock()
+                .map_err(|_| "Wait state unavailable")?
+                .generation;
+            if registration.cancelled.load(Ordering::Acquire) {
+                return Err("Wait cancelled".into());
+            }
+            if let Some(value) = inspect()? {
+                return Ok(Some(value));
+            }
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(v) if !v.is_zero() => v,
+                _ => return Ok(None),
+            };
+            let state = self.state.lock().map_err(|_| "Wait state unavailable")?;
+            if state.generation != generation {
+                continue;
+            }
+            let _ = self
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| "Wait state unavailable")?;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn waits_wake_for_change_and_cancel_without_polling() {
+        let registry = Arc::new(WaitRegistry::default());
+        let ready = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (r, flag) = (registry.clone(), ready.clone());
+        let worker = std::thread::spawn(move || {
+            r.wait("client", "request", Duration::from_secs(5), || {
+                let _ = tx.send(());
+                Ok(flag
+                    .load(Ordering::Acquire)
+                    .then(|| serde_json::json!({"done":true})))
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready.store(true, Ordering::Release);
+        registry.notify();
+        assert_eq!(worker.join().unwrap().unwrap().unwrap()["done"], true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = registry.clone();
+        let worker = std::thread::spawn(move || {
+            r.wait("client", "cancel", Duration::from_secs(5), || {
+                let _ = tx.send(());
+                Ok(None)
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        registry.cancel("client", "cancel");
+        assert_eq!(worker.join().unwrap().unwrap_err(), "Wait cancelled");
+    }
+}

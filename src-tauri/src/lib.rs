@@ -66,6 +66,8 @@ mod external_mcp;
 mod external_mcp_http;
 mod external_mcp_limits;
 #[cfg(feature = "experimental-gpui")]
+mod external_mcp_wait;
+#[cfg(feature = "experimental-gpui")]
 mod external_mcp_loopback;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_store;
@@ -465,6 +467,8 @@ fn approval_session_scope(input: &CreateApprovalRequest) -> Option<String> {
 pub(crate) struct Service {
     #[cfg(feature = "experimental-gpui")]
     external_mcp_store: external_mcp_store::ExternalMcpStore,
+    #[cfg(feature = "experimental-gpui")]
+    external_mcp_wait: external_mcp_wait::WaitRegistry,
     #[cfg(feature = "experimental-gpui")]
     external_mcp_audit: external_mcp_store::ExternalMcpAudit,
     #[cfg(feature = "experimental-gpui")]
@@ -975,6 +979,8 @@ impl Service {
         let service = Arc::new(Self {
             #[cfg(feature = "experimental-gpui")]
             external_mcp_store: external_mcp_store::ExternalMcpStore::open(&dir)?,
+            #[cfg(feature = "experimental-gpui")]
+            external_mcp_wait: external_mcp_wait::WaitRegistry::default(),
             #[cfg(feature = "experimental-gpui")]
             external_mcp_audit: external_mcp_store::ExternalMcpAudit::new(&dir),
             #[cfg(feature = "experimental-gpui")]
@@ -3629,6 +3635,8 @@ impl Service {
 
     fn changed(&self, task_id: Option<String>) {
         self.notify_collaboration_waiters();
+        #[cfg(feature = "experimental-gpui")]
+        self.external_mcp_wait.notify();
         #[cfg(feature = "experimental-gpui")]
         if let Ok(mut subscribers) = self.native_subscribers.lock() {
             subscribers.retain(|sender| match sender.try_send(()) {
@@ -7898,6 +7906,8 @@ impl Service {
 
     fn cleanup(&self) {
         self.stopping.store(true,std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "experimental-gpui")]
+        self.external_mcp_wait.notify();
         self.stop_work_log_exports();
         if let Ok(mut server) = self.lan.lock() {
             server.take();
