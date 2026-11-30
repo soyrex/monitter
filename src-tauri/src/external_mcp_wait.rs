@@ -65,6 +65,15 @@ impl WaitRegistry {
             self.changed.notify_all();
         }
     }
+    pub(crate) fn cancel_all(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            for cancelled in state.waits.values() {
+                cancelled.store(true, Ordering::Release);
+            }
+            state.generation = state.generation.wrapping_add(1);
+            self.changed.notify_all();
+        }
+    }
     pub(crate) fn cancel(&self, client: &str, request: &str) {
         if let Ok(mut state) = self.state.lock() {
             if let Some(cancelled) = state.waits.get(&(client.to_owned(), request.to_owned())) {

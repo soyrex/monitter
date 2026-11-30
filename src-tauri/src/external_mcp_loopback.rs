@@ -354,6 +354,7 @@ pub(crate) struct LoopbackServer {
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub(crate) port: u16,
+    service: std::sync::Weak<crate::Service>,
 }
 impl LoopbackServer {
     pub(crate) fn start(
@@ -377,11 +378,21 @@ impl LoopbackServer {
         let throttle = Arc::new(ExternalMcpAuthThrottle::default());
         let limits = crate::external_mcp_limits::Limits::default();
         let service = Arc::downgrade(service);
+        let server_service = service.clone();
         let origin = Instant::now();
         let thread = std::thread::Builder::new()
             .name("external-mcp-loopback".into())
             .spawn(move || {
+                let mut children: Vec<std::thread::JoinHandle<()>> = Vec::new();
                 while live.load(Ordering::Acquire) {
+                    let mut index = 0;
+                    while index < children.len() {
+                        if children[index].is_finished() {
+                            let _ = children.swap_remove(index).join();
+                        } else {
+                            index += 1;
+                        }
+                    }
                     match listener.accept() {
                         Ok((mut stream, peer)) => {
                             if active.fetch_add(1, Ordering::AcqRel) >= 32 {
@@ -400,7 +411,7 @@ impl LoopbackServer {
                                 throttle.clone(),
                                 limits.clone(),
                             );
-                            std::thread::spawn(move || {
+                            children.push(std::thread::spawn(move || {
                                 #[cfg(unix)]
                                 let watch_socket = stream.try_clone().ok();
                                 serve_connection(stream, port, |token, version, request| {
@@ -522,7 +533,7 @@ impl LoopbackServer {
                                     outcome.map_err(|_| (401, "Client unavailable"))
                                 });
                                 active.fetch_sub(1, Ordering::AcqRel);
-                            });
+                            }));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10))
@@ -530,12 +541,16 @@ impl LoopbackServer {
                         Err(_) => break,
                     }
                 }
+                for child in children {
+                    let _ = child.join();
+                }
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             running,
             thread: Some(thread),
             port,
+            service: server_service,
         })
     }
 }
@@ -543,6 +558,9 @@ impl Drop for LoopbackServer {
     fn drop(&mut self) {
         self.running
             .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(service) = self.service.upgrade() {
+            service.external_mcp_wait.cancel_all();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
