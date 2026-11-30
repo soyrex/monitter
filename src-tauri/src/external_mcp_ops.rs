@@ -220,6 +220,25 @@ pub(crate) fn dispatch_read(
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             Ok(json!({"tasks":tasks.into_iter().take(n).map(task_summary).collect::<Vec<_>>() }))
         }
+        "monitter_list_pending_interactions" => {
+            let visible: std::collections::HashSet<_> = snapshot
+                .tasks
+                .iter()
+                .filter(|t| visible_task(&snapshot, client, t))
+                .map(|t| t.id.as_str())
+                .collect();
+            let interactions: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible.contains(a.task_id.as_str())).take(100).map(|a| {
+                match a.input.as_ref() {
+                    Some(input) if input.kind == "questions" => {
+                        let secret = input.questions.iter().any(|q| q.is_secret);
+                        json!({"id":a.id,"taskId":a.task_id,"kind":"questions","createdAt":a.created_at,"requiresOwner":secret,"questions":if secret { json!(null) } else { json!(input.questions) }})
+                    },
+                    Some(_) => json!({"id":a.id,"taskId":a.task_id,"kind":"input","createdAt":a.created_at,"requiresOwner":true}),
+                    None => json!({"id":a.id,"taskId":a.task_id,"kind":"approval","tool":a.tool,"summary":a.summary,"createdAt":a.created_at}),
+                }
+            }).collect();
+            Ok(json!({"interactions":interactions}))
+        }
         "monitter_get_task_messages" => {
             let id = required(args, "task_id")?;
             if !snapshot
