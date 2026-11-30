@@ -9,7 +9,7 @@ pub(super) struct ExternalState {
     config: Option<Value>,
     audit: Option<Vec<Value>>,
     review: InteractionReview,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "visual-export"))]
     test_review_commands: Option<Vec<(&'static str, Value)>>,
     busy: bool,
     error: Option<String>,
@@ -33,7 +33,7 @@ impl ExternalState {
             config: None,
             audit: None,
             review: InteractionReview::default(),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "visual-export"))]
             test_review_commands: None,
             busy: false,
             error: None,
@@ -80,7 +80,7 @@ impl ExtensionsPane {
         if self.external.busy {
             return;
         }
-        #[cfg(test)]
+        #[cfg(all(test, feature = "visual-export"))]
         if let Some(commands) = self.external.test_review_commands.as_mut() {
             commands.push((command, args));
             cx.notify();

@@ -310,7 +310,7 @@ impl ExtensionsPane {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "visual-export"))]
 mod tests {
     use ::core::prelude::v1::test;
     use super::*;
