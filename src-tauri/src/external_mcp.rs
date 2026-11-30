@@ -428,13 +428,14 @@ pub(crate) fn handle_authenticated(
     version: &str,
     request: serde_json::Value,
 ) -> Result<Option<serde_json::Value>, String> {
-    handle_authenticated_with_wait(service, token, version, request, false, None, None)
+    handle_authenticated_with_wait(service, token, "loopback_http", version, request, false, None, None)
 }
 
 #[cfg(feature = "experimental-gpui")]
 pub(crate) fn handle_authenticated_with_wait(
     service: &std::sync::Arc<crate::Service>,
     token: &str,
+    transport: &str,
     version: &str,
     request: serde_json::Value,
     supports_wait: bool,
@@ -445,7 +446,7 @@ pub(crate) fn handle_authenticated_with_wait(
         .external_mcp_store
         .authenticate(token, crate::model::now())?
         .ok_or("External MCP client is unavailable")?;
-    let _ = service.external_mcp_store.record_use(&client.id, "Loopback", crate::model::now());
+    let _ = service.external_mcp_store.record_use(&client.id, transport, crate::model::now());
     dispatch_authenticated(service, client, version, request, supports_wait, disconnect, transport_running)
 }
 

@@ -46,6 +46,17 @@ impl ExternalState {
         }
     }
 }
+fn transport_label(value: &Value) -> &str {
+    match value.as_str() {
+        Some("loopback_http") => "Loopback",
+        Some("direct_lan_ws") => "Direct LAN",
+        Some("direct_tailscale_ws") => "Direct Tailscale",
+        Some("ssh_tunnel") => "SSH Tunnel (client-reported)",
+        Some("cloudflare_e2ee_relay") => "Cloudflare E2EE",
+        _ => "",
+    }
+}
+
 fn ids(value: &str) -> Vec<String> {
     value
         .lines()
@@ -562,7 +573,7 @@ impl ExtensionsPane {
                             .as_i64()
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "Never".into()),
-                        text(&client, "lastTransport")
+                        transport_label(&client["lastTransport"])
                     ),
                     palette,
                 ));

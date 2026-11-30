@@ -137,11 +137,18 @@ pub(super) fn open(
         std::thread::sleep(Duration::from_millis(25));
     }
     let url = super::endpoint(&format!("http://127.0.0.1:{port}/mcp"))?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "monitter-mcp-transport",
+        reqwest::header::HeaderValue::from_static("ssh_tunnel"),
+    );
     let probe = super::http_builder(Duration::from_secs(3))
+        .default_headers(headers.clone())
         .unix_socket(socket.clone())
         .build()?;
     super::probe_http(&probe, &url, token)?;
     let client = super::http_builder(Duration::from_secs(75))
+        .default_headers(headers)
         .unix_socket(socket)
         .build()?;
     Ok((client, tunnel))

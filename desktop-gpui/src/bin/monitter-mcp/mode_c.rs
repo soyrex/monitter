@@ -467,7 +467,7 @@ pub(super) fn run(url: url::Url, token: String, ssh: ssh::Policy) -> Result<(), 
             }
         }
     });
-    let (reply_tx, reply_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel::<(Value, Option<Value>)>();
     let mut output = io::stdout().lock();
     let mut route = None;
     let mut pending = HashMap::<String, (Value, Instant)>::new();

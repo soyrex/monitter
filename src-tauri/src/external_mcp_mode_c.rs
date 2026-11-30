@@ -381,7 +381,7 @@ fn relay_loop(server: Arc<Server>, relay: &str, mut registry: Registry) {
                 state.relay_error = None;
             }
             let mut room = RelayServer::new(&server.identity)?;
-            let mut connection = Connection::new(&server, "relay", "Cloudflare E2EE");
+            let mut connection = Connection::new(&server, "relay", "cloudflare_e2ee_relay");
             let mut heartbeat = Instant::now();
             let mut renew = Instant::now();
             let mut candidates = None;
@@ -411,7 +411,7 @@ fn relay_loop(server: Arc<Server>, relay: &str, mut registry: Registry) {
                         if frame["type"] == "peer_left" {
                             // RelayRoom keeps the desktop socket after its peer leaves.
                             // Reset keys while keeping the joined desktop role.
-                            connection = Connection::new(&server, "relay", "Cloudflare E2EE");
+                            connection = Connection::new(&server, "relay", "cloudflare_e2ee_relay");
                             room = RelayServer::after_departure(&server.identity)?;
                             candidates = None;
                             continue;
@@ -523,10 +523,10 @@ fn serve_direct(server: &Server, stream: TcpStream, ip: IpAddr) -> Result<(), St
         .map_err(|_| "Direct socket unavailable.")?;
     let transport = match ip {
         IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]) => {
-            "Direct Tailscale"
+            "direct_tailscale_ws"
         }
-        IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] => "Direct Tailscale",
-        _ => "Direct LAN",
+        IpAddr::V6(ip) if ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0] => "direct_tailscale_ws",
+        _ => "direct_lan_ws",
     };
     let mut connection = Connection::new(server, &ip.to_string(), transport);
     let mut session = RemoteSession::new(&server.identity)?;
@@ -663,7 +663,7 @@ impl<'a> Connection<'a> {
         let result = process(
             &mut |key, id, token| {
                 if token.is_empty() {
-                    if self.transport != "Cloudflare E2EE" {
+                    if self.transport != "cloudflare_e2ee_relay" {
                         return Err("Pair over the relay first.".into());
                     }
                     let evidence = evidence.as_ref().ok_or("Secure handshake required.")?;
@@ -674,7 +674,7 @@ impl<'a> Connection<'a> {
                     self.pending = Some(pairing.id.clone());
                     return Ok(pairing.id);
                 }
-                let rate_key = if self.transport == "Cloudflare E2EE" {
+                let rate_key = if self.transport == "cloudflare_e2ee_relay" {
                     key
                 } else {
                     &self.peer

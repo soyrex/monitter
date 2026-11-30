@@ -352,7 +352,7 @@ fn packaged_mode_c_bridge_enrolls_uses_relay_then_upgrades_to_direct() {
             .unwrap()
             .transport
     };
-    assert_eq!(latest(), "Cloudflare E2EE");
+    assert_eq!(latest(), "cloudflare_e2ee_relay");
 
     let mut settings = store.projection().unwrap().settings;
     let next = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -364,7 +364,7 @@ fn packaged_mode_c_bridge_enrolls_uses_relay_then_upgrades_to_direct() {
     mode.reconcile(&service).unwrap();
     eventually(|| (status(&service)["remote"]["relayConnected"] == true).then_some(()));
     roundtrip();
-    assert_eq!(latest(), "Direct LAN");
+    assert_eq!(latest(), "direct_lan_ws");
     let frames = &mock.state.lock().unwrap().opaque_frames;
     for frame in frames {
         let text = frame.to_string();
