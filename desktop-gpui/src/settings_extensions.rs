@@ -1,4 +1,5 @@
 //! Native editor for the private MCP and managed-skill configuration.
+#[path = "settings_extensions/external_mcp.rs"]
 mod external_mcp;
 use crate::design::{Palette, ui_scaled_px as px};
 use crate::settings::settings_design as ui;
