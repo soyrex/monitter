@@ -199,3 +199,143 @@ mod tests {
         writer.join().unwrap();
     }
 }
+
+/// A not-yet-exposed loopback listener. Owner lifecycle must not start this
+/// until the complete security and protocol acceptance gates have passed.
+pub(crate) struct LoopbackServer {
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub(crate) port: u16,
+}
+impl LoopbackServer {
+    pub(crate) fn start(
+        service: &std::sync::Arc<crate::Service>,
+        port: u16,
+    ) -> Result<Self, String> {
+        use crate::external_mcp_store::{
+            ExternalMcpAuditEntry, ExternalMcpAuthThrottle, ThrottledAuth,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let running = Arc::new(AtomicBool::new(true));
+        let live = running.clone();
+        let active = Arc::new(AtomicUsize::new(0));
+        let throttle = Arc::new(ExternalMcpAuthThrottle::default());
+        let limits = crate::external_mcp_limits::Limits::default();
+        let service = Arc::downgrade(service);
+        let origin = Instant::now();
+        let thread = std::thread::Builder::new()
+            .name("external-mcp-loopback".into())
+            .spawn(move || {
+                while live.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, peer)) => {
+                            if active.fetch_add(1, Ordering::AcqRel) >= 32 {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                let _ = write_response(
+                                    &mut stream,
+                                    429,
+                                    Some(json!({"error":"Server busy"})),
+                                );
+                                continue;
+                            }
+                            let (weak, live, active, throttle, limits) = (
+                                service.clone(),
+                                live.clone(),
+                                active.clone(),
+                                throttle.clone(),
+                                limits.clone(),
+                            );
+                            std::thread::spawn(move || {
+                                serve_connection(stream, port, |token, version, request| {
+                                    if !live.load(Ordering::Acquire) {
+                                        return Err("Server stopping".into());
+                                    }
+                                    let svc = weak.upgrade().ok_or("Server stopped")?;
+                                    let now = crate::model::now();
+                                    let ms =
+                                        origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                                    let client = match throttle.attempt(
+                                        &peer.ip().to_string(),
+                                        ms,
+                                        || svc.external_mcp_store.authenticate(token, now),
+                                    )? {
+                                        ThrottledAuth::Allowed(client) => client,
+                                        ThrottledAuth::Invalid
+                                        | ThrottledAuth::Throttled { .. } => {
+                                            return Err("Authentication failed".into())
+                                        }
+                                    };
+                                    let _permit = limits
+                                        .admit(&client.id, client.max_concurrent_tasks.unwrap_or(8))
+                                        .ok_or("Client busy")?;
+                                    let started = Instant::now();
+                                    let tool = request
+                                        .pointer("/params/name")
+                                        .and_then(Value::as_str)
+                                        .filter(|name| {
+                                            crate::external_mcp::TOOLS
+                                                .iter()
+                                                .any(|t| t.name == *name)
+                                        })
+                                        .unwrap_or("protocol");
+                                    let outcome = crate::external_mcp::handle_authenticated(
+                                        &svc,
+                                        token,
+                                        version.unwrap_or("2025-03-26"),
+                                        request.clone(),
+                                    );
+                                    let audit = ExternalMcpAuditEntry {
+                                        ts: now,
+                                        client_id: Some(client.id),
+                                        client_name: Some(client.name),
+                                        transport: "loopback_http".into(),
+                                        tool: tool.into(),
+                                        project_id: None,
+                                        task_id: None,
+                                        request_id: None,
+                                        outcome: if outcome.is_ok() { "handled" } else { "error" }
+                                            .into(),
+                                        duration_ms: started
+                                            .elapsed()
+                                            .as_millis()
+                                            .min(u64::MAX as u128)
+                                            as u64,
+                                    };
+                                    // Audit failure keeps the request from being reported as successful.
+                                    svc.external_mcp_audit.append(&audit)?;
+                                    outcome
+                                });
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            running,
+            thread: Some(thread),
+            port,
+        })
+    }
+}
+impl Drop for LoopbackServer {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
