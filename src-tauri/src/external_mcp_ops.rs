@@ -839,6 +839,7 @@ pub(crate) fn wait_for_task(
     client_id: &str,
     request_id: &str,
     args: &Value,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -926,10 +927,11 @@ pub(crate) fn wait_for_task(
         }
         Ok(None)
     };
-    if let Some(result) = service.external_mcp_wait.wait(
+    if let Some(result) = service.external_mcp_wait.wait_with_cancel(
         client_id,
         request_id,
         Duration::from_secs(timeout),
+        cancelled,
         inspect,
     )? {
         return Ok(result);
@@ -1004,6 +1006,7 @@ mod wait_tests {
                 &worker_id,
                 "request",
                 &json!({"task_id":"t","timeout_seconds":5}),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             )
         });
         service
@@ -1017,7 +1020,14 @@ mod wait_tests {
             .external_mcp_store
             .delete_client(&client.config.settings.revision, &id)
             .unwrap();
-        assert!(wait_for_task(&service, &id, "revoked", &json!({"task_id":"t"})).is_err());
+        assert!(wait_for_task(
+            &service,
+            &id,
+            "revoked",
+            &json!({"task_id":"t"}),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+        )
+        .is_err());
         drop(service);
         std::fs::remove_dir_all(root).unwrap();
     }
