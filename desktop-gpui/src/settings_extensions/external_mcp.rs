@@ -7,6 +7,8 @@ pub(super) struct ExternalState {
     busy: bool,
     error: Option<String>,
     token: Option<String>,
+    token_client_id: Option<String>,
+    verification: Entity<InputState>,
     draft: Option<Value>,
     draft_revision: String,
     name: Entity<InputState>,
@@ -26,6 +28,8 @@ impl ExternalState {
             busy: false,
             error: None,
             token: None,
+            token_client_id: None,
+            verification: cx.new(|cx| InputState::new(window, cx).placeholder("Six-digit code")),
             draft: None,
             draft_revision: String::new(),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Client name")),
@@ -42,6 +46,17 @@ impl ExternalState {
         }
     }
 }
+fn transport_label(value: &Value) -> &str {
+    match value.as_str() {
+        Some("loopback_http") => "Loopback",
+        Some("direct_lan_ws") => "Direct LAN",
+        Some("direct_tailscale_ws") => "Direct Tailscale",
+        Some("ssh_tunnel") => "SSH Tunnel (client-reported)",
+        Some("cloudflare_e2ee_relay") => "Cloudflare E2EE",
+        _ => "",
+    }
+}
+
 fn ids(value: &str) -> Vec<String> {
     value
         .lines()
@@ -92,6 +107,8 @@ impl ExtensionsPane {
                             .get("token")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
+                        pane.external.token_client_id =
+                            value["clientId"].as_str().map(str::to_owned);
                         pane.external.config = value.get("config").cloned();
                         pane.external.draft = None;
                     }
@@ -178,6 +195,7 @@ impl ExtensionsPane {
             "updatedAt",
             "lastUsedAt",
             "lastTransport",
+            "publicKey",
         ] {
             if let Some(object) = draft.as_object_mut() {
                 object.remove(key);
@@ -212,6 +230,96 @@ impl ExtensionsPane {
                 cx,
             );
         }
+    }
+    fn ext_relay(&mut self, mut args: Value, cx: &mut Context<Self>) {
+        args["expectedRevision"] = json!(self.ext_revision());
+        self.ext_call("external_mcp_relay_command", args, cx);
+    }
+    fn render_remote_pairing(
+        &self,
+        config: &Value,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let remote = &config["remote"];
+        let active = remote["relayConnected"] == true;
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(super::super::note(
+                if active {
+                    "Relay connected"
+                } else {
+                    "Relay disconnected. Refresh to check its connection."
+                },
+                palette,
+            ));
+        if let Some(error) = remote["relayError"].as_str() {
+            section = section.child(ui::error(error.to_owned(), palette));
+        }
+        if let Some(error) = remote["directError"].as_str() {
+            section = section.child(ui::error(error.to_owned(), palette));
+        }
+        if let Some(urls) = remote["directUrls"].as_array() {
+            for url in urls.iter().filter_map(Value::as_str) {
+                section = section.child(super::super::note(url.to_owned(), palette));
+            }
+        }
+        if let Some(pin) = remote["pin"].as_str() {
+            section = section.child(div().child(format!("Pairing PIN {pin}")))
+                .child(super::super::note("Set MONITTER_MCP_TOKEN on the remote machine before running its pairing command.", palette))
+                .child(
+                ui::button("external-rotate-pin")
+                    .label("Rotate PIN")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(|p, _, _, cx| p.ext_relay(json!({"command":"rotatePin"}), cx))),
+            );
+        }
+        if let Some(online) = remote["connectedClientIds"].as_array() {
+            section = section.child(super::super::note(
+                format!("Connected clients {}", online.len()),
+                palette,
+            ));
+        }
+        if let Some(pending) = remote["pending"]
+            .as_array()
+            .filter(|pending| !pending.is_empty())
+        {
+            section = section.child(ui::field(
+                "Remote verification code",
+                "Enter the code shown in the remote terminal to approve the matching request.",
+                ui::input(&self.external.verification, palette)
+                    .aria_label("Remote verification code"),
+                palette,
+            ));
+            for pending in pending {
+                let id = text(pending, "id");
+                let client = list(config, "clients")
+                    .into_iter()
+                    .find(|client| client["id"] == pending["clientId"]);
+                let name = client
+                    .as_ref()
+                    .map(|client| text(client, "name"))
+                    .unwrap_or_default();
+                let approve = id.clone();
+                let reject = id.clone();
+                section = section.child(div().flex().flex_wrap().gap(px(8.))
+                    .child(format!("{name} · {}", text(pending, "verification")))
+                    .child(ui::button(format!("external-approve-{id}")).label("Approve device")
+                        .disabled(self.external.busy)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            let verification = p.external.verification.read(cx).value().trim().to_owned();
+                            p.ext_relay(json!({"command":"approvePending","id":approve,"verification":verification}), cx);
+                        })))
+                    .child(ui::button(format!("external-reject-{id}")).label("Reject")
+                        .disabled(self.external.busy)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            p.ext_relay(json!({"command":"rejectPending","id":reject}), cx);
+                        }))));
+            }
+        }
+        section.into_any_element()
     }
     pub(super) fn render_external(
         &mut self,
@@ -253,7 +361,7 @@ impl ExtensionsPane {
                     .checked(checked)
                     .disabled(
                         self.external.busy
-                            || (!checked && (key == "enabled" || key == "relayRendezvousEnabled")),
+                            || (key == "relayRendezvousEnabled" && settings["enabled"] != true),
                     )
                     .on_change(cx.listener(move |p, v, _, cx| {
                         p.ext_patch(json!({(key):*v}), cx);
@@ -331,10 +439,12 @@ impl ExtensionsPane {
             ),
             palette,
         ));
-        card = card.child(super::super::note(
-            "External MCP serving and remote rendezvous are unavailable until their backend services are ready. Client grants can be prepared now.",
-            palette,
-        ));
+        if settings["enabled"] == true && settings["relayRendezvousEnabled"] == true {
+            card = card.child(self.render_remote_pairing(&config, palette, cx));
+        }
+        if let Some(error) = config["transport"]["loopbackError"].as_str() {
+            card = card.child(ui::error(error.to_owned(), palette));
+        }
         card = card.child(
             ui::button("external-audit")
                 .label("Load recent external activity")
@@ -365,13 +475,16 @@ impl ExtensionsPane {
         }
         if let Some(token) = &self.external.token {
             let http = json!({"url":format!("http://127.0.0.1:{}/mcp", settings["port"].as_u64().unwrap_or(19439)),"headers":{"Authorization":format!("Bearer {token}")}}).to_string();
-            let stdio =
-                json!({"command":"monitter-mcp","env":{"MONITTER_MCP_TOKEN":token}}).to_string();
+            let url = format!(
+                "http://127.0.0.1:{}/mcp",
+                settings["port"].as_u64().unwrap_or(19439)
+            );
+            let stdio = json!({"command":"monitter-mcp","env":{"MONITTER_MCP_URL":url,"MONITTER_MCP_TOKEN":token}}).to_string();
             let copy_http = http.clone();
             let copy_stdio = stdio.clone();
             card = card
                 .child(super::super::note(
-                    "Copy this token now. It will not be shown again. The server is not available yet.",
+                    "Copy this token now. It will be shown only once.",
                     palette,
                 ))
                 .child(div().child(token.clone()))
@@ -392,20 +505,35 @@ impl ExtensionsPane {
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_stdio.clone()))
                         })),
-                )
-                .child(
-                    ui::button("external-dismiss-token")
-                        .label("Done")
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            p.external.token = None;
-                            cx.notify();
+                );
+            if let Some(id) = &self.external.token_client_id {
+                let remote = json!({"command":"monitter-mcp","args":["--remote"],"env":{
+                    "MONITTER_MCP_CLIENT_ID":id,"MONITTER_MCP_TOKEN":token
+                }})
+                .to_string();
+                card = card.child(
+                    ui::button("external-copy-remote")
+                        .label("Copy paired remote stdio configuration")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(remote.clone()))
                         })),
                 );
+            }
+            card = card.child(ui::button("external-dismiss-token").label("Done").on_click(
+                cx.listener(|p, _, _, cx| {
+                    p.external.token = None;
+                    p.external.token_client_id = None;
+                    cx.notify();
+                }),
+            ));
         }
         card=card.child(ui::button("external-add").label("Add client").disabled(self.external.busy).on_click(cx.listener(|p,_,window,cx|p.ext_edit(json!({"name":"","preset":"read_only","projectScope":{"mode":"allow_list","project_ids":[]},"canAnswerQuestions":false,"canResolveApprovals":false,"allowPermanentRules":false,"enabled":true,"maxConcurrentTasks":8,"publicKey":null,"expiresAt":null,"allowedAgentIds":null,"allowedSandboxes":null}),window,cx))));
         for client in list(&config, "clients") {
             let id = text(&client, "id");
             let enabled = client["enabled"] == true;
+            let connected = config["remote"]["connectedClientIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|online| online.as_str() == Some(&id)));
             let mut row = div()
                 .flex()
                 .flex_wrap()
@@ -418,13 +546,14 @@ impl ExtensionsPane {
                 ))
                 .child(super::super::note(
                     format!(
-                        "Scope: {} · {}{}{}{} · Last used: {} · {}",
+                        "Scope: {} · {}{}{}{}{} · Last used: {} · {}",
                         text(&client["projectScope"], "mode"),
                         if client["publicKey"].is_string() {
                             "E2EE paired "
                         } else {
                             ""
                         },
+                        if connected { "Connected " } else { "" },
                         if client["canAnswerQuestions"] == true {
                             "Questions "
                         } else {
@@ -444,10 +573,20 @@ impl ExtensionsPane {
                             .as_i64()
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "Never".into()),
-                        text(&client, "lastTransport")
+                        transport_label(&client["lastTransport"])
                     ),
                     palette,
                 ));
+            if let Some(pin) = config["remote"]["pin"].as_str() {
+                let enrollment = format!("MONITTER_MCP_CLIENT_ID={id} monitter-mcp --pin {pin}");
+                row = row.child(
+                    ui::button(format!("external-enroll-{id}"))
+                        .label("Copy pairing command")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(enrollment.clone()))
+                        })),
+                );
+            }
             let edit = client.clone();
             row = row.child(
                 ui::button(format!("external-edit-{id}"))
@@ -471,6 +610,17 @@ impl ExtensionsPane {
                         )
                     })),
             );
+            if let Some(key) = client["publicKey"].as_str().map(str::to_owned) {
+                let client_id = id.clone();
+                row = row.child(
+                    ui::button(format!("external-device-revoke-{id}"))
+                        .label("Unpair device")
+                        .disabled(self.external.busy)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            p.ext_relay(json!({"command":"revokeDevice","clientId":client_id,"publicKey":key}), cx);
+                        })),
+                );
+            }
             let revoke = id.clone();
             row = row.child(
                 ui::button(format!("external-revoke-{id}"))

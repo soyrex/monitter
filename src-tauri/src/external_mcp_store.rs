@@ -7,6 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -123,6 +124,7 @@ pub struct ExternalMcpConfigProjection {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateExternalMcpClientResult {
+    pub client_id: String,
     pub config: ExternalMcpConfigProjection,
     pub token: String,
 }
@@ -201,9 +203,16 @@ pub enum ReplayDecision {
     Replay(serde_json::Value),
     Conflict,
 }
+#[derive(Default)]
+struct UsagePersistence {
+    last_attempt: Option<Instant>,
+    dirty: bool,
+}
+
 pub struct ExternalMcpStore {
     path: PathBuf,
     state: Mutex<ExternalMcpConfig>,
+    usage: Mutex<UsagePersistence>,
 }
 impl ExternalMcpStore {
     pub fn open(profile: &Path) -> Result<Self, String> {
@@ -216,8 +225,13 @@ impl ExternalMcpStore {
         Ok(Self {
             path,
             state: Mutex::new(state),
+            usage: Mutex::new(UsagePersistence::default()),
         })
     }
+    pub(crate) fn rendezvous_path(&self) -> PathBuf {
+        self.path.with_file_name("external-mcp-rendezvous.json")
+    }
+
     fn projected(state: &ExternalMcpConfig) -> ExternalMcpConfigProjection {
         ExternalMcpConfigProjection {
             settings: state.settings.clone(),
@@ -286,7 +300,7 @@ impl ExternalMcpStore {
     ) -> Result<CreateExternalMcpClientResult, String> {
         validate(&input)?;
         let (token, hash, prefix) = Self::new_token();
-        let (_, config) = self.mutate(Some(expected), |s| {
+        let (client_id, config) = self.mutate(Some(expected), |s| {
             let mut c = ExternalMcpClient {
                 id: Uuid::new_v4().to_string(),
                 name: String::new(),
@@ -311,10 +325,11 @@ impl ExternalMcpStore {
                 expires_at: None,
             };
             c.apply(input, now);
+            let id = c.id.clone();
             s.clients.push(c);
-            Ok(())
+            Ok(id)
         })?;
-        Ok(CreateExternalMcpClientResult { config, token })
+        Ok(CreateExternalMcpClientResult { client_id, config, token })
     }
     pub fn update_client(
         &self,
@@ -352,7 +367,7 @@ impl ExternalMcpStore {
             c.updated_at = now;
             Ok(())
         })?;
-        Ok(CreateExternalMcpClientResult { config, token })
+        Ok(CreateExternalMcpClientResult { client_id: id.to_owned(), config, token })
     }
     pub fn delete_client(
         &self,
@@ -538,6 +553,59 @@ impl ExternalMcpStore {
             })
             .cloned())
     }
+    pub(crate) fn authenticate_remote(
+        &self,
+        id: &str,
+        peer_key: &str,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<ExternalMcpClient>, String> {
+        let state = self.state.lock().map_err(|_| "External MCP grant lock failed.")?;
+        if !state.settings.enabled || !state.settings.relay_rendezvous_enabled || state.settings.paused_all {
+            return Ok(None);
+        }
+        let hash = digest(token);
+        Ok(state.clients.iter().find(|c| c.id == id
+            && c.public_key.as_deref() == Some(peer_key)
+            && equal_hash(&c.token_hash, &hash)
+            && c.enabled && c.expires_at.is_none_or(|expiry| now < expiry)).cloned())
+    }
+
+    /// Usage metadata does not change the grant revision. Writes are debounced
+    /// across the profile even when a client polls with many short requests.
+    pub(crate) fn record_use(&self, id: &str, transport: &str, now: i64) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "External MCP grant lock failed.")?;
+        let Some(client) = state.clients.iter_mut().find(|client| client.id == id) else {
+            return Ok(());
+        };
+        if client.last_used_at.is_some_and(|previous| previous > now) {
+            return Ok(());
+        }
+        client.last_used_at = Some(now);
+        client.last_transport = Some(transport.to_owned());
+        let mut usage = self.usage.lock().map_err(|_| "External MCP usage lock failed.")?;
+        usage.dirty = true;
+        if usage.last_attempt.is_none_or(|last| last.elapsed() >= Duration::from_secs(30)) {
+            self.persist_usage(&state, &mut usage)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_usage(&self) -> Result<(), String> {
+        let state = self.state.lock().map_err(|_| "External MCP grant lock failed.")?;
+        let mut usage = self.usage.lock().map_err(|_| "External MCP usage lock failed.")?;
+        self.persist_usage(&state, &mut usage)
+    }
+
+    fn persist_usage(&self, state: &ExternalMcpConfig, usage: &mut UsagePersistence) -> Result<(), String> {
+        if usage.dirty {
+            usage.last_attempt = Some(Instant::now());
+            self.persist(state)?;
+            usage.dirty = false;
+        }
+        Ok(())
+    }
+
     /// Generate a fresh bearer; only the hash and a short prefix belong in the store.
     pub fn new_token() -> (String, String, String) {
         let token = format!(
@@ -736,6 +804,26 @@ mod tests {
             expires_at: None,
         }
     }
+    #[test]
+    fn usage_is_visible_before_flush_and_keeps_grant_revision() {
+        let (path, store) = fixture();
+        let current = store.projection().unwrap();
+        let created = store.create_client(&current.settings.revision, input(), 10).unwrap();
+        store.record_use(&created.client_id, "Cloudflare E2EE", 20).unwrap();
+        store.record_use(&created.client_id, "Direct LAN", 21).unwrap();
+        store.record_use(&created.client_id, "Loopback", 19).unwrap();
+        let latest = store.projection().unwrap();
+        assert_eq!(latest.settings.revision, created.config.settings.revision);
+        assert_eq!(latest.clients[0].last_transport.as_deref(), Some("Direct LAN"));
+        let before_flush = ExternalMcpStore::open(&path).unwrap();
+        assert_eq!(before_flush.projection().unwrap().clients[0].last_used_at, Some(20));
+        store.flush_usage().unwrap();
+        let reopened = ExternalMcpStore::open(&path).unwrap();
+        assert_eq!(reopened.projection().unwrap().clients[0].last_used_at, Some(21));
+        drop(store);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn lifecycle_persistence_and_revocation() {
         let (path, store) = fixture();

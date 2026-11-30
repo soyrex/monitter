@@ -23,7 +23,7 @@ pub(crate) struct PendingPairing {
 struct Pending {
     view: PendingPairing,
     // In-memory only; never projected, logged, serialized, or persisted.
-    token: String,
+    token: Option<String>,
 }
 /// Evidence is derived from a completed cryptographic session, never from an
 /// untrusted RPC payload. It can be captured before entering the auth callback.
@@ -41,19 +41,26 @@ impl PairingRequests {
     /// This accepts identity only from a completed ECDH session; possession of
     /// the capability is checked before creating an owner-visible request.
     pub(crate) fn begin(&self, store: &ExternalMcpStore, evidence: &PeerEvidence, client_id: &str, token: &str, now: i64) -> Result<PendingPairing, String> {
-        let settings = store.projection()?.settings;
+        let config = store.projection()?;
+        let settings = config.settings;
         if !settings.enabled || !settings.relay_rendezvous_enabled || settings.paused_all { return Err("Remote pairing is disabled.".into()); }
         let key = evidence.public_key.as_str();
         let verification = evidence.verification.as_str();
         let public = URL_SAFE_NO_PAD.decode(key).map_err(|_| "Invalid peer identity.")?;
         if public.len() != 65 || URL_SAFE_NO_PAD.encode(&public) != key || p256::PublicKey::from_sec1_bytes(&public).is_err() { return Err("Invalid peer identity.".into()); }
-        let client = store.authenticate(token, now)?.filter(|client| client.id == client_id).ok_or("Client unavailable.")?;
-        if client.public_key.as_deref().is_some_and(|saved| saved != key) { return Err("Client already has a different pinned identity.".into()); }
+        let client = config.clients.into_iter().find(|client| client.id == client_id
+            && client.grant.enabled
+            && client.grant.expires_at.is_none_or(|expires| expires > now)
+            && client.grant.public_key.as_deref().is_none_or(|saved| saved == key))
+            .ok_or("Client unavailable.")?;
+        if !token.is_empty() && !store.authenticate(token, now)?.is_some_and(|grant| grant.id == client_id) {
+            return Err("Client unavailable.".into());
+        }
         let mut pending = self.pending.lock().map_err(|_| "Pairing unavailable.")?;
         pending.retain(|_, p| p.view.expires_at > now);
         if pending.len() >= MAX_PENDING { return Err("Too many pending pairings.".into()); }
         let view = PendingPairing { id: Uuid::new_v4().to_string(), client_id: client.id, public_key: key.into(), verification: verification.into(), expires_at: now.saturating_add(PENDING_MS) };
-        pending.insert(view.id.clone(), Pending { view: view.clone(), token: token.to_owned() });
+        pending.insert(view.id.clone(), Pending { view: view.clone(), token: (!token.is_empty()).then(|| token.to_owned()) });
         Ok(view)
     }
     pub(crate) fn list(&self, now: i64) -> Result<Vec<PendingPairing>, String> {
@@ -68,10 +75,20 @@ impl PairingRequests {
         let request = pending.get(id).ok_or("Pairing request unavailable.")?;
         if request.view.expires_at <= now { pending.remove(id); return Err("Pairing request expired.".into()); }
         if request.view.verification != displayed_sas { return Err("Verification code does not match.".into()); }
-        let settings = store.projection()?.settings;
+        let config = store.projection()?;
+        let settings = config.settings;
         if !settings.enabled || !settings.relay_rendezvous_enabled || settings.paused_all || settings.revision != expected_revision { return Err("Remote pairing disabled or revision conflict.".into()); }
-        let client = store.authenticate(&request.token, now)?.filter(|c| c.id == request.view.client_id && c.public_key.as_deref().is_none_or(|key| key == request.view.public_key)).ok_or("Client unavailable or identity changed.")?;
-        let mut grant = client.projection().grant;
+        let client = config.clients.into_iter().find(|c| c.id == request.view.client_id
+            && c.grant.enabled
+            && c.grant.expires_at.is_none_or(|expires| expires > now)
+            && c.grant.public_key.as_deref().is_none_or(|key| key == request.view.public_key))
+            .ok_or("Client unavailable or identity changed.")?;
+        if let Some(token) = request.token.as_deref() {
+            if !store.authenticate(token, now)?.is_some_and(|grant| grant.id == client.id) {
+                return Err("Client unavailable or identity changed.".into());
+            }
+        }
+        let mut grant = client.grant;
         grant.public_key = Some(request.view.public_key.clone());
         let result = store.update_client(expected_revision, &client.id, grant, now)?;
         pending.remove(id);

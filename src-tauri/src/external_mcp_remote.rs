@@ -42,20 +42,101 @@ use crate::pairing_crypto::{CryptoSession, PairingIdentity};
 use serde_json::{json, Value};
 
 const MAX_RPC_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) const DEFAULT_RELAY: &str = "wss://monitter-opaque-relay.soyrex.workers.dev/relay";
+
+pub(crate) fn socket_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES))
+}
+
+pub(crate) fn direct_endpoint(raw: &str) -> Result<(url::Url, std::net::SocketAddr), String> {
+    use std::net::{IpAddr, SocketAddr};
+    let url = url::Url::parse(raw).map_err(|_| "Invalid direct URL.")?;
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+        _ => return Err("Direct URL requires a literal IP address.".into()),
+    };
+    if url.scheme() != "ws" || !allowed_direct_peer(ip) || !clean_url(&url, "/mcp/direct") {
+        return Err("Invalid direct URL.".into());
+    }
+    let address = SocketAddr::new(ip, url.port().ok_or("Direct port required.")?);
+    Ok((url, address))
+}
+
+fn clean_url(url: &url::Url, path: &str) -> bool {
+    url.path() == path && url.query().is_none() && url.fragment().is_none()
+        && url.username().is_empty() && url.password().is_none()
+}
+
+fn relay_endpoint(raw: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|_| "Invalid relay URL.")?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !clean_url(&url, "/relay") || !(url.scheme() == "wss" || url.scheme() == "ws" && local) {
+        return Err("Invalid relay URL.".into());
+    }
+    Ok(url)
+}
+
+pub(crate) type RelaySocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+pub(crate) fn connect_relay(raw: &str, room: &str, role: &str) -> Result<RelaySocket, String> {
+    use std::{net::{TcpStream, ToSocketAddrs}, time::{Duration, Instant}};
+    let mut url = relay_endpoint(raw)?;
+    url.query_pairs_mut().append_pair("room", room).append_pair("role", role);
+    let host = url.host_str().ok_or("Invalid relay host.")?.trim_matches(['[', ']']);
+    let port = url.port_or_known_default().ok_or("Invalid relay port.")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let resolved = (host, port).to_socket_addrs().map_err(|_| "Relay lookup failed.")?;
+    let stream = resolved.take(8).find_map(|address| {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        TcpStream::connect_timeout(&address, remaining).ok()
+    }).ok_or("Relay connection failed.")?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|_| "Relay socket unavailable.")?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).map_err(|_| "Relay socket unavailable.")?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    tungstenite::client_tls_with_config(url.as_str(), stream, Some(socket_config()), None)
+        .map(|(socket, _)| socket).map_err(|_| "Relay handshake failed.".into())
+}
+
+pub(crate) fn relay_tcp(socket: &RelaySocket) -> Result<&std::net::TcpStream, String> {
+    match socket.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => Ok(stream),
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => Ok(&stream.sock),
+        _ => Err("Unsupported relay TLS backend.".into()),
+    }
+}
 
 pub(crate) struct RemoteSession {
     crypto: CryptoSession,
     grant: Option<String>,
     failed: bool,
+    pairing_id: Option<String>,
 }
 
 impl RemoteSession {
     pub(crate) fn new(identity: &PairingIdentity) -> Result<Self, String> {
-        Ok(Self { crypto: CryptoSession::new(identity)?, grant: None, failed: false })
+        Ok(Self { crypto: CryptoSession::new(identity)?, grant: None, failed: false, pairing_id: None })
     }
     pub(crate) fn hello(&mut self) -> Result<Value, String> { self.crypto.hello() }
     pub(crate) fn peer_public_key(&self) -> Option<&str> { self.crypto.peer_public_key() }
     pub(crate) fn verification(&self) -> Option<&str> { self.crypto.verification() }
+    pub(crate) fn authenticated(&self) -> bool { self.grant.is_some() }
+
+    pub(crate) fn rpc_response(&mut self, response: &Value) -> Result<Value, String> {
+        if self.failed || self.grant.is_none() { return Err("Authentication required.".into()); }
+        if serde_json::to_vec(response).map_err(|_| "Invalid JSON.")?.len() > MAX_RPC_BYTES {
+            return self.crypto.encrypt(&json!({"type":"rpc-result","response":{
+                "jsonrpc":"2.0","id":response["id"],"error":{"code":-32603,"message":"Response exceeds limit"}
+            }}));
+        }
+        self.crypto.encrypt(&json!({"type":"rpc-result","response":response}))
+    }
+
     /// Candidate hints must only be emitted after pinned grant authentication.
     pub(crate) fn candidates_update(&mut self, candidates: &Value) -> Result<Value, String> {
         if self.failed || self.grant.is_none() { return Err("Authentication required.".into()); }
@@ -68,8 +149,8 @@ impl RemoteSession {
     /// The first encrypted frame must be an auth proof. Never return its contents.
     /// Any error poisons the session so an invalid request cannot be retried.
     pub(crate) fn receive<A, D>(&mut self, frame: &Value, authenticate: &mut A, dispatch: &mut D) -> Result<Option<Value>, String>
-    where A: FnMut(&str, &str, &str) -> Result<String, String>,
-          D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
+    where A: FnMut(&str, &str, &str) -> Result<String, String> + ?Sized,
+          D: FnMut(&str, &Value) -> Result<Option<Value>, String> + ?Sized,
     {
         if self.failed { return Err("Remote session closed.".into()); }
         let result = self.receive_inner(frame, authenticate, dispatch);
@@ -77,30 +158,39 @@ impl RemoteSession {
         result
     }
     fn receive_inner<A, D>(&mut self, frame: &Value, authenticate: &mut A, dispatch: &mut D) -> Result<Option<Value>, String>
-    where A: FnMut(&str, &str, &str) -> Result<String, String>,
-          D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
+    where A: FnMut(&str, &str, &str) -> Result<String, String> + ?Sized,
+          D: FnMut(&str, &Value) -> Result<Option<Value>, String> + ?Sized,
     {
         if frame.get("type").and_then(Value::as_str) == Some("hello") {
             if self.grant.is_some() { return Err("Unexpected handshake.".into()); }
             return self.crypto.receive_hello(frame);
         }
         let payload = self.crypto.decrypt(frame)?;
-        if serde_json::to_vec(&payload).map_err(|_| "Invalid JSON.")?.len() > MAX_RPC_BYTES {
-            return Err("Remote frame too large.".into());
-        }
         if self.grant.is_none() {
-            if payload.get("type").and_then(Value::as_str) != Some("auth") { return Err("Authentication required.".into()); }
+            if serde_json::to_vec(&payload).map_err(|_| "Invalid JSON.")?.len() > 2048 {
+                return Err("Remote proof too large.".into());
+            }
             let key = self.crypto.peer_public_key().ok_or("Handshake required.")?;
             let id = payload.get("clientId").and_then(Value::as_str).filter(|v| !v.is_empty() && v.len() <= 128).ok_or("Invalid grant.")?;
+            if payload["type"] == "pair" && self.pairing_id.is_none() {
+                let pending_id = authenticate(key, id, "")?;
+                self.pairing_id = Some(id.to_owned());
+                return self.crypto.encrypt(&json!({"type":"pairing_pending","id":pending_id})).map(Some);
+            }
+            if payload["type"] != "auth" || self.pairing_id.as_deref().is_some_and(|paired| paired != id) {
+                return Err("Authentication required.".into());
+            }
             let token = payload.get("token").and_then(Value::as_str).filter(|v| v.starts_with("mnt_ext_") && v.len() <= 512).ok_or("Invalid proof.")?;
             self.grant = Some(authenticate(key, id, token)?);
             return self.crypto.encrypt(&json!({"type":"authenticated"})).map(Some);
         }
         if payload.get("type").and_then(Value::as_str) != Some("rpc") { return Err("Invalid remote frame.".into()); }
         let request = payload.get("request").ok_or("Missing RPC request.")?;
+        if serde_json::to_vec(request).map_err(|_| "Invalid JSON.")?.len() > MAX_REQUEST_BYTES {
+            return Err("Remote request too large.".into());
+        }
         let Some(response) = dispatch(self.grant.as_deref().ok_or("Authentication required.")?, request)? else { return Ok(None); };
-        if serde_json::to_vec(&response).map_err(|_| "Invalid JSON.")?.len() > MAX_RPC_BYTES { return Err("Remote response too large.".into()); }
-        self.crypto.encrypt(&json!({"type":"rpc-result","response":response})).map(Some)
+        self.rpc_response(&response).map(Some)
     }
 }
 
@@ -192,19 +282,8 @@ where O: FnMut(&RemoteSession) -> Result<(), String>,
       D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
 {
     use std::time::Duration;
-    use tungstenite::{Message, protocol::WebSocketConfig};
-    let peer = stream.peer_addr().map_err(|_| "Peer unavailable.")?;
-    if !allowed_direct_peer(peer.ip()) { return Err("Direct peer address rejected.".into()); }
-    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-    let config = WebSocketConfig::default().max_message_size(Some(2 * 1024 * 1024)).max_frame_size(Some(2 * 1024 * 1024));
-    let callback = |request: &tungstenite::handshake::server::Request, response: tungstenite::handshake::server::Response| {
-        if request.uri().path() != "/mcp/direct" || request.headers().contains_key("origin") {
-            return Err(tungstenite::http::Response::builder().status(403).body(Some("Forbidden".into())).unwrap());
-        }
-        Ok(response)
-    };
-    let mut socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config)).map_err(|_| "WebSocket handshake failed.")?;
+    use tungstenite::Message;
+    let mut socket = accept_direct(stream)?;
     let mut session = RemoteSession::new(identity)?;
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
     socket.send(Message::Text(session.hello()?.to_string().into())).map_err(|_| "Connection closed.")?;
@@ -226,11 +305,26 @@ where O: FnMut(&RemoteSession) -> Result<(), String>,
                     socket.send(Message::Text(reply.to_string().into())).map_err(|_| "Connection closed.")?;
                 }
             }
-            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {},
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
             Ok(Message::Close(_)) => { let _ = socket.close(None); return Ok(()); },
             _ => return Err("Connection closed or invalid frame.".into()),
         }
     }
+}
+
+pub(crate) fn accept_direct(stream: std::net::TcpStream) -> Result<tungstenite::WebSocket<std::net::TcpStream>, String> {
+    use std::time::Duration;
+    let peer = stream.peer_addr().map_err(|_| "Peer unavailable.")?;
+    if !allowed_direct_peer(peer.ip()) { return Err("Direct peer address rejected.".into()); }
+    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let callback = |request: &tungstenite::handshake::server::Request, response: tungstenite::handshake::server::Response| {
+        if request.uri().path() != "/mcp/direct" || request.uri().query().is_some() || request.headers().contains_key("origin") {
+            return Err(tungstenite::http::Response::builder().status(403).body(Some("Forbidden".into())).unwrap());
+        }
+        Ok(response)
+    };
+    tungstenite::accept_hdr_with_config(stream, callback, Some(socket_config())).map_err(|_| "WebSocket handshake failed.".into())
 }
 
 /// Client counterpart to CryptoSession's existing desktop-role handshake.
@@ -365,13 +459,19 @@ impl RelayServer {
     pub(crate) fn new(identity: &PairingIdentity) -> Result<Self, String> {
         Ok(Self { session: RemoteSession::new(identity)?, joined: false, peer: false, failed: false })
     }
+    pub(crate) fn after_departure(identity: &PairingIdentity) -> Result<Self, String> {
+        let mut room = Self::new(identity)?;
+        room.joined = true;
+        Ok(room)
+    }
     pub(crate) fn session(&self) -> &RemoteSession { &self.session }
+    pub(crate) fn session_mut(&mut self) -> &mut RemoteSession { &mut self.session }
     pub(crate) fn join(room: &str) -> Value {
         json!({"type":"join","room":room,"role":"desktop","capabilities":["relay-heartbeat-v1"]})
     }
     pub(crate) fn on_frame<A, D>(&mut self, frame: &Value, authenticate: &mut A, dispatch: &mut D) -> Result<Option<Value>, String>
-    where A: FnMut(&str, &str, &str) -> Result<String, String>,
-          D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
+    where A: FnMut(&str, &str, &str) -> Result<String, String> + ?Sized,
+          D: FnMut(&str, &Value) -> Result<Option<Value>, String> + ?Sized,
     {
         if self.failed { return Err("Relay session closed.".into()); }
         let result = self.on_frame_inner(frame, authenticate, dispatch);
@@ -379,8 +479,8 @@ impl RelayServer {
         result
     }
     fn on_frame_inner<A, D>(&mut self, frame: &Value, authenticate: &mut A, dispatch: &mut D) -> Result<Option<Value>, String>
-    where A: FnMut(&str, &str, &str) -> Result<String, String>,
-          D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
+    where A: FnMut(&str, &str, &str) -> Result<String, String> + ?Sized,
+          D: FnMut(&str, &Value) -> Result<Option<Value>, String> + ?Sized,
     {
         match frame.get("type").and_then(Value::as_str) {
             Some("joined") if !self.joined => { self.joined = true; Ok(None) },
@@ -610,7 +710,7 @@ pub(crate) fn register_private_invitation(relay: &str, room: &str, identity: &Pa
     endpoint.set_scheme(scheme).map_err(|_| "Invalid registry URL.")?;
     endpoint.set_path(&saved_pin.map(|p| format!("/pairing/{p}")).unwrap_or_else(|| "/pairing".into()));
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::blocking::Client::builder().connect_timeout(std::time::Duration::from_secs(8))
+    let client = reqwest::blocking::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Registry client unavailable.")?;
     let request = if saved_pin.is_some() { client.put(endpoint).json(&json!({"invitation":invitation})) } else { client.post(endpoint).json(&json!({"invitation":invitation,"persistent":true})) };
     let response = request.bearer_auth(management_token).send().map_err(|_| "Pairing registry unavailable.")?;
@@ -663,21 +763,38 @@ mod registry_tests {
     }
 }
 
+pub(crate) fn revoke_private_invitation(relay: &str, pin: &str, token: &str) -> Result<(), String> {
+    if pin.len() != 9 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid pairing PIN.".into());
+    }
+    let mut endpoint = relay_endpoint(relay)?;
+    let scheme = if endpoint.scheme() == "wss" { "https" } else { "http" };
+    endpoint.set_scheme(scheme).map_err(|_| "Invalid registry URL.")?;
+    endpoint.set_path(&format!("/pairing/{pin}"));
+    let client = reqwest::blocking::Client::builder().no_proxy()
+        .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none()).build()
+        .map_err(|_| "Registry client unavailable.")?;
+    let response = client.delete(endpoint).bearer_auth(token).send()
+        .map_err(|_| "Pairing registry unavailable.")?;
+    if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
+        return Err("Pairing registry rejected PIN revocation.".into());
+    }
+    Ok(())
+}
+
 /// A PIN lookup supplies a locator, not trust. The returned key must be verified
 /// by the owner before the client sends a capability token or persists the pin.
 pub(crate) fn claim_private_invitation(relay: &str, pin: &str) -> Result<Value, String> {
     use std::io::Read;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     if pin.len() != 9 || !pin.bytes().all(|b| b.is_ascii_digit()) { return Err("Invalid pairing PIN.".into()); }
-    // Reuse exactly the server-side URL policy, without creating an identity.
-    let mut endpoint = url::Url::parse(relay).map_err(|_| "Invalid relay URL.")?;
-    let local = matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
-    if endpoint.path() != "/relay" || endpoint.query().is_some() || endpoint.fragment().is_some() || !endpoint.username().is_empty() || endpoint.password().is_some() || !(endpoint.scheme() == "wss" || endpoint.scheme() == "ws" && local) { return Err("Invalid relay URL.".into()); }
+    let mut endpoint = relay_endpoint(relay)?;
     let scheme = if endpoint.scheme() == "wss" { "https" } else { "http" };
     endpoint.set_scheme(scheme).map_err(|_| "Invalid registry URL.")?;
     endpoint.set_path(&format!("/pairing/{pin}"));
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::blocking::Client::builder().connect_timeout(std::time::Duration::from_secs(8)).timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Registry client unavailable.")?;
+    let client = reqwest::blocking::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(8)).timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Registry client unavailable.")?;
     let response = client.get(endpoint).send().map_err(|_| "Pairing registry unavailable.")?;
     if !response.status().is_success() { return Err("Pairing registry rejected request.".into()); }
     let mut bytes = Vec::new();

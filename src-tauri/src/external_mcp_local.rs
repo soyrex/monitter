@@ -1,0 +1,81 @@
+//! Owner-controlled lifecycle for the loopback MCP endpoint.
+use std::sync::{Arc, Mutex};
+
+use crate::{external_mcp_loopback::LoopbackServer, Service};
+
+#[derive(Default)]
+pub(crate) struct LocalTransport {
+    listener: Mutex<Option<LoopbackServer>>,
+    error: Mutex<Option<String>>,
+}
+
+impl LocalTransport {
+    pub(crate) fn reconcile(&self, service: &Arc<Service>) -> Result<(), String> {
+        let result = self.reconcile_inner(service);
+        if let Ok(mut error) = self.error.lock() {
+            *error = result.as_ref().err().cloned();
+        }
+        result
+    }
+
+    fn reconcile_inner(&self, service: &Arc<Service>) -> Result<(), String> {
+        let settings = service.external_mcp_store.projection()?.settings;
+        let mut listener = self.listener.lock().map_err(|_| "Local transport lock failed.")?;
+        if !settings.enabled || settings.paused_all {
+            listener.take();
+            return Ok(());
+        }
+        if listener.as_ref().is_some_and(|current| current.port == settings.port) {
+            return Ok(());
+        }
+        // Closing the old listener first prevents two active ports after an edit.
+        listener.take();
+        *listener = Some(LoopbackServer::start(service, settings.port)?);
+        Ok(())
+    }
+
+    pub(crate) fn augment_config(&self, value: &mut serde_json::Value) {
+        if let Ok(error) = self.error.lock() {
+            value["localError"] = serde_json::json!(*error);
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        if let Ok(mut listener) = self.listener.lock() {
+            listener.take();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    #[test]
+    fn external_mcp_local_lifecycle_starts_pauses_and_reports_bind_failures() {
+        let root = std::env::temp_dir().join(format!("external-mcp-local-{}", uuid::Uuid::new_v4()));
+        let service = Service::open(None, root.clone()).unwrap();
+        let transport = LocalTransport::default();
+        let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.port = port;
+        settings.enabled = true;
+        service.external_mcp_store.save_settings(&settings.revision.clone(), settings).unwrap();
+        assert!(transport.reconcile(&service).is_err());
+        let mut config = serde_json::json!({});
+        transport.augment_config(&mut config);
+        assert!(config["localError"].is_string());
+        drop(reservation);
+        transport.reconcile(&service).unwrap();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.paused_all = true;
+        service.external_mcp_store.save_settings(&settings.revision.clone(), settings).unwrap();
+        transport.reconcile(&service).unwrap();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

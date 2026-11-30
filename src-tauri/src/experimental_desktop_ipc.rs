@@ -456,6 +456,7 @@ mod unix {
                 connections: Arc::new(AtomicUsize::new(0)),
                 _lease: lease,
             });
+            state.backend.start_external_mcp_remote();
             let worker = Arc::clone(&state);
             let accept = thread::Builder::new()
                 .name("gpui-backend-ipc".into())

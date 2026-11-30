@@ -1149,7 +1149,7 @@ fn random_token() -> Result<String, String> {
     validate_access_code(&token)?;
     Ok(token)
 }
-fn lan_addresses() -> Vec<IpAddr> {
+pub(crate) fn lan_addresses() -> Vec<IpAddr> {
     let mut result = vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
     #[cfg(target_os = "linux")]
     {

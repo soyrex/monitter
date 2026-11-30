@@ -1195,6 +1195,12 @@ impl BackendService {
     pub(crate) fn poll_restart(&self) -> Result<Option<crate::server_restart::RestartStatus>, String> { self.0.service.poll_restart() }
     pub(crate) fn cancel_restart(&self) -> Result<(), String> { self.0.service.cancel_restart() }
     pub(crate) fn restart_active_agents(&self) -> Result<Vec<crate::server_restart::RestartAgent>, String> { self.0.service.restart_active_agents() }
+    pub(crate) fn start_external_mcp_remote(&self) {
+        let service = &self.0.service;
+        let _ = service.external_mcp_local.reconcile(service);
+        let _ = service.external_mcp_mode_c.reconcile(service);
+    }
+
     pub fn shutdown(&self) {
         self.0.service.cleanup();
     }
@@ -1457,10 +1463,22 @@ impl BackendService {
                 let limit = args["limit"].as_u64().unwrap_or(50).min(500) as usize;
                 encode(service.external_mcp_audit.read_recent(limit)?)
             }
+            "external_mcp_relay_command" => service.external_mcp_mode_c.command(service, args),
             name if crate::external_mcp_owner::COMMANDS.contains(&name) => {
-                let result = crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now());
-                if result.is_ok() && name != "external_mcp_get_config" { service.external_mcp_wait.notify(); }
-                result
+                let mut result = crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now())?;
+                if name == "external_mcp_save_settings" {
+                    let local = service.external_mcp_local.reconcile(service);
+                    let remote = service.external_mcp_mode_c.reconcile(service);
+                    local?;
+                    remote?;
+                }
+                if name != "external_mcp_get_config" {
+                    service.external_mcp_wait.notify();
+                }
+                let config = if result.get("config").is_some() { &mut result["config"] } else { &mut result };
+                service.external_mcp_mode_c.augment_config(service, config)?;
+                service.external_mcp_local.augment_config(config);
+                Ok(result)
             }
             "change_task_provider" => serde_json::to_value(service.change_task_provider(
                 args["taskId"].as_str().ok_or("taskId is required.")?,
@@ -1489,6 +1507,7 @@ impl BackendService {
                 capabilities.commands.extend(crate::external_mcp_owner::COMMANDS.iter().map(|name| name.to_string()));
                 capabilities.commands.push("external_mcp_read_audit".to_owned());
                 capabilities.commands.push(crate::external_mcp_interactions::OWNER_COMMAND.to_owned());
+                capabilities.commands.push("external_mcp_relay_command".to_owned());
                 capabilities.commands.sort();
                 capabilities.commands.dedup();
                 encode(capabilities)
@@ -2340,7 +2359,7 @@ mod tests {
             let error = desktop.0.service.lan_invoke(command, json!({})).unwrap_err();
             assert!(error.contains("not available"), "owner settings escaped into LAN: {command}: {error}");
         }
-        for command in crate::external_mcp_owner::COMMANDS.iter().copied().chain(["external_mcp_read_audit", crate::external_mcp_interactions::OWNER_COMMAND]) {
+        for command in crate::external_mcp_owner::COMMANDS.iter().copied().chain(["external_mcp_read_audit", "external_mcp_relay_command", crate::external_mcp_interactions::OWNER_COMMAND]) {
             assert!(commands.iter().any(|value| value == command), "owner capability missing: {command}");
             assert!(desktop.0.service.lan_invoke(command, json!({})).is_err(), "owner command escaped into LAN: {command}");
         }

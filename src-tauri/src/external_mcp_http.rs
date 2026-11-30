@@ -9,6 +9,7 @@ pub(crate) struct RequestHead {
     pub token: String,
     pub length: usize,
     pub version: Option<String>,
+    pub transport: &'static str,
 }
 
 /// Accept only a complete header with no body bytes. The caller reads it under
@@ -34,6 +35,7 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
     let mut token = None;
     let mut version = None;
     let mut content_type = None;
+    let mut ssh_hint = false;
     for line in lines {
         if line.is_empty() {
             break;
@@ -86,6 +88,9 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
                 }
                 version = Some(value.to_owned());
             }
+            // OpenSSH forwarding terminates at the same local HTTP listener.
+            // This bridge-supplied label is audit metadata only.
+            "monitter-mcp-transport" if value == "ssh_tunnel" => ssh_hint = true,
             "content-type" => {
                 if content_type.replace(value.to_ascii_lowercase()).is_some() {
                     return Err((400, "Duplicate content type"));
@@ -111,6 +116,11 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
         token: token.unwrap_or_default(),
         length: length.ok_or((411, "Content-Length is required"))?,
         version,
+        transport: if ssh_hint {
+            "ssh_tunnel"
+        } else {
+            "loopback_http"
+        },
     })
 }
 
@@ -122,7 +132,19 @@ mod tests {
     }
     #[test]
     fn accepts_only_loopback_and_explicit_length() {
-        assert!(parse_head(valid("").as_bytes(), 19439).is_ok());
+        assert_eq!(
+            parse_head(valid("").as_bytes(), 19439).unwrap().transport,
+            "loopback_http"
+        );
+        assert_eq!(
+            parse_head(
+                valid("Monitter-MCP-Transport: ssh_tunnel\r\n").as_bytes(),
+                19439
+            )
+            .unwrap()
+            .transport,
+            "ssh_tunnel"
+        );
         assert!(parse_head(valid("Origin: http://localhost\r\n").as_bytes(), 19439).is_err());
         assert!(parse_head(valid("Transfer-Encoding: chunked\r\n").as_bytes(), 19439).is_err());
         assert!(parse_head(valid("Content-Length: 2\r\n").as_bytes(), 19439).is_err());

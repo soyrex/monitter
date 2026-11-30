@@ -31,7 +31,7 @@ fn read_until(
 pub(crate) fn read_request(
     stream: &mut TcpStream,
     port: u16,
-) -> Result<(String, Option<String>, Value), (u16, &'static str)> {
+) -> Result<(String, Option<String>, &'static str, Value), (u16, &'static str)> {
     let started = Instant::now();
     let mut head = Vec::new();
     let mut one = [0u8; 1];
@@ -58,7 +58,7 @@ pub(crate) fn read_request(
         pos += count;
     }
     let value = serde_json::from_slice(&body).map_err(|_| (400, "Invalid JSON"))?;
-    Ok((parsed.token, parsed.version, value))
+    Ok((parsed.token, parsed.version, parsed.transport, value))
 }
 
 pub(crate) fn write_response(
@@ -106,10 +106,10 @@ pub(crate) fn write_response(
 /// not a listener and does not expose itself over a network.
 pub(crate) fn serve_connection<F>(mut stream: TcpStream, port: u16, handler: F)
 where
-    F: FnOnce(&str, Option<&str>, Value) -> Result<Option<Value>, (u16, &'static str)>,
+    F: FnOnce(&str, Option<&str>, &'static str, Value) -> Result<Option<Value>, (u16, &'static str)>,
 {
     match read_request(&mut stream, port) {
-        Ok((token, version, request)) => match handler(&token, version.as_deref(), request) {
+        Ok((token, version, transport, request)) => match handler(&token, version.as_deref(), transport, request) {
             Ok(Some(response)) => {
                 let _ = write_response(&mut stream, 200, Some(response));
             }
@@ -163,7 +163,7 @@ mod tests {
         let worker_service = service.clone();
         let worker = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            serve_connection(stream, addr.port(), |token, version, value| {
+            serve_connection(stream, addr.port(), |token, version, _, value| {
                 crate::external_mcp::handle_authenticated(
                     &worker_service,
                     token,
@@ -419,7 +419,7 @@ mod tests {
             write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAuthorization: Bearer test\r\n\r\n{{}}", addr.port()).unwrap();
         });
         let (mut stream, _) = listener.accept().unwrap();
-        let (token, _, request) = read_request(&mut stream, addr.port()).unwrap();
+        let (token, _, _, request) = read_request(&mut stream, addr.port()).unwrap();
         assert_eq!(token, "test");
         assert_eq!(request, json!({}));
         writer.join().unwrap();
@@ -492,7 +492,7 @@ impl LoopbackServer {
                             children.push(std::thread::spawn(move || {
                                 #[cfg(unix)]
                                 let watch_socket = stream.try_clone().ok();
-                                serve_connection(stream, port, |token, version, request| {
+                                serve_connection(stream, port, |token, version, transport, request| {
                                     if !live.load(Ordering::Acquire) {
                                         return Err((503, "Server stopping"));
                                     }
@@ -512,7 +512,7 @@ impl LoopbackServer {
                                                 ts: now,
                                                 client_id: None,
                                                 client_name: None,
-                                                transport: "loopback_http".into(),
+                                                transport: transport.into(),
                                                 tool: "authentication".into(),
                                                 project_id: None,
                                                 task_id: None,
@@ -582,6 +582,7 @@ impl LoopbackServer {
                                         crate::external_mcp::handle_authenticated_with_wait(
                                             &svc,
                                             token,
+                                            transport,
                                             version.unwrap_or("2025-03-26"),
                                             request.clone(),
                                             cfg!(unix),
@@ -592,7 +593,7 @@ impl LoopbackServer {
                                         ts: now,
                                         client_id: Some(client.id),
                                         client_name: Some(client.name),
-                                        transport: "loopback_http".into(),
+                                        transport: transport.into(),
                                         tool: tool.into(),
                                         project_id: None,
                                         task_id: None,
