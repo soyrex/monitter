@@ -142,7 +142,7 @@ where
         }
         "ping" => result(json!({})),
         "tools/list" => {
-            let tools: Vec<_> = TOOLS.iter().filter(|tool| implemented.contains(&tool.name)
+            let tools: Vec<_> = TOOLS.iter().filter(|tool| implemented.contains(&tool.name) && !tool.mutating
                 && authorized_tool(grants, tool.name).is_some()).filter_map(|tool| {
                     input_schema(tool.name).map(|schema| json!({"name":tool.name,"description":format!("Monitter {}", tool.name),"inputSchema":schema}))
                 }).collect();
@@ -150,7 +150,7 @@ where
         }
         "tools/call" => {
             let name = request.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
-            if !implemented.contains(&name) || input_schema(name).is_none() || authorized_tool(grants, name).is_none() {
+            if !implemented.contains(&name) || input_schema(name).is_none() || !authorized_tool(grants, name).is_some_and(|tool| !tool.mutating) {
                 return Some(error(id, -32602, "Unknown or unavailable tool"));
             }
             let args = request.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
@@ -196,6 +196,7 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
         "monitter_get_project_overview" | "monitter_project_ideas_list" | "monitter_build_queue_list" | "monitter_orchestrator_get" => (json!({"project_id":{"type":"string"}}), vec!["project_id"]),
         "monitter_list_tasks" => (json!({"project_id":{"type":"string"},"status":{"type":"string"},"include_archived":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100}}), vec!["project_id"]),
         "monitter_get_task" => (json!({"task_id":{"type":"string"}}), vec!["task_id"]),
+        "monitter_get_task_messages" => (json!({"task_id":{"type":"string"},"before_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}), vec!["task_id"]),
         "monitter_project_board_read" => (json!({"project_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}}), vec!["project_id"]),
         "monitter_project_ideas_read" => (json!({"project_id":{"type":"string"},"idea_id":{"type":"string"}}), vec!["project_id","idea_id"]),
         "monitter_work_plan_list" => (json!({"project_id":{"type":"string"},"task_id":{"type":"string"}}), vec!["project_id"]),
