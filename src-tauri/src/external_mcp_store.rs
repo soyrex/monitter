@@ -214,6 +214,10 @@ impl ExternalMcpStore {
             state: Mutex::new(state),
         })
     }
+    pub(crate) fn rendezvous_path(&self) -> PathBuf {
+        self.path.with_file_name("external-mcp-rendezvous.json")
+    }
+
     fn projected(state: &ExternalMcpConfig) -> ExternalMcpConfigProjection {
         ExternalMcpConfigProjection {
             settings: state.settings.clone(),

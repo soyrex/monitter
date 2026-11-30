@@ -40,6 +40,7 @@ struct Runtime {
     options: Options,
     server: Arc<Server>,
     listener: Option<JoinHandle<()>>,
+    relay: Option<JoinHandle<()>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -106,11 +107,7 @@ impl ModeC {
         if !settings.enabled || !settings.relay_rendezvous_enabled {
             return Ok(());
         }
-        let path = service
-            .runtime_dir
-            .parent()
-            .ok_or("External MCP profile unavailable.")?
-            .join("external-mcp-rendezvous.json");
+        let path = service.external_mcp_store.rendezvous_path();
         let identity = Registry::load(&path)?;
         let server = Arc::new(Server {
             service: Arc::downgrade(service),
@@ -153,19 +150,22 @@ impl ModeC {
                 None
             }
         };
-        let runtime_state = Runtime {
+        let mut runtime_state = Runtime {
             options,
             server: server.clone(),
             listener,
+            relay: None,
         };
         let relay = runtime_state.options.relay.clone();
-        if thread::Builder::new()
+        match thread::Builder::new()
             .name("external-mcp-relay".into())
             .spawn(move || relay_loop(server, &relay, identity))
-            .is_err()
         {
-            runtime_state.stop();
-            return Err("Cannot start relay transport.".into());
+            Ok(worker) => runtime_state.relay = Some(worker),
+            Err(_) => {
+                runtime_state.stop();
+                return Err("Cannot start relay transport.".into());
+            }
         }
         *runtime = Some(runtime_state);
         Ok(())
@@ -298,8 +298,10 @@ impl Runtime {
         if let Some(service) = self.server.service.upgrade() {
             service.external_mcp_wait.notify();
         }
-        if let Some(listener) = self.listener {
-            let _ = listener.join();
+        for worker in [self.listener, self.relay].into_iter().flatten() {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -366,6 +368,9 @@ impl Registry {
             .map_err(|_| "Remote status unavailable.")?
             .pin = Some(pin);
         if let Some(retired) = &self.retired {
+            if !server.running.load(Ordering::Acquire) {
+                return Ok(());
+            }
             if let Some(pin) = &retired.pin {
                 remote::revoke_private_invitation(relay, pin, &retired.management_token)?;
             }
