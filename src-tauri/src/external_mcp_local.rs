@@ -19,8 +19,9 @@ impl LocalTransport {
     }
 
     fn reconcile_inner(&self, service: &Arc<Service>) -> Result<(), String> {
-        let settings = service.external_mcp_store.projection()?.settings;
         let mut listener = self.listener.lock().map_err(|_| "Local transport lock failed.")?;
+        // Read after serialization so an older save cannot reapply stale settings.
+        let settings = service.external_mcp_store.projection()?.settings;
         if !settings.enabled || settings.paused_all {
             listener.take();
             return Ok(());
@@ -75,6 +76,33 @@ mod tests {
         service.external_mcp_store.save_settings(&settings.revision.clone(), settings).unwrap();
         transport.reconcile(&service).unwrap();
         assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        drop(service);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_mcp_local_reconcile_uses_current_settings_after_lock() {
+        let root = std::env::temp_dir().join(format!("external-mcp-local-race-{}", uuid::Uuid::new_v4()));
+        let service = Service::open(None, root.clone()).unwrap();
+        let transport = Arc::new(LocalTransport::default());
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.enabled = true;
+        service.external_mcp_store.save_settings(&settings.revision.clone(), settings).unwrap();
+        let listener_guard = transport.listener.lock().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let thread = {
+            let service = service.clone();
+            let transport = transport.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || { barrier.wait(); transport.reconcile(&service).unwrap(); })
+        };
+        barrier.wait();
+        let mut settings = service.external_mcp_store.projection().unwrap().settings;
+        settings.enabled = false;
+        service.external_mcp_store.save_settings(&settings.revision.clone(), settings).unwrap();
+        drop(listener_guard);
+        thread.join().unwrap();
+        assert!(transport.listener.lock().unwrap().is_none());
         drop(service);
         std::fs::remove_dir_all(root).unwrap();
     }
