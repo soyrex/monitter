@@ -237,7 +237,7 @@ mod tests {
     use serde_json::{json, Value};
 
     struct Fixture {
-        service: Arc<Service>,
+        service: Option<Arc<Service>>,
         root: std::path::PathBuf,
         agent_id: String,
         grant: CreateExternalMcpClientResult,
@@ -295,17 +295,28 @@ mod tests {
                 )
                 .unwrap();
             Self {
-                service,
+                service: Some(service),
                 root,
                 agent_id,
                 grant,
             }
         }
 
+        fn service(&self) -> &Arc<Service> {
+            self.service.as_ref().expect("fixture service is open")
+        }
+
+        fn reopen(&mut self) {
+            if let Some(service) = self.service.take() {
+                service.cleanup();
+            }
+            self.service = Some(Service::open(None, self.root.clone()).unwrap());
+        }
+
         fn call(&self, tool: &str, args: Value) -> Value {
             let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}});
             crate::external_mcp::handle_authenticated(
-                &self.service,
+                self.service(),
                 &self.grant.token,
                 "2025-06-18",
                 request,
@@ -336,7 +347,7 @@ mod tests {
         }
 
         fn revoke(&self) {
-            let store = &self.service.external_mcp_store;
+            let store = &self.service().external_mcp_store;
             let revision = store.projection().unwrap().settings.revision;
             store.delete_client(&revision, self.client_id()).unwrap();
         }
@@ -344,7 +355,9 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            self.service.cleanup();
+            if let Some(service) = self.service.take() {
+                service.cleanup();
+            }
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -374,7 +387,7 @@ mod tests {
             f.call("monitter_create_task", disallowed)["result"]["isError"],
             true
         );
-        *f.service.restart_mode.lock().unwrap() = Some(crate::server_restart::RestartMode::Wait);
+        *f.service().restart_mode.lock().unwrap() = Some(crate::server_restart::RestartMode::Wait);
         let mut with_prompt = f.create_args("restart");
         with_prompt["prompt"] = json!("This must never reach a harness");
         let partial = f.ok("monitter_create_task", with_prompt.clone());
@@ -387,7 +400,7 @@ mod tests {
             f.ok("monitter_create_task", with_prompt)["task"]["id"],
             partial["task"]["id"]
         );
-        *f.service.restart_mode.lock().unwrap() = None;
+        *f.service().restart_mode.lock().unwrap() = None;
 
         let archived = f.ok(
             "monitter_archive_task",
@@ -405,7 +418,7 @@ mod tests {
             "monitter_archive_task",
             json!({"task_id":task,"archived":false,"request_id":"restore"}),
         );
-        f.service
+        f.service()
             .mutate(None, |snapshot| {
                 snapshot
                     .tasks
@@ -432,7 +445,7 @@ mod tests {
             )["idempotent_replay"],
             true
         );
-        let data = f.service.committed_data().unwrap();
+        let data = f.service().committed_data().unwrap();
         assert_eq!(
             data.snapshot
                 .events
@@ -449,7 +462,7 @@ mod tests {
         let task = f.create("create");
         let source = ExternalTaskSource::persisted(f.client_id().into(), false);
         let (turn, status) = f
-            .service
+            .service()
             .accept_send_with_source(
                 task.clone(),
                 "blocked before launch".into(),
@@ -463,16 +476,16 @@ mod tests {
             .unwrap();
         assert_eq!(status, "accepted");
         // Freeze delivery before its run claim, revoke, and then let it proceed.
-        let selection = f.service.model_settings_save_lock.lock().unwrap();
-        let worker = f.service.clone();
+        let selection = f.service().model_settings_save_lock.lock().unwrap();
+        let worker = f.service().clone();
         let worker_task = task.clone();
         let handle =
             std::thread::spawn(move || worker.deliver_accepted(worker_task, turn.unwrap()));
         f.revoke();
         drop(selection);
         handle.join().unwrap();
-        assert!(!f.service.runs.lock().unwrap().tasks.contains_key(&task));
-        let data = f.service.committed_data().unwrap();
+        assert!(!f.service().runs.lock().unwrap().tasks.contains_key(&task));
+        let data = f.service().committed_data().unwrap();
         assert!(data
             .snapshot
             .events
@@ -489,7 +502,7 @@ mod tests {
         let owner_task = f.create("owner-task");
         let source = ExternalTaskSource::persisted(f.client_id().into(), false);
         let (turn, _) = f
-            .service
+            .service()
             .accept_send_with_source(
                 task.clone(),
                 "blocked at quota".into(),
@@ -501,7 +514,7 @@ mod tests {
                 Some(source),
             )
             .unwrap();
-        f.service
+        f.service()
             .mutate(None, |snapshot| {
                 snapshot
                     .tasks
@@ -512,10 +525,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        f.service.deliver_accepted(task.clone(), turn.unwrap());
-        assert!(!f.service.runs.lock().unwrap().tasks.contains_key(&task));
+        f.service().deliver_accepted(task.clone(), turn.unwrap());
+        assert!(!f.service().runs.lock().unwrap().tasks.contains_key(&task));
         assert!(f
-            .service
+            .service()
             .snapshot()
             .unwrap()
             .events
@@ -527,9 +540,9 @@ mod tests {
 
     #[test]
     fn external_mcp_queued_grant_survives_reopen_and_revoked_work_cannot_launch() {
-        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let mut f = Fixture::new(ExternalMcpPreset::TaskRunner);
         let task = f.create("create");
-        f.service
+        f.service()
             .mutate(None, |snapshot| {
                 snapshot
                     .tasks
@@ -550,12 +563,14 @@ mod tests {
             true
         );
         f.revoke();
-        let reopened = Service::open(None, f.root.clone()).unwrap();
+        let client_id = f.client_id().to_owned();
+        f.reopen();
+        let reopened = f.service();
         assert_eq!(
             reopened.snapshot().unwrap().queued_messages[0]
                 .external_mcp_client_id
                 .as_deref(),
-            Some(f.client_id())
+            Some(client_id.as_str())
         );
         reopened.dispatch_queued(&task);
         let snapshot = reopened.snapshot().unwrap();
@@ -569,12 +584,11 @@ mod tests {
             .messages
             .iter()
             .any(|row| row.role == "user" && row.task_id == task));
-        reopened.cleanup();
     }
 
     #[test]
     fn external_mcp_scheduled_coordinator_cannot_launder_a_revoked_grant() {
-        let f = Fixture::new(ExternalMcpPreset::Orchestrator);
+        let mut f = Fixture::new(ExternalMcpPreset::Orchestrator);
         f.ok("monitter_orchestrator_configure", json!({"project_id":"p","agent_id":f.agent_id,"mandate":"Fixture mandate","max_cycles":2,"request_id":"configure"}));
         let start = json!({"project_id":"p","action":"start","request_id":"start"});
         assert_eq!(
@@ -586,7 +600,8 @@ mod tests {
             true
         );
         f.revoke();
-        let reopened = Service::open(None, f.root.clone()).unwrap();
+        f.reopen();
+        let reopened = f.service();
         reopened.project_orchestrator_tick();
         let row = reopened.project_orchestrator_get("p").unwrap().unwrap();
         assert!(!row.enabled);
@@ -594,7 +609,6 @@ mod tests {
         assert!(row.last_error.unwrap().contains("Client disabled"));
         assert!(row.task_id.is_none());
         assert!(reopened.snapshot().unwrap().tasks.is_empty());
-        reopened.cleanup();
     }
 
     #[test]
@@ -604,7 +618,7 @@ mod tests {
         let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../scripts/fixtures/codex-app-server/mock.mjs");
         assert!(fixture.is_file());
-        f.service
+        f.service()
             .mutate(None, |snapshot| {
                 let agent = snapshot.agents.iter().find(|a| a.id == f.agent_id).unwrap();
                 let host = snapshot
@@ -635,7 +649,7 @@ mod tests {
         );
         let until = Instant::now() + Duration::from_secs(15);
         loop {
-            let snapshot = f.service.snapshot().unwrap();
+            let snapshot = f.service().snapshot().unwrap();
             let task_row = snapshot.tasks.iter().find(|row| row.id == task).unwrap();
             if let Some(request) = snapshot
                 .approval_requests
@@ -643,14 +657,14 @@ mod tests {
                 .find(|r| r.task_id == task && r.status == "pending")
             {
                 if request.input.is_some() {
-                    f.service
+                    f.service()
                         .resolve_input_request(
                             &request.id,
                             json!({"answers":{"confirm":{"answers":["yes"]}}}),
                         )
                         .unwrap();
                 } else {
-                    f.service
+                    f.service()
                         .resolve_approval_request(&request.id, crate::ApprovalDecision::ApproveOnce)
                         .unwrap();
                 }
