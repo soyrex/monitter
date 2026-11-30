@@ -581,7 +581,7 @@ mod authenticated_tests {
             replay["result"]["structuredContent"]["idempotent_replay"],
             true
         );
-        let mut changed = request;
+        let mut changed = request.clone();
         changed["params"]["arguments"]["text"] = json!("changed");
         let conflict = handle_authenticated(&service, &client.token, "2025-06-18", changed)
             .unwrap()
@@ -589,6 +589,16 @@ mod authenticated_tests {
         assert_eq!(conflict["error"]["code"], -32602);
         assert_eq!(service.snapshot().unwrap().project_board_messages.len(), 1);
         drop(service);
+        let reopened = crate::Service::open(None, root.clone()).unwrap();
+        let replay = handle_authenticated(&reopened, &client.token, "2025-06-18", request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replay["result"]["structuredContent"]["idempotent_replay"],
+            true
+        );
+        assert_eq!(reopened.snapshot().unwrap().project_board_messages.len(), 1);
+        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
