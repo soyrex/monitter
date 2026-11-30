@@ -273,7 +273,7 @@ pub(crate) fn handle_authenticated(
     };
     let grants = Grants { preset, can_answer_questions: client.can_answer_questions,
         can_resolve_approvals: client.can_resolve_approvals, allow_permanent_rules: client.allow_permanent_rules };
-    const READS: &[&str] = &["monitter_list_projects", "monitter_get_project_overview", "monitter_list_agents", "monitter_list_tasks",
+    const READS: &[&str] = &["monitter_list_projects", "monitter_get_project_overview", "monitter_list_pending_interactions", "monitter_list_agents", "monitter_list_tasks",
         "monitter_get_task", "monitter_get_task_messages", "monitter_project_board_read", "monitter_project_ideas_list",
         "monitter_project_ideas_read", "monitter_work_plan_list", "monitter_build_queue_list", "monitter_orchestrator_get"];
     Ok(handle_rpc(&grants, version, READS, request, |name, args| {
