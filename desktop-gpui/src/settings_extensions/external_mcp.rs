@@ -3,7 +3,6 @@ use super::*;
 
 pub(super) struct ExternalState {
     config: Option<Value>,
-    audit: Vec<Value>,
     busy: bool,
     error: Option<String>,
     token: Option<String>,
@@ -22,7 +21,6 @@ impl ExternalState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ExtensionsPane>) -> Self {
         Self {
             config: None,
-            audit: vec![],
             busy: false,
             error: None,
             token: None,
@@ -78,9 +76,6 @@ impl ExtensionsPane {
             let _ = pane.update(cx, |pane, cx| {
                 pane.external.busy = false;
                 match result {
-                    Ok(value) if command == "external_mcp_read_audit" => {
-                        pane.external.audit = value.as_array().cloned().unwrap_or_default()
-                    }
                     Ok(value)
                         if command == "external_mcp_create_client"
                             || command == "external_mcp_rotate_token" =>
@@ -250,8 +245,7 @@ impl ExtensionsPane {
                     .checked(checked)
                     .disabled(
                         self.external.busy
-                            || (key == "relayRendezvousEnabled"
-                                && !config["transport"].is_object()),
+                            || (!checked && (key == "enabled" || key == "relayRendezvousEnabled")),
                     )
                     .on_change(cx.listener(move |p, v, _, cx| {
                         p.ext_patch(json!({(key):*v}), cx);
@@ -329,120 +323,10 @@ impl ExtensionsPane {
             ),
             palette,
         ));
-        let transport = &config["transport"];
-        if let Some(pin) = transport["pin"].as_str() {
-            card = card.child(super::super::note(
-                format!("Rendezvous PIN: {pin}"),
-                palette,
-            ));
-        }
-        if let Some(urls) = transport["directUrls"].as_array() {
-            for url in urls.iter().filter_map(Value::as_str) {
-                card = card.child(super::super::note(format!("Direct: {url}"), palette));
-            }
-        }
-        if transport.is_object() {
-            card = card.child(super::super::note(
-                if transport["connected"] == true {
-                    "Rendezvous connected"
-                } else {
-                    "Rendezvous disconnected"
-                },
-                palette,
-            ));
-            card = card.child(
-                ui::button("external-rotate-pin")
-                    .label("Rotate pairing PIN")
-                    .disabled(self.external.busy)
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.ext_call(
-                            "external_mcp_relay_command",
-                            json!({"command":{"type":"rotate_pin"}}),
-                            cx,
-                        )
-                    })),
-            );
-            for pending in list(transport, "pending") {
-                let id = text(&pending, "id");
-                let sas = text(&pending, "sas");
-                let mut row = div().flex().flex_wrap().gap(px(8.)).child(format!(
-                    "Pending device: {} · Verification code: {}",
-                    id, sas
-                ));
-                if !id.is_empty() && !sas.is_empty() {
-                    let approve = id.clone();
-                    row = row.child(
-                        ui::button(format!("external-approve-{id}"))
-                            .label("Approve matching code")
-                            .disabled(self.external.busy)
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                p.ext_call(
-                                    "external_mcp_relay_command",
-                                    json!({"command":{"type":"approve_pending","id":approve}}),
-                                    cx,
-                                )
-                            })),
-                    );
-                }
-                let reject = id.clone();
-                row = row.child(
-                    ui::button(format!("external-reject-{id}"))
-                        .label("Reject")
-                        .disabled(self.external.busy)
-                        .on_click(cx.listener(move |p, _, _, cx| {
-                            p.ext_call(
-                                "external_mcp_relay_command",
-                                json!({"command":{"type":"reject_pending","id":reject}}),
-                                cx,
-                            )
-                        })),
-                );
-                card = card.child(row);
-            }
-            for device in list(transport, "devices") {
-                let key = text(&device, "publicKey");
-                let name = text(&device, "name");
-                let revoke = key.clone();
-                card = card.child(
-                    div().flex().gap(px(8.)).child(name).child(
-                        ui::button(format!("external-device-revoke-{key}"))
-                            .label("Revoke device")
-                            .disabled(self.external.busy)
-                            .on_click(cx.listener(move |p, _, _, cx| {
-                                p.ext_call(
-                                    "external_mcp_relay_command",
-                                    json!({"command":{"type":"revoke_device","publicKey":revoke}}),
-                                    cx,
-                                )
-                            })),
-                    ),
-                );
-            }
-        } else {
-            card = card.child(super::super::note(
-                "Remote rendezvous status is unavailable.",
-                palette,
-            ));
-        }
-        card = card.child(
-            ui::button("external-audit")
-                .label("Load recent external activity")
-                .disabled(self.external.busy)
-                .on_click(cx.listener(|p, _, _, cx| {
-                    p.ext_call("external_mcp_read_audit", json!({"limit":50}), cx)
-                })),
-        );
-        for entry in &self.external.audit {
-            card = card.child(super::super::note(
-                format!(
-                    "{} · {} · {}",
-                    text(entry, "clientName"),
-                    text(entry, "tool"),
-                    text(entry, "outcome")
-                ),
-                palette,
-            ));
-        }
+        card = card.child(super::super::note(
+            "External MCP serving, remote rendezvous, and the activity feed are unavailable until their backend services are ready. Client grants can be prepared now.",
+            palette,
+        ));
         if let Some(token) = &self.external.token {
             let http = json!({"url":format!("http://127.0.0.1:{}/mcp", settings["port"].as_u64().unwrap_or(19439)),"headers":{"Authorization":format!("Bearer {token}")}}).to_string();
             let stdio =
@@ -451,7 +335,7 @@ impl ExtensionsPane {
             let copy_stdio = stdio.clone();
             card = card
                 .child(super::super::note(
-                    "Copy this token now. It will not be shown again.",
+                    "Copy this token now. It will not be shown again. The server is not available yet.",
                     palette,
                 ))
                 .child(div().child(token.clone()))
