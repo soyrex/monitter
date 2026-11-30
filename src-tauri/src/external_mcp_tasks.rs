@@ -669,6 +669,7 @@ mod tests {
             let reply = crate::external_mcp::handle_authenticated_with_wait(
                 f.service(),
                 &f.grant.token,
+                "loopback_http",
                 "2025-06-18",
                 request,
                 true,
