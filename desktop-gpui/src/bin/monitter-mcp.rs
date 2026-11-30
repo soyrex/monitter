@@ -83,7 +83,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })();
             if let Some(id) = id {
                 let body = match result {
-                    Ok(body) if serde_json::from_slice::<serde_json::Value>(&body).is_ok() => body,
+                    Ok(body) if serde_json::from_slice::<serde_json::Value>(&body).ok().is_some_and(|v| v.get("id") == Some(&id)) => serde_json::to_vec(&serde_json::from_slice::<serde_json::Value>(&body).unwrap()).unwrap(),
                     _ => serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"External MCP transport failed"}})).unwrap(),
                 };
                 if let Ok(mut out) = stdout.lock() { let _ = out.write_all(&body); let _ = out.write_all(b"\n"); let _ = out.flush(); }
