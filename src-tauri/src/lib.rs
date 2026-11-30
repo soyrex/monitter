@@ -62,6 +62,7 @@ mod delegation_register;
 #[cfg(test)]
 mod collaboration_client_tests;
 mod collaboration_mcp;
+mod external_mcp;
 mod interface_settings;
 pub mod custom_themes;
 mod interface_themes;
