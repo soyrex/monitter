@@ -513,7 +513,7 @@ impl Service {
                 fingerprint: None,
                 creating_task: false,
                 observing: false,
-                external_client_id: None,
+                external_client_id: client.map(|client| client.id.clone()),
                 external_action: client.map(|client| format!("Configured via {}", external_mcp_tasks::actor_name(client))),
             };
             let mut next = rows.clone();
@@ -623,10 +623,7 @@ impl Service {
                     r.last_error = None;
                 }
             }
-            r.external_client_id = match action {
-                ProjectOrchestratorAction::Pause => None,
-                _ => client.map(|client| client.id.clone()),
-            };
+            r.external_client_id = client.map(|client| client.id.clone());
             r.external_action = client.map(|client| {
                 let action = match action {
                     ProjectOrchestratorAction::Start => "Started",
