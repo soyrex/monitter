@@ -428,7 +428,7 @@ pub(crate) fn handle_authenticated(
     version: &str,
     request: serde_json::Value,
 ) -> Result<Option<serde_json::Value>, String> {
-    handle_authenticated_with_wait(service, token, version, request, false, None)
+    handle_authenticated_with_wait(service, token, version, request, false, None, None)
 }
 
 #[cfg(feature = "experimental-gpui")]
@@ -439,6 +439,7 @@ pub(crate) fn handle_authenticated_with_wait(
     request: serde_json::Value,
     supports_wait: bool,
     disconnect: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    transport_running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Option<serde_json::Value>, String> {
     use crate::external_mcp_store::ExternalMcpPreset;
     let client = service
@@ -509,8 +510,11 @@ pub(crate) fn handle_authenticated_with_wait(
                 let cancelled = disconnect.ok_or_else(|| {
                     DispatchError::Domain("Disconnect monitoring unavailable".into())
                 })?;
+                let running = transport_running.ok_or_else(|| {
+                    DispatchError::Domain("Transport lifecycle unavailable".into())
+                })?;
                 return crate::external_mcp_ops::wait_for_task(
-                    service, &client.id, id, &args, cancelled,
+                    service, &client.id, id, &args, cancelled, running,
                 )
                 .map_err(DispatchError::Domain);
             }

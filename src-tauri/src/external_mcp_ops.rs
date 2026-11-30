@@ -840,6 +840,7 @@ pub(crate) fn wait_for_task(
     request_id: &str,
     args: &Value,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    transport_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Value, String> {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -852,7 +853,7 @@ pub(crate) fn wait_for_task(
         None => 30,
     };
     let inspect = || -> Result<Option<Value>, String> {
-        if service.stopping.load(Ordering::Acquire) {
+        if service.stopping.load(Ordering::Acquire) || !transport_running.load(Ordering::Acquire) {
             return Err("Server stopping.".into());
         }
         let client = service
@@ -1007,6 +1008,7 @@ mod wait_tests {
                 "request",
                 &json!({"task_id":"t","timeout_seconds":5}),
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             )
         });
         service
@@ -1025,7 +1027,8 @@ mod wait_tests {
             &id,
             "revoked",
             &json!({"task_id":"t"}),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))
         )
         .is_err());
         drop(service);
