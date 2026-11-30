@@ -549,7 +549,9 @@ mod tests {
             .save_settings(&settings.revision, settings.clone())
             .unwrap();
         assert!(store.authenticate(&created.token, 11).unwrap().is_some());
-        assert!(store.save_settings(&settings.revision, settings).is_err());
+        assert!(store
+            .save_settings(&settings.revision, settings.clone())
+            .is_err());
         let id = config.clients[0].id.clone();
         let rotated = store
             .rotate_token(&config.settings.revision, &id, 12)
