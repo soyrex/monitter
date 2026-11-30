@@ -178,8 +178,17 @@ mod encrypted_tests {
 /// Serve a single already-accepted direct connection. The caller owns listener
 /// opt-in, concurrency limits, shutdown, grant validation and audit accounting.
 /// No network bind or outbound connection occurs here.
-pub(crate) fn serve_direct<A, D>(stream: std::net::TcpStream, identity: &PairingIdentity, mut authenticate: A, mut dispatch: D) -> Result<(), String>
+pub(crate) fn serve_direct<A, D>(stream: std::net::TcpStream, identity: &PairingIdentity, authenticate: A, dispatch: D) -> Result<(), String>
 where A: FnMut(&str, &str, &str) -> Result<String, String>,
+      D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
+{
+    serve_direct_with_observer(stream, identity, |_| Ok(()), authenticate, dispatch)
+}
+/// Observer runs before every message. Once the handshake completes it can
+/// retain peer evidence for a pairing auth callback without trusting payloads.
+pub(crate) fn serve_direct_with_observer<O, A, D>(stream: std::net::TcpStream, identity: &PairingIdentity, mut observe: O, mut authenticate: A, mut dispatch: D) -> Result<(), String>
+where O: FnMut(&RemoteSession) -> Result<(), String>,
+      A: FnMut(&str, &str, &str) -> Result<String, String>,
       D: FnMut(&str, &Value) -> Result<Option<Value>, String>,
 {
     use std::time::Duration;
@@ -210,7 +219,10 @@ where A: FnMut(&str, &str, &str) -> Result<String, String>,
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let frame: Value = serde_json::from_str(&text).map_err(|_| "Invalid frame.")?;
-                if let Some(reply) = session.receive(&frame, &mut authenticate, &mut dispatch)? {
+                observe(&session)?;
+                let reply = session.receive(&frame, &mut authenticate, &mut dispatch)?;
+                observe(&session)?;
+                if let Some(reply) = reply {
                     socket.send(Message::Text(reply.to_string().into())).map_err(|_| "Connection closed.")?;
                 }
             }
@@ -353,6 +365,7 @@ impl RelayServer {
     pub(crate) fn new(identity: &PairingIdentity) -> Result<Self, String> {
         Ok(Self { session: RemoteSession::new(identity)?, joined: false, peer: false, failed: false })
     }
+    pub(crate) fn session(&self) -> &RemoteSession { &self.session }
     pub(crate) fn join(room: &str) -> Value {
         json!({"type":"join","room":room,"role":"desktop","capabilities":["relay-heartbeat-v1"]})
     }
@@ -513,6 +526,7 @@ pub(crate) struct DirectClient<S: std::io::Read + std::io::Write> {
     socket: tungstenite::WebSocket<S>,
     crypto: RemoteClient,
     candidates: Option<Value>,
+    authenticated: bool,
 }
 impl<S: std::io::Read + std::io::Write> DirectClient<S> {
     fn read_json(&mut self) -> Result<Value, String> {
@@ -528,20 +542,33 @@ impl<S: std::io::Read + std::io::Write> DirectClient<S> {
     fn send_json(&mut self, frame: &Value) -> Result<(), String> {
         self.socket.send(tungstenite::Message::Text(frame.to_string().into())).map_err(|_| "Remote connection closed.".into())
     }
-    /// Verify the pinned server before sending the encrypted capability proof.
-    /// The pin must come from a previously trusted owner-approved pairing.
-    pub(crate) fn authenticate(socket: tungstenite::WebSocket<S>, identity: PairingIdentity, server_pin: String, client_id: &str, token: &str) -> Result<Self, String> {
-        let mut client = Self { socket, crypto: RemoteClient::new(identity, server_pin)?, candidates: None };
+    /// Complete cryptographic handshake and expose the SAS before owner approval.
+    pub(crate) fn handshake(socket: tungstenite::WebSocket<S>, identity: PairingIdentity, server_pin: String) -> Result<Self, String> {
+        let mut client = Self { socket, crypto: RemoteClient::new(identity, server_pin)?, candidates: None, authenticated: false };
         let hello = client.read_json()?;
         let commit = client.crypto.accept_commitment(&hello)?;
         client.send_json(&commit)?;
         let reveal = client.read_json()?;
         let reveal = client.crypto.accept_reveal(&reveal)?;
         client.send_json(&reveal)?;
-        let proof = client.crypto.seal(&json!({"type":"auth","clientId":client_id,"token":token}))?;
-        client.send_json(&proof)?;
-        let ack = client.read_json()?;
-        if client.crypto.open(&ack)?["type"] != "authenticated" { return Err("Remote authentication rejected.".into()); }
+        Ok(client)
+    }
+    pub(crate) fn verification(&self) -> Option<&str> { self.crypto.verification() }
+    /// Caller must first verify the SAS with the owner for a newly claimed
+    /// registry key, or use an already trusted persistent server pin.
+    pub(crate) fn authenticate_proof(&mut self, client_id: &str, token: &str) -> Result<(), String> {
+        if self.authenticated { return Err("Already authenticated.".into()); }
+        let proof = self.crypto.seal(&json!({"type":"auth","clientId":client_id,"token":token}))?;
+        self.send_json(&proof)?;
+        let ack = self.read_json()?;
+        if self.crypto.open(&ack)?["type"] != "authenticated" { return Err("Remote authentication rejected.".into()); }
+        self.authenticated = true;
+        Ok(())
+    }
+    /// For a previously owner-approved server identity.
+    pub(crate) fn authenticate(socket: tungstenite::WebSocket<S>, identity: PairingIdentity, server_pin: String, client_id: &str, token: &str) -> Result<Self, String> {
+        let mut client = Self::handshake(socket, identity, server_pin)?;
+        client.authenticate_proof(client_id, token)?;
         Ok(client)
     }
     /// Call only for a request that expects a response; notifications use send.
@@ -562,6 +589,7 @@ impl<S: std::io::Read + std::io::Write> DirectClient<S> {
     }
     pub(crate) fn take_candidates(&mut self) -> Option<Value> { self.candidates.take() }
     pub(crate) fn send(&mut self, request: &Value) -> Result<(), String> {
+        if !self.authenticated { return Err("Authentication required.".into()); }
         let frame = self.crypto.seal(&json!({"type":"rpc","request":request}))?;
         self.send_json(&frame)
     }
