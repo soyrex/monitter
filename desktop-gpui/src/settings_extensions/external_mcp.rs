@@ -791,7 +791,7 @@ impl ExtensionsPane {
                         .label(label)
                         .checked(draft[key] == true)
                         .disabled(matches!(key, "canDeclineFileChanges" | "allowPermanentRules") && draft["canResolveApprovals"] != true)
-                        .on_change(cx.listener(move |p, v, _, cx| {
+                        .on_change(cx.listener(move |p, v: &bool, _, cx| {
                             if let Some(d) = &mut p.external.draft {
                                 d[key] = json!(*v);
                                 if key == "canResolveApprovals" && !*v {

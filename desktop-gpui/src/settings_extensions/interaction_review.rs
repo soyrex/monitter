@@ -130,11 +130,14 @@ impl ExtensionsPane {
             .border_1()
             .border_color(rgb(palette.line));
         if let Some(notice) = review.notice {
-            panel = panel.child(super::super::note(notice, palette));
+            panel = panel.child(super::super::super::note(notice, palette));
         }
         let Some(data) = &review.data else {
             if self.external.busy {
-                panel = panel.child(super::super::note("Loading pending prompts…", palette));
+                panel = panel.child(super::super::super::note(
+                    "Loading pending prompts…",
+                    palette,
+                ));
             }
             return panel.into_any_element();
         };
@@ -154,14 +157,23 @@ impl ExtensionsPane {
                     ),
             );
         }
-        panel = panel.child(heading).child(super::super::note(
+        heading = heading.child(
+            ui::button("external-close-review")
+                .label("Close review")
+                .disabled(self.external.busy)
+                .on_click(cx.listener(|pane, _, _, cx| {
+                    pane.external.review = InteractionReview::default();
+                    cx.notify();
+                })),
+        );
+        panel = panel.child(heading).child(super::super::super::note(
             "A staged response is available to this client for up to five minutes. Handle purchase approval and sensitive requests directly in the chat.",
             palette,
         ));
         let prompts = list(data, "interactions");
         if prompts.is_empty() {
             return panel
-                .child(super::super::note(
+                .child(super::super::super::note(
                     "No prompts available for delegation.",
                     palette,
                 ))
@@ -170,7 +182,7 @@ impl ExtensionsPane {
         for prompt in prompts {
             let id = text(&prompt, "id");
             let label = if prompt["grantExpiresAt"].is_i64() {
-                "Review staged response"
+                "Manage staged response"
             } else {
                 "Review prompt"
             };
@@ -197,7 +209,11 @@ impl ExtensionsPane {
         let Some(request) = &review.selected else {
             return panel.into_any_element();
         };
-        panel = panel.child(div().font_semibold().child(text(request, "summary")));
+        panel = panel.child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text(request, "summary")),
+        );
         if let Some(detail) = request["detail"].as_str().filter(|value| !value.is_empty()) {
             panel = panel.child(div().text_sm().child(detail.to_owned()));
         }
@@ -230,7 +246,7 @@ impl ExtensionsPane {
                             .label(text(&option, "label"))
                             .checked(checked)
                             .disabled(self.external.busy)
-                            .on_change(cx.listener(move |pane, checked, _, cx| {
+                            .on_change(cx.listener(move |pane, checked: &bool, _, cx| {
                                 let choices = pane
                                     .external
                                     .review
@@ -252,7 +268,8 @@ impl ExtensionsPane {
                         .as_str()
                         .filter(|text| !text.is_empty())
                     {
-                        panel = panel.child(super::super::note(description.to_owned(), palette));
+                        panel =
+                            panel.child(super::super::super::note(description.to_owned(), palette));
                     }
                 }
                 if let Some(field) = review.answers.get(&key) {
