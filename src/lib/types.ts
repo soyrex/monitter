@@ -293,7 +293,7 @@ export interface SubagentTranscriptEntry {
   createdAt: number;
 }
 export interface RunEvent {
-  id: string; taskId: string; kind: 'status' | 'tool' | 'reasoning' | 'usage' | 'error' | 'output' | 'computer' | 'goal' | 'log' | 'collaboration' | 'subagent' | 'schedule' | 'jevDecision' | 'agent_progress' | 'codexObservation';
+  id: string; taskId: string; kind: 'status' | 'tool' | 'reasoning' | 'usage' | 'error' | 'output' | 'computer' | 'goal' | 'log' | 'collaboration' | 'subagent' | 'schedule' | 'jevDecision' | 'agent_progress' | 'codexObservation' | 'external_mcp';
   title: string; detail: string; createdAt: number;
 }
 /** JSON in RunEvent.detail for a passive, content-free Codex observation. */

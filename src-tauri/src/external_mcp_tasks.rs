@@ -121,10 +121,14 @@ pub(crate) fn authorize_quota(
         .filter(|task| {
             task.status == "running"
                 && Some(task.id.as_str()) != exclude_task
-                && task
-                    .project_id
-                    .as_deref()
-                    .is_some_and(|id| project_allowed(client, id))
+                && task.project_id.as_deref().is_some_and(|id| {
+                    project_allowed(client, id)
+                        && snapshot.projects.iter().any(|project| project.id == id)
+                })
+                && snapshot
+                    .agents
+                    .iter()
+                    .any(|agent| agent.id == task.agent_id && !agent.internal)
         })
         .take(cap)
         .count();
@@ -591,7 +595,10 @@ mod tests {
             {
                 if request.input.is_some() {
                     f.service
-                        .resolve_input_request(&request.id, json!({"answers":{"confirm":{"answers":["yes"]}}}))
+                        .resolve_input_request(
+                            &request.id,
+                            json!({"answers":{"confirm":{"answers":["yes"]}}}),
+                        )
                         .unwrap();
                 } else {
                     f.service

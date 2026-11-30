@@ -360,18 +360,19 @@ impl Service {
         input: ProjectOrchestratorInput,
         source: Option<&ExternalTaskSource>,
     ) -> Result<ProjectOrchestrator, String> {
-        let authorize =
-            |snapshot: &Snapshot, client: &crate::external_mcp_store::ExternalMcpClient| {
-                external_mcp_tasks::authorize_project(snapshot, client, &input.project_id)?;
-                external_mcp_tasks::authorize_agent(snapshot, client, &input.agent_id, None)?;
-                if input.max_cycles > 50 {
-                    return Err("External MCP cycle cap must be between 1 and 50.".into());
-                }
-                Ok(())
-            };
+        let authorize = |snapshot: &Snapshot,
+                         client: &crate::external_mcp_store::ExternalMcpClient,
+                         input: &ProjectOrchestratorInput| {
+            external_mcp_tasks::authorize_project(snapshot, client, &input.project_id)?;
+            external_mcp_tasks::authorize_agent(snapshot, client, &input.agent_id, None)?;
+            if input.max_cycles > 50 {
+                return Err("External MCP cycle cap must be between 1 and 50.".into());
+            }
+            Ok(())
+        };
         let snapshot = self.snapshot()?;
         self.with_external_task_source(source, |client| {
-            client.map_or(Ok(()), |client| authorize(&snapshot, client))
+            client.map_or(Ok(()), |client| authorize(&snapshot, client, &input))
         })?;
         validate(&input, &snapshot)?;
         if let Some(model) = input.model_id.as_deref() {
@@ -434,7 +435,7 @@ impl Service {
             let _writer = self.state_writes.lock().map_err(|_| "State writer lock failed.")?;
             let snapshot = self.snapshot()?; // Re-read after the coordinator lock; dispatch uses the same lock.
             if let Some(client) = client {
-                authorize(&snapshot, client)?;
+                authorize(&snapshot, client, &input)?;
             }
             validate(&input, &snapshot)?;
             let previous = rows
