@@ -33,3 +33,281 @@ mod tests {
         }
     }
 }
+
+// Transport-independent encrypted RPC session. The socket owner is responsible
+// for source admission, frame limits, timeouts and closing on any error.
+// `authenticate` must bind the proof to BOTH the pinned key and scoped grant;
+// `dispatch` must recheck current grant status and scope on every invocation.
+use crate::pairing_crypto::{CryptoSession, PairingIdentity};
+use serde_json::{json, Value};
+
+const MAX_RPC_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct RemoteSession {
+    crypto: CryptoSession,
+    grant: Option<String>,
+    failed: bool,
+}
+
+impl RemoteSession {
+    pub(crate) fn new(identity: &PairingIdentity) -> Result<Self, String> {
+        Ok(Self { crypto: CryptoSession::new(identity)?, grant: None, failed: false })
+    }
+    pub(crate) fn hello(&mut self) -> Result<Value, String> { self.crypto.hello() }
+
+    /// The first encrypted frame must be an auth proof. Never return its contents.
+    /// Any error poisons the session so an invalid request cannot be retried.
+    pub(crate) fn receive<A, D>(&mut self, frame: &Value, authenticate: &mut A, dispatch: &mut D) -> Result<Option<Value>, String>
+    where A: FnMut(&str, &str, &str) -> Result<String, String>,
+          D: FnMut(&str, &Value) -> Result<Value, String>,
+    {
+        if self.failed { return Err("Remote session closed.".into()); }
+        let result = self.receive_inner(frame, authenticate, dispatch);
+        if result.is_err() { self.failed = true; self.grant = None; }
+        result
+    }
+    fn receive_inner<A, D>(&mut self, frame: &Value, authenticate: &mut A, dispatch: &mut D) -> Result<Option<Value>, String>
+    where A: FnMut(&str, &str, &str) -> Result<String, String>,
+          D: FnMut(&str, &Value) -> Result<Value, String>,
+    {
+        if frame.get("type").and_then(Value::as_str) == Some("hello") {
+            if self.grant.is_some() { return Err("Unexpected handshake.".into()); }
+            return self.crypto.receive_hello(frame);
+        }
+        let payload = self.crypto.decrypt(frame)?;
+        if serde_json::to_vec(&payload).map_err(|_| "Invalid JSON.")?.len() > MAX_RPC_BYTES {
+            return Err("Remote frame too large.".into());
+        }
+        if self.grant.is_none() {
+            if payload.get("type").and_then(Value::as_str) != Some("auth") { return Err("Authentication required.".into()); }
+            let key = self.crypto.peer_public_key().ok_or("Handshake required.")?;
+            let id = payload.get("clientId").and_then(Value::as_str).filter(|v| !v.is_empty() && v.len() <= 128).ok_or("Invalid grant.")?;
+            let token = payload.get("token").and_then(Value::as_str).filter(|v| v.starts_with("mnt_ext_") && v.len() <= 512).ok_or("Invalid proof.")?;
+            self.grant = Some(authenticate(key, id, token)?);
+            return self.crypto.encrypt(&json!({"type":"authenticated"})).map(Some);
+        }
+        if payload.get("type").and_then(Value::as_str) != Some("rpc") { return Err("Invalid remote frame.".into()); }
+        let request = payload.get("request").ok_or("Missing RPC request.")?;
+        let response = dispatch(self.grant.as_deref().ok_or("Authentication required.")?, request)?;
+        if serde_json::to_vec(&response).map_err(|_| "Invalid JSON.")?.len() > MAX_RPC_BYTES { return Err("Remote response too large.".into()); }
+        self.crypto.encrypt(&json!({"type":"rpc-result","response":response})).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod encrypted_tests {
+    use super::*;
+    use crate::pairing_crypto::{base64url_to_bytes, bytes_to_base64url, pairing_commitment, random_bytes, SecureChannel};
+
+    fn paired() -> (RemoteSession, SecureChannel, String) {
+        let server_identity = PairingIdentity::generate().unwrap();
+        let client_identity = PairingIdentity::generate().unwrap();
+        let client_public = client_identity.public_key_bytes();
+        let client_key = client_identity.public_key().unwrap();
+        let client_nonce: [u8;16] = random_bytes().unwrap();
+        let mut server = RemoteSession::new(&server_identity).unwrap();
+        let server_commit = server.hello().unwrap();
+        let mut deny = |_: &str, _: &str, _: &str| -> Result<String, String> { Err("denied".into()) };
+        let mut no_dispatch = |_: &str, _: &Value| -> Result<Value, String> { panic!("unexpected dispatch") };
+        let client_commit = json!({"type":"hello","phase":"commit","nonce":bytes_to_base64url(&pairing_commitment("mobile", &client_public, &client_nonce).unwrap())});
+        let reveal = server.receive(&client_commit, &mut deny, &mut no_dispatch).unwrap().unwrap();
+        let server_nonce = base64url_to_bytes(reveal["nonce"].as_str().unwrap()).unwrap();
+        let server_public = base64url_to_bytes(reveal["publicKey"].as_str().unwrap()).unwrap();
+        assert_eq!(server_commit["nonce"], bytes_to_base64url(&pairing_commitment("desktop", &server_public, &server_nonce).unwrap()));
+        let client_reveal = json!({"type":"hello","phase":"reveal","nonce":bytes_to_base64url(&client_nonce),"publicKey":client_key});
+        assert!(server.receive(&client_reveal, &mut deny, &mut no_dispatch).unwrap().is_none());
+        let mut secret = client_identity.derive_secret(&server_public).unwrap();
+        let channel = SecureChannel::new(&secret, &server_nonce, &client_nonce, false, 2).unwrap();
+        secret.fill(0);
+        (server, channel, client_key)
+    }
+
+    #[test]
+    fn authenticates_pinned_key_and_exchanges_encrypted_rpc() {
+        let (mut server, mut client, key) = paired();
+        let mut authenticate = |actual: &str, id: &str, token: &str| {
+            assert_eq!((actual,id,token), (key.as_str(), "grant", "mnt_ext_fixture"));
+            Ok("grant".to_string())
+        };
+        let mut dispatch = |grant: &str, request: &Value| { assert_eq!(grant,"grant"); Ok(request.clone()) };
+        let auth = client.seal(&json!({"type":"auth","clientId":"grant","token":"mnt_ext_fixture"})).unwrap();
+        let reply = server.receive(&auth, &mut authenticate, &mut dispatch).unwrap().unwrap();
+        assert_eq!(client.open(&reply).unwrap()["type"], "authenticated");
+        let request = client.seal(&json!({"type":"rpc","request":{"jsonrpc":"2.0","id":1,"method":"ping"}})).unwrap();
+        let reply = server.receive(&request, &mut authenticate, &mut dispatch).unwrap().unwrap();
+        assert_eq!(client.open(&reply).unwrap()["response"]["method"], "ping");
+        assert!(server.receive(&request, &mut authenticate, &mut dispatch).is_err());
+        assert!(server.receive(&request, &mut authenticate, &mut dispatch).is_err());
+    }
+
+    #[test]
+    fn rejected_grant_poisoned_session() {
+        let (mut server, mut client, _) = paired();
+        let frame = client.seal(&json!({"type":"auth","clientId":"grant","token":"mnt_ext_fixture"})).unwrap();
+        let mut auth = |_: &str, _: &str, _: &str| -> Result<String, String> { Err("denied".into()) };
+        let mut dispatch = |_: &str, _: &Value| -> Result<Value, String> { panic!("unexpected dispatch") };
+        assert!(server.receive(&frame, &mut auth, &mut dispatch).is_err());
+        assert!(server.receive(&frame, &mut auth, &mut dispatch).is_err());
+    }
+    #[test]
+    fn refuses_rpc_before_authentication() {
+        let (mut server, mut client, _) = paired();
+        let frame = client.seal(&json!({"type":"rpc","request":{}})).unwrap();
+        let mut auth = |_: &str, _: &str, _: &str| -> Result<String, String> { panic!("unexpected auth") };
+        let mut dispatch = |_: &str, _: &Value| -> Result<Value, String> { panic!("unexpected dispatch") };
+        assert!(server.receive(&frame, &mut auth, &mut dispatch).is_err());
+    }
+}
+
+/// Serve a single already-accepted direct connection. The caller owns listener
+/// opt-in, concurrency limits, shutdown, grant validation and audit accounting.
+/// No network bind or outbound connection occurs here.
+pub(crate) fn serve_direct<A, D>(stream: std::net::TcpStream, identity: &PairingIdentity, mut authenticate: A, mut dispatch: D) -> Result<(), String>
+where A: FnMut(&str, &str, &str) -> Result<String, String>,
+      D: FnMut(&str, &Value) -> Result<Value, String>,
+{
+    use std::time::Duration;
+    use tungstenite::{Message, protocol::WebSocketConfig};
+    let peer = stream.peer_addr().map_err(|_| "Peer unavailable.")?;
+    if !allowed_direct_peer(peer.ip()) { return Err("Direct peer address rejected.".into()); }
+    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let config = WebSocketConfig::default().max_message_size(Some(2 * 1024 * 1024)).max_frame_size(Some(2 * 1024 * 1024));
+    let callback = |request: &tungstenite::handshake::server::Request, response: tungstenite::handshake::server::Response| {
+        if request.uri().path() != "/mcp/direct" || request.headers().contains_key("origin") {
+            return Err(tungstenite::http::Response::builder().status(403).body(Some("Forbidden".into())).unwrap());
+        }
+        Ok(response)
+    };
+    let mut socket = tungstenite::accept_hdr_with_config(stream, callback, Some(config)).map_err(|_| "WebSocket handshake failed.")?;
+    let mut session = RemoteSession::new(identity)?;
+    let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    socket.send(Message::Text(session.hello()?.to_string().into())).map_err(|_| "Connection closed.")?;
+    loop {
+        if session.grant.is_none() {
+            let remaining = handshake_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return Err("Handshake deadline expired.".into()); }
+            socket.get_mut().set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        } else {
+            socket.get_mut().set_read_timeout(Some(Duration::from_secs(60))).map_err(|e| e.to_string())?;
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let frame: Value = serde_json::from_str(&text).map_err(|_| "Invalid frame.")?;
+                if let Some(reply) = session.receive(&frame, &mut authenticate, &mut dispatch)? {
+                    socket.send(Message::Text(reply.to_string().into())).map_err(|_| "Connection closed.")?;
+                }
+            }
+            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {},
+            Ok(Message::Close(_)) => { let _ = socket.close(None); return Ok(()); },
+            _ => return Err("Connection closed or invalid frame.".into()),
+        }
+    }
+}
+
+/// Client counterpart to CryptoSession's existing desktop-role handshake.
+/// A pinned server public key is mandatory before any credentials are sent.
+pub(crate) struct RemoteClient {
+    identity: PairingIdentity,
+    expected_server: String,
+    nonce: [u8; 16],
+    peer_commitment: Option<Vec<u8>>,
+    channel: Option<crate::pairing_crypto::SecureChannel>,
+    failed: bool,
+}
+impl RemoteClient {
+    pub(crate) fn new(identity: PairingIdentity, expected_server: String) -> Result<Self, String> {
+        if expected_server.is_empty() || expected_server.len() > 128 { return Err("Pinned server identity required.".into()); }
+        Ok(Self { identity, expected_server, nonce: crate::pairing_crypto::random_bytes()?, peer_commitment: None, channel: None, failed: false })
+    }
+    pub(crate) fn accept_commitment(&mut self, frame: &Value) -> Result<Value, String> {
+        use crate::pairing_crypto::{base64url_to_bytes, bytes_to_base64url, pairing_commitment};
+        if self.failed || self.peer_commitment.is_some() || frame["type"] != "hello" || frame["phase"] != "commit" { self.failed = true; return Err("Unexpected server commitment.".into()); }
+        let encoded = frame["nonce"].as_str().filter(|v| v.len() <= 64).ok_or("Invalid commitment.")?;
+        let commitment = base64url_to_bytes(encoded)?;
+        if commitment.len() != 32 { self.failed = true; return Err("Invalid commitment.".into()); }
+        self.peer_commitment = Some(commitment);
+        Ok(json!({"type":"hello","phase":"commit","nonce":bytes_to_base64url(&pairing_commitment("mobile", &self.identity.public_key_bytes(), &self.nonce)?)}))
+    }
+    pub(crate) fn accept_reveal(&mut self, frame: &Value) -> Result<Value, String> {
+        let result = self.accept_reveal_inner(frame);
+        if result.is_err() { self.failed = true; self.channel = None; }
+        result
+    }
+    fn accept_reveal_inner(&mut self, frame: &Value) -> Result<Value, String> {
+        use crate::pairing_crypto::{base64url_to_bytes, bytes_to_base64url, pairing_commitment, SecureChannel};
+        if self.failed || self.channel.is_some() || frame["type"] != "hello" || frame["phase"] != "reveal" { return Err("Unexpected server reveal.".into()); }
+        let public = frame["publicKey"].as_str().filter(|v| *v == self.expected_server).ok_or("Server identity does not match pin.")?;
+        let public_bytes = base64url_to_bytes(public)?;
+        let nonce = base64url_to_bytes(frame["nonce"].as_str().filter(|v| v.len() <= 64).ok_or("Invalid nonce.")?)?;
+        let commitment = self.peer_commitment.take().ok_or("Missing commitment.")?;
+        if nonce.len() != 16 || pairing_commitment("desktop", &public_bytes, &nonce)?.as_slice() != commitment.as_slice() { return Err("Server commitment mismatch.".into()); }
+        let mut secret = self.identity.derive_secret(&public_bytes)?;
+        let channel = SecureChannel::new(&secret, &nonce, &self.nonce, false, 2);
+        secret.fill(0);
+        self.channel = Some(channel?);
+        Ok(json!({"type":"hello","phase":"reveal","nonce":bytes_to_base64url(&self.nonce),"publicKey":self.identity.public_key()?}))
+    }
+    pub(crate) fn seal(&mut self, payload: &Value) -> Result<Value, String> {
+        if self.failed { return Err("Remote session closed.".into()); }
+        if serde_json::to_vec(payload).map_err(|_| "Invalid JSON.")?.len() > MAX_RPC_BYTES { return Err("Remote frame too large.".into()); }
+        self.channel.as_mut().ok_or("Handshake incomplete.")?.seal(payload)
+    }
+    pub(crate) fn open(&mut self, frame: &Value) -> Result<Value, String> {
+        if self.failed { return Err("Remote session closed.".into()); }
+        let result = self.channel.as_mut().ok_or("Handshake incomplete.")?.open(frame);
+        if result.is_err() { self.failed = true; self.channel = None; }
+        result
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+    use tungstenite::{client, Message};
+    fn read(socket: &mut tungstenite::WebSocket<std::net::TcpStream>) -> Value {
+        match socket.read().unwrap() { Message::Text(text) => serde_json::from_str(&text).unwrap(), other => panic!("unexpected {other:?}") }
+    }
+    fn send(socket: &mut tungstenite::WebSocket<std::net::TcpStream>, value: Value) { socket.send(Message::Text(value.to_string().into())).unwrap(); }
+    #[test]
+    fn direct_websocket_exchange_with_pinned_crypto() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_id = PairingIdentity::generate().unwrap();
+        let pin = server_id.public_key().unwrap();
+        let client_id = PairingIdentity::generate().unwrap();
+        let expected_client = client_id.public_key().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve_direct(stream, &server_id,
+                |key, id, token| if key == expected_client && id == "fixture" && token == "mnt_ext_fixture" { Ok("fixture".to_owned()) } else { Err("denied".into()) },
+                |_, req| Ok(req.clone()))
+        });
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let (mut socket, _) = client(format!("ws://{addr}/mcp/direct"), stream).unwrap();
+        let mut client = RemoteClient::new(client_id, pin).unwrap();
+        let commitment = client.accept_commitment(&read(&mut socket)).unwrap();
+        send(&mut socket, commitment);
+        let reveal = client.accept_reveal(&read(&mut socket)).unwrap();
+        send(&mut socket, reveal);
+        send(&mut socket, client.seal(&json!({"type":"auth","clientId":"fixture","token":"mnt_ext_fixture"})).unwrap());
+        assert_eq!(client.open(&read(&mut socket)).unwrap()["type"], "authenticated");
+        send(&mut socket, client.seal(&json!({"type":"rpc","request":{"method":"ping"}})).unwrap());
+        assert_eq!(client.open(&read(&mut socket)).unwrap()["response"]["method"], "ping");
+        socket.close(None).unwrap();
+        assert!(handle.join().unwrap().is_ok());
+    }
+    #[test]
+    fn rejects_wrong_server_pin() {
+        let id = PairingIdentity::generate().unwrap();
+        let mut server = RemoteSession::new(&id).unwrap();
+        let mut client = RemoteClient::new(PairingIdentity::generate().unwrap(), PairingIdentity::generate().unwrap().public_key().unwrap()).unwrap();
+        let commit = client.accept_commitment(&server.hello().unwrap()).unwrap();
+        let mut auth = |_: &str, _: &str, _: &str| -> Result<String,String> { panic!() };
+        let mut dispatch = |_: &str, _: &Value| -> Result<Value,String> { panic!() };
+        let reveal = server.receive(&commit, &mut auth, &mut dispatch).unwrap().unwrap();
+        assert!(client.accept_reveal(&reveal).is_err());
+        assert!(client.seal(&json!({"token":"mnt_ext_fixture"})).is_err());
+    }
+}
