@@ -74,6 +74,9 @@ mod external_mcp_owner;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_ops;
 #[cfg(feature = "experimental-gpui")]
+#[path = "../../desktop-gpui/src/pairing_crypto.rs"]
+mod pairing_crypto;
+#[cfg(feature = "experimental-gpui")]
 mod external_mcp_remote;
 mod interface_settings;
 pub mod custom_themes;
