@@ -1481,6 +1481,8 @@ impl BackendService {
                     .commands
                     .extend(LOCAL.iter().map(|name| name.to_string()));
                 capabilities.commands.extend(crate::neovim::COMMANDS.iter().map(|name| name.to_string()));
+                capabilities.commands.extend(crate::external_mcp_owner::COMMANDS.iter().map(|name| name.to_string()));
+                capabilities.commands.push("external_mcp_read_audit".to_owned());
                 capabilities.commands.sort();
                 capabilities.commands.dedup();
                 encode(capabilities)
