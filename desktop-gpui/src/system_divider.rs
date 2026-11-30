@@ -15,7 +15,7 @@ fn label(message: &Value) -> Option<String> {
         return None;
     }
     let text = message["text"].as_str()?;
-    if matches!(text, "Context Cleared" | "You cancelled this run.") {
+    if text == "Context Cleared" || crate::transcript_grouping::is_cancellation_title(text) {
         return Some(text.into());
     }
     if let Some(change) = text.strip_prefix("[Monitter settings change] ") {

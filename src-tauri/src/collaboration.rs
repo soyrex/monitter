@@ -924,6 +924,7 @@ impl Service {
                     .map(|instructions| format!("{instructions}\n\n{peer_context}"))
                     .unwrap_or(peer_context),
                 slash_command: None,
+                external_source: None,
             };
             data.accepted_turns
                 .insert(item.to_task_id.clone(), accepted.clone());
@@ -1026,6 +1027,14 @@ impl Service {
     }
 
     pub(crate) fn cancel_collaboration_children(&self, task_id: &str) {
+        self.cancel_collaboration_children_as(task_id, None);
+    }
+
+    pub(crate) fn cancel_collaboration_children_as(
+        &self,
+        task_id: &str,
+        source: Option<&crate::external_mcp_tasks::ExternalTaskSource>,
+    ) {
         let children = self
             .data
             .lock()
@@ -1033,13 +1042,17 @@ impl Service {
             .map(|data| collaboration_descendants(&data.snapshot, task_id))
             .unwrap_or_default();
         for child in children {
-            let _ = self.cancel_single_task(&child);
+            let _ = self.cancel_single_task_as(&child, source);
         }
-        let _ = self.mutate(None, |snapshot| {
+        let _ = self.with_external_task_source(source, |client| self.mutate(None, |snapshot| {
             let mut descendants: HashSet<String> = collaboration_descendants(snapshot, task_id).into_iter().collect();
             descendants.insert(task_id.to_string());
+            if let Some(client) = client {
+                descendants.retain(|id| crate::external_mcp_tasks::authorize_task(snapshot, client, id).is_ok());
+            }
             for item in &mut snapshot.collaborations {
-                if descendants.contains(&item.from_task_id) {
+                if descendants.contains(&item.from_task_id)
+                    && (client.is_none() || descendants.contains(&item.to_task_id)) {
                     if matches!(item.status.as_str(), "queued" | "running") {
                         item.status = "interrupted".into();
                         item.error = Some(
@@ -1051,7 +1064,7 @@ impl Service {
             }
             sync_collaboration_subagent_sessions(snapshot);
             Ok(())
-        });
+        }));
     }
 
     fn get_result_protocol(

@@ -383,6 +383,30 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
             json!({"task_id":{"type":"string"},"before_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}),
             vec!["task_id"],
         ),
+        "monitter_create_task" => (
+            json!({"project_id":{"type":"string"},"agent_id":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"},"sandbox":{"type":"string"},"cwd":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["project_id", "agent_id", "title", "request_id"],
+        ),
+        "monitter_send_task_message" => (
+            json!({"task_id":{"type":"string"},"text":{"type":"string"},"delivery_mode":{"type":"string","enum":["queue","steer"]},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "text", "request_id"],
+        ),
+        "monitter_cancel_task" => (
+            json!({"task_id":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "request_id"],
+        ),
+        "monitter_archive_task" => (
+            json!({"task_id":{"type":"string"},"archived":{"type":"boolean"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "archived", "request_id"],
+        ),
+        "monitter_orchestrator_configure" => (
+            json!({"project_id":{"type":"string"},"agent_id":{"type":"string"},"mandate":{"type":"string"},"interval_seconds":{"type":"integer","minimum":60,"maximum":86400},"max_cycles":{"type":"integer","minimum":1,"maximum":50},"model_id":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["project_id", "agent_id", "mandate", "request_id"],
+        ),
+        "monitter_orchestrator_control" => (
+            json!({"project_id":{"type":"string"},"action":{"type":"string","enum":["start","pause","run_now"]},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["project_id", "action", "request_id"],
+        ),
         "monitter_project_board_post" => (
             json!({"project_id":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
             vec!["project_id", "text", "request_id"],
@@ -488,7 +512,15 @@ pub(crate) fn handle_authenticated_with_wait(
         "monitter_orchestrator_get",
     ];
     let request_key = request.get("id").and_then(rpc_wait_key);
+    use crate::external_mcp_ops::TASK_MUTATIONS;
     let mut available = READS.to_vec();
+    available.extend_from_slice(TASK_MUTATIONS);
+    let mut journaled = vec![
+        "monitter_project_board_post",
+        "monitter_project_ideas_add",
+        "monitter_project_ideas_update",
+    ];
+    journaled.extend_from_slice(TASK_MUTATIONS);
     if supports_wait {
         available.push("monitter_wait_for_task");
     }
@@ -496,11 +528,7 @@ pub(crate) fn handle_authenticated_with_wait(
         &grants,
         version,
         &available,
-        &[
-            "monitter_project_board_post",
-            "monitter_project_ideas_add",
-            "monitter_project_ideas_update",
-        ],
+        &journaled,
         request,
         |name, args| {
             if name == "monitter_wait_for_task" {
@@ -518,12 +546,7 @@ pub(crate) fn handle_authenticated_with_wait(
                 )
                 .map_err(DispatchError::Domain);
             }
-            if !matches!(
-                name,
-                "monitter_project_board_post"
-                    | "monitter_project_ideas_add"
-                    | "monitter_project_ideas_update"
-            ) {
+            if !journaled.contains(&name) {
                 return crate::external_mcp_ops::external_mcp_dispatch(
                     service, &client, name, args,
                 )
@@ -555,8 +578,27 @@ fn dispatch_journaled(
     name: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, DispatchError> {
+    use crate::external_mcp_ops::{
+        dispatch_task_mutation, validate_task_mutation_scope, TASK_MUTATIONS,
+    };
     use crate::external_mcp_store::ReplayDecision;
     use serde_json::json;
+    let task_mutation = TASK_MUTATIONS.contains(&name);
+    if task_mutation {
+        let schema = input_schema(name)
+            .ok_or_else(|| DispatchError::Invalid("Unknown task operation".into()))?;
+        let allowed = schema["properties"]
+            .as_object()
+            .expect("properties are declared");
+        if args
+            .as_object()
+            .is_some_and(|args| args.keys().any(|key| !allowed.contains_key(key)))
+        {
+            return Err(DispatchError::Invalid(
+                "Unexpected task operation argument".into(),
+            ));
+        }
+    }
     let request = args
         .get("request_id")
         .and_then(serde_json::Value::as_str)
@@ -580,6 +622,31 @@ fn dispatch_journaled(
             ))
         }
         ReplayDecision::Replay(value) => {
+            if task_mutation {
+                service
+                    .external_mcp_store
+                    .with_active_client(&client.id, crate::model::now(), |current| {
+                        if !current.matches_token_hash(&client.token_hash) {
+                            return Err("External MCP credential changed before admission.".into());
+                        }
+                        validate_task_mutation_scope(service, current, name, &args)?;
+                        if name == "monitter_create_task" {
+                            if let Some(task_id) = value
+                                .pointer("/ok/task/id")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                let data = service.committed_data()?;
+                                crate::external_mcp_tasks::authorize_task(
+                                    &data.snapshot,
+                                    current,
+                                    task_id,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(DispatchError::Domain)?;
+            }
             if let Some(message) = value.get("error").and_then(serde_json::Value::as_str) {
                 return Err(DispatchError::Domain(message.to_owned()));
             }
@@ -597,12 +664,17 @@ fn dispatch_journaled(
     // Serialize the side-effect admission against owner revocation and grant
     // changes; the bounded closure does not re-enter this store or do I/O over
     // the network. The operation itself rechecks its current project scope.
-    let result =
+    let result = if task_mutation {
+        // These paths acquire the grant in the state writer or orchestrator
+        // admission transaction. Model discovery and native writes run outside it.
+        dispatch_task_mutation(service, client, name, &args)
+    } else {
         service
             .external_mcp_store
             .with_active_client(&client.id, crate::model::now(), |current| {
                 crate::external_mcp_ops::external_mcp_dispatch(service, current, name, args)
-            });
+            })
+    };
     let receipt = match &result {
         Ok(value) => json!({"ok":value}),
         Err(message) => json!({"error":message}),

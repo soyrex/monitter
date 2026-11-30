@@ -1,16 +1,10 @@
 //! Narrow projections for external MCP. The caller must authenticate the current
 //! grant on every call; a previously authenticated client is not a lease.
-use crate::external_mcp_store::{ExternalMcpClient, ExternalMcpPreset, ProjectScope};
+use crate::external_mcp_store::{ExternalMcpClient, ExternalMcpPreset};
+use crate::external_mcp_tasks::{self, project_allowed, ExternalTaskSource};
 use crate::model::{Snapshot, Task};
 use crate::Service;
 use serde_json::{json, Value};
-
-fn project_allowed(client: &ExternalMcpClient, id: &str) -> bool {
-    match &client.project_scope {
-        ProjectScope::AllProjects => true,
-        ProjectScope::AllowList { project_ids } => project_ids.iter().any(|p| p == id),
-    }
-}
 
 fn project<'a>(
     snapshot: &'a Snapshot,
@@ -71,6 +65,198 @@ fn require_runner(client: &ExternalMcpClient) -> Result<(), String> {
         Err("Task runner capability required.".into())
     } else {
         Ok(())
+    }
+}
+
+pub(crate) const TASK_MUTATIONS: &[&str] = &[
+    "monitter_create_task",
+    "monitter_send_task_message",
+    "monitter_cancel_task",
+    "monitter_archive_task",
+    "monitter_orchestrator_configure",
+    "monitter_orchestrator_control",
+];
+
+fn optional_string<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    args.get(name).map(|_| required(args, name)).transpose()
+}
+
+pub(crate) fn validate_task_mutation_scope(
+    service: &Service,
+    client: &ExternalMcpClient,
+    tool: &str,
+    args: &Value,
+) -> Result<(), String> {
+    require_runner(client)?;
+    if tool.starts_with("monitter_orchestrator_")
+        && client.preset != ExternalMcpPreset::Orchestrator
+    {
+        return Err("Orchestrator capability required.".into());
+    }
+    let data = service.committed_data()?;
+    match tool {
+        "monitter_create_task"
+        | "monitter_orchestrator_configure"
+        | "monitter_orchestrator_control" => external_mcp_tasks::authorize_project(
+            &data.snapshot,
+            client,
+            required(args, "project_id")?,
+        ),
+        _ => external_mcp_tasks::authorize_task(&data.snapshot, client, required(args, "task_id")?)
+            .map(|_| ()),
+    }
+}
+
+pub(crate) fn dispatch_task_mutation(
+    service: &std::sync::Arc<Service>,
+    client: &ExternalMcpClient,
+    tool: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    use crate::model::{CreateTaskInput, ModelSettings};
+    use crate::project_orchestrator::{ProjectOrchestratorAction, ProjectOrchestratorInput};
+    let source =
+        ExternalTaskSource::authenticated(client, tool.starts_with("monitter_orchestrator_"));
+    match tool {
+        "monitter_create_task" => {
+            let model = optional_string(args, "model")?;
+            let reasoning_effort = optional_string(args, "reasoning_effort")?;
+            if model.is_none() && reasoning_effort.is_some() {
+                return Err("Choose a model before setting reasoning effort.".into());
+            }
+            let prompt = optional_string(args, "prompt")?;
+            if prompt.is_some_and(|prompt| prompt.trim().is_empty()) {
+                return Err("Message cannot be empty.".into());
+            }
+            let task = service.create_task_with_source(
+                CreateTaskInput {
+                    agent_id: required(args, "agent_id")?.into(),
+                    title: required(args, "title")?.into(),
+                    native_session_id: None,
+                    parent_task_id: None,
+                    channel_id: None,
+                    project_id: Some(required(args, "project_id")?.into()),
+                    cwd: optional_string(args, "cwd")?.map(str::to_owned),
+                    model_settings: model.map(|model| ModelSettings {
+                        model: model.into(),
+                        reasoning_effort: reasoning_effort.map(str::to_owned),
+                        fast_mode: None,
+                    }),
+                    sandbox: optional_string(args, "sandbox")?.map(str::to_owned),
+                },
+                Some(&source),
+            )?;
+            let mut result = json!({"idempotent_replay":false,"task":task_summary(&service.committed_data()?.snapshot, &task)});
+            if let Some(prompt) = prompt {
+                match service.accept_send_with_source(
+                    task.id.clone(),
+                    prompt.into(),
+                    vec![],
+                    None,
+                    Some("queue"),
+                    None,
+                    None,
+                    Some(source),
+                ) {
+                    Ok((accepted, _)) => {
+                        result["task"]["status"] = json!("running");
+                        service.launch_accepted(task.id, accepted);
+                    }
+                    Err(error) => result["launch_error"] = json!(error),
+                }
+            }
+            Ok(result)
+        }
+        "monitter_send_task_message" => {
+            let task_id = required(args, "task_id")?;
+            let mode = optional_string(args, "delivery_mode")?;
+            if !matches!(mode, None | Some("queue" | "steer")) {
+                return Err("delivery_mode must be queue or steer.".into());
+            }
+            let (accepted, status) = service.accept_send_with_source(
+                task_id.into(),
+                required(args, "text")?.into(),
+                vec![],
+                None,
+                mode,
+                None,
+                None,
+                Some(source),
+            )?;
+            let data = service.committed_data()?;
+            let task_status = data
+                .snapshot
+                .tasks
+                .iter()
+                .find(|task| task.id == task_id)
+                .map(|task| task.status.as_str())
+                .ok_or("Task was not found.")?;
+            let result =
+                json!({"idempotent_replay":false,"status":status,"task_status":task_status});
+            service.launch_accepted(task_id.into(), accepted);
+            Ok(result)
+        }
+        "monitter_cancel_task" | "monitter_archive_task" => {
+            let task_id = required(args, "task_id")?;
+            if tool == "monitter_cancel_task" {
+                service.cancel_single_task_as(task_id, Some(&source))?;
+                service.cancel_collaboration_children_as(task_id, Some(&source));
+                Ok(json!({"idempotent_replay":false,"task_id":task_id,"status":"interrupted"}))
+            } else {
+                let archived = args
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .ok_or("archived is required.")?;
+                service.set_task_archived_as(task_id, archived, Some(&source))?;
+                Ok(json!({"idempotent_replay":false,"task_id":task_id,"archived":archived}))
+            }
+        }
+        "monitter_orchestrator_configure" => {
+            let mut input = args.clone();
+            let props = input
+                .as_object_mut()
+                .ok_or("Arguments must be an object.")?;
+            for (from, to) in [
+                ("project_id", "projectId"),
+                ("agent_id", "agentId"),
+                ("interval_seconds", "intervalSeconds"),
+                ("max_cycles", "maxCycles"),
+                ("model_id", "modelId"),
+            ] {
+                if let Some(value) = props.remove(from) {
+                    props.insert(to.into(), value);
+                } else if let Some(value) = match from {
+                    "max_cycles" => Some(json!(10)),
+                    "interval_seconds" => Some(json!(300)),
+                    _ => None,
+                } {
+                    props.insert(to.into(), value);
+                }
+            }
+            let input: ProjectOrchestratorInput =
+                serde_json::from_value(input).map_err(|_| "Invalid orchestrator configuration.")?;
+            let row = service.project_orchestrator_configure_as(input, Some(&source))?;
+            Ok(
+                json!({"idempotent_replay":false,"orchestrator":row,"attribution":row.external_attribution()}),
+            )
+        }
+        "monitter_orchestrator_control" => {
+            let action = match required(args, "action")? {
+                "start" => ProjectOrchestratorAction::Start,
+                "run_now" => ProjectOrchestratorAction::RunNow,
+                "pause" => ProjectOrchestratorAction::Pause,
+                _ => return Err("Invalid orchestrator action.".into()),
+            };
+            let row = service.project_orchestrator_control_as(
+                required(args, "project_id")?,
+                action,
+                Some(&source),
+            )?;
+            Ok(
+                json!({"idempotent_replay":false,"orchestrator":row,"attribution":row.external_attribution()}),
+            )
+        }
+        _ => Err("Task operation unavailable.".into()),
     }
 }
 
@@ -307,6 +493,12 @@ pub(crate) fn dispatch_read(
                 .take(20)
                 .map(|e| json!({"id":e.id,"kind":e.kind,"title":e.title,"createdAt":e.created_at}))
                 .collect();
+            let attribution = snapshot
+                .events
+                .iter()
+                .rev()
+                .find(|event| event.task_id == id && event.kind == "external_mcp")
+                .map(|event| json!({"title":event.title,"createdAt":event.created_at}));
             let queued: Vec<_> = snapshot
                 .queued_messages
                 .iter()
@@ -323,7 +515,7 @@ pub(crate) fn dispatch_read(
                     .max_by_key(|p| p.updated_at))
             };
             Ok(
-                json!({"task":task_summary(&snapshot, task),"pendingApprovals":approvals,"pendingInputs":inputs,"recentEvents":events,"queuedMessages":queued,"workPlan":plan}),
+                json!({"task":task_summary(&snapshot, task),"pendingApprovals":approvals,"pendingInputs":inputs,"recentEvents":events,"queuedMessages":queued,"workPlan":plan,"externalMcpAttribution":attribution}),
             )
         }
         "monitter_project_board_post" => {
@@ -578,7 +770,10 @@ pub(crate) fn dispatch_read(
             }
             let id = required(args, "project_id")?;
             project(&snapshot, client, id)?;
-            Ok(json!({"orchestrator": service.project_orchestrator_get(id)?}))
+            let row = service.project_orchestrator_get(id)?;
+            Ok(
+                json!({"orchestrator":row,"attribution":row.as_ref().and_then(|row| row.external_attribution())}),
+            )
         }
         "monitter_build_queue_list" => {
             require_runner(client)?;

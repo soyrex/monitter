@@ -47,6 +47,11 @@ pub struct ExternalMcpClient {
     pub last_transport: Option<String>,
     pub expires_at: Option<i64>,
 }
+impl ExternalMcpClient {
+    pub(crate) fn matches_token_hash(&self, hash: &str) -> bool {
+        equal_hash(&self.token_hash, hash)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalMcpSettings {

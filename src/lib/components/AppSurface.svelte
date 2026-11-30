@@ -168,7 +168,7 @@
   import Markdown from "$lib/components/Markdown.svelte";
   import CommandPalette from "$lib/components/CommandPalette.svelte";
   import { activeComputerTools } from "$lib/activity";
-  import { groupConversationActivity, isNativeMessageTransportArtifact, withAcpFinalAnswers } from '$lib/activity-grouping';
+  import { groupConversationActivity, isCancellationEvent, isNativeMessageTransportArtifact, withAcpFinalAnswers } from '$lib/activity-grouping';
   import { projectBoardChannels, projectBoardId } from '$lib/project-board-channels';
   import UnifiedSubagentVisor from '$lib/components/UnifiedSubagentVisor.svelte';
   import UnifiedSubagentSidebar from '$lib/components/UnifiedSubagentSidebar.svelte';
@@ -5927,7 +5927,7 @@
           agent={selectedAgent}
           {snapshot}
           {conversationItems}
-          turnBoundaryEvents={visibleEvents.filter(event => event.kind === 'status' && ['turn.started', 'turn.completed', 'turn.failed', 'You cancelled this run.'].includes(event.title))}
+          turnBoundaryEvents={visibleEvents.filter(event => event.kind === 'status' && (['turn.started', 'turn.completed', 'turn.failed'].includes(event.title) || isCancellationEvent(event)))}
           optimisticMessages={taskOptimisticMessages}
           steeringMessages={taskSteeringMessages}
           {confirmedDeliveryIds}

@@ -668,6 +668,7 @@ fn delete_agent_default_archives_tasks_and_preserves_agent_and_llm_reference() {
                 error: None,
                 sender_agent_id: None,
                 origin: None,
+                external_mcp_client_id: None,
             });
             snapshot.approval_requests.push(crate::model::ApprovalRequest {
                 id: "approval-1".into(),
