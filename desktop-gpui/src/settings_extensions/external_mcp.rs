@@ -8,6 +8,7 @@ pub(super) struct ExternalState {
     error: Option<String>,
     token: Option<String>,
     draft: Option<Value>,
+    draft_revision: String,
     name: Entity<InputState>,
     projects: Entity<TextareaState>,
     agents: Entity<TextareaState>,
@@ -26,6 +27,7 @@ impl ExternalState {
             error: None,
             token: None,
             draft: None,
+            draft_revision: String::new(),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Client name")),
             projects: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("One project ID per line")),
@@ -147,6 +149,7 @@ impl ExtensionsPane {
             window,
             cx,
         );
+        self.external.draft_revision = self.ext_revision();
         self.external.draft = Some(client);
         self.external.token = None;
         cx.notify();
@@ -196,13 +199,13 @@ impl ExtensionsPane {
         if id.is_empty() {
             self.ext_call(
                 "external_mcp_create_client",
-                json!({"expectedRevision":self.ext_revision(),"input":draft}),
+                json!({"expectedRevision":self.external.draft_revision,"input":draft}),
                 cx,
             );
         } else {
             self.ext_call(
                 "external_mcp_update_client",
-                json!({"expectedRevision":self.ext_revision(),"clientId":id,"patch":draft}),
+                json!({"expectedRevision":self.external.draft_revision,"clientId":id,"patch":draft}),
                 cx,
             );
         }
