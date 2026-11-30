@@ -597,8 +597,14 @@ impl LoopbackServer {
                                         project_id: None,
                                         task_id: None,
                                         request_id: None,
-                                        outcome: if outcome.is_ok() { "handled" } else { "error" }
-                                            .into(),
+                                        outcome: match &outcome {
+                                            Ok(Some(response))
+                                                if response.get("error").is_some()
+                                                    || response.pointer("/result/isError")
+                                                        == Some(&Value::Bool(true)) => "error",
+                                            Ok(_) => "handled",
+                                            Err(_) => "error",
+                                        }.into(),
                                         duration_ms: started
                                             .elapsed()
                                             .as_millis()
