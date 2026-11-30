@@ -33,7 +33,7 @@ fn merge(base: &mut Value, patch: &Value, allowed: &[&str]) -> Result<(), String
 }
 fn valid_ssh_hint(hint: &str) -> bool {
     !hint.is_empty()
-        && hint.len() <= 253
+        && hint.len() <= 128
         && !hint.starts_with('-')
         && hint
             .bytes()
