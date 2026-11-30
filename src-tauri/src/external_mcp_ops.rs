@@ -66,6 +66,17 @@ fn require_runner(client: &ExternalMcpClient) -> Result<(), String> {
     }
 }
 
+/// Gateway entry point. Authentication and global pause are checked by the
+/// gateway immediately before dispatch; unsupported operations fail closed.
+pub(crate) fn external_mcp_dispatch(
+    service: &std::sync::Arc<Service>,
+    client: &ExternalMcpClient,
+    tool: &str,
+    args: Value,
+) -> Result<Value, String> {
+    dispatch_read(service.as_ref(), client, tool, &args)
+}
+
 /// Read-only operations only. Unsupported calls return an error rather than
 /// accidentally falling through to a privileged service method.
 pub(crate) fn dispatch_read(
