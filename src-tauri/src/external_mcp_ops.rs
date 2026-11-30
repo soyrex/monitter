@@ -133,6 +133,40 @@ pub(crate) fn dispatch_read(
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             Ok(json!({"tasks":tasks.into_iter().take(n).map(task_summary).collect::<Vec<_>>() }))
         }
+        "monitter_get_task_messages" => {
+            let id = required(args, "task_id")?;
+            if !snapshot
+                .tasks
+                .iter()
+                .any(|t| t.id == id && visible_task(&snapshot, client, t))
+            {
+                return Err("Task not found or not permitted.".into());
+            }
+            let n = limit(args, 30, 100)?;
+            let before = args
+                .get("before_id")
+                .map(|v| v.as_str().ok_or("Invalid before_id."))
+                .transpose()?;
+            let page = service.task_messages(id, before, Some(n as u32))?;
+            // The database lookup runs separately from the snapshot. Fail
+            // closed if the task was removed, made internal, or moved out of
+            // scope while the lookup was in progress.
+            let current = service.snapshot()?;
+            if !current
+                .tasks
+                .iter()
+                .any(|t| t.id == id && visible_task(&current, client, t))
+            {
+                return Err("Task not found or not permitted.".into());
+            }
+            let messages: Vec<_> = page.messages.iter().map(|m| {
+                let bounded: String = m.text.chars().take(2000).collect();
+                json!({"id":m.id,"role":m.role,"text":bounded,"truncated":m.text.chars().count() > 2000,"createdAt":m.created_at})
+            }).collect();
+            Ok(
+                json!({"messages":messages,"hasMore":page.next_before_id.is_some(),"nextBeforeId":page.next_before_id,"revision":page.revision}),
+            )
+        }
         "monitter_get_task" => {
             let id = required(args, "task_id")?;
             let task = snapshot
