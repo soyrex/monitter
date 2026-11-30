@@ -502,6 +502,42 @@ mod tests {
         assert!(!visible_task(&snapshot, &c, &task));
     }
     #[test]
+    fn readonly_overview_does_not_expose_coordination_content() {
+        let dir =
+            std::env::temp_dir().join(format!("monitter-ext-overview-{}", crate::model::id()));
+        let service = Service::open(None, dir).unwrap();
+        service
+            .mutate(None, |s| {
+                s.projects.push(
+                    serde_json::from_value(json!({"id":"p", "name":"P", "description":""}))
+                        .unwrap(),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let c = client(ProjectScope::AllowList {
+            project_ids: vec!["p".into()],
+        });
+        let response = external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_get_project_overview",
+            json!({"project_id":"p"}),
+        )
+        .unwrap();
+        assert!(response["recentBoardNotes"].is_null());
+        assert!(response["ideasSummary"].is_null());
+        assert!(response["workPlans"].is_null());
+        assert!(response["buildQueue"].is_null());
+        assert!(external_mcp_dispatch(
+            &service,
+            &c,
+            "monitter_get_project_overview",
+            json!({"project_id":"other"})
+        )
+        .is_err());
+    }
+    #[test]
     fn board_replay_is_durable_scoped_and_attributed() {
         let dir = std::env::temp_dir().join(format!("monitter-ext-ops-{}", crate::model::id()));
         let service = Service::open(None, dir).unwrap();
