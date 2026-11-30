@@ -68,6 +68,8 @@ mod external_mcp_limits;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_wait;
 #[cfg(feature = "experimental-gpui")]
+mod external_mcp_disconnect;
+#[cfg(feature = "experimental-gpui")]
 mod external_mcp_loopback;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_store;
