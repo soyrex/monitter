@@ -119,7 +119,7 @@ pub(crate) fn dispatch_read(
                 let input = a.input.as_ref()?;
                 if input.kind != "questions" { return None; }
                 let secret = input.questions.iter().any(|q| q.is_secret);
-                Some(json!({"id":a.id,"taskId":a.task_id,"createdAt":a.created_at,"requiresOwner":secret,"questions":if secret { json!(null) } else { json!(input.questions) }}))
+                Some(json!({"id":a.id,"taskId":a.task_id,"createdAt":a.created_at,"requiresOwner":true,"questions":if secret { json!(null) } else { json!(input.questions) }}))
             }).collect();
             let plans: Vec<_> = snapshot
                 .work_plans
@@ -231,7 +231,7 @@ pub(crate) fn dispatch_read(
                 match a.input.as_ref() {
                     Some(input) if input.kind == "questions" => {
                         let secret = input.questions.iter().any(|q| q.is_secret);
-                        json!({"id":a.id,"taskId":a.task_id,"kind":"questions","createdAt":a.created_at,"requiresOwner":secret,"questions":if secret { json!(null) } else { json!(input.questions) }})
+                        json!({"id":a.id,"taskId":a.task_id,"kind":"questions","createdAt":a.created_at,"requiresOwner":true,"questions":if secret { json!(null) } else { json!(input.questions) }})
                     },
                     Some(_) => json!({"id":a.id,"taskId":a.task_id,"kind":"input","createdAt":a.created_at,"requiresOwner":true}),
                     None => json!({"id":a.id,"taskId":a.task_id,"kind":"approval","tool":a.tool,"summary":a.summary,"createdAt":a.created_at}),
@@ -287,7 +287,7 @@ pub(crate) fn dispatch_read(
                 let input = a.input.as_ref()?;
                 if input.kind != "questions" { return None; }
                 let secret = input.questions.iter().any(|q| q.is_secret);
-                Some(json!({"id":a.id,"requiresOwner":secret,"questions":if secret { json!(null) } else { json!(input.questions) }}))
+                Some(json!({"id":a.id,"requiresOwner":true,"questions":if secret { json!(null) } else { json!(input.questions) }}))
             }).collect();
             let events: Vec<_> = snapshot
                 .events
