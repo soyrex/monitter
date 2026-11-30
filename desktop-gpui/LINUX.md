@@ -81,6 +81,11 @@ terminal for diagnostics, start it before the GUI:
 .cargo-target/gpui/debug/monitter-gpui-server
 ```
 
+The build also produces `monitter-mcp` next to the desktop and server binaries.
+External MCP transport activation is currently disabled while its lifecycle and
+security acceptance work is incomplete; the bridge is available for disposable
+development fixtures only.
+
 Ctrl+C gracefully shuts down that foreground server. `dev:gpui` writes GUI output
 under `artifacts/gpui/debug/preview.stdout.log` and `preview.stderr.log`. For a
 foreground GUI run, execute `.cargo-target/gpui/debug/monitter-gpui-desktop` directly.

@@ -46,6 +46,7 @@ const targetDir = process.env.CARGO_TARGET_DIR
   : defaultTarget;
 const binary = join(targetDir, profile, 'monitter-gpui-desktop');
 const serverBinary = join(targetDir, profile, 'monitter-gpui-server');
+const mcpBinary = join(targetDir, profile, 'monitter-mcp');
 const manifest = join(root, 'desktop-gpui', 'Cargo.toml');
 const icon = join(root, 'src-tauri', 'icons', 'icon.icns');
 const version = '0.1.0';
@@ -80,6 +81,7 @@ if (cargoStatus !== 0) throw new Error(`GPUI cargo build failed with exit status
 
 if (!existsSync(binary)) throw new Error(`Cargo succeeded but the GPUI executable is missing: ${binary}`);
 if (!existsSync(serverBinary)) throw new Error(`Cargo succeeded but the GPUI server is missing: ${serverBinary}`);
+if (!existsSync(mcpBinary)) throw new Error(`Cargo succeeded but the MCP bridge is missing: ${mcpBinary}`);
 if (process.platform === 'linux') {
   const webBuild = join(root, 'build');
   if (existsSync(join(webBuild, 'index.html'))) {
@@ -89,7 +91,7 @@ if (process.platform === 'linux') {
   }
   const artifacts = join(root, 'artifacts', 'gpui', profile);
   mkdirSync(artifacts, { recursive: true });
-  writeFileSync(join(artifacts, 'latest.json'), `${JSON.stringify({ app: binary, serverApp: serverBinary, browserHelper: join(targetDir, profile, 'monitter-native-browser'), trayHelper: join(targetDir, profile, 'monitter-tray'), profile, platform: 'linux', visualExport, performanceProfiling, sourceCommit, sourceDirty, builtAt: new Date().toISOString() }, null, 2)}\n`);
+  writeFileSync(join(artifacts, 'latest.json'), `${JSON.stringify({ app: binary, serverApp: serverBinary, mcpBridge: mcpBinary, browserHelper: join(targetDir, profile, 'monitter-native-browser'), trayHelper: join(targetDir, profile, 'monitter-tray'), profile, platform: 'linux', visualExport, performanceProfiling, sourceCommit, sourceDirty, builtAt: new Date().toISOString() }, null, 2)}\n`);
   console.log(`Built Linux GUI: ${binary}`);
   console.log(`Built independent Linux backend: ${serverBinary}`);
   process.exit(0);
@@ -128,6 +130,7 @@ const resources = join(contents, 'Resources');
 mkdirSync(executableDir, { recursive: true });
 mkdirSync(resources, { recursive: true });
 copyFileSync(binary, join(executableDir, 'monitter-gpui-desktop'));
+copyFileSync(mcpBinary, join(executableDir, 'monitter-mcp'));
 if (voiceSupported) {
   copyFileSync(voiceHelper, join(executableDir, 'monitter-native-voice'));
   // Bundle.module resolves either app resources or the executable directory.
@@ -195,6 +198,7 @@ const serverContents = join(serverApp, 'Contents');
 mkdirSync(join(serverContents, 'MacOS'), { recursive: true });
 mkdirSync(join(serverContents, 'Resources'), { recursive: true });
 copyFileSync(serverBinary, join(serverContents, 'MacOS', 'monitter-gpui-server'));
+copyFileSync(mcpBinary, join(serverContents, 'MacOS', 'monitter-mcp'));
 copyFileSync(icon, join(serverContents, 'Resources', 'AppIcon.icns'));
 if (lanAssets) cpSync(realpathSync(lanWeb), join(serverContents, 'Resources', 'lan-web'), { recursive: true });
 writeFileSync(join(serverContents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
