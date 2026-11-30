@@ -6104,7 +6104,7 @@ impl Service {
                     external_mcp_tasks::authorize_agent(&data.snapshot, client, &input.agent_id, input.sandbox.as_deref())?;
                     external_mcp_tasks::authorize_quota(&data.snapshot, client, None)?;
                 }
-                let task = create_task_in_data_with_cwd(data, input, client.is_some())?;
+                let task = create_task_in_data(data, input)?;
                 if let Some(client) = client {
                     external_mcp_tasks::record_action(&mut data.snapshot, &task.id, client, "Task created");
                 }
@@ -6150,8 +6150,14 @@ impl Service {
                     .find(|host| host.id == agent.host_id)
                     .cloned()
                     .ok_or("Agent host was not found.")?;
+                let has_saved_workspace = source.is_some() && input.project_id.as_deref().is_some_and(|id| {
+                    data.snapshot.projects.iter().any(|project| {
+                        project.id == id && project.workspaces.iter().any(|workspace| workspace.host_id == agent.host_id)
+                    })
+                });
+                let requested_cwd = input.cwd.as_deref().filter(|cwd| !has_saved_workspace && !cwd.trim().is_empty());
                 let cwd =
-                    if let Some(cwd) = input.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty()) {
+                    if let Some(cwd) = requested_cwd {
                         cwd.to_string()
                     } else if let Some(project_id) = input.project_id.as_deref() {
                         let project = data
@@ -8518,14 +8524,6 @@ fn is_model_settings_change_message(message: &Message) -> bool {
 }
 
 fn create_task_in_data(data: &mut ServiceData, input: CreateTaskInput) -> Result<Task, String> {
-    create_task_in_data_with_cwd(data, input, false)
-}
-
-fn create_task_in_data_with_cwd(
-    data: &mut ServiceData,
-    input: CreateTaskInput,
-    prefer_explicit_cwd: bool,
-) -> Result<Task, String> {
     let state = &mut data.snapshot;
     if input.title.trim().is_empty() {
         return Err("Task title is required.".into());
@@ -8575,13 +8573,13 @@ fn create_task_in_data_with_cwd(
         })
         .transpose()?;
     let mut task = task_from_agent(&agent, &input);
-    let explicit_cwd = prefer_explicit_cwd && input.cwd.as_ref().is_some_and(|cwd| !cwd.trim().is_empty());
-    if !explicit_cwd {
-        if let Some(workspace) = project.as_ref().and_then(|project| {
-            project.workspaces.iter().find(|workspace| workspace.host_id == agent.host_id)
-        }) {
-            task.cwd = workspace.cwd.clone();
-        }
+    if let Some(workspace) = project.as_ref().and_then(|project| {
+        project
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.host_id == agent.host_id)
+    }) {
+        task.cwd = workspace.cwd.clone();
     }
     if task.cwd.trim().is_empty() {
         task.cwd = host.default_cwd.clone();
