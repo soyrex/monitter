@@ -566,3 +566,134 @@ impl<S: std::io::Read + std::io::Write> DirectClient<S> {
         self.send_json(&frame)
     }
 }
+
+/// Register a private invitation, or renew a saved locator. The caller must
+/// persist a fresh random management token before the first attempt. This does
+/// not enable a listener or grant access; a PIN is only a public locator.
+pub(crate) fn register_private_invitation(relay: &str, room: &str, identity: &PairingIdentity, management_token: &str, saved_pin: Option<&str>) -> Result<String, String> {
+    use std::io::Read;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let token_bytes = URL_SAFE_NO_PAD.decode(management_token).map_err(|_| "Invalid management token.")?;
+    if token_bytes.len() != 32 || URL_SAFE_NO_PAD.encode(token_bytes) != management_token { return Err("Invalid management token.".into()); }
+    if saved_pin.is_some_and(|p| p.len() != 9 || !p.bytes().all(|b| b.is_ascii_digit())) { return Err("Invalid pairing PIN.".into()); }
+    let invitation = private_invitation(relay, room, identity)?;
+    let mut endpoint = url::Url::parse(relay).map_err(|_| "Invalid relay URL.")?;
+    let scheme = if endpoint.scheme() == "wss" { "https" } else { "http" };
+    endpoint.set_scheme(scheme).map_err(|_| "Invalid registry URL.")?;
+    endpoint.set_path(&saved_pin.map(|p| format!("/pairing/{p}")).unwrap_or_else(|| "/pairing".into()));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder().connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Registry client unavailable.")?;
+    let request = if saved_pin.is_some() { client.put(endpoint).json(&json!({"invitation":invitation})) } else { client.post(endpoint).json(&json!({"invitation":invitation,"persistent":true})) };
+    let response = request.bearer_auth(management_token).send().map_err(|_| "Pairing registry unavailable.")?;
+    if !response.status().is_success() { return Err("Pairing registry rejected request.".into()); }
+    let mut bytes = Vec::new();
+    response.take(4097).read_to_end(&mut bytes).map_err(|_| "Invalid registry response.")?;
+    if bytes.len() > 4096 { return Err("Registry response too large.".into()); }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid registry response.")?;
+    let code = body["code"].as_str().filter(|p| p.len() == 9 && p.bytes().all(|b| b.is_ascii_digit())).ok_or("Invalid pairing PIN.")?;
+    if body["persistent"] != true || body.get("expiresAt") != Some(&Value::Null) || body["revocationToken"] != management_token || saved_pin.is_some_and(|p| p != code) {
+        return Err("Registry did not confirm the saved pairing.".into());
+    }
+    Ok(code.to_owned())
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    #[test]
+    fn registers_only_public_invitation_against_loopback_fixture() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0); bytes.extend_from_slice(&chunk[..n]);
+                let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                let headers = String::from_utf8_lossy(&bytes[..i]);
+                let length: usize = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(|v|v.parse().unwrap())).unwrap();
+                if bytes.len() < i + 4 + length { continue }
+                assert!(headers.starts_with("POST /pairing HTTP/1.1"));
+                let body: Value = serde_json::from_slice(&bytes[i+4..i+4+length]).unwrap();
+                assert!(body["invitation"].get("directUrls").is_none());
+                assert!(body["invitation"].get("sshHint").is_none());
+                let response = json!({"code":"123456789","persistent":true,"expiresAt":null,"revocationToken":token}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+                break;
+            }
+        });
+        let id = PairingIdentity::generate().unwrap();
+        let pin = register_private_invitation(&format!("ws://{address}/relay"), "AAAAAAAAAAAAAAAAAAAAAAAA", &id, token, None).unwrap();
+        assert_eq!(pin, "123456789");
+        handle.join().unwrap();
+    }
+}
+
+/// A PIN lookup supplies a locator, not trust. The returned key must be verified
+/// by the owner before the client sends a capability token or persists the pin.
+pub(crate) fn claim_private_invitation(relay: &str, pin: &str) -> Result<Value, String> {
+    use std::io::Read;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    if pin.len() != 9 || !pin.bytes().all(|b| b.is_ascii_digit()) { return Err("Invalid pairing PIN.".into()); }
+    // Reuse exactly the server-side URL policy, without creating an identity.
+    let mut endpoint = url::Url::parse(relay).map_err(|_| "Invalid relay URL.")?;
+    let local = matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
+    if endpoint.path() != "/relay" || endpoint.query().is_some() || endpoint.fragment().is_some() || !endpoint.username().is_empty() || endpoint.password().is_some() || !(endpoint.scheme() == "wss" || endpoint.scheme() == "ws" && local) { return Err("Invalid relay URL.".into()); }
+    let scheme = if endpoint.scheme() == "wss" { "https" } else { "http" };
+    endpoint.set_scheme(scheme).map_err(|_| "Invalid registry URL.")?;
+    endpoint.set_path(&format!("/pairing/{pin}"));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder().connect_timeout(std::time::Duration::from_secs(8)).timeout(std::time::Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Registry client unavailable.")?;
+    let response = client.get(endpoint).send().map_err(|_| "Pairing registry unavailable.")?;
+    if !response.status().is_success() { return Err("Pairing registry rejected request.".into()); }
+    let mut bytes = Vec::new();
+    response.take(4097).read_to_end(&mut bytes).map_err(|_| "Invalid registry response.")?;
+    if bytes.len() > 4096 { return Err("Registry response too large.".into()); }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid registry response.")?;
+    let invitation = body.get("invitation").and_then(Value::as_object).ok_or("Invalid invitation.")?;
+    if invitation.len() != 4 || invitation.get("version") != Some(&json!(2)) || invitation.get("relayUrl").and_then(Value::as_str) != Some(relay) { return Err("Invalid invitation.".into()) }
+    let room = invitation.get("room").and_then(Value::as_str).ok_or("Invalid invitation.")?;
+    let decoded = URL_SAFE_NO_PAD.decode(room).map_err(|_| "Invalid invitation.")?;
+    if decoded.len() != 18 || URL_SAFE_NO_PAD.encode(decoded) != room { return Err("Invalid invitation.".into()) }
+    let public = invitation.get("publicKey").and_then(Value::as_str).ok_or("Invalid invitation.")?;
+    let key = URL_SAFE_NO_PAD.decode(public).map_err(|_| "Invalid invitation.")?;
+    if key.len() != 65 || key[0] != 4 || URL_SAFE_NO_PAD.encode(key) != public { return Err("Invalid invitation.".into()) }
+    Ok(Value::Object(invitation.clone()))
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    #[test]
+    fn claim_from_local_registry_returns_only_untrusted_locator() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let relay = format!("ws://{address}/relay");
+        let identity = PairingIdentity::generate().unwrap();
+        let invitation = private_invitation(&relay, "AAAAAAAAAAAAAAAAAAAAAAAA", &identity).unwrap();
+        let expected = invitation.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0 && bytes.len() + count <= 8192);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            assert!(String::from_utf8_lossy(&bytes).starts_with("GET /pairing/123456789 HTTP/1.1"));
+            let body = json!({"invitation":invitation,"persistent":true,"expiresAt":null}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        assert_eq!(claim_private_invitation(&relay, "123456789").unwrap(), expected);
+        handle.join().unwrap();
+    }
+}
