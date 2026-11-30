@@ -1,0 +1,74 @@
+//! Loopback transport foundation. Not started until lifecycle, audit, scope and
+//! end-to-end verification are integrated.
+use crate::external_mcp_http::{parse_head, MAX_HEADER};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+fn read_until(stream: &mut TcpStream, dest: &mut [u8], deadline: Instant) -> Result<usize, (u16, &'static str)> {
+    let remaining = deadline.checked_duration_since(Instant::now()).ok_or((408, "Request timed out"))?;
+    stream.set_read_timeout(Some(remaining)).map_err(|_| (400, "Read error"))?;
+    stream.read(dest).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => (408, "Request timed out"),
+        _ => (400, "Read error"),
+    })
+}
+
+/// Reads exactly one request. No authentication token or request content is logged.
+pub(crate) fn read_request(stream: &mut TcpStream, port: u16) -> Result<(String, Option<String>, Value), (u16, &'static str)> {
+    let started = Instant::now();
+    let mut head = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        if head.len() >= MAX_HEADER { return Err((413, "Headers are too large")); }
+        if read_until(stream, &mut one, started + HEADER_DEADLINE)? == 0 { return Err((400, "Incomplete headers")); }
+        head.push(one[0]);
+        if head.ends_with(b"\r\n\r\n") { break; }
+    }
+    let parsed = parse_head(&head, port)?;
+    let mut body = vec![0u8; parsed.length];
+    let mut pos = 0;
+    while pos < body.len() {
+        let count = read_until(stream, &mut body[pos..], started + REQUEST_DEADLINE)?;
+        if count == 0 { return Err((400, "Incomplete body")); }
+        pos += count;
+    }
+    let value = serde_json::from_slice(&body).map_err(|_| (400, "Invalid JSON"))?;
+    Ok((parsed.token, parsed.version, value))
+}
+
+pub(crate) fn write_response(stream: &mut TcpStream, status: u16, body: Option<Value>) -> std::io::Result<()> {
+    let mut bytes = body.map(|value| serde_json::to_vec(&value).unwrap_or_default()).unwrap_or_default();
+    if bytes.len() > MAX_RESPONSE {
+        bytes = serde_json::to_vec(&json!({"error":"Response exceeds limit"})).unwrap_or_default();
+    }
+    let reason = match status { 200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 411 => "Length Required", 413 => "Payload Too Large", 415 => "Unsupported Media Type", 429 => "Too Many Requests", _ => "Error" };
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len())?;
+    stream.write_all(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    #[test]
+    fn parses_disposable_loopback_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAuthorization: Bearer test\r\n\r\n{{}}", addr.port()).unwrap();
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        let (token, _, request) = read_request(&mut stream, addr.port()).unwrap();
+        assert_eq!(token, "test");
+        assert_eq!(request, json!({}));
+        writer.join().unwrap();
+    }
+}
