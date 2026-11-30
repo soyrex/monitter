@@ -1455,7 +1455,9 @@ impl BackendService {
                 encode(service.external_mcp_audit.read_recent(limit)?)
             }
             name if crate::external_mcp_owner::COMMANDS.contains(&name) => {
-                crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now())
+                let result = crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now());
+                if result.is_ok() && name != "external_mcp_get_config" { service.external_mcp_wait.notify(); }
+                result
             }
             "change_task_provider" => serde_json::to_value(service.change_task_provider(
                 args["taskId"].as_str().ok_or("taskId is required.")?,

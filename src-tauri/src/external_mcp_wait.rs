@@ -86,6 +86,9 @@ impl WaitRegistry {
                 return Err("Wait cancelled".into());
             }
             if let Some(value) = inspect()? {
+                if registration.cancelled.load(Ordering::Acquire) {
+                    return Err("Wait cancelled".into());
+                }
                 return Ok(Some(value));
             }
             let remaining = match deadline.checked_duration_since(Instant::now()) {
