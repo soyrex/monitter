@@ -160,8 +160,8 @@ pub(crate) fn dispatch_read(
                 return Err("Task not found or not permitted.".into());
             }
             let messages: Vec<_> = page.messages.iter().map(|m| {
-                let bounded: String = m.text.chars().take(2000).collect();
-                json!({"id":m.id,"role":m.role,"text":bounded,"truncated":m.text.chars().count() > 2000,"createdAt":m.created_at})
+                let bounded: String = m.text.chars().take(1000).collect();
+                json!({"id":m.id,"role":m.role,"text":bounded,"truncated":m.text.chars().count() > 1000,"createdAt":m.created_at})
             }).collect();
             Ok(
                 json!({"messages":messages,"hasMore":page.next_before_id.is_some(),"nextBeforeId":page.next_before_id,"revision":page.revision}),
