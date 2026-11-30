@@ -115,6 +115,12 @@ pub(crate) fn dispatch_read(
             let visible_ids: std::collections::HashSet<_> =
                 tasks.iter().map(|t| t.id.as_str()).collect();
             let approvals: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str())).map(|a| json!({"id":a.id,"taskId":a.task_id,"tool":a.tool,"summary":a.summary,"createdAt":a.created_at})).collect();
+            let inputs: Vec<_> = snapshot.approval_requests.iter().filter(|a| a.status == "pending" && visible_ids.contains(a.task_id.as_str())).filter_map(|a| {
+                let input = a.input.as_ref()?;
+                if input.kind != "questions" { return None; }
+                let secret = input.questions.iter().any(|q| q.is_secret);
+                Some(json!({"id":a.id,"taskId":a.task_id,"createdAt":a.created_at,"requiresOwner":secret,"questions":if secret { json!(null) } else { json!(input.questions) }}))
+            }).collect();
             let plans: Vec<_> = snapshot
                 .work_plans
                 .iter()
@@ -177,7 +183,7 @@ pub(crate) fn dispatch_read(
                 .map(|t| task_summary(t))
                 .collect();
             Ok(
-                json!({"project":{"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}, "agents":agents,"tasks":selected,"pendingApprovals":approvals,"workPlans":work_plans,"recentBoardNotes":board,"ideasSummary":ideas,"buildQueue":builds,"orchestrator":service.project_orchestrator_get(id)?.map(|o| json!({"enabled":o.enabled,"pending":o.pending,"cyclesUsed":o.cycles_used,"maxCycles":o.max_cycles}))}),
+                json!({"project":{"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}, "agents":agents,"tasks":selected,"pendingApprovals":approvals,"pendingInputs":inputs,"workPlans":work_plans,"recentBoardNotes":board,"ideasSummary":ideas,"buildQueue":builds,"orchestrator":service.project_orchestrator_get(id)?.map(|o| json!({"enabled":o.enabled,"pending":o.pending,"cyclesUsed":o.cycles_used,"maxCycles":o.max_cycles}))}),
             )
         }
         "monitter_list_agents" => {
