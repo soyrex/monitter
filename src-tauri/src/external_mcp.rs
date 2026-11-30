@@ -144,15 +144,21 @@ mod tests {
 /// Process a single authenticated MCP request. The transport must revalidate
 /// the bearer on each call and supply only operations implemented by the
 /// current service. This function does not itself bind a network listener.
+enum DispatchError {
+    Invalid(String),
+    Domain(String),
+}
+
 pub(crate) fn handle_rpc<F>(
     grants: &Grants,
     version: &str,
     implemented: &[&str],
+    journaled: &[&str],
     request: serde_json::Value,
     call: F,
 ) -> Option<serde_json::Value>
 where
-    F: FnOnce(&str, serde_json::Value) -> Result<serde_json::Value, String>,
+    F: FnOnce(&str, serde_json::Value) -> Result<serde_json::Value, DispatchError>,
 {
     use serde_json::{json, Value};
     let id = request.get("id").cloned();
@@ -197,7 +203,7 @@ where
         }
         "ping" => result(json!({})),
         "tools/list" => {
-            let tools: Vec<_> = TOOLS.iter().filter(|tool| implemented.contains(&tool.name) && !tool.mutating
+            let tools: Vec<_> = TOOLS.iter().filter(|tool| implemented.contains(&tool.name) && (!tool.mutating || journaled.contains(&tool.name))
                 && authorized_tool(grants, tool.name).is_some()).filter_map(|tool| {
                     input_schema(tool.name).map(|schema| json!({"name":tool.name,"description":format!("Monitter {}", tool.name),"inputSchema":schema}))
                 }).collect();
@@ -236,7 +242,8 @@ where
                 .unwrap_or("");
             if !implemented.contains(&name)
                 || input_schema(name).is_none()
-                || !authorized_tool(grants, name).is_some_and(|tool| !tool.mutating)
+                || !authorized_tool(grants, name)
+                    .is_some_and(|tool| !tool.mutating || journaled.contains(&name))
             {
                 return Some(error(id, -32602, "Unknown or unavailable tool"));
             }
@@ -249,7 +256,8 @@ where
             }
             let (value, is_error) = match call(name, args) {
                 Ok(value) => (value, false),
-                Err(message) => (json!({"error":message}), true),
+                Err(DispatchError::Invalid(message)) => return Some(error(id, -32602, &message)),
+                Err(DispatchError::Domain(message)) => (json!({"error":message}), true),
             };
             let mut body =
                 json!({"content":[{"type":"text","text":value.to_string()}],"isError":is_error});
@@ -283,6 +291,7 @@ mod rpc_tests {
             &grant(),
             "2025-06-18",
             &["monitter_create_task"],
+            &[],
             request,
             |_, _| panic!("must not dispatch"),
         )
@@ -296,11 +305,12 @@ mod rpc_tests {
             &grant(),
             "2025-06-18",
             &["monitter_get_task"],
+            &[],
             req,
             |name, args| {
                 assert_eq!(name, "monitter_get_task");
                 assert_eq!(args["task_id"], "task-1");
-                Err("outside scope".into())
+                Err(DispatchError::Domain("outside scope".into()))
             },
         )
         .unwrap();
@@ -315,6 +325,7 @@ mod rpc_tests {
                 &grant(),
                 version,
                 &["monitter_list_projects"],
+                &[],
                 request.clone(),
                 |_, _| Ok(json!({"projects":[]})),
             )
@@ -372,6 +383,10 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
             json!({"task_id":{"type":"string"},"before_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}),
             vec!["task_id"],
         ),
+        "monitter_project_board_post" => (
+            json!({"project_id":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["project_id", "text", "request_id"],
+        ),
         "monitter_project_board_read" => (
             json!({"project_id":{"type":"string"},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}}),
             vec!["project_id"],
@@ -393,7 +408,7 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
 }
 
 /// In-process entry point for future transports. Authentication is repeated
-/// for each message and only implemented, read-only operations are exposed.
+/// for each message; only explicitly journaled mutations are exposed.
 #[cfg(feature = "experimental-gpui")]
 pub(crate) fn handle_authenticated(
     service: &std::sync::Arc<crate::Service>,
@@ -426,6 +441,7 @@ pub(crate) fn handle_authenticated(
         "monitter_get_task",
         "monitter_get_task_messages",
         "monitter_project_board_read",
+        "monitter_project_board_post",
         "monitter_project_ideas_list",
         "monitter_project_ideas_read",
         "monitter_work_plan_list",
@@ -436,9 +452,74 @@ pub(crate) fn handle_authenticated(
         &grants,
         version,
         READS,
+        &["monitter_project_board_post"],
         request,
-        |name, args| crate::external_mcp_ops::external_mcp_dispatch(service, &client, name, args),
+        |name, args| {
+            if name != "monitter_project_board_post" {
+                return crate::external_mcp_ops::external_mcp_dispatch(
+                    service, &client, name, args,
+                )
+                .map_err(DispatchError::Domain);
+            }
+            dispatch_journaled(service, &client, name, args)
+        },
     ))
+}
+
+#[cfg(feature = "experimental-gpui")]
+fn dispatch_journaled(
+    service: &std::sync::Arc<crate::Service>,
+    client: &crate::external_mcp_store::ExternalMcpClient,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, DispatchError> {
+    use crate::external_mcp_store::ReplayDecision;
+    use serde_json::json;
+    let request = args
+        .get("request_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .ok_or_else(|| DispatchError::Invalid("A request_id of 1–128 bytes is required".into()))?
+        .to_owned();
+    let bytes = serde_json::to_vec(&args).map_err(|e| DispatchError::Invalid(e.to_string()))?;
+    match service
+        .external_mcp_store
+        .replay_begin(&client.id, name, &request, &bytes, crate::model::now())
+        .map_err(DispatchError::Domain)?
+    {
+        ReplayDecision::Conflict => {
+            return Err(DispatchError::Invalid(
+                "request_id was already used with different arguments".into(),
+            ))
+        }
+        ReplayDecision::Pending => {
+            return Err(DispatchError::Domain(
+                "Prior operation is pending or its outcome is uncertain".into(),
+            ))
+        }
+        ReplayDecision::Replay(value) => {
+            if let Some(message) = value.get("error").and_then(serde_json::Value::as_str) {
+                return Err(DispatchError::Domain(message.to_owned()));
+            }
+            let mut result = value
+                .get("ok")
+                .cloned()
+                .ok_or_else(|| DispatchError::Domain("Invalid replay receipt".into()))?;
+            if let Some(object) = result.as_object_mut() {
+                object.insert("idempotent_replay".into(), json!(true));
+            }
+            return Ok(result);
+        }
+        ReplayDecision::Started => {}
+    }
+    let result = crate::external_mcp_ops::external_mcp_dispatch(service, client, name, args);
+    let receipt = match &result {
+        Ok(value) => json!({"ok":value}),
+        Err(message) => json!({"error":message}),
+    };
+    service.external_mcp_store.replay_complete(&client.id, name, &request, &bytes, receipt)
+        .map_err(|_| DispatchError::Domain("Operation outcome could not be durably recorded; do not retry with a new request_id".into()))?;
+    result.map_err(DispatchError::Domain)
 }
 
 #[cfg(all(test, feature = "experimental-gpui"))]
