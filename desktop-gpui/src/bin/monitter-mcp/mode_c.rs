@@ -98,41 +98,39 @@ pub(super) fn pair(pin: &str, token: &str) -> Result<(), Error> {
     };
     private_file::write(&path, &enrollment)?;
     let mut relay = Relay::open(&enrollment)?;
-    if !enrollment.verified {
-        let verification = relay
-            .crypto
-            .verification()
-            .ok_or("Pairing verification unavailable.")?
-            .to_owned();
-        relay.send(&json!({"type":"pair","clientId":enrollment.client_id}))?;
-        let pending = relay.expect("pairing_pending", Duration::from_secs(10))?;
-        eprintln!("Monitter verification code: {verification}");
-        eprintln!("In Monitter, refresh External MCP settings, compare this code with pairing {}, and approve it.", pending["id"].as_str().unwrap_or(""));
-        eprintln!("Enter the six-digit code shown in Monitter after approval:");
+    let verification = relay
+        .crypto
+        .verification()
+        .ok_or("Pairing verification unavailable.")?
+        .to_owned();
+    relay.send(&json!({"type":"pair","clientId":enrollment.client_id}))?;
+    let pending = relay.expect("pairing_pending", Duration::from_secs(10))?;
+    eprintln!("Monitter verification code: {verification}");
+    eprintln!("In Monitter, refresh External MCP settings, compare this code with pairing {}, and approve it.", pending["id"].as_str().unwrap_or(""));
+    eprintln!("Enter the six-digit code shown in Monitter after approval:");
 
-        let (confirmation, answer) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let mut line = String::new();
-            let value = io::stdin()
-                .lock()
-                .take(32)
-                .read_line(&mut line)
-                .map(|_| line);
-            let _ = confirmation.send(value);
-        });
-        let deadline = Instant::now() + Duration::from_secs(115);
-        let confirmed = loop {
-            if let Ok(value) = answer.try_recv() {
-                break value?;
-            }
-            if Instant::now() >= deadline {
-                return Err("Pairing confirmation expired.".into());
-            }
-            relay.poll()?;
-        };
-        if confirmed.trim() != verification {
-            return Err("Verification codes do not match.".into());
+    let (confirmation, answer) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let value = io::stdin()
+            .lock()
+            .take(32)
+            .read_line(&mut line)
+            .map(|_| line);
+        let _ = confirmation.send(value);
+    });
+    let deadline = Instant::now() + Duration::from_secs(115);
+    let confirmed = loop {
+        if let Ok(value) = answer.try_recv() {
+            break value?;
         }
+        if Instant::now() >= deadline {
+            return Err("Pairing confirmation expired.".into());
+        }
+        relay.poll()?;
+    };
+    if confirmed.trim() != verification {
+        return Err("Verification codes do not match.".into());
     }
     relay.authenticate(&enrollment.client_id, token)?;
     if !enrollment.verified {
