@@ -478,9 +478,13 @@ pub(super) fn run(url: url::Url, token: String, ssh: ssh::Policy) -> Result<(), 
             if pending.remove(&id.to_string()).is_none() {
                 continue;
             }
-            let reply = reply
-                .filter(|reply| reply.get("id") == Some(&id))
-                .unwrap_or_else(|| rpc_error(&id, "External MCP transport failed."));
+            let reply = match reply.filter(|reply| reply.get("id") == Some(&id)) {
+                Some(reply) => reply,
+                None => {
+                    route = None;
+                    rpc_error(&id, "External MCP transport failed.")
+                }
+            };
             if !initialized {
                 version = Some(super::verify_initialize(&reply, &id)?);
                 initialized = true;
@@ -584,7 +588,7 @@ pub(super) fn run(url: url::Url, token: String, ssh: ssh::Policy) -> Result<(), 
         match current.poll() {
             Ok(Some(frame)) if frame["type"] == "candidates_update" => {
                 update_candidates(&selection.path, &mut selection.saved, &frame)?;
-                reprobe = Instant::now() - REPROBE;
+                reprobe = Instant::now().checked_sub(REPROBE).unwrap_or_else(Instant::now);
             }
             Ok(Some(frame)) if frame["type"] == "rpc-result" => {
                 let response = &frame["response"];

@@ -1,7 +1,7 @@
 //! Narrow projections for external MCP. The caller must authenticate the current
 //! grant on every call; a previously authenticated client is not a lease.
 use crate::external_mcp_interactions::project_for_client;
-use crate::external_mcp_store::{ExternalMcpClient, ExternalMcpPreset};
+use crate::external_mcp_store::{ExternalMcpClient, ExternalMcpPreset, ProjectScope};
 use crate::external_mcp_tasks::{self, project_allowed, ExternalTaskSource};
 use crate::model::{Snapshot, Task};
 use crate::Service;
@@ -23,7 +23,11 @@ fn project<'a>(
 }
 
 pub(crate) fn visible_task(snapshot: &Snapshot, client: &ExternalMcpClient, task: &Task) -> bool {
-    task.project_id
+    (match &client.project_scope {
+        ProjectScope::SelectedTasks { task_ids, .. } => task_ids.contains(&task.id),
+        _ => true,
+    }) && task
+        .project_id
         .as_deref()
         .is_some_and(|id| project(snapshot, client, id).is_ok())
         && snapshot
@@ -48,6 +52,9 @@ fn limit(args: &Value, default: usize, maximum: usize) -> Result<usize, String> 
             .ok_or_else(|| "Invalid limit.".into()),
     }
 }
+fn selected_task_summary(task: &Task) -> Value {
+    json!({"id":task.id,"title":task.title,"status":task.status,"archived":task.archived})
+}
 fn task_summary(snapshot: &Snapshot, task: &Task) -> Value {
     let mut pending = snapshot
         .approval_requests
@@ -69,11 +76,21 @@ fn require_runner(client: &ExternalMcpClient) -> Result<(), String> {
     }
 }
 
+fn require_selected_runner(client: &ExternalMcpClient) -> Result<(), String> {
+    if client.preset != ExternalMcpPreset::TaskRunner
+        || !matches!(&client.project_scope, ProjectScope::SelectedTasks { .. })
+    {
+        return Err("A selected tasks Task Runner grant is required.".into());
+    }
+    Ok(())
+}
+
 pub(crate) const TASK_MUTATIONS: &[&str] = &[
     "monitter_create_task",
     "monitter_send_task_message",
     "monitter_cancel_task",
     "monitter_archive_task",
+    "monitter_mark_build_ready",
     "monitter_orchestrator_configure",
     "monitter_orchestrator_control",
 ];
@@ -89,6 +106,18 @@ pub(crate) fn validate_task_mutation_scope(
     args: &Value,
 ) -> Result<(), String> {
     require_runner(client)?;
+    if tool == "monitter_mark_build_ready" {
+        require_selected_runner(client)?;
+    }
+    if matches!(&client.project_scope, ProjectScope::SelectedTasks { .. })
+        && (client.preset != ExternalMcpPreset::TaskRunner
+            || !matches!(
+                tool,
+                "monitter_cancel_task" | "monitter_archive_task" | "monitter_mark_build_ready"
+            ))
+    {
+        return Err("Selected tasks grant does not permit this operation.".into());
+    }
     if tool.starts_with("monitter_orchestrator_")
         && client.preset != ExternalMcpPreset::Orchestrator
     {
@@ -116,8 +145,14 @@ pub(crate) fn dispatch_task_mutation(
 ) -> Result<Value, String> {
     use crate::model::{CreateTaskInput, ModelSettings};
     use crate::project_orchestrator::{ProjectOrchestratorAction, ProjectOrchestratorInput};
-    let source =
-        ExternalTaskSource::authenticated(client, tool.starts_with("monitter_orchestrator_"));
+    let source = ExternalTaskSource::authenticated(
+        client,
+        tool.starts_with("monitter_orchestrator_"),
+        matches!(
+            tool,
+            "monitter_cancel_task" | "monitter_archive_task" | "monitter_mark_build_ready"
+        ),
+    );
     match tool {
         "monitter_create_task" => {
             let model = optional_string(args, "model")?;
@@ -197,11 +232,30 @@ pub(crate) fn dispatch_task_mutation(
             service.launch_accepted(task_id.into(), accepted);
             Ok(result)
         }
+        "monitter_mark_build_ready" => {
+            let task_id = required(args, "task_id")?;
+            let request_id = required(args, "build_request_id")?;
+            service.with_external_task_source(Some(&source), |current| {
+                let current = current.ok_or("External client required.")?;
+                require_selected_runner(current)?;
+                service.mutate(Some(task_id.into()), |snapshot| {
+                    let task = external_mcp_tasks::authorize_task(snapshot, current, task_id)?;
+                    if task.archived {
+                        return Err("Archived tasks cannot hand off build requests.".into());
+                    }
+                    crate::build_queue::mark_external_build_ready(snapshot, task_id, request_id)?;
+                    external_mcp_tasks::record_action(snapshot, task_id, current, "Marked build ready");
+                    Ok(json!({"task_id":task_id,"build_request_id":request_id,"status":"ready","idempotent_replay":false}))
+                })
+            })
+        }
         "monitter_cancel_task" | "monitter_archive_task" => {
             let task_id = required(args, "task_id")?;
             if tool == "monitter_cancel_task" {
                 service.cancel_single_task_as(task_id, Some(&source))?;
-                service.cancel_collaboration_children_as(task_id, Some(&source));
+                if !matches!(&client.project_scope, ProjectScope::SelectedTasks { .. }) {
+                    service.cancel_collaboration_children_as(task_id, Some(&source));
+                }
                 Ok(json!({"idempotent_replay":false,"task_id":task_id,"status":"interrupted"}))
             } else {
                 let archived = args
@@ -290,7 +344,13 @@ pub(crate) fn dispatch_read(
                 .projects
                 .iter()
                 .filter(|p| project_allowed(client, &p.id))
-                .map(|p| json!({"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text}))
+                .map(|p| {
+                    if matches!(&client.project_scope, ProjectScope::SelectedTasks { .. }) {
+                        json!({"id":p.id,"name":p.name})
+                    } else {
+                        json!({"id":p.id,"name":p.name,"boardGuidanceText":p.board_guidance_text})
+                    }
+                })
                 .collect();
             Ok(json!({"projects":projects}))
         }
@@ -413,7 +473,7 @@ pub(crate) fn dispatch_read(
                 .collect();
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             Ok(
-                json!({"tasks":tasks.into_iter().take(n).map(|task| task_summary(&snapshot, task)).collect::<Vec<_>>() }),
+                json!({"tasks":tasks.into_iter().take(n).map(|task| if matches!(&client.project_scope, ProjectScope::SelectedTasks { .. }) { selected_task_summary(task) } else { task_summary(&snapshot, task) }).collect::<Vec<_>>() }),
             )
         }
         "monitter_list_pending_interactions" => {
@@ -471,7 +531,18 @@ pub(crate) fn dispatch_read(
                 .iter()
                 .find(|t| t.id == id && visible_task(&snapshot, client, t))
                 .ok_or("Task not found or not permitted.")?;
-            let pending = snapshot.approval_requests.iter()
+            if matches!(&client.project_scope, ProjectScope::SelectedTasks { .. }) {
+                let mut result = json!({"task":selected_task_summary(task)});
+                if !task.archived && client.preset == ExternalMcpPreset::TaskRunner {
+                    result["buildRequests"] = json!(
+                        crate::build_queue::eligible_external_requests(&snapshot, id)
+                    );
+                }
+                return Ok(result);
+            }
+            let pending = snapshot
+                .approval_requests
+                .iter()
                 .filter(|a| a.task_id == id && a.status == "pending");
             let approvals: Vec<_> = pending.clone().filter(|a| a.input.is_none())
                 .map(|a| project_for_client(service, client, a)).collect();

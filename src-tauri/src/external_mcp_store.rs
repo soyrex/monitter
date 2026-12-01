@@ -23,7 +23,13 @@ pub enum ExternalMcpPreset {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ProjectScope {
     AllProjects,
-    AllowList { project_ids: Vec<String> },
+    AllowList {
+        project_ids: Vec<String>,
+    },
+    SelectedTasks {
+        project_id: String,
+        task_ids: Vec<String>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +73,10 @@ pub struct ExternalMcpSettings {
     pub relay_rendezvous_enabled: bool,
     pub relay_url: String,
     pub ssh_hint: Option<String>,
+    #[serde(default)]
+    pub bind_tailscale_ip: bool,
+    #[serde(default)]
+    pub public_url: Option<String>,
     pub revision: String,
 }
 impl Default for ExternalMcpSettings {
@@ -75,10 +85,12 @@ impl Default for ExternalMcpSettings {
             enabled: false,
             paused_all: false,
             port: 19439,
-            direct_ws_port: 19440,
+            direct_ws_port: 0,
             relay_rendezvous_enabled: false,
             relay_url: "wss://monitter-opaque-relay.soyrex.workers.dev/relay".into(),
             ssh_hint: None,
+            bind_tailscale_ip: false,
+            public_url: None,
             revision: Uuid::new_v4().to_string(),
         }
     }
@@ -182,6 +194,27 @@ impl ExternalMcpClient {
     }
 }
 fn validate(input: &ExternalMcpClientInput) -> Result<(), String> {
+    if let ProjectScope::SelectedTasks {
+        project_id,
+        task_ids,
+    } = &input.project_scope
+    {
+        if project_id.trim().is_empty()
+            || project_id.len() > 256
+            || task_ids.is_empty()
+            || task_ids.len() > 256
+            || task_ids
+                .iter()
+                .any(|id| id.trim().is_empty() || id.len() > 256)
+            || input.preset == ExternalMcpPreset::Orchestrator
+            || input.can_answer_questions
+            || input.can_resolve_approvals
+            || input.can_decline_file_changes
+            || input.allow_permanent_rules
+        {
+            return Err("Invalid selected tasks grant.".into());
+        }
+    }
     if input.name.trim().is_empty() || input.name.len() > 256 {
         return Err("invalid client name".into());
     }
@@ -297,7 +330,7 @@ impl ExternalMcpStore {
         expected: &str,
         mut settings: ExternalMcpSettings,
     ) -> Result<ExternalMcpConfigProjection, String> {
-        if settings.port == 0 || settings.direct_ws_port == 0 {
+        if settings.port == 0 || settings.port == settings.direct_ws_port {
             return Err("invalid port".into());
         }
         self.mutate(Some(expected), |s| {
@@ -433,7 +466,17 @@ impl ExternalMcpStore {
                 });
             }
             if s.replay.len() >= 2048 {
-                return Err("replay journal full".into());
+                if let Some((oldest_completed, _)) = s
+                    .replay
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.response.is_some())
+                    .min_by_key(|(_, r)| r.created_at)
+                {
+                    s.replay.swap_remove(oldest_completed);
+                } else {
+                    return Err("replay journal full".into());
+                }
             }
             s.replay.push(ReplayRecord {
                 client_id: client.into(),
@@ -555,12 +598,19 @@ impl ExternalMcpStore {
             .cloned())
     }
     pub fn authenticate(&self, token: &str, now: i64) -> Result<Option<ExternalMcpClient>, String> {
-        let state = self.state.lock().map_err(|e| e.to_string())?;
-        if !state.settings.enabled || state.settings.paused_all {
-            return Ok(None);
+        match self.authenticate_detailed(token, now)? {
+            ExternalMcpAuthResult::Allowed(client) => Ok(Some(client)),
+            ExternalMcpAuthResult::Paused | ExternalMcpAuthResult::Denied => Ok(None),
         }
+    }
+    pub(crate) fn authenticate_detailed(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Result<ExternalMcpAuthResult, String> {
+        let state = self.state.lock().map_err(|e| e.to_string())?;
         let hash = digest(token);
-        Ok(state
+        let client = state
             .clients
             .iter()
             .find(|c| {
@@ -568,7 +618,14 @@ impl ExternalMcpStore {
                     && c.enabled
                     && c.expires_at.map_or(true, |e| now < e)
             })
-            .cloned())
+            .cloned();
+        let Some(client) = client else {
+            return Ok(ExternalMcpAuthResult::Denied);
+        };
+        if !state.settings.enabled || state.settings.paused_all {
+            return Ok(ExternalMcpAuthResult::Paused);
+        }
+        Ok(ExternalMcpAuthResult::Allowed(client))
     }
     pub(crate) fn authenticate_remote(
         &self,
@@ -648,8 +705,21 @@ struct AuthFailures {
     last_seen: u64,
 }
 #[derive(Debug)]
+pub(crate) enum ExternalMcpAuthResult {
+    Allowed(ExternalMcpClient),
+    Paused,
+    Denied,
+}
+#[derive(Debug)]
 pub enum ThrottledAuth {
     Allowed(ExternalMcpClient),
+    Invalid,
+    Throttled { retry_after_seconds: u64 },
+}
+#[derive(Debug)]
+pub(crate) enum ThrottledAuthDetailed {
+    Allowed(ExternalMcpClient),
+    Paused,
     Invalid,
     Throttled { retry_after_seconds: u64 },
 }
@@ -660,28 +730,52 @@ impl ExternalMcpAuthThrottle {
         now_ms: u64,
         authenticate: impl FnOnce() -> Result<Option<ExternalMcpClient>, String>,
     ) -> Result<ThrottledAuth, String> {
+        let detailed = self.attempt_detailed(peer, now_ms, || match authenticate()? {
+            Some(c) => Ok(ExternalMcpAuthResult::Allowed(c)),
+            None => Ok(ExternalMcpAuthResult::Denied),
+        })?;
+        Ok(match detailed {
+            ThrottledAuthDetailed::Allowed(c) => ThrottledAuth::Allowed(c),
+            ThrottledAuthDetailed::Invalid | ThrottledAuthDetailed::Paused => {
+                ThrottledAuth::Invalid
+            }
+            ThrottledAuthDetailed::Throttled {
+                retry_after_seconds,
+            } => ThrottledAuth::Throttled {
+                retry_after_seconds,
+            },
+        })
+    }
+
+    pub(crate) fn attempt_detailed(
+        &self,
+        peer: &str,
+        now_ms: u64,
+        authenticate: impl FnOnce() -> Result<ExternalMcpAuthResult, String>,
+    ) -> Result<ThrottledAuthDetailed, String> {
         let mut peers = self.peers.lock().map_err(|e| e.to_string())?;
         peers.retain(|_, v| {
             v.blocked_until > now_ms || now_ms.saturating_sub(v.last_seen) < 300_000
         });
         if let Some(f) = peers.get(peer) {
             if f.blocked_until > now_ms {
-                return Ok(ThrottledAuth::Throttled {
+                return Ok(ThrottledAuthDetailed::Throttled {
                     retry_after_seconds: (f.blocked_until - now_ms).saturating_add(999) / 1000,
                 });
             }
         }
         if !peers.contains_key(peer) && peers.len() >= 4096 {
-            return Ok(ThrottledAuth::Throttled {
+            return Ok(ThrottledAuthDetailed::Throttled {
                 retry_after_seconds: 300,
             });
         }
         match authenticate()? {
-            Some(c) => {
+            ExternalMcpAuthResult::Allowed(c) => {
                 peers.remove(peer);
-                Ok(ThrottledAuth::Allowed(c))
+                Ok(ThrottledAuthDetailed::Allowed(c))
             }
-            None => {
+            ExternalMcpAuthResult::Paused => Ok(ThrottledAuthDetailed::Paused),
+            ExternalMcpAuthResult::Denied => {
                 let f = peers.entry(peer.to_owned()).or_insert(AuthFailures {
                     count: 0,
                     blocked_until: 0,
@@ -695,11 +789,11 @@ impl ExternalMcpAuthThrottle {
                 f.count = f.count.saturating_add(1);
                 if f.count >= 5 {
                     f.blocked_until = now_ms.saturating_add(300_000);
-                    Ok(ThrottledAuth::Throttled {
+                    Ok(ThrottledAuthDetailed::Throttled {
                         retry_after_seconds: 300,
                     })
                 } else {
-                    Ok(ThrottledAuth::Invalid)
+                    Ok(ThrottledAuthDetailed::Invalid)
                 }
             }
         }
@@ -1109,6 +1203,56 @@ mod tests {
         );
         e.tool = "x".repeat(9000);
         assert!(audit.append(&e).is_err());
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn replay_evicts_oldest_completed_at_capacity_and_auth_reports_paused() {
+        let (path, store) = fixture();
+        let config = store.projection().unwrap();
+        let mut settings = config.settings;
+        settings.enabled = true;
+        let saved = store.save_settings(&settings.revision.clone(), settings).unwrap();
+        let input = ExternalMcpClientInput {
+            name: "ring".into(),
+            public_key: None,
+            enabled: true,
+            project_scope: ProjectScope::AllProjects,
+            preset: ExternalMcpPreset::TaskRunner,
+            can_answer_questions: false,
+            can_resolve_approvals: false,
+            can_decline_file_changes: false,
+            can_decline_approvals: false,
+            allow_permanent_rules: false,
+            allowed_agent_ids: None,
+            allowed_sandboxes: None,
+            max_concurrent_tasks: Some(4),
+            expires_at: None,
+        };
+        let created = store.create_client(&saved.settings.revision, input, 1).unwrap();
+        let client_id = created.config.clients[0].id.clone();
+        for idx in 0..2048i64 {
+            let req = format!("r-{idx}");
+            assert!(matches!(
+                store.replay_begin(&client_id, "monitter_send_task_message", &req, b"{}", idx + 10).unwrap(),
+                ReplayDecision::Started
+            ));
+            store.replay_complete(&client_id, "monitter_send_task_message", &req, b"{}", serde_json::json!({"ok": idx})).unwrap();
+        }
+        assert!(matches!(
+            store.replay_begin(&client_id, "monitter_send_task_message", "r-2048", b"{}", 3000).unwrap(),
+            ReplayDecision::Started
+        ));
+        let mut settings = created.config.settings;
+        settings.paused_all = true;
+        store.save_settings(&settings.revision.clone(), settings).unwrap();
+        assert!(matches!(
+            store.authenticate_detailed(&created.token, 3000).unwrap(),
+            ExternalMcpAuthResult::Paused
+        ));
+        assert!(matches!(
+            store.authenticate_detailed("mnt_ext_wrong", 3000).unwrap(),
+            ExternalMcpAuthResult::Denied
+        ));
         fs::remove_dir_all(path).unwrap();
     }
 }

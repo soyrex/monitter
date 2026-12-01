@@ -41,6 +41,53 @@ fn project(s: &Snapshot, task: &str, enabled: bool) -> Result<String, String> {
     Ok(p.id.clone())
 }
 
+pub(crate) fn eligible_external_requests(snapshot: &Snapshot, task_id: &str) -> Vec<Value> {
+    let Ok(project_id) = project(snapshot, task_id, true) else {
+        return Vec::new();
+    };
+    snapshot
+        .build_requests
+        .iter()
+        .filter(|r| {
+            r.project_id == project_id
+                && r.task_id == task_id
+                && r.build_run_id.is_none()
+                && matches!(r.status.as_str(), "planned" | "ready")
+        })
+        .map(|r| json!({"id":r.id,"status":r.status}))
+        .collect()
+}
+
+fn update_readiness<'a>(
+    snapshot: &'a mut Snapshot,
+    task_id: &str,
+    project_id: &str,
+    request_id: &str,
+    status: String,
+) -> Result<&'a BuildRequest, String> {
+    let request = snapshot
+        .build_requests
+        .iter_mut()
+        .find(|r| r.id == request_id && r.task_id == task_id && r.project_id == project_id)
+        .ok_or("Owned request not found.")?;
+    if request.build_run_id.is_some() || !matches!(request.status.as_str(), "planned" | "ready") {
+        return Err("Claimed or finished requests cannot change readiness.".into());
+    }
+    request.status = status;
+    request.updated_at = now();
+    Ok(request)
+}
+
+pub(crate) fn mark_external_build_ready(
+    snapshot: &mut Snapshot,
+    task_id: &str,
+    request_id: &str,
+) -> Result<(), String> {
+    let project_id = project(snapshot, task_id, true)?;
+    update_readiness(snapshot, task_id, &project_id, request_id, "ready".into())?;
+    Ok(())
+}
+
 fn queue(s: &Snapshot, p: &str) -> Value {
     json!({
     "projectId":p,"enabled":s.projects.iter().any(|x|x.id==p && x.build_management_enabled),"requests":s.build_requests.iter().filter(|r|r.project_id==p).collect::<Vec<_>>(),"runs":s.build_runs.iter().filter(|r|r.project_id==p).collect::<Vec<_>>()}
@@ -238,16 +285,7 @@ fn apply(
             if !matches!(status.as_str(), "planned" | "ready" | "cancelled") {
                 return Err("Request status must be planned, ready or cancelled.".into());
             }
-            let r = s
-                .build_requests
-                .iter_mut()
-                .find(|r| r.id == id && r.task_id == task && r.project_id == p)
-                .ok_or("Owned request not found.")?;
-            if !matches!(r.status.as_str(), "planned" | "ready") {
-                return Err("Claimed or finished requests cannot change readiness.".into());
-            }
-            r.status = status;
-            r.updated_at = now();
+            let r = update_readiness(s, task, &p, &id, status)?;
             Ok(json!({
             "request":r}
             ))

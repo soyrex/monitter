@@ -10,11 +10,46 @@ pub(crate) struct RequestHead {
     pub length: usize,
     pub version: Option<String>,
     pub transport: &'static str,
+    pub forwarded_for: Option<String>,
+}
+
+pub(crate) fn public_url_hosts(url: &str) -> Vec<String> {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    let host = host.to_ascii_lowercase();
+    let mut hosts = Vec::new();
+    match parsed.port() {
+        Some(port) => {
+            hosts.push(format!("{host}:{port}"));
+            if port == 443 {
+                hosts.push(host);
+            }
+        }
+        None => {
+            hosts.push(format!("{host}:443"));
+            hosts.push(host);
+        }
+    }
+    hosts
 }
 
 /// Accept only a complete header with no body bytes. The caller reads it under
 /// a separate deadline and checks body length while reading under its deadline.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &'static str)> {
+    parse_head_with(bytes, port, &[], false)
+}
+
+pub(crate) fn parse_head_with(
+    bytes: &[u8],
+    port: u16,
+    extra_hosts: &[String],
+    trusted_proxy: bool,
+) -> Result<RequestHead, (u16, &'static str)> {
     if bytes.len() > MAX_HEADER {
         return Err((413, "Headers are too large"));
     }
@@ -36,6 +71,7 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
     let mut version = None;
     let mut content_type = None;
     let mut ssh_hint = false;
+    let mut forwarded_for = None;
     for line in lines {
         if line.is_empty() {
             break;
@@ -96,17 +132,35 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
                     return Err((400, "Duplicate content type"));
                 }
             }
+            "x-forwarded-for" if trusted_proxy => {
+                if let Some(ip) = value
+                    .rsplit(',')
+                    .map(str::trim)
+                    .find_map(|part| part.parse::<std::net::IpAddr>().ok())
+                {
+                    forwarded_for = Some(ip.to_string());
+                }
+            }
+            "x-real-ip" if trusted_proxy && forwarded_for.is_none() => {
+                if let Ok(ip) = value.trim().parse::<std::net::IpAddr>() {
+                    forwarded_for = Some(ip.to_string());
+                }
+            }
             _ => {}
         }
     }
-    if host.as_deref() != Some(&format!("127.0.0.1:{port}"))
-        && host.as_deref() != Some(&format!("localhost:{port}"))
-    {
-        return Err((400, "Host must match loopback listener"));
+    let host_value = host.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let local_ip_host = format!("127.0.0.1:{port}");
+    let localhost_host = format!("localhost:{port}");
+    let allowed_host = host_value == local_ip_host
+        || host_value == localhost_host
+        || extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_value));
+    if !allowed_host {
+        return Err((400, "Host must match listener"));
     }
     if !content_type
         .as_deref()
-        .is_some_and(|v| v.split(';').next() == Some("application/json"))
+        .is_some_and(|v| v.split(';').next().map(str::trim) == Some("application/json"))
     {
         return Err((415, "Content-Type must be application/json"));
     }
@@ -116,11 +170,14 @@ pub(crate) fn parse_head(bytes: &[u8], port: u16) -> Result<RequestHead, (u16, &
         token: token.unwrap_or_default(),
         length: length.ok_or((411, "Content-Length is required"))?,
         version,
-        transport: if ssh_hint {
+        transport: if trusted_proxy {
+            "reverse_proxy_https"
+        } else if ssh_hint {
             "ssh_tunnel"
         } else {
             "loopback_http"
         },
+        forwarded_for,
     })
 }
 
@@ -153,6 +210,37 @@ mod tests {
                 .replace("127.0.0.1:19439", "localhost:19440")
                 .as_bytes(),
             19439
+        )
+        .is_err());
+        let extra = public_url_hosts("https://mcp.example.com/mcp");
+        let proxied = parse_head_with(
+            valid("X-Forwarded-For: 198.51.100.1, 203.0.113.9\r\n")
+                .replace("127.0.0.1:19439", "mcp.example.com")
+                .as_bytes(),
+            19439,
+            &extra,
+            true,
+        )
+        .unwrap();
+        assert_eq!(proxied.transport, "reverse_proxy_https");
+        assert_eq!(proxied.forwarded_for.as_deref(), Some("203.0.113.9"));
+        let untrusted = parse_head_with(
+            valid("X-Forwarded-For: 203.0.113.9\r\nContent-Type: application/json ; charset=utf-8\r\n")
+                .replace("Content-Type: application/json\r\n", "")
+                .as_bytes(),
+            19439,
+            &extra,
+            false,
+        )
+        .unwrap();
+        assert_eq!(untrusted.forwarded_for, None);
+        assert!(parse_head_with(
+            valid("Origin: https://evil.example\r\n")
+                .replace("127.0.0.1:19439", "mcp.example.com")
+                .as_bytes(),
+            19439,
+            &extra,
+            true,
         )
         .is_err());
     }

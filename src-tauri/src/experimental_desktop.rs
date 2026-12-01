@@ -1468,6 +1468,9 @@ impl BackendService {
             }
             "external_mcp_relay_command" => service.external_mcp_mode_c.command(service, args),
             name if crate::external_mcp_owner::COMMANDS.contains(&name) => {
+                if matches!(name, "external_mcp_create_client" | "external_mcp_update_client") {
+                    crate::external_mcp_owner::validate_selection(&service.external_mcp_store, &service.committed_data()?.snapshot, name, &args)?;
+                }
                 let mut result = crate::external_mcp_owner::invoke(&service.external_mcp_store, name, args, crate::model::now())?;
                 if name == "external_mcp_save_settings" {
                     let local = service.external_mcp_local.reconcile(service);

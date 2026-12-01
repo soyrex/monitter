@@ -9,7 +9,9 @@ use std::sync::{atomic::Ordering, Arc};
 pub(crate) struct ExternalTaskSource {
     pub client_id: String,
     orchestrator: bool,
+    lifecycle: bool,
     authenticated_hash: Option<String>,
+    authenticated_key: Option<Option<String>>,
 }
 
 impl std::fmt::Debug for ExternalTaskSource {
@@ -22,11 +24,17 @@ impl std::fmt::Debug for ExternalTaskSource {
 }
 
 impl ExternalTaskSource {
-    pub(crate) fn authenticated(client: &ExternalMcpClient, orchestrator: bool) -> Self {
+    pub(crate) fn authenticated(
+        client: &ExternalMcpClient,
+        orchestrator: bool,
+        lifecycle: bool,
+    ) -> Self {
         Self {
             client_id: client.id.clone(),
             orchestrator,
+            lifecycle,
             authenticated_hash: Some(client.token_hash.clone()),
+            authenticated_key: Some(client.public_key.clone()),
         }
     }
 
@@ -34,7 +42,9 @@ impl ExternalTaskSource {
         Self {
             client_id,
             orchestrator,
+            lifecycle: false,
             authenticated_hash: None,
+            authenticated_key: None,
         }
     }
 }
@@ -43,6 +53,10 @@ pub(crate) fn project_allowed(client: &ExternalMcpClient, project_id: &str) -> b
     match &client.project_scope {
         ProjectScope::AllProjects => true,
         ProjectScope::AllowList { project_ids } => project_ids.iter().any(|id| id == project_id),
+        ProjectScope::SelectedTasks {
+            project_id: allowed,
+            ..
+        } => allowed == project_id,
     }
 }
 
@@ -74,6 +88,10 @@ pub(crate) fn authorize_task<'a>(
         .iter()
         .find(|task| {
             task.id == task_id
+                && match &client.project_scope {
+                    ProjectScope::SelectedTasks { task_ids, .. } => task_ids.contains(&task.id),
+                    _ => true,
+                }
                 && task
                     .project_id
                     .as_deref()
@@ -197,6 +215,18 @@ impl Service {
                     .is_some_and(|hash| !client.matches_token_hash(hash))
                 {
                     return Err("External MCP credential changed before admission.".into());
+                }
+                if source
+                    .authenticated_key
+                    .as_ref()
+                    .is_some_and(|key| key != &client.public_key)
+                {
+                    return Err("External MCP device changed before admission.".into());
+                }
+                if matches!(&client.project_scope, ProjectScope::SelectedTasks { .. })
+                    && (!source.lifecycle || client.preset != ExternalMcpPreset::TaskRunner)
+                {
+                    return Err("Selected tasks grant does not permit this operation.".into());
                 }
                 if client.preset == ExternalMcpPreset::ReadOnly
                     || (source.orchestrator && client.preset != ExternalMcpPreset::Orchestrator)
@@ -362,6 +392,157 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn selected_tasks_scope_restricts_discovery_mutation_and_replay() {
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let selected = f.create("selected-create");
+        let hidden = f.create("hidden-create");
+        let store = &f.service().external_mcp_store;
+        let config = store.projection().unwrap();
+        let mut grant = config.clients[0].grant.clone();
+        grant.project_scope = ProjectScope::SelectedTasks {
+            project_id: "p".into(),
+            task_ids: vec![selected.clone()],
+        };
+        store
+            .update_client(
+                &config.settings.revision,
+                f.client_id(),
+                grant.clone(),
+                model::now(),
+            )
+            .unwrap();
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let tools = crate::external_mcp::handle_authenticated(
+            f.service(),
+            &f.grant.token,
+            "2025-06-18",
+            req,
+        )
+        .unwrap()
+        .unwrap();
+        let names: Vec<_> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 6);
+        assert!(names.contains(&"monitter_mark_build_ready"));
+        assert!(!names.contains(&"monitter_create_task"));
+        let list = f.ok("monitter_list_tasks", json!({"project_id":"p"}));
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(list["tasks"][0]["id"], selected);
+        assert!(list["tasks"][0].get("cwd").is_none());
+        assert_eq!(
+            f.call("monitter_get_task", json!({"task_id":hidden}))["result"]["isError"],
+            true
+        );
+        f.service()
+            .mutate(None, |snapshot| {
+                snapshot
+                    .projects
+                    .iter_mut()
+                    .find(|p| p.id == "p")
+                    .unwrap()
+                    .build_management_enabled = true;
+                let task = snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == selected)
+                    .unwrap();
+                task.status = "running".into();
+                for (id, owner, status) in [
+                    ("approved", &selected, "planned"),
+                    ("claimed", &selected, "running"),
+                    ("foreign", &hidden, "planned"),
+                ] {
+                    snapshot.build_requests.push(model::BuildRequest {
+                        id: id.into(),
+                        project_id: "p".into(),
+                        task_id: owner.clone(),
+                        agent_id: task.agent_id.clone(),
+                        host_id: task.host_id.clone(),
+                        request_id: id.into(),
+                        title: "Fixture".into(),
+                        command: "true".into(),
+                        cwd: "/tmp".into(),
+                        target_key: "fixture".into(),
+                        status: status.into(),
+                        build_run_id: None,
+                        created_at: 1,
+                        updated_at: 1,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+        let detail = f.ok("monitter_get_task", json!({"task_id":selected}));
+        assert_eq!(
+            detail["buildRequests"],
+            json!([{"id":"approved","status":"planned"}])
+        );
+        let handoff = |id: &str| json!({"task_id":selected,"build_request_id":id,"request_id":id});
+        for id in ["foreign", "claimed"] {
+            assert_eq!(
+                f.call("monitter_mark_build_ready", handoff(id))["result"]["isError"],
+                true
+            );
+        }
+        let approved = handoff("approved");
+        let handed = f.ok("monitter_mark_build_ready", approved.clone());
+        assert_eq!(handed["status"], "ready");
+        assert_eq!(
+            f.ok("monitter_mark_build_ready", approved.clone())["idempotent_replay"],
+            true
+        );
+        assert_eq!(
+            f.service()
+                .snapshot()
+                .unwrap()
+                .build_requests
+                .iter()
+                .find(|r| r.id == "approved")
+                .unwrap()
+                .status,
+            "ready"
+        );
+        f.service()
+            .mutate(None, |snapshot| {
+                snapshot
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == selected)
+                    .unwrap()
+                    .status = "completed".into();
+                Ok(())
+            })
+            .unwrap();
+        let args = json!({"task_id":selected,"archived":true,"request_id":"archive"});
+        f.ok("monitter_archive_task", args.clone());
+        let config = store.projection().unwrap();
+        grant.project_scope = ProjectScope::SelectedTasks {
+            project_id: "p".into(),
+            task_ids: vec![hidden],
+        };
+        store
+            .update_client(
+                &config.settings.revision,
+                f.client_id(),
+                grant,
+                model::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            f.call("monitter_mark_build_ready", approved)["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            f.call("monitter_archive_task", args)["result"]["isError"],
+            true
+        );
     }
 
     #[test]

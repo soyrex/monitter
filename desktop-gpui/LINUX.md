@@ -82,13 +82,56 @@ terminal for diagnostics, start it before the GUI:
 ```
 
 The build also produces `monitter-mcp` next to the desktop and server binaries.
-External MCP transport activation is currently disabled while its lifecycle and
-security acceptance work is incomplete; the bridge is available for disposable
-development fixtures only.
+The persistent server reads the owner's External MCP settings from its profile.
 
 Ctrl+C gracefully shuts down that foreground server. `dev:gpui` writes GUI output
 under `artifacts/gpui/debug/preview.stdout.log` and `preview.stderr.log`. For a
 foreground GUI run, execute `.cargo-target/gpui/debug/monitter-gpui-desktop` directly.
+
+## Connect a remote MCP client to selected tasks
+
+The VM runs `monitter-mcp` as a stdio MCP server for its client. The bridge
+and laptop connect outbound to Monitter’s existing opaque WebSocket relay.
+The laptop authenticates the paired device and bearer token on each request.
+
+1. Use a Linux GUI and server built with the **Selected tasks in one project**
+   scope. Installing the build and replacing a running backend requires the
+   owner's authorization. On the VM, use a bridge built for its CPU and OS.
+2. On the laptop, open **Settings → Extensions → External MCP Server**. Set
+   the direct WebSocket port to **0** before enabling **External MCP** and
+   **Remote rendezvous (E2EE)**. Keep the loopback port nonzero. Refresh
+   until the panel shows **Relay connected**. This mode requires only outbound
+   HTTPS/WebSocket access to the configured Worker and opens no direct listener.
+3. Add an enabled client. Choose **Task runner** and **Selected tasks in one
+   project**, then select the project and the existing development tasks.
+   Deliver the one-time bearer token to the VM through a private credential
+   channel. Supply it to the bridge as `MONITTER_MCP_TOKEN`. Set
+   `MONITTER_MCP_CLIENT_ID` to the saved client ID for enrollment and MCP runs.
+4. In the VM terminal, run the panel’s **Copy pairing command** with the token
+   supplied through the environment. Compare the six-digit verification code
+   on both machines, approve that device on the laptop, and confirm the code
+   in the terminal. The bridge saves the paired identity in the VM user's
+   private state directory.
+5. Configure the VM’s MCP client to launch the absolute path to
+   `monitter-mcp` with the argument `--remote` and the two environment
+   variables above. Leave `MONITTER_MCP_URL` and `MONITTER_MCP_ALLOW_SSH`
+   unset for this relay-only connection.
+6. Send MCP `initialize`, `notifications/initialized`, then `tools/list`.
+   The Task runner grant exposes six tools. List the project and tasks. Check
+   that a sibling task outside the grant is rejected. For a positive handoff,
+   use a selected running task in a project with build management enabled.
+   Its local build queue must already contain a planned request. Read
+   `monitter_get_task`, then call `monitter_mark_build_ready` with its
+   `task_id`, `build_request_id`, and a fresh `request_id`. Verify the
+   ready state in Monitter and the `cloudflare_e2ee_relay` transport in the
+   External MCP audit. Repeating the same request ID returns the saved receipt.
+
+For local verification, build the Linux debug binaries, run
+`npm ci --prefix relay-cloudflare`, then run
+`node scripts/test-scoped-mcp-worker.mjs` from the checkout. The script
+builds the Rust fixture and runs the debug bridge against Wrangler's local
+runtime with a disposable profile. Set `MONITTER_MCP_FIXTURE_BIN` to
+test a bridge from a different package.
 
 ## Omarchy tray and restart controls
 

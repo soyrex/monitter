@@ -3808,7 +3808,7 @@ The transport audit records a digest of the operation key and scoped identifiers
 The collaboration `ask_user` answer includes `responseSource` with
 `kind: "externalMcp"` and `clientName` when an external client delivered it.
 
-### External MCP grant preparation (incomplete)
+### External MCP owner grants
 
 The GPUI owner-local private `invoke` path supports `external_mcp_get_config`,
 `external_mcp_save_settings`, `external_mcp_create_client`,
@@ -3820,10 +3820,28 @@ return a bearer token once with the updated sanitized config. Ordinary config
 projections omit token hashes and bearer tokens. Audit reads return bounded
 metadata entries, not prompts, transcripts, or credentials.
 
-This integration is incomplete: enabling the listener or remote rendezvous is
-rejected, and the tested loopback and encrypted-session code is only available
-to disposable fixtures. No external transport, task launch, or interaction
-resolution is advertised as operational. The finalized intended protocol and
-remaining acceptance work are recorded in
-`docs/EXTERNAL-MCP-ORCHESTRATION-SPEC-2026-11-30.md` and
-`docs/EXTERNAL-MCP-IMPLEMENTATION-PLAN.md`.
+The Linux GPUI backend starts its loopback endpoint when the owner enables
+External MCP. Enabling remote rendezvous connects the backend to the opaque
+Worker. A direct WebSocket port of zero selects relay-only operation and
+suppresses direct listeners, direct candidates and SSH hints. New profiles
+default to zero. Existing profiles retain their saved port.
+
+For one project and explicit task IDs the owner can set
+`projectScope: { "mode": "selected_tasks", "project_id": "...", "task_ids": ["..."] }`.
+The Read only preset permits `monitter_list_projects`, `monitter_list_tasks`
+and `monitter_get_task`. Project discovery returns the project ID and name.
+Task summaries contain ID, title, status and archive state.
+
+Task runner adds `monitter_cancel_task`, `monitter_archive_task` and
+`monitter_mark_build_ready({task_id, build_request_id, request_id})`.
+For eligible running tasks, `monitter_get_task` includes `buildRequests`
+with the IDs and statuses of unclaimed planned or ready requests.
+The readiness operation checks the current grant, project build-management
+setting and task/request ownership while admitting the state change. A local
+worker can then claim the saved request. Its command, directory and target
+come from the existing build request. Cancel applies to the selected task.
+Mutations support idempotent replay through the existing request journal.
+The Rust gateway filters tools and resource reads on this scope and excludes
+free-form execution, messaging, transcripts and approval decisions.
+
+See [Linux client enrollment and local verification](../desktop-gpui/LINUX.md#connect-a-remote-mcp-client-to-selected-tasks).

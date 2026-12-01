@@ -7,6 +7,8 @@ use crate::{external_mcp_loopback::LoopbackServer, Service};
 pub(crate) struct LocalTransport {
     listener: Mutex<Option<LoopbackServer>>,
     error: Mutex<Option<String>>,
+    tailscale_bind: Mutex<Option<String>>,
+    public_url: Mutex<Option<String>>,
 }
 
 impl LocalTransport {
@@ -22,16 +24,38 @@ impl LocalTransport {
         let mut listener = self.listener.lock().map_err(|_| "Local transport lock failed.")?;
         // Read after serialization so an older save cannot reapply stale settings.
         let settings = service.external_mcp_store.projection()?.settings;
+        if let Ok(mut public_url) = self.public_url.lock() {
+            *public_url = settings.public_url.clone();
+        }
         if !settings.enabled || settings.paused_all {
             listener.take();
+            if let Ok(mut ts) = self.tailscale_bind.lock() {
+                *ts = None;
+            }
             return Ok(());
         }
-        if listener.as_ref().is_some_and(|current| current.port == settings.port) {
+        if listener.as_ref().is_some_and(|current| {
+            current.port == settings.port
+                && current.bind_tailscale_ip == settings.bind_tailscale_ip
+                && current.public_url == settings.public_url
+        }) {
             return Ok(());
         }
         // Closing the old listener first prevents two active ports after an edit.
         listener.take();
-        *listener = Some(LoopbackServer::start(service, settings.port)?);
+        if let Ok(mut ts) = self.tailscale_bind.lock() {
+            *ts = None;
+        }
+        let started = LoopbackServer::start_with_proxy(
+            service,
+            settings.port,
+            settings.bind_tailscale_ip,
+            settings.public_url.clone(),
+        )?;
+        if let Ok(mut ts) = self.tailscale_bind.lock() {
+            *ts = started.tailscale_bind.map(|addr| addr.to_string());
+        }
+        *listener = Some(started);
         Ok(())
     }
 
@@ -39,11 +63,20 @@ impl LocalTransport {
         if let Ok(error) = self.error.lock() {
             value["transport"]["loopbackError"] = serde_json::json!(*error);
         }
+        if let Ok(ts) = self.tailscale_bind.lock() {
+            value["transport"]["tailscaleBind"] = serde_json::json!(*ts);
+        }
+        if let Ok(url) = self.public_url.lock() {
+            value["transport"]["publicUrl"] = serde_json::json!(*url);
+        }
     }
 
     pub(crate) fn stop(&self) {
         if let Ok(mut listener) = self.listener.lock() {
             listener.take();
+        }
+        if let Ok(mut ts) = self.tailscale_bind.lock() {
+            *ts = None;
         }
     }
 }

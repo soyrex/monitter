@@ -11,6 +11,7 @@ pub(crate) enum Preset {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Grants {
     pub preset: Preset,
+    pub selected_tasks: bool,
     pub can_answer_questions: bool,
     pub can_resolve_approvals: bool,
     pub allow_permanent_rules: bool,
@@ -63,6 +64,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     tool!("monitter_wait_for_task", TaskRunner, false),
     tool!("monitter_cancel_task", TaskRunner, true),
     tool!("monitter_archive_task", TaskRunner, true),
+    tool!("monitter_mark_build_ready", TaskRunner, true),
     tool!("monitter_project_board_read", TaskRunner, false),
     tool!("monitter_project_board_post", TaskRunner, true),
     tool!("monitter_project_ideas_list", TaskRunner, false),
@@ -81,7 +83,19 @@ pub(crate) const TOOLS: &[Tool] = &[
 
 pub(crate) fn authorized_tool<'a>(grants: &Grants, name: &'a str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| {
-        tool.name == name
+        (!grants.selected_tasks
+            || matches!(
+                name,
+                "monitter_list_projects"
+                    | "monitter_list_tasks"
+                    | "monitter_get_task"
+                    | "monitter_cancel_task"
+                    | "monitter_archive_task"
+                    | "monitter_mark_build_ready"
+            ))
+            && (!grants.selected_tasks || !tool.mutating || grants.preset == Preset::TaskRunner)
+            && (name != "monitter_mark_build_ready" || grants.selected_tasks)
+            && tool.name == name
             && grants.preset >= tool.minimum
             && match tool.elevation {
                 Elevation::None => true,
@@ -89,6 +103,43 @@ pub(crate) fn authorized_tool<'a>(grants: &Grants, name: &'a str) -> Option<&'st
                 Elevation::Approval => grants.can_resolve_approvals,
             }
     })
+}
+
+#[cfg(feature = "experimental-gpui")]
+impl From<&crate::external_mcp_store::ExternalMcpClient> for Grants {
+    fn from(client: &crate::external_mcp_store::ExternalMcpClient) -> Self {
+        use crate::external_mcp_store::ExternalMcpPreset;
+        let preset = match client.preset {
+            ExternalMcpPreset::ReadOnly => Preset::ReadOnly,
+            ExternalMcpPreset::TaskRunner => Preset::TaskRunner,
+            ExternalMcpPreset::Orchestrator => Preset::Orchestrator,
+        };
+        Self {
+            preset,
+            selected_tasks: matches!(
+                &client.project_scope,
+                crate::external_mcp_store::ProjectScope::SelectedTasks { .. }
+            ),
+            can_answer_questions: client.can_answer_questions,
+            can_resolve_approvals: client.can_resolve_approvals,
+            allow_permanent_rules: client.allow_permanent_rules,
+        }
+    }
+}
+
+#[cfg(feature = "experimental-gpui")]
+fn require_current_tool(
+    authenticated: &crate::external_mcp_store::ExternalMcpClient,
+    current: &crate::external_mcp_store::ExternalMcpClient,
+    tool: &str,
+) -> Result<(), String> {
+    if !current.matches_token_hash(&authenticated.token_hash)
+        || current.public_key != authenticated.public_key
+        || authorized_tool(&Grants::from(current), tool).is_none()
+    {
+        return Err("External MCP grant changed before admission.".into());
+    }
+    Ok(())
 }
 
 /// The permanent-rule flag cannot itself grant approval authority.
@@ -107,6 +158,7 @@ mod tests {
     fn grants(preset: Preset) -> Grants {
         Grants {
             preset,
+            selected_tasks: false,
             can_answer_questions: false,
             can_resolve_approvals: false,
             allow_permanent_rules: false,
@@ -115,7 +167,7 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_group_boundaries_are_explicit() {
         let names: std::collections::HashSet<_> = TOOLS.iter().map(|t| t.name).collect();
-        assert_eq!(TOOLS.len(), 25);
+        assert_eq!(TOOLS.len(), 26);
         assert_eq!(names.len(), TOOLS.len());
         let read = grants(Preset::ReadOnly);
         assert!(authorized_tool(&read, "monitter_list_projects").is_some());
@@ -127,6 +179,19 @@ mod tests {
             authorized_tool(&grants(Preset::TaskRunner), "monitter_orchestrator_get").is_none()
         );
         assert!(authorized_tool(&read, "unknown").is_none());
+    }
+    #[test]
+    fn build_handoff_requires_selected_tasks_and_exact_runner_preset() {
+        for preset in [Preset::ReadOnly, Preset::TaskRunner, Preset::Orchestrator] {
+            for selected in [false, true] {
+                let mut g = grants(preset);
+                g.selected_tasks = selected;
+                assert_eq!(
+                    authorized_tool(&g, "monitter_mark_build_ready").is_some(),
+                    selected && preset == Preset::TaskRunner
+                );
+            }
+        }
     }
     #[test]
     fn elevations_and_permanent_rules_are_independent() {
@@ -212,10 +277,27 @@ where
         "resources/list" => result(
             json!({"resources":[{"uri":"monitter://projects","name":"Projects","mimeType":"application/json"}]}),
         ),
-        "resources/templates/list" => result(json!({"resourceTemplates":[
-            {"uriTemplate":"monitter://projects/{project_id}/overview","name":"Project overview","mimeType":"application/json"},
-            {"uriTemplate":"monitter://tasks/{task_id}/summary","name":"Task summary","mimeType":"application/json"}
-        ]})),
+        "resources/templates/list" => {
+            let mut templates = Vec::new();
+            for (tool, uri, name) in [
+                (
+                    "monitter_get_project_overview",
+                    "monitter://projects/{project_id}/overview",
+                    "Project overview",
+                ),
+                (
+                    "monitter_get_task",
+                    "monitter://tasks/{task_id}/summary",
+                    "Task summary",
+                ),
+            ] {
+                if implemented.contains(&tool) && authorized_tool(grants, tool).is_some() {
+                    templates
+                        .push(json!({"uriTemplate":uri,"name":name,"mimeType":"application/json"}));
+                }
+            }
+            result(json!({"resourceTemplates":templates}))
+        }
         "resources/read" => {
             let uri = request
                 .pointer("/params/uri")
@@ -279,6 +361,7 @@ mod rpc_tests {
     fn grant() -> Grants {
         Grants {
             preset: Preset::ReadOnly,
+            selected_tasks: false,
             can_answer_questions: false,
             can_resolve_approvals: false,
             allow_permanent_rules: false,
@@ -402,6 +485,10 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
         "monitter_cancel_task" => (
             json!({"task_id":{"type":"string"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
             vec!["task_id", "request_id"],
+        ),
+        "monitter_mark_build_ready" => (
+            json!({"task_id":{"type":"string"},"build_request_id":{"type":"string","minLength":1,"maxLength":128},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "build_request_id", "request_id"],
         ),
         "monitter_archive_task" => (
             json!({"task_id":{"type":"string"},"archived":{"type":"boolean"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
@@ -539,7 +626,6 @@ fn dispatch_authenticated(
     disconnect: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     transport_running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    use crate::external_mcp_store::ExternalMcpPreset;
     if request.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
         && request.get("method").and_then(serde_json::Value::as_str)
             == Some("notifications/cancelled")
@@ -552,17 +638,7 @@ fn dispatch_authenticated(
         service.external_mcp_wait.cancel(&client.id, &id);
         return Ok(None);
     }
-    let preset = match client.preset {
-        ExternalMcpPreset::ReadOnly => Preset::ReadOnly,
-        ExternalMcpPreset::TaskRunner => Preset::TaskRunner,
-        ExternalMcpPreset::Orchestrator => Preset::Orchestrator,
-    };
-    let grants = Grants {
-        preset,
-        can_answer_questions: client.can_answer_questions,
-        can_resolve_approvals: client.can_resolve_approvals,
-        allow_permanent_rules: client.allow_permanent_rules,
-    };
+    let grants = Grants::from(&client);
     const READS: &[&str] = &[
         "monitter_list_projects",
         "monitter_get_project_overview",
@@ -604,26 +680,45 @@ fn dispatch_authenticated(
         &journaled,
         request,
         |name, args| {
-            if name == "monitter_wait_for_task" {
-                let id = request_key
-                    .as_deref()
-                    .ok_or_else(|| DispatchError::Invalid("Invalid wait identifier".into()))?;
-                let cancelled = disconnect.ok_or_else(|| {
-                    DispatchError::Domain("Disconnect monitoring unavailable".into())
-                })?;
-                let running = transport_running.ok_or_else(|| {
-                    DispatchError::Domain("Transport lifecycle unavailable".into())
-                })?;
-                return crate::external_mcp_ops::wait_for_task(
-                    service, &client.id, id, &args, cancelled, running,
-                )
-                .map_err(DispatchError::Domain);
-            }
             if !journaled.contains(&name) {
-                return crate::external_mcp_ops::external_mcp_dispatch(
-                    service, &client, name, args,
-                )
-                .map_err(DispatchError::Domain);
+                // Interaction projections and waits consult the grant store themselves.
+                // Release the lock during the read, then fence publication on the
+                // same owner revision so a concurrent scope edit discards the result.
+                let store = &service.external_mcp_store;
+                let (current, revision) = store
+                    .with_active_client_revision(
+                        &client.id,
+                        crate::model::now(),
+                        |current, revision| {
+                            require_current_tool(&client, current, name)?;
+                            Ok((current.clone(), revision.to_owned()))
+                        },
+                    )
+                    .map_err(DispatchError::Domain)?;
+                let result = if name == "monitter_wait_for_task" {
+                    let id = request_key
+                        .as_deref()
+                        .ok_or_else(|| DispatchError::Invalid("Invalid wait identifier".into()))?;
+                    let cancelled = disconnect.ok_or_else(|| {
+                        DispatchError::Domain("Disconnect monitoring unavailable".into())
+                    })?;
+                    let running = transport_running.ok_or_else(|| {
+                        DispatchError::Domain("Transport lifecycle unavailable".into())
+                    })?;
+                    crate::external_mcp_ops::wait_for_task(
+                        service, &client.id, id, &args, cancelled, running,
+                    )
+                } else {
+                    crate::external_mcp_ops::external_mcp_dispatch(service, &current, name, args)
+                };
+                return store
+                    .with_active_client_revision(&client.id, crate::model::now(), |_, latest| {
+                        if latest != revision {
+                            return Err("External MCP grant changed during read.".into());
+                        }
+                        result
+                    })
+                    .map_err(DispatchError::Domain);
             }
             dispatch_journaled(service, &client, name, args)
         },
@@ -712,6 +807,22 @@ fn dispatch_journaled(
             ))
         }
         ReplayDecision::Replay(value) => {
+            service
+                .external_mcp_store
+                .with_active_client(&client.id, crate::model::now(), |current| {
+                    require_current_tool(client, current, name)?;
+                    if !task_mutation && !is_interaction {
+                        let data = service.committed_data()?;
+                        let project = args["project_id"].as_str().ok_or("Project is required.")?;
+                        crate::external_mcp_tasks::authorize_project(
+                            &data.snapshot,
+                            current,
+                            project,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(DispatchError::Domain)?;
             if task_mutation {
                 service
                     .external_mcp_store
@@ -762,13 +873,12 @@ fn dispatch_journaled(
         // admission transaction. Model discovery and native writes run outside it.
         dispatch_task_mutation(service, client, name, &args)
     } else {
-        service
-            .external_mcp_store
-            .with_active_client_revision(&client.id, crate::model::now(), |current, revision| {
+        service.external_mcp_store.with_active_client_revision(
+            &client.id,
+            crate::model::now(),
+            |current, revision| {
+                require_current_tool(client, current, name)?;
                 if is_interaction {
-                    if !current.matches_token_hash(&client.token_hash) {
-                        return Err("Client token was rotated.".into());
-                    }
                     return crate::external_mcp_interactions::resolve(
                         service, current, revision, name, &args,
                     );

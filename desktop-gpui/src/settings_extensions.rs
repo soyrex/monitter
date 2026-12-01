@@ -405,7 +405,7 @@ impl ExtensionsPane {
         if let Some(notice) = &self.notice {
             panel = panel.child(div().text_color(rgb(palette.accent)).child(notice.clone()));
         }
-        panel = panel.child(self.render_external(palette, cx));
+        panel = panel.child(self.render_external(palette, window, cx));
         if self.config.is_none() {
             if self.busy {
                 panel = panel.child(

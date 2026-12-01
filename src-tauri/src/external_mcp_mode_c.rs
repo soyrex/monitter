@@ -124,30 +124,34 @@ impl ModeC {
             status: Mutex::new(Status::default()),
         });
         let is_fixture = options.relay.starts_with("ws://");
-        let listener = match direct_listeners(options.port, is_fixture) {
-            Ok(listeners) => {
-                server
-                    .status
-                    .lock()
-                    .map_err(|_| "Remote status unavailable.")?
-                    .direct_ipv6 = listeners
-                    .iter()
-                    .any(|listener| listener.local_addr().is_ok_and(|addr| addr.is_ipv6()));
-                let server = server.clone();
-                Some(
-                    thread::Builder::new()
-                        .name("external-mcp-direct".into())
-                        .spawn(move || accept_connections(server, listeners))
-                        .map_err(|_| "Cannot start direct listener.")?,
-                )
-            }
-            Err(error) => {
-                server
-                    .status
-                    .lock()
-                    .map_err(|_| "Remote status unavailable.")?
-                    .direct_error = Some(error);
-                None
+        let listener = if options.port == 0 {
+            None
+        } else {
+            match direct_listeners(options.port, is_fixture) {
+                Ok(listeners) => {
+                    server
+                        .status
+                        .lock()
+                        .map_err(|_| "Remote status unavailable.")?
+                        .direct_ipv6 = listeners
+                        .iter()
+                        .any(|listener| listener.local_addr().is_ok_and(|addr| addr.is_ipv6()));
+                    let server = server.clone();
+                    Some(
+                        thread::Builder::new()
+                            .name("external-mcp-direct".into())
+                            .spawn(move || accept_connections(server, listeners))
+                            .map_err(|_| "Cannot start direct listener.")?,
+                    )
+                }
+                Err(error) => {
+                    server
+                        .status
+                        .lock()
+                        .map_err(|_| "Remote status unavailable.")?
+                        .direct_error = Some(error);
+                    None
+                }
             }
         };
         let mut runtime_state = Runtime {
@@ -400,7 +404,7 @@ fn relay_loop(server: Arc<Server>, relay: &str, mut registry: Registry) {
                         }
                         renew = Instant::now();
                     }
-                    if let Some(frame) = read_json(&mut socket)? {
+                    if let Frame::Json(frame) = read_json(&mut socket)? {
                         if frame["type"] == "joined" {
                             server
                                 .status
@@ -539,14 +543,20 @@ fn serve_direct(server: &Server, stream: TcpStream, ip: IpAddr) -> Result<(), St
             {
                 break;
             }
-            if let Some(frame) = read_json(&mut socket)? {
-                last_frame = Instant::now();
-                let pending = evidence(&session);
-                if let Some(reply) = connection.receive(pending, |auth, dispatch| {
-                    session.receive(&frame, auth, dispatch)
-                })? {
-                    send_json(&mut socket, reply)?;
+            match read_json(&mut socket)? {
+                Frame::Json(frame) => {
+                    last_frame = Instant::now();
+                    let pending = evidence(&session);
+                    if let Some(reply) = connection.receive(pending, |auth, dispatch| {
+                        session.receive(&frame, auth, dispatch)
+                    })? {
+                        send_json(&mut socket, reply)?;
+                    }
                 }
+                Frame::Ping => {
+                    last_frame = Instant::now();
+                }
+                Frame::None => {}
             }
             connection.ensure_current()?;
             connection.drain(&mut session, &mut socket)?;
@@ -558,6 +568,9 @@ fn serve_direct(server: &Server, stream: TcpStream, ip: IpAddr) -> Result<(), St
 }
 
 fn direct_urls(settings: &ExternalMcpSettings, ipv6: bool) -> Vec<String> {
+    if settings.direct_ws_port == 0 {
+        return Vec::new();
+    }
     let addresses = if settings.relay_url.starts_with("ws://") {
         vec![IpAddr::from([127, 0, 0, 1])]
     } else {
@@ -589,7 +602,7 @@ impl Server {
         };
         Ok(json!({
             "directWsUrls":if direct { direct_urls(&settings, ipv6) } else { Vec::new() },
-            "sshHint":settings.ssh_hint,
+            "sshHint":if settings.direct_ws_port == 0 { None } else { settings.ssh_hint.as_ref() },
             "sshPort":settings.port,
         }))
     }
@@ -841,20 +854,26 @@ fn rpc_error(request: &Value, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":message}})
 }
 
-fn read_json<S: Read + Write>(socket: &mut WebSocket<S>) -> Result<Option<Value>, String> {
+enum Frame {
+    None,
+    Ping,
+    Json(Value),
+}
+
+fn read_json<S: Read + Write>(socket: &mut WebSocket<S>) -> Result<Frame, String> {
     match socket.read() {
         Ok(Message::Text(text)) => serde_json::from_str(&text)
-            .map(Some)
+            .map(Frame::Json)
             .map_err(|_| "Invalid WebSocket frame.".into()),
         Ok(Message::Ping(_)) => {
             socket.flush().map_err(|_| "WebSocket disconnected.")?;
-            Ok(None)
+            Ok(Frame::Ping)
         }
-        Ok(Message::Pong(_)) => Ok(None),
+        Ok(Message::Pong(_)) => Ok(Frame::None),
         Err(tungstenite::Error::Io(error))
             if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
         {
-            Ok(None)
+            Ok(Frame::None)
         }
         _ => Err("WebSocket disconnected.".into()),
     }

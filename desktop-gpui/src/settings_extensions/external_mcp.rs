@@ -20,16 +20,23 @@ pub(super) struct ExternalState {
     draft_revision: String,
     name: Entity<InputState>,
     projects: Entity<TextareaState>,
+    selected_project: Entity<InputState>,
+    selected_tasks: Entity<TextareaState>,
+    project_search: Entity<InputState>,
+    task_search: Entity<InputState>,
     agents: Entity<TextareaState>,
     sandboxes: Entity<TextareaState>,
     max_tasks: Entity<InputState>,
     ssh_hint: Entity<InputState>,
+    public_url: Entity<InputState>,
     port: Entity<InputState>,
     direct_port: Entity<InputState>,
+    sync_inputs: bool,
+    _picker_subscriptions: Vec<Subscription>,
 }
 impl ExternalState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<ExtensionsPane>) -> Self {
-        Self {
+        let mut state = Self {
             config: None,
             audit: None,
             review: InteractionReview::default(),
@@ -45,20 +52,43 @@ impl ExternalState {
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Client name")),
             projects: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("One project ID per line")),
+            selected_project: cx.new(|cx| InputState::new(window, cx).placeholder("Project ID")),
+            selected_tasks: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("One task ID per line")),
+            project_search: cx.new(|cx| InputState::new(window, cx).placeholder("Search projects")),
+            task_search: cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks")),
             agents: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("One agent ID per line")),
             sandboxes: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("One sandbox per line")),
             max_tasks: cx.new(|cx| InputState::new(window, cx).placeholder("8")),
             port: cx.new(|cx| InputState::new(window, cx).placeholder("19439")),
-            direct_port: cx.new(|cx| InputState::new(window, cx).placeholder("19440")),
+            direct_port: cx.new(|cx| InputState::new(window, cx).placeholder("0")),
             ssh_hint: cx.new(|cx| InputState::new(window, cx).placeholder("user@host")),
+            public_url: cx
+                .new(|cx| InputState::new(window, cx).placeholder("https://mcp.example.com/mcp")),
+            sync_inputs: false,
+            _picker_subscriptions: Vec::new(),
+        };
+        for input in [
+            &state.project_search,
+            &state.task_search,
+            &state.selected_project,
+        ] {
+            state
+                ._picker_subscriptions
+                .push(cx.observe(input, |_, _, cx| cx.notify()));
         }
+        state
+            ._picker_subscriptions
+            .push(cx.observe(&state.selected_tasks, |_, _, cx| cx.notify()));
+        state
     }
 }
 fn transport_label(value: &Value) -> &str {
     match value.as_str() {
         Some("loopback_http") => "Loopback",
+        Some("reverse_proxy_https") => "HTTPS Reverse Proxy",
         Some("direct_lan_ws") => "Direct LAN",
         Some("direct_tailscale_ws") => "Direct Tailscale",
         Some("ssh_tunnel") => "SSH Tunnel (client-reported)",
@@ -74,6 +104,18 @@ fn ids(value: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
+}
+fn scope_label(scope: &Value) -> String {
+    if scope["mode"] == "selected_tasks" {
+        let tasks = scope["task_ids"].as_array().map(|v| v.len()).unwrap_or(0);
+        format!(
+            "Selected tasks · project {} · {} task IDs",
+            text(scope, "project_id"),
+            tasks
+        )
+    } else {
+        text(scope, "mode")
+    }
 }
 impl ExtensionsPane {
     fn ext_call(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
@@ -139,6 +181,7 @@ impl ExtensionsPane {
                         pane.external.token_client_id =
                             value["clientId"].as_str().map(str::to_owned);
                         pane.external.config = value.get("config").cloned();
+                        pane.external.sync_inputs = pane.external.config.is_some();
                         pane.external.draft = None;
                     }
                     Ok(value) => {
@@ -148,6 +191,7 @@ impl ExtensionsPane {
                             pane.external.review = InteractionReview::default();
                         }
                         pane.external.config = Some(value);
+                        pane.external.sync_inputs = true;
                         if command == "external_mcp_update_client" {
                             pane.external.draft = None;
                         }
@@ -179,6 +223,18 @@ impl ExtensionsPane {
         Self::set_area(
             &self.external.projects,
             lines(&client["projectScope"], "project_ids"),
+            window,
+            cx,
+        );
+        Self::set_field(
+            &self.external.selected_project,
+            text(&client["projectScope"], "project_id"),
+            window,
+            cx,
+        );
+        Self::set_area(
+            &self.external.selected_tasks,
+            lines(&client["projectScope"], "task_ids"),
             window,
             cx,
         );
@@ -235,8 +291,46 @@ impl ExtensionsPane {
                 object.remove(key);
             }
         }
-        if draft["projectScope"]["mode"] != "all_projects" {
-            draft["projectScope"] = json!({"mode":"allow_list","project_ids":ids(&self.external.projects.read(cx).value())});
+        match draft["projectScope"]["mode"].as_str() {
+            Some("all_projects") => {}
+            Some("allow_list") => {
+                draft["projectScope"] = json!({"mode":"allow_list","project_ids":ids(&self.external.projects.read(cx).value())})
+            }
+            Some("selected_tasks") => {
+                let project = self
+                    .external
+                    .selected_project
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                let tasks = ids(&self.external.selected_tasks.read(cx).value());
+                if project.is_empty()
+                    || tasks.is_empty()
+                    || !matches!(draft["preset"].as_str(), Some("read_only" | "task_runner"))
+                {
+                    self.external.error = Some("Selected tasks requires one project ID, at least one existing task ID, and the Read only or Task runner preset.".into());
+                    cx.notify();
+                    return;
+                }
+                draft["projectScope"] =
+                    json!({"mode":"selected_tasks","project_id":project,"task_ids":tasks});
+                for key in [
+                    "canAnswerQuestions",
+                    "canResolveApprovals",
+                    "canDeclineFileChanges",
+                    "canDeclineApprovals",
+                    "allowPermanentRules",
+                ] {
+                    draft[key] = json!(false);
+                }
+            }
+            _ => {
+                self.external.error =
+                    Some("Unknown project scope. Choose a supported scope before saving.".into());
+                cx.notify();
+                return;
+            }
         }
         let agents = ids(&self.external.agents.read(cx).value());
         let sandboxes = ids(&self.external.sandboxes.read(cx).value());
@@ -358,6 +452,7 @@ impl ExtensionsPane {
     pub(super) fn render_external(
         &mut self,
         palette: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut card = ui::card(
@@ -382,11 +477,43 @@ impl ExtensionsPane {
                 .into_any_element();
         }
         let config = self.external.config.clone().unwrap();
+        if self.external.sync_inputs {
+            self.external.sync_inputs = false;
+            let settings = &config["settings"];
+            Self::set_field(
+                &self.external.port,
+                settings["port"].as_u64().unwrap_or(19439).to_string(),
+                window,
+                cx,
+            );
+            Self::set_field(
+                &self.external.direct_port,
+                settings["directWsPort"].as_u64().unwrap_or(0).to_string(),
+                window,
+                cx,
+            );
+            Self::set_field(
+                &self.external.ssh_hint,
+                settings["sshHint"].as_str().unwrap_or_default().to_owned(),
+                window,
+                cx,
+            );
+            Self::set_field(
+                &self.external.public_url,
+                settings["publicUrl"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                window,
+                cx,
+            );
+        }
         let settings = &config["settings"];
         for (key, label) in [
             ("enabled", "Enable External MCP"),
             ("pausedAll", "Pause all clients"),
             ("relayRendezvousEnabled", "Remote rendezvous (E2EE)"),
+            ("bindTailscaleIp", "Bind Tailscale IP for HTTPS reverse proxy"),
         ] {
             let checked = settings[key] == true;
             card = card.child(
@@ -395,7 +522,8 @@ impl ExtensionsPane {
                     .checked(checked)
                     .disabled(
                         self.external.busy
-                            || (key == "relayRendezvousEnabled" && settings["enabled"] != true),
+                            || (matches!(key, "relayRendezvousEnabled" | "bindTailscaleIp")
+                                && settings["enabled"] != true),
                     )
                     .on_change(cx.listener(move |p, v, _, cx| {
                         p.ext_patch(json!({(key):*v}), cx);
@@ -409,6 +537,12 @@ impl ExtensionsPane {
             ),
             palette,
         ));
+        if let Some(ts_bind) = config["transport"]["tailscaleBind"].as_str() {
+            card = card.child(super::super::note(
+                format!("Tailscale reverse-proxy listener: http://{ts_bind}/mcp"),
+                palette,
+            ));
+        }
         card = card
             .child(ui::field(
                 "Loopback port",
@@ -418,7 +552,7 @@ impl ExtensionsPane {
             ))
             .child(ui::field(
                 "Direct WebSocket port",
-                "Enter a port to change it.",
+                "Enter 0 for relay-only operation: inbound direct connections and SSH hints are disabled.",
                 ui::input(&self.external.direct_port, palette).aria_label("Direct WebSocket port"),
                 palette,
             ))
@@ -429,20 +563,20 @@ impl ExtensionsPane {
                     .on_click(cx.listener(|p, _, _, cx| {
                         let port = p.external.port.read(cx).value().parse::<u16>();
                         let direct = p.external.direct_port.read(cx).value().parse::<u16>();
-                        if let (Ok(port @ 1..), Ok(direct @ 1..)) = (port, direct) {
+                        if let (Ok(port @ 1..), Ok(direct)) = (port, direct) {
                             if port != direct {
                                 p.ext_patch(json!({"port":port,"directWsPort":direct}), cx);
                                 return;
                             }
                         }
-                        p.external.error = Some("Enter two distinct ports from 1 to 65535.".into());
+                        p.external.error = Some("Enter a loopback port from 1 to 65535 and a distinct direct port from 0 to 65535.".into());
                         cx.notify();
                     })),
             );
         card = card
             .child(ui::field(
                 "SSH host hint",
-                "Shared only within the encrypted rendezvous.",
+                "Shared only within the encrypted rendezvous; disabled when the direct port is 0.",
                 ui::input(&self.external.ssh_hint, palette).aria_label("SSH host hint"),
                 palette,
             ))
@@ -456,6 +590,44 @@ impl ExtensionsPane {
                             json!({"sshHint":if value.is_empty(){None}else{Some(value)}}),
                             cx,
                         );
+                    })),
+            );
+        let caddy_host = settings["publicUrl"]
+            .as_str()
+            .and_then(|u| u.trim().strip_prefix("https://"))
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|host_port| host_port.split(':').next())
+            .filter(|h| !h.is_empty())
+            .unwrap_or("mcp.example.com");
+        let caddy_upstream = config["transport"]["tailscaleBind"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("100.64.0.1:{}", settings["port"].as_u64().unwrap_or(19439)));
+        let caddyfile = format!("{caddy_host} {{\n    reverse_proxy http://{caddy_upstream}\n}}\n");
+        card = card
+            .child(ui::field(
+                "Public HTTPS URL",
+                "Reverse-proxied HTTPS endpoint for cloud agents (e.g. https://mcp.example.com/mcp).",
+                ui::input(&self.external.public_url, palette).aria_label("Public HTTPS URL"),
+                palette,
+            ))
+            .child(
+                ui::button("external-save-public-url")
+                    .label("Save HTTPS URL")
+                    .disabled(self.external.busy)
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        let value = p.external.public_url.read(cx).value().trim().to_string();
+                        p.ext_patch(
+                            json!({"publicUrl":if value.is_empty(){None}else{Some(value)}}),
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                ui::button("external-copy-caddyfile")
+                    .label("Copy Caddyfile snippet")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(caddyfile.clone()))
                     })),
             );
         card = card.child(
@@ -540,6 +712,30 @@ impl ExtensionsPane {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_stdio.clone()))
                         })),
                 );
+            if let Some(public_url) = settings["publicUrl"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cloud_http = json!({
+                    "url": public_url,
+                    "headers": {"Authorization": format!("Bearer {token}")}
+                })
+                .to_string();
+                let copy_cloud_http = cloud_http.clone();
+                card = card
+                    .child(super::super::note("Cloud HTTPS MCP configuration", palette))
+                    .child(div().child(cloud_http))
+                    .child(
+                        ui::button("external-copy-cloud-http")
+                            .label("Copy Cloud HTTPS MCP configuration")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_cloud_http.clone(),
+                                ))
+                            })),
+                    );
+            }
             if let Some(id) = &self.external.token_client_id {
                 let remote = json!({"command":"monitter-mcp","args":["--remote"],"env":{
                     "MONITTER_MCP_CLIENT_ID":id,"MONITTER_MCP_TOKEN":token
@@ -581,7 +777,7 @@ impl ExtensionsPane {
                 .child(super::super::note(
                     format!(
                         "Scope: {} · {}{}{}{}{} · Last used: {} · {}",
-                        text(&client["projectScope"], "mode"),
+                        scope_label(&client["projectScope"]),
                         if client["publicKey"].is_string() {
                             "E2EE paired "
                         } else {
@@ -702,6 +898,10 @@ impl ExtensionsPane {
                     Checkbox::new(format!("external-preset-{preset}"))
                         .label(label)
                         .checked(draft["preset"] == preset)
+                        .disabled(
+                            preset == "orchestrator"
+                                && draft["projectScope"]["mode"] == "selected_tasks",
+                        )
                         .on_change(cx.listener(move |p, v, _, cx| {
                             if *v {
                                 if let Some(d) = &mut p.external.draft {
@@ -712,22 +912,39 @@ impl ExtensionsPane {
                         })),
                 );
             }
-            card = card.child(
-                Checkbox::new("external-all-projects")
-                    .label("All projects, including future projects")
-                    .checked(draft["projectScope"]["mode"] == "all_projects")
-                    .on_change(cx.listener(|p, v, _, cx| {
-                        if let Some(d) = &mut p.external.draft {
-                            d["projectScope"] = if *v {
-                                json!({"mode":"all_projects"})
-                            } else {
-                                json!({"mode":"allow_list","project_ids":[]})
-                            };
-                        }
-                        cx.notify();
-                    })),
-            );
-            if draft["projectScope"]["mode"] != "all_projects" {
+            for (mode, label) in [
+                ("allow_list", "Selected projects"),
+                ("selected_tasks", "Selected tasks in one project"),
+                ("all_projects", "All projects, including future projects"),
+            ] {
+                card = card.child(
+                    Checkbox::new(format!("external-scope-{mode}"))
+                        .label(label)
+                        .checked(draft["projectScope"]["mode"] == mode)
+                        .on_change(cx.listener(move |p, v, _, cx| {
+                            if *v {
+                                if let Some(d) = &mut p.external.draft {
+                                    d["projectScope"] = json!({"mode":mode});
+                                    if mode == "selected_tasks" {
+                                        if d["preset"] == "orchestrator" {
+                                            d["preset"] = json!("read_only");
+                                        }
+                                        for key in [
+                                            "canAnswerQuestions",
+                                            "canResolveApprovals",
+                                            "canDeclineFileChanges",
+                                            "allowPermanentRules",
+                                        ] {
+                                            d[key] = json!(false);
+                                        }
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            if draft["projectScope"]["mode"] == "allow_list" {
                 card = card.child(ui::field(
                     "Allowed project IDs",
                     "One ID per line; blank grants access to no projects.",
@@ -737,73 +954,212 @@ impl ExtensionsPane {
                     palette,
                 ));
             }
-            for (key, label) in [
-                ("allowedAgentIds", "Restrict agents to allowlist"),
-                ("allowedSandboxes", "Restrict sandboxes to allowlist"),
-            ] {
-                card = card.child(
-                    Checkbox::new(format!("external-restrict-{key}"))
-                        .label(label)
-                        .checked(!draft[key].is_null())
-                        .on_change(cx.listener(move |p, v, _, cx| {
-                            if let Some(d) = &mut p.external.draft {
-                                d[key] = if *v { json!([]) } else { Value::Null };
-                            }
-                            cx.notify();
-                        })),
-                );
+            if draft["projectScope"]["mode"] == "selected_tasks" {
+                let project_query = self.external.project_search.read(cx).value().to_lowercase();
+                let selected_project = self
+                    .external
+                    .selected_project
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                card = card.child(ui::field(
+                    "Find a project",
+                    "Showing up to 30 matching projects.",
+                    ui::input(&self.external.project_search, palette).aria_label("Search projects"),
+                    palette,
+                ));
+                for project in self.snapshot["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|project| {
+                        let name = text(project, "name").to_lowercase();
+                        let id = text(project, "id").to_lowercase();
+                        !id.is_empty()
+                            && (name.contains(&project_query) || id.contains(&project_query))
+                    })
+                    .take(30)
+                {
+                    let id = text(project, "id");
+                    let name = text(project, "name");
+                    let label = if name.is_empty() { id.clone() } else { name };
+                    card = card.child(
+                        Checkbox::new(format!("external-project-{id}"))
+                            .label(label)
+                            .checked(selected_project == id)
+                            .on_change(cx.listener(move |p, checked, window, cx| {
+                                if *checked {
+                                    let changed =
+                                        p.external.selected_project.read(cx).value().trim() != id;
+                                    Self::set_field(
+                                        &p.external.selected_project,
+                                        id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    if changed {
+                                        Self::set_area(
+                                            &p.external.selected_tasks,
+                                            String::new(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                let task_query = self.external.task_search.read(cx).value().to_lowercase();
+                let selected_ids = ids(&self.external.selected_tasks.read(cx).value());
+                let agents = self.snapshot["agents"].as_array();
+                card = card.child(ui::field(
+                    "Find a task",
+                    "Showing up to 30 matching tasks in the selected project.",
+                    ui::input(&self.external.task_search, palette).aria_label("Search tasks"),
+                    palette,
+                ));
+                for task in self.snapshot["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|task| {
+                        let agent = text(task, "agentId");
+                        let title = text(task, "title").to_lowercase();
+                        let id = text(task, "id").to_lowercase();
+                        !selected_project.is_empty()
+                            && task["projectId"].as_str() == Some(selected_project.as_str())
+                            && !id.is_empty()
+                            && (title.contains(&task_query) || id.contains(&task_query))
+                            && agents.into_iter().flatten().any(|a| {
+                                a["id"].as_str() == Some(agent.as_str()) && a["internal"] != true
+                            })
+                    })
+                    .take(30)
+                {
+                    let id = text(task, "id");
+                    let title = text(task, "title");
+                    let label = if title.is_empty() { id.clone() } else { title };
+                    card = card.child(
+                        Checkbox::new(format!("external-task-{id}"))
+                            .label(label)
+                            .checked(selected_ids.contains(&id))
+                            .on_change(cx.listener(move |p, checked, window, cx| {
+                                let mut selected = ids(&p.external.selected_tasks.read(cx).value());
+                                selected.retain(|value| value != &id);
+                                if *checked {
+                                    selected.push(id.clone());
+                                }
+                                Self::set_area(
+                                    &p.external.selected_tasks,
+                                    selected.join("\n"),
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    );
+                }
+                card = card.child(ui::field(
+                    "Project ID",
+                    "Manual fallback. Only the listed existing tasks in this project are accessible.",
+                    ui::input(&self.external.selected_project, palette).aria_label("Project ID"),
+                    palette,
+                )).child(ui::field(
+                    "Allowed task IDs",
+                    "Manual fallback: one existing task ID per line. Task runner can list, read, cancel or archive these tasks, and release an already planned build request from an allowed task to the local build queue. It cannot create tasks or run commands.",
+                    ui::textarea(&self.external.selected_tasks, palette).aria_label("Allowed task IDs").h(px(72.)),
+                    palette,
+                ));
+                card = card.child(super::super::note("Selected-task grants do not allow answering questions, resolving approvals, or launching agents.", palette));
             }
-            card = card
-                .child(ui::field(
-                    "Allowed agent IDs",
-                    "One per line. An enabled empty allowlist permits no agents.",
-                    ui::textarea(&self.external.agents, palette)
-                        .aria_label("Allowed agent IDs")
-                        .h(px(72.)),
-                    palette,
-                ))
-                .child(ui::field(
-                    "Allowed sandboxes",
-                    "One per line. An enabled empty allowlist permits no sandboxes.",
-                    ui::textarea(&self.external.sandboxes, palette)
-                        .aria_label("Allowed sandboxes")
-                        .h(px(72.)),
-                    palette,
-                ))
-                .child(ui::field(
+            if draft["projectScope"]["mode"] != "selected_tasks" {
+                for (key, label) in [
+                    ("allowedAgentIds", "Restrict agents to allowlist"),
+                    ("allowedSandboxes", "Restrict sandboxes to allowlist"),
+                ] {
+                    card = card.child(
+                        Checkbox::new(format!("external-restrict-{key}"))
+                            .label(label)
+                            .checked(!draft[key].is_null())
+                            .on_change(cx.listener(move |p, v, _, cx| {
+                                if let Some(d) = &mut p.external.draft {
+                                    d[key] = if *v { json!([]) } else { Value::Null };
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                if !draft["allowedAgentIds"].is_null() {
+                    card = card.child(ui::field(
+                        "Allowed agent IDs",
+                        "One per line. An enabled empty allowlist permits no agents.",
+                        ui::textarea(&self.external.agents, palette)
+                            .aria_label("Allowed agent IDs")
+                            .h(px(72.)),
+                        palette,
+                    ));
+                }
+                if !draft["allowedSandboxes"].is_null() {
+                    card = card.child(ui::field(
+                        "Allowed sandboxes",
+                        "One per line. An enabled empty allowlist permits no sandboxes.",
+                        ui::textarea(&self.external.sandboxes, palette)
+                            .aria_label("Allowed sandboxes")
+                            .h(px(72.)),
+                        palette,
+                    ));
+                }
+                card = card.child(ui::field(
                     "Maximum concurrent tasks",
                     "",
                     ui::input(&self.external.max_tasks, palette)
                         .aria_label("Maximum concurrent tasks"),
                     palette,
                 ));
-            for (key, label) in [
-                ("canAnswerQuestions", "May submit owner-staged answers"),
-                ("canResolveApprovals", "May submit owner-staged approvals"),
-                ("canDeclineFileChanges", "May decline Codex file changes without review"),
-                ("canDeclineApprovals", "May decline any live tool approval without review"),
-                (
-                    "allowPermanentRules",
-                    "May create permanent approval rules — use with care",
-                ),
-            ] {
-                card = card.child(
-                    Checkbox::new(format!("external-grant-{key}"))
-                        .label(label)
-                        .checked(draft[key] == true)
-                        .disabled(matches!(key, "canDeclineFileChanges" | "canDeclineApprovals" | "allowPermanentRules") && draft["canResolveApprovals"] != true)
-                        .on_change(cx.listener(move |p, v: &bool, _, cx| {
-                            if let Some(d) = &mut p.external.draft {
-                                d[key] = json!(*v);
-                                if key == "canResolveApprovals" && !*v {
-                                    d["canDeclineFileChanges"] = json!(false);
-                                    d["canDeclineApprovals"] = json!(false);
-                                    d["allowPermanentRules"] = json!(false);
+                for (key, label) in [
+                    ("canAnswerQuestions", "May submit owner-staged answers"),
+                    ("canResolveApprovals", "May submit owner-staged approvals"),
+                    (
+                        "canDeclineFileChanges",
+                        "May decline Codex file changes without review",
+                    ),
+                    (
+                        "canDeclineApprovals",
+                        "May decline any live tool approval without review",
+                    ),
+                    (
+                        "allowPermanentRules",
+                        "May create permanent approval rules — use with care",
+                    ),
+                ] {
+                    card = card.child(
+                        Checkbox::new(format!("external-grant-{key}"))
+                            .label(label)
+                            .checked(draft[key] == true)
+                            .disabled(
+                                draft["projectScope"]["mode"] == "selected_tasks"
+                                    || matches!(
+                                        key,
+                                        "canDeclineFileChanges"
+                                            | "canDeclineApprovals"
+                                            | "allowPermanentRules"
+                                    ) && draft["canResolveApprovals"] != true,
+                            )
+                            .on_change(cx.listener(move |p, v: &bool, _, cx| {
+                                if let Some(d) = &mut p.external.draft {
+                                    d[key] = json!(*v);
+                                    if key == "canResolveApprovals" && !*v {
+                                        d["canDeclineFileChanges"] = json!(false);
+                                        d["canDeclineApprovals"] = json!(false);
+                                        d["allowPermanentRules"] = json!(false);
+                                    }
                                 }
-                            }
-                            cx.notify();
-                        })),
-                );
+                                cx.notify();
+                            })),
+                    );
+                }
             }
             card = card
                 .child(
