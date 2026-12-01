@@ -175,3 +175,68 @@ fn narrow_final_answer_stays_inside_transcript_and_wraps(cx: &mut TestAppContext
         }
     }
 }
+
+#[gpui_kit::test]
+fn joined_assistant_panels_share_reading_width_on_resize(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        crate::native_motion::initialize_for_ui_fixture(cx);
+    });
+    let snapshot = Rc::new(json!({
+        "settings":{"theme":"dark", "interfaceScale":100, "interfaceFontSize":14},
+        "tasks":[{"id":"joined-task", "agentId":"fixture-agent", "title":"Joined width fixture",
+            "provider":"codex", "status":"idle", "queue":[], "hostId":"fixture-host", "cwd":""}],
+        "agents":[{"id":"fixture-agent", "name":"Codex", "provider":"codex"}],
+        "messages":[
+            {"id":"joined-first", "taskId":"joined-task", "role":"assistant",
+                "phase":"commentary", "createdAt":1, "text":"I’ll check the layout."},
+            {"id":"joined-middle", "taskId":"joined-task", "role":"assistant",
+                "phase":"commentary", "createdAt":2, "text":"The panels share a reading column."},
+            {"id":"joined-final", "taskId":"joined-task", "role":"assistant",
+                "phase":"final_answer", "createdAt":3, "text":"Both panel edges now line up."},
+            {"id":"independent-commentary", "taskId":"joined-task", "role":"assistant",
+                "phase":"commentary", "createdAt":180_000, "text":"A separate comment."},
+            {"id":"independent-final", "taskId":"joined-task", "role":"assistant",
+                "phase":"final_answer", "createdAt":360_000, "text":"A separate final answer."},
+        ],
+        "events":[], "approvalRequests":[], "sharing":{}, "hosts":[], "channels":[],
+    }));
+    let (pane, visual) = cx.add_window_view(move |window, cx| {
+        ChatPane::performance_fixture("joined-task".into(), snapshot, window, cx)
+    });
+
+    let mut previous_width = None;
+    for width in [1_100., 550., 360.] {
+        visual.simulate_resize(size(gpui_kit::px(width), gpui_kit::px(850.)));
+        draw(visual);
+        draw(visual);
+        let full = visual
+            .debug_bounds("message-bubble-independent-final")
+            .unwrap();
+        for selector in [
+            "message-bubble-joined-first",
+            "message-bubble-joined-middle",
+            "message-bubble-joined-final",
+        ] {
+            let joined = visual.debug_bounds(selector).unwrap();
+            assert!(
+                (joined.left() - full.left()).as_f32().abs() < 1.
+                    && (joined.right() - full.right()).as_f32().abs() < 1.,
+                "{selector} at {width}px must share both edges of the reading column: {joined:?} / {full:?}"
+            );
+        }
+        let independent = visual
+            .debug_bounds("message-bubble-independent-commentary")
+            .unwrap();
+        let fraction = visual.read(|cx| pane.read(cx).transcript_geometry.get().bubble_fraction());
+        assert!(
+            (independent.size.width - full.size.width * fraction).as_f32().abs() < 1.,
+            "independent commentary must retain its responsive width at {width}px"
+        );
+        if let Some(previous_width) = previous_width {
+            assert!(full.size.width < previous_width);
+        }
+        previous_width = Some(full.size.width);
+    }
+}

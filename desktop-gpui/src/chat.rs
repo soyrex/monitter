@@ -4951,8 +4951,12 @@ impl ChatPane {
                                     } else {
                                         (None, Some(metadata))
                                     };
+                                // Joined assistant panels share the full reading width used by final answers.
+                                let full_width = final_answer
+                                    || auxiliary
+                                    || (!user && (joins_previous || joins_next));
                                 let mut bubble = div()
-                                    .w(relative(if final_answer || auxiliary {
+                                    .w(relative(if full_width {
                                         1.0
                                     } else {
                                         bubble_width
