@@ -642,6 +642,7 @@ impl Desktop {
             .map(|preferences| preferences.data.appearance.clone())
             .unwrap_or_default();
         let stored_appearance = crate::custom_theme_live::effective_appearance(&stored_appearance);
+        design::set_theme_contrast(stored_appearance.contrast);
         let is_dark = design::palette(settings, window.appearance()).dark;
         crate::custom_theme_render::set_dark(is_dark, cx);
         let interface_scale = design::normalize_interface_scale(stored_appearance.interface_scale);
@@ -651,9 +652,15 @@ impl Desktop {
         let mut palette = if let Some(custom) = crate::custom_theme_render::palette(is_dark) {
             custom
         } else if crate::omarchy_theme::enabled() {
-            native_appearance::monarchy_palette(is_dark, crate::omarchy_theme::current())
+            native_appearance::with_contrast(
+                native_appearance::monarchy_palette(is_dark, crate::omarchy_theme::current()),
+                stored_appearance.contrast,
+            )
         } else if self.native_theme_preset == "reference" {
-            design::palette_for(settings, window.appearance(), "reference")
+            native_appearance::with_contrast(
+                design::palette_for(settings, window.appearance(), "reference"),
+                stored_appearance.contrast,
+            )
         } else {
             let preset = if is_dark {
                 &stored_appearance.dark_palette
@@ -830,7 +837,16 @@ impl Desktop {
                 }
                 if let Some(colors) = crate::custom_theme_render::widget_colors(is_dark) {
                     crate::omarchy_widgets::apply_custom(theme, colors, palette);
-                } else if let Some(colors) = design::monarchy_colors() {
+                } else if let Some(mut colors) = design::monarchy_colors() {
+                    if stored_appearance.contrast > 0 {
+                        colors.background = palette.paper;
+                        colors.dark_background = palette.sidebar;
+                        colors.darker_background = palette.code;
+                        colors.lighter_background = palette.card;
+                        colors.foreground = palette.ink;
+                        colors.muted = palette.muted;
+                        colors.selection = palette.soft;
+                    }
                     crate::omarchy_widgets::apply(theme, colors);
                 }
             });
@@ -982,11 +998,27 @@ impl Desktop {
         self.queue_preferences_save(cx);
         cx.notify();
     }
+    fn save_native_contrast(&mut self, contrast: u16, cx: &mut Context<Self>) {
+        if self.preferences_busy || crate::custom_theme_render::active() {
+            return;
+        }
+        let Some(preferences) = self.preferences.as_mut() else { return };
+        if preferences.data.appearance.contrast == contrast {
+            return;
+        }
+        preferences.data.appearance.contrast = contrast;
+        self.remember_private_settings_save();
+        self.window.applied_style = None;
+        self.preferences_error = None;
+        self.queue_preferences_save(cx);
+        cx.notify();
+    }
+
     fn save_native_appearance(&mut self, cx: &mut Context<Self>) {
         if self.preferences_busy || self.preferences.is_none() {
             return;
         }
-        let result: Result<(String, String, Option<String>, u16, u16, u16, u16), String> = (|| {
+        let result: Result<(String, String, Option<String>, u16, u16, u16), String> = (|| {
             let controls = self.window.native_settings
                 .as_ref()
                 .and_then(|settings| settings.appearance.as_ref())
@@ -1004,7 +1036,6 @@ impl Desktop {
                 .cloned()
                 .ok_or("Choose a dark palette.")?;
             let accent = controls.accent.read(cx).value().to_string();
-            let contrast = controls.contrast.read(cx).value().end().round() as u16;
             let tint = controls.tint.read(cx).value().end().round() as u16;
             let border_opacity = controls.border_opacity.read(cx).value().end().round() as u16;
             let interface_scale = controls.interface_scale.read(cx).value().end().round() as u16;
@@ -1022,14 +1053,13 @@ impl Desktop {
                 native_appearance::preset_id(&light).to_owned(),
                 native_appearance::preset_id(&dark).to_owned(),
                 accent,
-                contrast,
                 tint,
                 border_opacity,
                 interface_scale,
             ))
         })(
         );
-        let (light, dark, accent, contrast, tint, border_opacity, interface_scale) = match result {
+        let (light, dark, accent, tint, border_opacity, interface_scale) = match result {
             Ok(values) => values,
             Err(error) => {
                 self.preferences_error = Some(error.to_string());
@@ -1041,7 +1071,6 @@ impl Desktop {
         preferences.data.appearance.light_palette = light;
         preferences.data.appearance.dark_palette = dark;
         preferences.data.appearance.custom_accent = accent;
-        preferences.data.appearance.contrast = contrast;
         preferences.data.appearance.surface_tint = tint;
         preferences.data.appearance.border_opacity = border_opacity;
         preferences.data.appearance.interface_scale = interface_scale;

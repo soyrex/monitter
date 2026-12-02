@@ -47,23 +47,9 @@ fn mix(background: u32, accent: u32, amount: f64) -> u32 {
     result
 }
 
-/// Match `applyThemeContrast` followed by AppSurface's effective surface tint.
-pub fn palette(
-    preset: &str,
-    dark: bool,
-    accent_override: Option<&str>,
-    contrast: u16,
-    tint: u16,
-) -> Palette {
-    let mut palette = design::PRESETS
-        .iter()
-        .find(|(id, _, _)| *id == preset)
-        .map(|(_, light, dark_palette)| if dark { *dark_palette } else { *light })
-        .unwrap_or_else(|| {
-            let (_, light, dark_palette) = design::PRESETS[0];
-            if dark { dark_palette } else { light }
-        });
-    palette.dark = dark;
+/// Increase separation between text and surfaces while retaining the palette hue.
+pub(crate) fn with_contrast(mut palette: Palette, contrast: u16) -> Palette {
+    let dark = palette.dark;
     let contrast = f64::from(contrast.min(100)) / 100.0;
     let background = if dark { 0x000000 } else { 0xffffff };
     let foreground = if dark { 0xffffff } else { 0x000000 };
@@ -82,6 +68,27 @@ pub fn palette(
         palette.ink = mix(palette.ink, foreground, contrast * 0.55);
         palette.muted = mix(palette.muted, foreground, contrast * 0.5);
     }
+    palette
+}
+
+/// Match `applyThemeContrast` followed by AppSurface's effective surface tint.
+pub fn palette(
+    preset: &str,
+    dark: bool,
+    accent_override: Option<&str>,
+    contrast: u16,
+    tint: u16,
+) -> Palette {
+    let mut palette = design::PRESETS
+        .iter()
+        .find(|(id, _, _)| *id == preset)
+        .map(|(_, light, dark_palette)| if dark { *dark_palette } else { *light })
+        .unwrap_or_else(|| {
+            let (_, light, dark_palette) = design::PRESETS[0];
+            if dark { dark_palette } else { light }
+        });
+    palette.dark = dark;
+    palette = with_contrast(palette, contrast);
     let accent = accent_override
         .and_then(parse_accent)
         .unwrap_or(palette.accent);
@@ -139,6 +146,31 @@ mod tests {
         assert_eq!(palette.sidebar, 0xeaeeF0);
         let higher = super::mix(0x151515, 0x000000, 0.65);
         assert_eq!(higher, 0x070707);
+    }
+
+    #[::core::prelude::v1::test]
+    fn contrast_preserves_default_and_separates_text_from_surfaces_in_both_modes() {
+        for dark in [false, true] {
+            let base = monarchy_palette(dark, None);
+            assert!(with_contrast(base, 0) == base);
+            let high = with_contrast(base, 100);
+            let luminance = |color: u32| {
+                let [_, r, g, b] = color.to_be_bytes();
+                [r, g, b].into_iter().zip([0.2126, 0.7152, 0.0722]).map(|(channel, weight)| {
+                    let channel = f64::from(channel) / 255.0;
+                    weight * if channel <= 0.04045 { channel / 12.92 }
+                        else { ((channel + 0.055) / 1.055).powf(2.4) }
+                }).sum::<f64>()
+            };
+            let ratio = |a, b| {
+                let (a, b) = (luminance(a), luminance(b));
+                (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            };
+            assert!(ratio(high.paper, high.ink) > ratio(base.paper, base.ink));
+            assert!(ratio(high.card, high.muted) > ratio(base.card, base.muted));
+            assert_eq!(high.accent, base.accent);
+            assert!(high == with_contrast(base, u16::MAX));
+        }
     }
 
     #[::core::prelude::v1::test]

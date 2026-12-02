@@ -61,7 +61,16 @@ impl Desktop {
                 for select in [&controls.light, &controls.dark] {
                     state._slider_subscriptions.push(cx.subscribe_workspace(select, window, |view, _, _: &SelectEvent<Vec<settings_appearance::PaletteChoice>>, _, cx| view.save_native_appearance(cx)));
                 }
-                for slider in [&controls.contrast, &controls.tint, &controls.border_opacity, &controls.interface_scale] {
+                state._slider_subscriptions.push(cx.subscribe_workspace(
+                    &controls.contrast,
+                    window,
+                    |view, _, event: &SliderEvent, _, cx| {
+                        if let SliderEvent::Release(value) = event {
+                            view.save_native_contrast(value.end().round() as u16, cx);
+                        }
+                    },
+                ));
+                for slider in [&controls.tint, &controls.border_opacity, &controls.interface_scale] {
                     state._slider_subscriptions.push(cx.subscribe_workspace(slider, window, |view, _, event: &SliderEvent, _, cx| {
                         if matches!(event, SliderEvent::Release(_)) { view.save_native_appearance(cx); } else { cx.notify(); }
                     }));

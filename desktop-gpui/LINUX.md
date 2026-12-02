@@ -15,9 +15,11 @@ even if the accent colour stays the same.
 
 If Omarchy is unavailable or its core palette is invalid, Monarchy falls back to
 the main Monitter theme, including the terminal. Your chosen light/dark palettes,
-custom accent, tint, contrast and terminal theme are retained and restored when
-Monarchy is turned off. While it is enabled, manual palette/colour controls are
-suspended. Window material, transparency, fonts and layout remain independent.
+custom accent, tint and terminal theme are retained and restored when Monarchy
+is turned off. Use **Settings → Appearance → Contrast** to adjust text and
+surface contrast. The slider saves when released. It works with Monarchy and
+Monitter palettes. Window material, transparency, fonts and layout
+remain independent.
 
 Monarchy reads colour literals from Omarchy's current palette; it does not run
 theme scripts or alter Omarchy/Hyprland configuration. Websites and applications

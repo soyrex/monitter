@@ -166,6 +166,7 @@ thread_local! {
     static ACTIVE_SURFACE_ALPHA: Cell<f32> = const { Cell::new(1.0) };
     static ACTIVE_TILE_THEME: Cell<NativeTileTheme> = const { Cell::new(NativeTileTheme::Monitter) };
     static ACTIVE_BORDER_OPACITY: Cell<u16> = const { Cell::new(100) };
+    static ACTIVE_THEME_CONTRAST: Cell<u16> = const { Cell::new(0) };
 }
 
 /// Native tile presentation is independent of the light/dark colour palette.
@@ -183,6 +184,10 @@ pub fn set_border_opacity(opacity: u16) {
 
 pub fn border_opacity() -> u16 {
     ACTIVE_BORDER_OPACITY.with(Cell::get)
+}
+
+pub fn set_theme_contrast(contrast: u16) {
+    ACTIVE_THEME_CONTRAST.with(|value| value.set(contrast));
 }
 
 /// Tern outlines retain their quiet base contrast and follow the native border control.
@@ -886,7 +891,11 @@ pub fn palette_for(settings: &Value, appearance: WindowAppearance, preset: &str)
         resolved
     };
     if crate::omarchy_theme::enabled() {
-        return crate::settings::native_appearance::monarchy_palette(is_dark, crate::omarchy_theme::current());
+        use crate::settings::native_appearance::{monarchy_palette, with_contrast};
+        return with_contrast(
+            monarchy_palette(is_dark, crate::omarchy_theme::current()),
+            ACTIVE_THEME_CONTRAST.with(Cell::get),
+        );
     }
     p.accent = color(settings, "accent", p.accent);
     if crate::wallpaper_theme::mode() == crate::wallpaper_theme::Mode::Omarchy {

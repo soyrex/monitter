@@ -87,10 +87,16 @@ impl Desktop {
         document.name = name.to_owned();
         let palette = |dark: bool| {
             let mut result = if omarchy_theme::enabled() {
-                settings::native_appearance::monarchy_palette(dark, omarchy_theme::current())
+                settings::native_appearance::with_contrast(
+                    settings::native_appearance::monarchy_palette(dark, omarchy_theme::current()),
+                    appearance.contrast,
+                )
             } else if self.native_theme_preset == "reference" {
                 let mode = if dark { WindowAppearance::Dark } else { WindowAppearance::Light };
-                design::palette_for(&json!({"theme": if dark { "dark" } else { "light" }}), mode, "reference")
+                settings::native_appearance::with_contrast(
+                    design::palette_for(&json!({"theme": if dark { "dark" } else { "light" }}), mode, "reference"),
+                    appearance.contrast,
+                )
             } else {
                 let preset = if dark { &appearance.dark_palette } else { &appearance.light_palette };
                 let make = |accent: Option<&str>| settings::native_appearance::palette(

@@ -137,6 +137,8 @@ fn slider_reset(
                 state.update(cx, |state, cx| state.set_value(value, window, cx));
                 if id == "reset-window-transparency" {
                     view.patch_settings(json!({"windowTransparency":value.round() as u16}), cx);
+                } else if id == "reset-contrast" {
+                    view.save_native_contrast(value.round() as u16, cx);
                 } else {
                     view.save_native_appearance(cx);
                 }
@@ -526,15 +528,23 @@ pub(super) fn render(
             .child(slider_reset("reset-borders", &native.border_opacity, 100., cx)))
         .child(Slider::new(&native.border_opacity).disabled(desktop.preferences_busy))
         .child(range_footer("0%", "100%", palette));
+        let contrast = native.contrast.read(cx).value().end().round() as u16;
+        let contrast_disabled = desktop.preferences_busy
+            || desktop.preferences.is_none()
+            || crate::custom_theme_render::active();
         let contrast_card = card(
             "Contrast",
-            "Increase the contrast between surfaces and text.",
+            if crate::custom_theme_render::active() {
+                "Turn off the active custom theme to adjust theme contrast."
+            } else {
+                "Make text and controls stand out from their backgrounds."
+            },
             palette,
         )
-        .child(slider_heading("Theme contrast", format!("{}%", native.contrast.read(cx).value().end().round() as u16), mono.clone(), palette)
-            .child(slider_reset("reset-contrast", &native.contrast, 0., cx)))
-        .child(Slider::new(&native.contrast).disabled(desktop.preferences_busy))
-        .child(range_footer("Preset", "Maximum", palette));
+        .child(slider_heading("Theme contrast", format!("{contrast}%"), mono.clone(), palette)
+            .child(slider_reset("reset-contrast", &native.contrast, 0., cx).disabled(contrast_disabled)))
+        .child(Slider::new(&native.contrast).disabled(contrast_disabled))
+        .child(range_footer("Theme default", "Maximum", palette));
         let scale_card = card(
             "Interface scale",
             "Resize text and controls for this native desktop.",
@@ -546,7 +556,8 @@ pub(super) fn render(
         .child(range_footer("80%", "200%", palette));
         if category == "appearance" {
             content = content.child(app_theme)
-                .when(!crate::omarchy_theme::enabled(), |content| content.child(contrast_card).child(accent_card))
+                .child(contrast_card)
+                .when(!crate::omarchy_theme::enabled(), |content| content.child(accent_card))
                 .child(borders_card);
         }
         if category == "interface" {
