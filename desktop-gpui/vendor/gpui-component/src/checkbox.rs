@@ -242,7 +242,7 @@ impl RenderOnce for Checkbox {
         } else {
             unchecked_border.opacity(0.5)
         };
-        let radius = cx.theme().radius.min(px(4.));
+        let radius = cx.theme().control_radius_override.unwrap_or(cx.theme().radius.min(px(4.)));
         let disabled_text_color = cx.theme().muted_foreground;
         let instance_style = self.style.clone();
         base.role(self.role)

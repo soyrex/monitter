@@ -5,12 +5,13 @@ use gpui_kit::{component::input::{Input, InputState, Textarea, TextareaState}, p
 
 pub(crate) const FIELD_HEIGHT: f32 = 36.;
 pub(crate) const FIELD_GAP: f32 = 18.;
-pub(crate) const CONTROL_RADIUS: f32 = 8.;
+#[cfg(test)]
+pub(crate) const CONTROL_RADIUS: f32 = design::radius::CONTROL;
 pub(crate) const CARD_RADIUS: f32 = 12.;
 
 /// Keep named custom themes authoritative while using the board geometry by default.
 pub(crate) fn control_radius(palette: Palette) -> Pixels {
-    px(crate::custom_theme_render::number(palette.dark, "style", "controlRadius").unwrap_or(CONTROL_RADIUS))
+    px(crate::custom_theme_render::control_radius(palette.dark))
 }
 pub(crate) fn card_radius(palette: Palette) -> Pixels {
     px(crate::custom_theme_render::number(palette.dark, "style", "cardRadius").unwrap_or(CARD_RADIUS))

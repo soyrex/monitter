@@ -1815,7 +1815,7 @@ impl ChatPane {
                             .flex()
                             .flex_col()
                             .p(px(design::space::INSET))
-                            .rounded(px(design::radius::CONTROL))
+                            .rounded(design::control_radius())
                             .border_1()
                             .border_color(design::composer_border_color(palette))
                             .bg(crate::surface_blend::raised_background(

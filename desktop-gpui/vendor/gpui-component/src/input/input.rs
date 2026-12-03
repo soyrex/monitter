@@ -779,6 +779,9 @@ impl RenderOnce for Input {
             .items_center()
             .gap(gap_x)
             .refine_style(&self.style)
+            .when_some(cx.theme().control_radius_override.filter(|_| self.appearance), |this, radius| {
+                this.rounded(radius)
+            })
             .when(
                 focused && self.appearance && self.bordered && self.focus_bordered,
                 |this| this.focus_ring_style(window, cx),

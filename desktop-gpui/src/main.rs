@@ -83,6 +83,7 @@ mod omarchy_window_border;
 mod omarchy_mode;
 mod pane_blur_regions;
 mod workspace_bar_position;
+mod control_radius;
 mod pane_border_opacity;
 mod session_lock;
 mod inert_workspace;

@@ -25,6 +25,12 @@ Monarchy reads colour literals from Omarchy's current palette; it does not run
 theme scripts or alter Omarchy/Hyprland configuration. Websites and applications
 running inside a terminal still control their own explicitly specified colours.
 
+**Settings → Appearance → Control corner radius** sets the radius to 0–10
+design pixels. The value applies across desktop themes and scales with the
+interface. Reset follows the active theme again. Monitter stores this override
+in `control-radius.json` in the native profile. The `controlRadius` key accepts
+an integer from 0 to 10 or `null` to follow the theme on launch.
+
 ## Omarchy accent
 
 In **Settings → Appearance → Accent source**, choose **Omarchy** to use the

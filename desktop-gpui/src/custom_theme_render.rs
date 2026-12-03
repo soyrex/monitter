@@ -64,9 +64,17 @@ pub fn number(dark: bool, section: &str, field: &str) -> Option<f32> {
     lookup(dark, section, field, None)?.as_f64().map(|x| x as f32)
 }
 pub fn ui(dark: bool, field: &str) -> Option<u32> { color(dark, "ui", field, None) }
+pub fn control_radius(dark: bool) -> f32 {
+    crate::control_radius::get().map(f32::from)
+        .or_else(|| number(dark, "style", "controlRadius"))
+        .unwrap_or(crate::design::radius::CONTROL)
+}
+
 /// Apply the shared control radii after selecting a variant.
 pub fn apply_radii(theme: &mut gpui_kit::component::Theme, dark: bool, scale: u16) {
-    theme.radius = crate::design::ui_px(number(dark, "style", "controlRadius").unwrap_or(crate::design::radius::CONTROL), scale);
+    theme.control_radius_override = crate::control_radius::get()
+        .map(|radius| crate::design::ui_px(f32::from(radius), scale));
+    theme.radius = crate::design::ui_px(control_radius(dark), scale);
     theme.radius_lg = crate::design::ui_px(number(dark, "style", "cardRadius").unwrap_or(crate::design::radius::CARD), scale);
 }
 pub fn palette(dark: bool) -> Option<crate::design::Palette> {

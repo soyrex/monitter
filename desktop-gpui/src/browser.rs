@@ -1840,7 +1840,7 @@ impl Render for BrowserTab {
                 .debug_selector(|| "browser-omnibar-card".into())
                 .w(px(560.)).max_w_full().popover_style(cx)
                 .border_color(crate::design::surface_color(palette.line))
-                .rounded(px(crate::design::radius::CONTROL))
+                .rounded(crate::design::control_radius())
                 .bg(crate::surface_blend::raised_background(
                     crate::surface_blend::Area::Composer, palette.card,
                 ))

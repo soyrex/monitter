@@ -187,6 +187,9 @@ pub struct Theme {
     pub mono_font_size: Pixels,
     /// Radius for the general elements.
     pub radius: Pixels,
+    /// Explicit application radius for controls with normally pill-shaped or size-specific corners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_radius_override: Option<Pixels>,
     /// Radius for the large elements, e.g.: Dialog, Notification border radius.
     pub radius_lg: Pixels,
     pub shadow: bool,
@@ -772,6 +775,7 @@ impl From<&ThemeColor> for Theme {
             mono_font_family: mono_font::default_mono_font_family(),
             mono_font_size: px(13.),
             radius: px(6.),
+            control_radius_override: None,
             radius_lg: px(8.),
             shadow: true,
             focus_ring: true,

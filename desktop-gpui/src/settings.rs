@@ -197,6 +197,8 @@ pub(super) struct NativeSettings {
     wallpaper_strength: Entity<SliderState>,
     wallpaper_strength_baseline: u16,
     pane_opacity_baseline: u16,
+    control_radius: Entity<SliderState>,
+    control_radius_baseline: u16,
     interface_density: Entity<SliderState>,
     active_pane_border_width: Entity<SliderState>,
     active_pane_border_opacity: Entity<SliderState>,
@@ -248,7 +250,7 @@ impl NativeSettings {
             self.window_transparency.entity_id(), self.wallpaper_strength.entity_id(),
             self.interface_density.entity_id(), self.active_pane_border_width.entity_id(),
             self.inactive_pane_opacity.entity_id(), self.active_pane_border_opacity.entity_id(),
-            self.activity_animation_extent.entity_id(),
+            self.activity_animation_extent.entity_id(), self.control_radius.entity_id(),
         ];
         for font in &self.fonts { ids.extend([font.family.entity_id(), font.weight.entity_id()]); }
         ids.extend(self.lan.iter().map(Entity::entity_id));
@@ -397,6 +399,10 @@ impl NativeSettings {
             }),
             wallpaper_strength_baseline: wallpaper_theme::strength(),
             pane_opacity_baseline: crate::pane_border_opacity::get(),
+            control_radius_baseline: configured_control_radius_slider_value(),
+            control_radius: cx.new(|_| SliderState::new()
+                .min(0.).max(f32::from(crate::control_radius::MAX)).step(1.)
+                .default_value(f32::from(configured_control_radius_slider_value()))),
             active_pane_border_opacity: cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(crate::pane_border_opacity::get() as f32)),
             wallpaper_strength: cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(wallpaper_theme::strength() as f32)),
             window_transparency: cx.new(|_| {
@@ -513,6 +519,17 @@ impl NativeSettings {
                 if matches!(event, SliderEvent::Release(_)) { view.save_typography(cx); } else { cx.notify(); }
             }));
         }
+        state._slider_subscriptions.push(cx.subscribe_workspace(
+            &state.control_radius,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Release(value) = event {
+                    view.save_control_radius(Some(value.end().round() as u16), window, cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        ));
         state._slider_subscriptions.push(cx.subscribe_workspace(&state.active_pane_border_opacity, window, |view, _, event: &SliderEvent, window, cx| {
             let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
             let opacity = value.end().round() as u16;
@@ -712,6 +729,7 @@ impl Desktop {
             settings["windowTransparency"],
             stored_appearance.tile_theme,
         );
+        let signature = format!("{signature}:control-radius={:?}", crate::control_radius::get());
         let signature = format!("{signature}:custom={:?}", self.presented_theme.as_ref().map(|p| &p.revision));
         let signature = format!("{signature}:{}:omarchy={}:monarchy={}:{:?}", monitter_gpui_desktop::fonts::catalog_revision(cx), crate::omarchy_mode::enabled(), crate::omarchy_theme::enabled(), crate::omarchy_theme::current());
         if self.window.applied_style.as_ref() != Some(&signature) {
@@ -998,6 +1016,23 @@ impl Desktop {
         self.queue_preferences_save(cx);
         cx.notify();
     }
+    fn save_control_radius(&mut self, radius: Option<u16>, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::control_radius::save(radius) {
+            Ok(()) => {
+                self.window.error = None;
+                self.window.applied_style = None;
+                cx.refresh_windows();
+            }
+            Err(error) => self.window.error = Some(format!("Could not save control corner radius. {error}")),
+        }
+        if let Some(state) = self.window.native_settings.as_mut() {
+            let value = configured_control_radius_slider_value();
+            state.control_radius_baseline = value;
+            state.control_radius.update(cx, |slider, cx| slider.set_value(f32::from(value), window, cx));
+        }
+        cx.notify();
+    }
+
     fn save_native_contrast(&mut self, contrast: u16, cx: &mut Context<Self>) {
         if self.preferences_busy || crate::custom_theme_render::active() {
             return;
@@ -1539,8 +1574,18 @@ fn device_slider_update(baseline: u16, current: u16, incoming: u16) -> Option<u1
     (current == baseline && incoming != baseline).then_some(incoming)
 }
 
+fn configured_control_radius_slider_value() -> u16 {
+    crate::control_radius::get().unwrap_or(design::radius::CONTROL as u16)
+}
+
 impl NativeSettings {
     fn sync_device_sliders(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        let incoming = configured_control_radius_slider_value();
+        let current = self.control_radius.read(cx).value().end().round() as u16;
+        if let Some(value) = device_slider_update(self.control_radius_baseline, current, incoming) {
+            self.control_radius.update(cx, |slider, cx| slider.set_value(f32::from(value), window, cx));
+            self.control_radius_baseline = value;
+        }
         let incoming = wallpaper_theme::strength();
         let current = self.wallpaper_strength.read(cx).value().end().round() as u16;
         if let Some(value) = device_slider_update(self.wallpaper_strength_baseline, current, incoming) {

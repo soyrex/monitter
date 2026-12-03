@@ -1,8 +1,7 @@
 use std::rc::Rc;
 
-use crate::ThemeStyled as _;
 use crate::{
-    ActiveTheme, AxisExt, Sizable, Size, StyledExt, checkbox::checkbox_check_icon, h_flex,
+    ActiveTheme, AxisExt, Sizable, Size, StyledExt, ThemeStyled as _, checkbox::checkbox_check_icon, h_flex,
     text::Text, tooltip::ComponentTooltip, v_flex,
 };
 use gpui::{
@@ -231,7 +230,7 @@ impl RenderOnce for Radio {
                     // Center on the first 1.25em line, including when the label wraps.
                     .when(has_content, |this| this.mt(indicator_size * 0.125))
                     .flex_shrink_0()
-                    .rounded_full_style(cx)
+                    .rounded(cx.theme().control_radius_override.unwrap_or_else(|| cx.theme().radius_full()))
                     .border_1()
                     .border_color(border_color)
                     .map(|this| match self.checked {

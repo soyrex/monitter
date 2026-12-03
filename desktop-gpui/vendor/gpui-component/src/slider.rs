@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{ActiveTheme, AxisExt, StyledExt, ThemeStyled as _};
+use crate::{ActiveTheme, AxisExt, StyledExt};
 pub use gpui_base::slider::{SliderEvent, SliderScale, SliderState, SliderValue};
 use gpui_base::{Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack, spring};
 
@@ -171,7 +171,7 @@ impl RenderOnce for Slider {
         let corner_radii = self.style.corner_radii.clone();
         // The track is a pill by default, and square when the theme squares its
         // corners. A caller's own corner radii still win.
-        let default_radius = cx.theme().radius_full();
+        let default_radius = cx.theme().control_radius_override.unwrap_or_else(|| cx.theme().radius_full());
         let radius = Corners {
             top_left: corner_radii
                 .top_left
@@ -213,7 +213,7 @@ impl RenderOnce for Slider {
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .rounded_full_style(cx)
+                        .rounded(default_radius)
                         .bg(bar_color.opacity(0.5))
                         .size_4()
                         .p(px(1.))
@@ -244,7 +244,7 @@ impl RenderOnce for Slider {
                                 .left(-ring.width)
                                 .right(-ring.width)
                                 .bottom(-ring.width)
-                                .rounded_full_style(cx)
+                                .rounded(default_radius)
                                 .border(ring.width)
                                 .border_color(ring.color),
                         )
@@ -252,7 +252,7 @@ impl RenderOnce for Slider {
                             div()
                                 .flex_shrink_0()
                                 .size_full()
-                                .rounded_full_style(cx)
+                                .rounded(default_radius)
                                 .bg(thumb_bg),
                         )
                 })
@@ -300,7 +300,7 @@ impl RenderOnce for Slider {
                                         this.w_full().bottom(bar_start).top(bar_end)
                                     })
                                     .bg(bar_color)
-                                    .rounded_full_style(cx),
+                                    .rounded(default_radius),
                             )
                             .when_some(start_ring, |this, ring| {
                                 this.child(thumb(relative(percentage.start), true, ring))

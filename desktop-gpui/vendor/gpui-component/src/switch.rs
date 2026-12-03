@@ -191,11 +191,13 @@ impl RenderOnce for Switch {
             _ => px(16.),
         };
         let inset = px(2.);
-        let radius = if cx.theme().radius >= px(4.) {
-            bg_height
-        } else {
-            cx.theme().radius
-        };
+        let radius = cx.theme().control_radius_override.unwrap_or_else(|| {
+            if cx.theme().radius >= px(4.) {
+                bg_height
+            } else {
+                cx.theme().radius
+            }
+        });
 
         // The thumb's position is geometry, not a semantic state style: a
         // `checked` style setting `left` outranks the instance style by the

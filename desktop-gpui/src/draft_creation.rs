@@ -1332,7 +1332,7 @@ impl DraftCreationPane {
         Button::new(id)
             .small()
             .compact()
-            .rounded(px(design::radius::CONTROL))
+            .rounded(design::control_radius())
             .custom(
                 ButtonCustomVariant::new(cx)
                     .color(rgba(0x00000000).into())
@@ -1365,7 +1365,7 @@ impl DraftCreationPane {
             .min_w_0()
             .h(px(design::COMPOSER_CONTROL_SIZE))
             .px(px(design::space::INSET))
-            .rounded(px(design::radius::CONTROL))
+            .rounded(design::control_radius())
             .border_1()
             .border_color(design::composer_border_color(palette))
             .custom(
@@ -1885,7 +1885,7 @@ impl Render for DraftCreationPane {
                     .gap(px(design::space::TIGHT))
                     .px(px(design::space::INSET))
                     .py(px(design::space::TIGHT))
-                    .rounded(px(design::radius::CONTROL))
+                    .rounded(design::control_radius())
                     .border_1()
                     .border_color(rgb(palette.line))
                     .bg(design::surface_color(palette.soft))

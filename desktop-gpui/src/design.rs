@@ -32,7 +32,7 @@ pub fn inline_error(id: &'static str, message: String, palette: Palette) -> impl
         .role(Role::Alert)
         .px(ui_scaled_px(10.))
         .py(ui_scaled_px(8.))
-        .rounded(ui_scaled_px(radius::CONTROL))
+        .rounded(control_radius())
         .bg(rgb(palette.err()).opacity(0.12))
         .text_color(rgb(palette.err()))
         .child(message)
@@ -54,6 +54,10 @@ pub mod radius {
     pub const CARD: f32 = 12.;
     /// Floating settings/edit surfaces; ordinary cards retain their own radius.
     pub const MODAL: f32 = 14.;
+}
+
+pub fn control_radius() -> Pixels {
+    ui_scaled_px(crate::custom_theme_render::control_radius(crate::custom_theme_render::dark()))
 }
 
 // Geometry — mirrors `AppSurface.svelte` sidebar and reference.html layout.

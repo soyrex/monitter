@@ -1227,7 +1227,7 @@ pub(crate) fn permission_trigger(
                 .py(px(0.))
                 .justify_center()
         })
-        .rounded(px(design::radius::CONTROL))
+        .rounded(design::control_radius())
         .font_family(cx.theme().font_family.clone())
         .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
         .custom(
@@ -1317,7 +1317,7 @@ pub(crate) fn model_trigger(
         .max_w(px(220.))
         .min_w_0()
         .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).px(px(7.)).py(px(0.)))
-        .rounded(px(design::radius::CONTROL))
+        .rounded(design::control_radius())
         .font_family(cx.theme().font_family.clone())
         .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
         .custom(
@@ -1415,7 +1415,7 @@ pub(crate) mod composer_surface {
         this.p(px(design::space::INSET))
             .border_1()
             .border_color(design::composer_border_color(palette))
-            .rounded(px(design::radius::CONTROL))
+            .rounded(design::control_radius())
             .overflow_hidden()
             .bg(crate::surface_blend::raised_background(
                 crate::surface_blend::Area::Composer,
@@ -1763,7 +1763,7 @@ fn render_context_bar(usage: &ContextUsage, palette: crate::design::Palette) -> 
     // Div overflow clips rectangular bounds only. Paint the intersection of
     // this bottom stripe with the composer's rounded inner outline, then mask
     // the filled portion by the percentage; it cannot leak through a corner.
-    let radius = (f32::from(px(design::radius::CONTROL)) - 1.).max(0.);
+    let radius = (f32::from(design::control_radius()) - 1.).max(0.);
     let fill = canvas(
         |bounds, _, _| bounds,
         move |bounds, _, window, _| {

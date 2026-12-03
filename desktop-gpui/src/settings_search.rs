@@ -22,6 +22,7 @@ entries![
     ("appearance", "Accent colour", "Custom palette accent and surface tint.", "color tint"),
     ("appearance", "Borders & dividers", "Adjust structural line opacity.", "border divider"),
     ("appearance", "Contrast", "Contrast between surfaces and text.", "readability"),
+    ("appearance", "Control corner radius", "Corner radius for controls on this desktop.", "border radius corners rounded square"),
     ("appearance", "Use accent colour for workspace tabs", "Override individual workspace tab colours with the current accent.", "workspace tabs color colour override accent"),
     ("appearance", "Accent source", "Follow Omarchy, wallpaper highlight or wallpaper mood.", "background hyprland linux theme highlight color colour"),
     ("appearance", "Native palette source", "Choose the native rendering palette source.", "reference warm paper"),

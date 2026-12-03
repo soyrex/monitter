@@ -550,6 +550,9 @@ where
                         .input_size(self.state.size)
                         .input_text_size(self.state.size)
                         .refine_style(&self.state.style)
+                        .when_some(cx.theme().control_radius_override.filter(|_| self.state.appearance), |this, radius| {
+                            this.rounded(radius)
+                        })
                         .when(outline_visible && self.state.appearance, |this| {
                             this.border_1().border_color(cx.theme().ring)
                         })

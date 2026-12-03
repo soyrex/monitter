@@ -177,7 +177,7 @@ pub(super) fn render(
         )
         .flex_row().flex_wrap().items_center().justify_between()
         .child(div().flex_shrink_0().max_w_full().flex().flex_wrap().gap(px(2.)).p(px(3.))
-            .rounded(px(design::radius::CONTROL)).bg(design::surface_color(palette.code)).children(
+            .rounded(design::control_radius()).bg(design::surface_color(palette.code)).children(
             ["system", "light", "dark"].map(|mode| {
                 ui::button(SharedString::from(format!("theme-{mode}")))
                     .compact().h_auto().min_h(ui::control_height(28., 13.)).max_w_full().text_size(ui::font(13.)).selected(theme == mode)
@@ -198,7 +198,7 @@ pub(super) fn render(
         .child(ui::label("Window surface", palette))
         .child(
             div().max_w_full().flex().flex_wrap().gap(px(2.)).p(px(3.))
-                .rounded(px(design::radius::CONTROL)).bg(design::surface_color(palette.code)).children(
+                .rounded(design::control_radius()).bg(design::surface_color(palette.code)).children(
                 ["opaque", "translucent", "glass"].map(|value| {
                     let selected = surface == value || (surface.is_empty() && value == "opaque");
                     ui::button(SharedString::from(format!("surface-{value}")))
@@ -577,6 +577,38 @@ pub(super) fn render(
         if category == "appearance" {
             content = content.child(app_theme);
         }
+    }
+    if category == "appearance" {
+        let radius = state.control_radius.read(cx).value().end().round() as u16;
+        let radius_label = if crate::control_radius::get().is_none() && radius == state.control_radius_baseline {
+            "Theme default".into()
+        } else {
+            format!("{radius} px")
+        };
+        content = content.child(card(
+            "Control corner radius",
+            "Adjust corners on buttons, fields, and other controls. Reset follows the active theme.",
+            palette,
+        )
+        .child(slider_heading("Corner radius", radius_label, mono.clone(), palette)
+            .child(ui::button("reset-control-radius").compact().label("Reset")
+                .accessibility_label("Reset control corner radius to the active theme")
+                .on_click(cx.listener(|view, _, window, cx| view.save_control_radius(None, window, cx)))))
+        .child(div().flex().items_center().gap(px(12.))
+            .child(ui::button("decrease-control-radius").compact().label("−")
+                .accessibility_label("Decrease control corner radius")
+                .disabled(radius == 0)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.save_control_radius(Some(radius.saturating_sub(1)), window, cx);
+                })))
+            .child(div().flex_1().min_w_0().child(Slider::new(&state.control_radius)))
+            .child(ui::button("increase-control-radius").compact().label("+")
+                .accessibility_label("Increase control corner radius")
+                .disabled(radius == crate::control_radius::MAX)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.save_control_radius(Some((radius + 1).min(crate::control_radius::MAX)), window, cx);
+                }))))
+        .child(range_footer("0 px", "10 px", palette)));
     }
     let palette_source = card(
         "Native palette source",
