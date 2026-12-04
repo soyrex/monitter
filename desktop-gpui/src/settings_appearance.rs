@@ -587,7 +587,7 @@ pub(super) fn render(
         };
         content = content.child(card(
             "Control corner radius",
-            "Adjust corners on buttons, fields, and other controls. Reset follows the active theme.",
+            "Adjust corners on panes, buttons, and other interface controls. Reset restores the default corners.",
             palette,
         )
         .child(slider_heading("Corner radius", radius_label, mono.clone(), palette)

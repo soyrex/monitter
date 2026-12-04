@@ -404,7 +404,8 @@ impl Panel for NativePanel {
             return Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
                 crate::pane_blur_regions::observe(&pane_id, bounds, window);
                 if crate::preferences_modal::workspace_blocked(cx) { return; }
-                let contour = crate::pane_appearance::rounded_contour(bounds, px(15.), border_width);
+                let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
+                let contour = crate::pane_appearance::rounded_contour(bounds, radius, border_width);
                 // Native and GPUI strokes must not stack their alpha.
                 if !crate::native_pane_highlight::paint(
                     &pane_id,
@@ -417,7 +418,7 @@ impl Panel for NativePanel {
                 ) {
                     if working { crate::pane_highlight_geometry::paint_outward_glow(&contour, glow_color, window); }
                     let mut outline = gpui::outline(bounds, color, gpui::BorderStyle::Solid)
-                        .corner_radii(px(15.));
+                        .corner_radii(radius);
                     outline.border_widths = border_width.into();
                     window.paint_quad(outline);
                 }
@@ -426,7 +427,12 @@ impl Panel for NativePanel {
         Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
             crate::pane_blur_regions::observe(&pane_id, bounds, window);
             if crate::preferences_modal::workspace_blocked(cx) { return; }
-            let contour = crate::pane_highlight_geometry::contour(bounds, tab.get(), border_width);
+            let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
+            let contour = if radius > px(0.) {
+                crate::pane_appearance::rounded_contour(bounds, radius, border_width).to_vec()
+            } else {
+                crate::pane_highlight_geometry::contour(bounds, tab.get(), border_width)
+            };
             if !crate::native_pane_highlight::paint(
                 &pane_id,
                 bounds,
@@ -1054,10 +1060,17 @@ impl DockWorkspace {
         ));
         let appearance = next.expect("pane appearance constructed above");
         self.skin.set_tile_style(match appearance.tile_theme {
-            NativeTileTheme::Monitter => DockTileStyle::Contiguous,
+            NativeTileTheme::Monitter if !crate::pane_appearance::tile_is_rounded(appearance.tile_theme) => DockTileStyle::Contiguous,
+            NativeTileTheme::Monitter => DockTileStyle::Rounded {
+                // A zero gutter adds clipping without changing contiguous layout.
+                gutter: px(0.),
+                radius: crate::pane_appearance::tile_radius(appearance.tile_theme),
+                backdrop: rgba(0x00000000).into(),
+                border_color: rgba(0x00000000).into(),
+            },
             NativeTileTheme::Tern => DockTileStyle::Rounded {
                 gutter: px(crate::design::tern_spacing(settings).gutter),
-                radius: px(15.),
+                radius: crate::pane_appearance::tile_radius(appearance.tile_theme),
                 // Expose the same native window finish as the workspace bar.
                 backdrop: rgba(0x00000000).into(),
                 border_color: crate::design::tile_border_color(palette).into(),

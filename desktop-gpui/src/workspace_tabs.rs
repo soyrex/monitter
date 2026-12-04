@@ -1543,7 +1543,7 @@ impl Desktop {
                         // the containing tab can start a drag or move the window.
                         .on_click(|_, _, cx| cx.stop_propagation());
                     Popover::new(SharedString::from(format!("workspace-edit-menu-{id}")))
-                        .rounded(px(design::radius::MODAL))
+                        .rounded(design::radius_override().unwrap_or_else(|| px(design::radius::MODAL)))
                         .trigger(trigger)
                         .header("Workspace", "Name, appearance, and workspace settings.")
                         .anchor(Anchor::TopLeft)
@@ -1612,7 +1612,7 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .rounded(px(4.))
+                        .rounded(design::radius_override().unwrap_or_else(|| px(4.)))
                         .border_1()
                         .border_color(if switch_pending { color.opacity(0.65) } else { rgb(palette.line).opacity(0.) })
                         .text_color(rgb(if active { palette.ink } else { palette.muted }))

@@ -92,12 +92,15 @@ pub(crate) fn finish_frame(window: &Window) {
             panes.sort_by(|a, b| a.0.cmp(b.0));
             let mut rects = Vec::new();
             for (_, bounds) in panes {
-                // Approximate the Tern 15px rounded corners as one-pixel rows.
+                // Approximate the pane's resolved rounded corners as one-pixel rows.
                 // Inset rather than overrun the painted surface at each corner.
-                let radius = f32::from(px(15.)).min(f32::from(bounds.size.width) / 2.).min(f32::from(bounds.size.height) / 2.).max(0.);
+                let radius = f32::from(crate::pane_appearance::tile_radius(crate::design::tile_theme()))
+                    .min(f32::from(bounds.size.width) / 2.)
+                    .min(f32::from(bounds.size.height) / 2.)
+                    .max(0.);
                 let x = f32::from(bounds.origin.x); let y = f32::from(bounds.origin.y);
                 let w = f32::from(bounds.size.width); let h = f32::from(bounds.size.height);
-                if crate::design::tile_theme() != monitter_lib::experimental_desktop::NativeTileTheme::Tern || radius < 1. { rects.push(*bounds); continue; }
+                if radius < 1. { rects.push(*bounds); continue; }
                 let steps = radius.ceil() as usize;
                 for row in 0..steps {
                     let yy = row as f32;

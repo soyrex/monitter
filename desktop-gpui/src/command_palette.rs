@@ -638,7 +638,7 @@ impl Render for CommandPalette {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .rounded(px(7.))
+                        .rounded(crate::design::radius_override().unwrap_or_else(|| px(7.)))
                         .border_l_2()
                         .border_color(if active { accent } else { accent.opacity(0.) })
                         .when(active, |row| row.bg(highlighted))
@@ -793,7 +793,7 @@ impl Render for CommandPalette {
             // Same blurred menu surface, theme ring and elevation as every
             // other popup; the window background token is clear in Omarchy mode.
             .popover_style(cx)
-            .rounded(px(crate::design::radius::MODAL))
+            .rounded(crate::design::radius_override().unwrap_or_else(|| px(crate::design::radius::MODAL)))
             .capture_action(cx.listener(|palette, _: &InputEscape, window, cx| {
                 // Bound input actions run before low-level key listeners.
                 // Stop Escape before it clears the input's marked text and

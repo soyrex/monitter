@@ -43,7 +43,9 @@ fn render_dock_resize_handle(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    if matches!(style, DockTileStyle::Contiguous) {
+    if matches!(style, DockTileStyle::Contiguous)
+        || matches!(style, DockTileStyle::Rounded { gutter, .. } if gutter <= gpui::px(0.))
+    {
         return render_resize_handle(handle, window, cx);
     }
     render_rounded_resize_handle(handle, window, cx)
@@ -66,7 +68,10 @@ impl DockAreaRenderer for DockSkin {
 
     fn split_gap_hit_extent(&self, _: &App) -> Pixels {
         match self.shared.tile_style() {
-            DockTileStyle::Rounded { gutter, .. } => gutter,
+            // A rounded contiguous tile has no visual gutter, but still needs
+            // the standard grab band so its zero-width separator is resizable.
+            DockTileStyle::Rounded { gutter, .. } if gutter > gpui::px(0.) => gutter,
+            DockTileStyle::Rounded { .. } => gpui::px(12.),
             DockTileStyle::Contiguous => gpui::px(12.),
         }
     }

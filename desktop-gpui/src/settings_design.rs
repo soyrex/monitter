@@ -14,7 +14,9 @@ pub(crate) fn control_radius(palette: Palette) -> Pixels {
     px(crate::custom_theme_render::control_radius(palette.dark))
 }
 pub(crate) fn card_radius(palette: Palette) -> Pixels {
-    px(crate::custom_theme_render::number(palette.dark, "style", "cardRadius").unwrap_or(CARD_RADIUS))
+    design::radius_override().unwrap_or_else(|| {
+        px(crate::custom_theme_render::number(palette.dark, "style", "cardRadius").unwrap_or(CARD_RADIUS))
+    })
 }
 
 /// The design's point sizes track the user's interface typography preference.

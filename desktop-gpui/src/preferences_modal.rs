@@ -87,7 +87,7 @@ impl Desktop {
                     gpui_kit::BoxShadow::new(px(0.), px(18.), rgba(0x00000066).into()).blur_radius(px(48.)),
                     gpui_kit::BoxShadow::new(px(0.), px(4.), rgba(0x00000033).into()).blur_radius(px(12.)),
                 ])
-                .bg(crate::design::modal_surface_color(palette.paper)).rounded(design::ui_scaled_px(design::radius::MODAL)).border_1().border_color(rgb(palette.glow()))
+                .bg(crate::design::modal_surface_color(palette.paper)).rounded(design::radius_override().unwrap_or_else(|| design::ui_scaled_px(design::radius::MODAL))).border_1().border_color(rgb(palette.glow()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().min_h(crate::settings::settings_design::control_height(56., 15.)).flex_shrink_0().flex().flex_wrap().items_center().justify_between().gap(design::ui_scaled_px(8.)).py(design::ui_scaled_px(8.)).px(design::ui_scaled_px(design::space::SECTION)).border_b_1().border_color(rgb(palette.line))
                     .child(div().text_size(crate::settings::settings_design::font(15.)).font_weight(FontWeight::SEMIBOLD).child("Preferences"))

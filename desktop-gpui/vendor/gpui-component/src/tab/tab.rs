@@ -414,6 +414,9 @@ impl TabVariant {
             return px(0.);
         }
 
+        if let Some(radius) = cx.theme().control_radius_override {
+            return radius;
+        }
         match size {
             Size::XSmall | Size::Small => cx.theme().radius,
             Size::Large => cx.theme().radius_lg,
@@ -423,12 +426,9 @@ impl TabVariant {
 
     fn radius(&self, size: Size, cx: &App) -> Pixels {
         match self {
-            TabVariant::Outline | TabVariant::Pill | TabVariant::DockPill => cx.theme().radius_full(),
-            TabVariant::Segmented => match size {
-                Size::XSmall | Size::Small => cx.theme().radius,
-                Size::Large => cx.theme().radius_lg,
-                _ => cx.theme().radius_lg,
-            },
+            TabVariant::Outline | TabVariant::Pill | TabVariant::DockPill => cx.theme()
+                .control_radius_override.unwrap_or_else(|| cx.theme().radius_full()),
+            TabVariant::Segmented => self.tab_bar_radius(size, cx),
             _ => px(0.),
         }
     }

@@ -336,6 +336,7 @@ impl Desktop {
             .flex_shrink_0()
             .py(px(8.))
             .rounded_md()
+            .when_some(design::radius_override(), |row, radius| row.rounded(radius))
             .cursor_pointer()
             .relative()
             .overflow_hidden()
@@ -572,6 +573,7 @@ impl Desktop {
                 .id(SharedString::from(agent_row_id))
                 .flex_shrink_0()
                 .rounded_md()
+                .when_some(design::radius_override(), |row, radius| row.rounded(radius))
                 .relative()
                 .overflow_hidden()
                 .bg(crate::design::surface_color(palette.soft)
@@ -721,10 +723,8 @@ impl Desktop {
                     .gap(px(design::SIDEBAR_TAB_GAP))
                     .min_h(px(design::SIDEBAR_TAB_HEIGHT))
                     .px(px(design::SIDEBAR_TAB_ENTRY_PADDING))
-                    .rounded_t(px(if modern_tabs {
-                        0.
-                    } else {
-                        design::SIDEBAR_TAB_RADIUS
+                    .rounded_t(design::radius_override().unwrap_or_else(|| {
+                        px(if modern_tabs { 0. } else { design::SIDEBAR_TAB_RADIUS })
                     }))
                     .border_1()
                     .border_color(rgb(if active {
@@ -798,7 +798,7 @@ impl Desktop {
                     .w(tab_metrics.height)
                     .h(tab_metrics.height)
                     .flex_shrink_0()
-                    .rounded(px(4.))
+                    .rounded(design::radius_override().unwrap_or_else(|| px(4.)))
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(palette.accent).opacity(if active { 0.65 } else { 0. }))
@@ -938,6 +938,7 @@ impl Desktop {
                         .flex_shrink_0()
                         .px(px(design::space::TIGHT))
                         .rounded_md()
+                        .when_some(design::radius_override(), |row, radius| row.rounded(radius))
                         .cursor_pointer()
                         .hover(|s| s.bg(design::surface_color(palette.soft)))
                         .flex()

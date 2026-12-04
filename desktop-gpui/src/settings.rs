@@ -1021,6 +1021,7 @@ impl Desktop {
             Ok(()) => {
                 self.window.error = None;
                 self.window.applied_style = None;
+                self.apply_native_theme(window, cx);
                 cx.refresh_windows();
             }
             Err(error) => self.window.error = Some(format!("Could not save control corner radius. {error}")),

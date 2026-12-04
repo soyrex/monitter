@@ -60,6 +60,11 @@ pub fn control_radius() -> Pixels {
     ui_scaled_px(crate::custom_theme_render::control_radius(crate::custom_theme_render::dark()))
 }
 
+/// Override for a native surface that otherwise owns its corner geometry.
+pub fn radius_override() -> Option<Pixels> {
+    crate::control_radius::get().map(|radius| ui_scaled_px(f32::from(radius)))
+}
+
 // Geometry — mirrors `AppSurface.svelte` sidebar and reference.html layout.
 pub const SIDEBAR_MAX_WIDTH: f32 = 360.;
 pub const SIDEBAR_WIDTH: f32 = 252.;

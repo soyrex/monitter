@@ -604,6 +604,12 @@ impl RenderOnce for Button {
         let hover_group_held = self.hover_group_held;
         let mut base = self.base;
         let children = self.children;
+        let radius_override = cx.theme().control_radius_override;
+        if radius_override.is_some() {
+            // A corner in the caller's Styled refinement would otherwise win
+            // over the shared radius again in both normal and selected states.
+            base.style().corner_radii = Default::default();
+        }
         let instance_style = base.style().clone();
         let content_style =
             content_style_with_button_font_size(&instance_style, &self.content_style);
@@ -632,7 +638,7 @@ impl RenderOnce for Button {
             .clone();
         let is_focused = focus_handle.is_focused(window);
 
-        let rounding = cx.theme().control_radius_override.unwrap_or_else(|| match self.rounded {
+        let rounding = radius_override.unwrap_or_else(|| match self.rounded {
             ButtonRounded::Small => cx.theme().radius * 0.5,
             ButtonRounded::Medium => cx.theme().radius,
             ButtonRounded::Large => cx.theme().radius * 2.0,

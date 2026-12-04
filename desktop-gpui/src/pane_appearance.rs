@@ -91,6 +91,29 @@ impl PaneAppearance {
     }
 }
 
+/// Radius shared by the dock tile, pane outline, blur mask, and drag preview.
+/// Without an explicit control-radius preference, preserve each tile theme's
+/// existing geometry: Tern is rounded and Monitter is contiguous.
+pub(crate) fn tile_radius(tile_theme: NativeTileTheme) -> Pixels {
+    resolved_tile_radius(tile_theme, crate::design::radius_override())
+}
+
+fn resolved_tile_radius(tile_theme: NativeTileTheme, override_radius: Option<Pixels>) -> Pixels {
+    override_radius.unwrap_or_else(|| match tile_theme {
+        NativeTileTheme::Tern => crate::design::ui_scaled_px(15.),
+        NativeTileTheme::Monitter => gpui_kit::px(0.),
+    })
+}
+
+pub(crate) fn tile_is_rounded(tile_theme: NativeTileTheme) -> bool {
+    is_rounded_tile(tile_theme, crate::design::radius_override())
+}
+
+fn is_rounded_tile(tile_theme: NativeTileTheme, override_radius: Option<Pixels>) -> bool {
+    tile_theme == NativeTileTheme::Tern
+        || override_radius.is_some_and(|radius| radius > gpui_kit::px(0.))
+}
+
 /// Background-only emphasis, separate from cached content opacity and the
 /// immediate native focus outline. The focused endpoint is the existing fill.
 #[derive(Clone, Copy, Debug, Default)]
@@ -288,6 +311,19 @@ mod tests {
             code: 0xeeeeee,
             accent: 0x123456,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn pane_radius_override_preserves_defaults_and_rounds_contiguous_tiles_when_enabled() {
+        use NativeTileTheme::{Monitter, Tern};
+        assert_eq!(resolved_tile_radius(Monitter, None), gpui_kit::px(0.));
+        assert!(!is_rounded_tile(Monitter, None));
+        assert_eq!(resolved_tile_radius(Tern, None), crate::design::ui_scaled_px(15.));
+        assert!(is_rounded_tile(Tern, None));
+        assert_eq!(resolved_tile_radius(Monitter, Some(gpui_kit::px(0.))), gpui_kit::px(0.));
+        assert!(!is_rounded_tile(Monitter, Some(gpui_kit::px(0.))));
+        assert_eq!(resolved_tile_radius(Monitter, Some(gpui_kit::px(7.))), gpui_kit::px(7.));
+        assert!(is_rounded_tile(Monitter, Some(gpui_kit::px(7.))));
     }
 
     #[::core::prelude::v1::test]
