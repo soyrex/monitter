@@ -134,6 +134,27 @@ pub(crate) fn transcript_preparation_reason_counts() -> Vec<(&'static str, u64)>
     transcript_view::preparation_reason_counts()
 }
 
+/// Order: top-left, top-right, bottom-left, bottom-right. Joined edges
+/// always stay square; the message tail uses the override only when set.
+fn message_bubble_corners(
+    joins_previous: bool,
+    joins_next: bool,
+    user: bool,
+    card: Pixels,
+    tail: Pixels,
+) -> [Pixels; 4] {
+    let square = gpui_kit::px(0.);
+    let top = if joins_previous { square } else { card };
+    let (left, right) = if joins_next {
+        (square, square)
+    } else if user {
+        (card, tail)
+    } else {
+        (tail, card)
+    };
+    [top, top, left, right]
+}
+
 fn mix_rgb(base: u32, color: u32, amount: f32) -> u32 {
     let channel = |shift: u32| {
         let base = ((base >> shift) & 0xffu32) as f32;
@@ -4200,6 +4221,7 @@ impl ChatPane {
                 let pane = cx.entity().downgrade();
                 let message_settings = self.snapshot["settings"].clone();
                 let message_appearance = window.appearance();
+                let bubble_radius = preparation_key.bubble_radius;
                 let transcript_geometry = self.transcript_geometry.clone();
                 let interface_family = interface_family.clone();
                 drop(source_rows);
@@ -5058,12 +5080,27 @@ impl ChatPane {
                                             .child(status_label),
                                     );
                                 }
+                                let bubble_radius = bubble_radius.map(|radius| radius * scale);
+                                if !auxiliary && (user || final_answer || joins_previous || joins_next) {
+                                    let [tl, tr, bl, br] = message_bubble_corners(
+                                        joins_previous,
+                                        joins_next,
+                                        user,
+                                        bubble_radius.unwrap_or_else(|| px(radius::CARD)),
+                                        bubble_radius.unwrap_or_else(|| px(3.)),
+                                    );
+                                    bubble = bubble.rounded_tl(tl).rounded_tr(tr).rounded_bl(bl).rounded_br(br);
+                                }
                                 if auxiliary && !peer_comm {
                                     body = body.p(px(space::INSET));
                                     bubble = bubble
                                         .border(gpui_kit::px(scale))
-                                        .border_color(design::surface_color(neutral.border))
-                                        .rounded_md()
+                                        .border_color(design::surface_color(neutral.border));
+                                    bubble = match bubble_radius {
+                                        Some(radius) => bubble.rounded(radius),
+                                        None => bubble.rounded_md(),
+                                    };
+                                    bubble = bubble
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
                                             neutral.background,
@@ -5087,10 +5124,6 @@ impl ChatPane {
                                     bubble = bubble
                                         .border(gpui_kit::px(scale))
                                         .border_color(design::surface_color(user_border))
-                                        .rounded_tl(px(if joins_previous { 0. } else { radius::CARD }))
-                                        .rounded_tr(px(if joins_previous { 0. } else { radius::CARD }))
-                                        .rounded_bl(px(if joins_next { 0. } else { radius::CARD }))
-                                        .rounded_br(px(if joins_next { 0. } else { 3. }))
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
                                             user_background,
@@ -5105,10 +5138,6 @@ impl ChatPane {
                                                 .unwrap_or(FINAL_ANSWER_GREEN),
                                             0.18,
                                         )))
-                                        .rounded_tl(px(if joins_previous { 0. } else { radius::CARD }))
-                                        .rounded_tr(px(if joins_previous { 0. } else { radius::CARD }))
-                                        .rounded_bl(px(if joins_next { 0. } else { 3. }))
-                                        .rounded_br(px(if joins_next { 0. } else { radius::CARD }))
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
                                             mix_rgb(
@@ -5127,10 +5156,6 @@ impl ChatPane {
                                     bubble = bubble
                                         .border(gpui_kit::px(scale))
                                         .border_color(design::surface_color(palette.line))
-                                        .rounded_tl(px(if joins_previous { 0. } else { radius::CARD }))
-                                        .rounded_tr(px(if joins_previous { 0. } else { radius::CARD }))
-                                        .rounded_bl(px(if joins_next { 0. } else { 3. }))
-                                        .rounded_br(px(if joins_next { 0. } else { radius::CARD }))
                                         .bg(crate::surface_blend::raised_background(
                                             crate::surface_blend::Area::Bubbles,
                                             palette.panel,
@@ -7369,6 +7394,45 @@ fn compact_detail_width(pane_width: f32, saved_width: f32) -> f32 {
 
 fn wide_detail_max_width(pane_width: f32) -> f32 {
     (pane_width - WIDE_DETAIL_GUTTER).clamp(260.0, 1600.0)
+}
+
+#[cfg(test)]
+mod message_bubble_corner_tests {
+    use super::message_bubble_corners;
+    use gpui_kit::px;
+
+    #[::core::prelude::v1::test]
+    fn default_corners_preserve_directional_tails() {
+        assert_eq!(
+            message_bubble_corners(false, false, true, px(12.), px(3.)),
+            [12., 12., 12., 3.].map(px),
+        );
+        assert_eq!(
+            message_bubble_corners(false, false, false, px(12.), px(3.)),
+            [12., 12., 3., 12.].map(px),
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn override_rounds_only_exposed_corners_and_accepts_zero() {
+        for user in [false, true] {
+            for (prev, next, expected) in [
+                (false, false, [7., 7., 7., 7.]),
+                (false, true, [7., 7., 0., 0.]),
+                (true, false, [0., 0., 7., 7.]),
+                (true, true, [0., 0., 0., 0.]),
+            ] {
+                assert_eq!(
+                    message_bubble_corners(prev, next, user, px(7.), px(7.)),
+                    expected.map(px),
+                );
+                assert_eq!(
+                    message_bubble_corners(prev, next, user, px(0.), px(0.)),
+                    [px(0.); 4],
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

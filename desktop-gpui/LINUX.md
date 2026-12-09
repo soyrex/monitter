@@ -26,9 +26,10 @@ theme scripts or alter Omarchy/Hyprland configuration. Websites and applications
 running inside a terminal still control their own explicitly specified colours.
 
 **Settings → Appearance → Control corner radius** sets the radius to 0–10
-design pixels for panes, buttons, tabs, and other native controls across desktop
-themes. The value scales with the interface. Reset restores the active theme's
-default corners. Monitter stores this override
+design pixels for panes, chat bubbles, buttons, tabs, and other native controls
+across desktop themes. Joined chat bubbles still meet at square edges. The
+value scales with the interface. Reset restores the default corners. Monitter
+stores this override
 in `control-radius.json` in the native profile. The `controlRadius` key accepts
 an integer from 0 to 10 or `null` to follow the theme on launch.
 

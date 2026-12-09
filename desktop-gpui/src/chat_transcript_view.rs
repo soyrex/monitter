@@ -56,6 +56,7 @@ pub(super) struct TranscriptPreparationKey {
     appearance: WindowAppearance,
     typography: Option<String>,
     scale: u16,
+    pub(super) bubble_radius: Option<Pixels>,
     width: f32,
     companion_width: f32,
     companion_visible: bool,
@@ -88,6 +89,7 @@ impl TranscriptPreparationKey {
             appearance,
             typography: pane.typography.clone(),
             scale: design::interface_scale(),
+            bubble_radius: design::radius_override(),
             width: pane.pane_width_design,
             companion_width: pane.companion_width,
             companion_visible: pane.companion_visible,
@@ -143,6 +145,7 @@ impl PartialEq for TranscriptPreparationKey {
             && self.appearance == other.appearance
             && self.typography == other.typography
             && self.scale == other.scale
+            && self.bubble_radius == other.bubble_radius
             // Scalar widths drive visible-row layout through TranscriptGeometry.
             && self.companion_visible == other.companion_visible
             && self.compact_detail == other.compact_detail
@@ -156,7 +159,7 @@ impl PartialEq for TranscriptPreparationKey {
 }
 
 #[cfg(feature = "performance-profiling")]
-const PREPARATION_REASONS: [&str; 20] = [
+const PREPARATION_REASONS: [&str; 21] = [
     "initial",
     "missingViewport",
     "snapshot",
@@ -177,10 +180,11 @@ const PREPARATION_REASONS: [&str; 20] = [
     "historyTop",
     "refreshing",
     "date",
+    "bubbleRadius",
 ];
 #[cfg(feature = "performance-profiling")]
-static PREPARATION_REASON_COUNTS: [std::sync::atomic::AtomicU64; 20] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+static PREPARATION_REASON_COUNTS: [std::sync::atomic::AtomicU64; 21] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 21];
 
 #[cfg(feature = "performance-profiling")]
 pub(super) fn preparation_reason_counts() -> Vec<(&'static str, u64)> {
@@ -198,7 +202,7 @@ impl TranscriptPreparationKey {
     /// without message, draft, task, provider or source payload information.
     pub(super) fn record_invalidation(&self, previous: Option<&Self>, missing_viewport: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut flags = [false; 20];
+        let mut flags = [false; 21];
         flags[0] = previous.is_none();
         flags[1] = missing_viewport;
         if let Some(old) = previous {
@@ -225,6 +229,7 @@ impl TranscriptPreparationKey {
             flags[17] = old.history_top_reached != self.history_top_reached;
             flags[18] = old.refreshing != self.refreshing;
             flags[19] = old.date != self.date;
+            flags[20] = old.bubble_radius != self.bubble_radius;
         }
         for (changed, count) in flags.iter().zip(&PREPARATION_REASON_COUNTS) {
             if *changed {
