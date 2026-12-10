@@ -190,6 +190,7 @@ mod gui_process_metrics;
 mod startup_workspace;
 mod workspace_timing;
 mod publication_scope;
+mod dock_task_tabs;
 use mail::MailPane;
 mod transcript;
 mod transcript_edge_fade;
@@ -834,7 +835,7 @@ impl Desktop {
             native_state: NativeState::default(),
             publication: PublicationQueue::default(),
             publication_index: None,
-            shell_inputs: Arc::new(publication_scope::ShellInputs::prepare(cached.as_ref().map(|cache| &cache.snapshot).unwrap_or(&Value::Null))),
+            shell_inputs: Arc::new(publication_scope::ShellInputs::prepare(cached.as_ref().map(|cache| &cache.snapshot).unwrap_or(&Value::Null), None)),
             shell_metadata_revision: 0,
             publication_error: None,
             notification_projection: None,
@@ -2575,7 +2576,7 @@ impl Desktop {
                         prepared.snapshot["tasks"].as_array().map(Vec::as_slice).unwrap_or_default(),
                         prepared.snapshot["agents"].as_array().map(Vec::as_slice).unwrap_or_default(),
                         prepared.snapshot["projects"].as_array().map(Vec::as_slice).unwrap_or_default(), ""));
-                    let shell_inputs = publication_scope::ShellInputs::prepare(&prepared.snapshot);
+                    let shell_inputs = publication_scope::ShellInputs::prepare(&prepared.snapshot, Some(&previous_shell_inputs));
                     let shell_inputs = if *previous_shell_inputs == shell_inputs { previous_shell_inputs }
                         else { Arc::new(shell_inputs) };
                     (state, prepared, evicted, notifications, sessions, shell_inputs)
@@ -2844,18 +2845,7 @@ impl Desktop {
             }
         }
         self.requeue_stale_retained_workspaces(&prepared.sync_tasks, cx);
-        self.window.dock.update(cx, |dock, cx| {
-            let previous: HashMap<_, _> = retired_snapshot["tasks"].as_array().into_iter().flatten()
-                .filter_map(|task| Some((task["id"].as_str()?, task["title"].as_str()?))).collect();
-            for task in self.snapshot["tasks"].as_array().into_iter().flatten() {
-                let id = task["id"].as_str().unwrap_or_default();
-                let title = task["title"].as_str().unwrap_or_default();
-                dock.set_lazy_working(&format!("chat:{id}"), task["status"] == "running", cx);
-                if previous.get(id).copied() != Some(title) {
-                    dock.set_title(&format!("chat:{id}"), title.to_owned().into(), cx);
-                }
-            }
-        });
+        self.sync_dock_task_tabs(cx);
         if let Some(workspace) = &self.window.workspace {
             workspace.update(cx, |workspace, cx| {
                 workspace.sync(self.snapshot.clone(), cx)

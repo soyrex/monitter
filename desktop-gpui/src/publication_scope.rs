@@ -1,15 +1,17 @@
 //! Small worker-built inputs consumed by the desktop shell. Transcript bodies
 //! and activity payloads publish directly to their retained child entities.
+use crate::dock_task_tabs::TaskTabs;
 use serde_json::{Map, Value};
 
 #[derive(Default, PartialEq)]
 pub(crate) struct ShellInputs {
     metadata: Value,
     activity: Value,
+    pub(crate) task_tabs: TaskTabs,
 }
 impl ShellInputs {
     pub(crate) fn structural_eq(&self, other: &Self) -> bool { self.metadata == other.metadata }
-    pub(crate) fn prepare(snapshot: &Value) -> Self {
+    pub(crate) fn prepare(snapshot: &Value, previous: Option<&Self>) -> Self {
         let mut inputs = Map::new();
         inputs.insert("settings".into(), snapshot["settings"].clone());
         for collection in ["tasks", "agents", "projects", "hosts", "channels"] {
@@ -48,6 +50,26 @@ impl ShellInputs {
             } else { format!("{}h ago", minutes.saturating_add(30) / 60) };
             serde_json::json!([task["id"], display, age > 4 * 60 * 60 * 1000])
         }).collect());
-        Self { metadata: Value::Object(inputs), activity }
+        let task_tabs = TaskTabs::prepare(snapshot, previous.map(|previous| &previous.task_tabs));
+        Self { metadata: Value::Object(inputs), activity, task_tabs }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn settings_can_change_without_invalidating_dock_tabs() {
+        let mut snapshot = json!({
+            "settings":{"theme":"dark"},
+            "tasks":[{"id":"a", "title":"A", "status":"running"}]
+        });
+        let previous = ShellInputs::prepare(&snapshot, None);
+        snapshot["settings"]["theme"] = json!("light");
+        let next = ShellInputs::prepare(&snapshot, Some(&previous));
+        assert!(!next.structural_eq(&previous));
+        assert!(next.task_tabs.same_publication(&previous.task_tabs));
     }
 }

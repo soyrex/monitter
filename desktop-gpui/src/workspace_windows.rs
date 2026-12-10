@@ -1759,7 +1759,16 @@ impl Desktop {
                 .pane_workspace_owner(id, cx)
                 .is_some_and(|(_, host)| host != self.current_workspace_window)
     }
+    pub(super) fn sync_dock_task_tabs(&self, cx: &mut Context<Self>) {
+        let tabs = &self.shell_inputs.task_tabs;
+        if self.window.dock.read(cx).task_tabs_changed(tabs) {
+            self.window.dock.update(cx, |dock, cx| dock.sync_task_tabs(tabs, cx));
+        }
+    }
     pub(super) fn sync_workspace_projection(&mut self, cx: &mut Context<Self>) {
+        // Tab metadata can advance independently of the workspace's broader
+        // projection, including on reveal of a previously parked dock.
+        self.sync_dock_task_tabs(cx);
         if self.window.projection_revision == self.revision {
             return;
         }
@@ -1773,14 +1782,6 @@ impl Desktop {
                 cx,
             );
             dock.set_tab_appearance(&snapshot["settings"], self.window.sidebar_scale, cx);
-            for task in rows(&snapshot, "tasks") {
-                dock.set_lazy_working(&format!("chat:{}", field(&task, "id")), task["status"] == "running", cx);
-                dock.set_title(
-                    &format!("chat:{}", field(&task, "id")),
-                    field(&task, "title").into(),
-                    cx,
-                );
-            }
         });
         for pane in self.window.terminal_panes.values() {
             pane.update(cx, |pane, cx| pane.set_context(&snapshot, None, cx));

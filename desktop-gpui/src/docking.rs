@@ -215,6 +215,11 @@ impl NativePanel {
         self.git_header_visible().then(|| self.dock_group.clone()).flatten()
             .map(|group| GitPaneHeader { group }.into_any_element())
     }
+    fn is_lazy(&self) -> bool {
+        self.lazy_factory.is_some()
+            || self.spec.content.clone().downcast::<LazyPanePlaceholder>().is_ok()
+            || self.spec.content.clone().downcast::<LazyPaneError>().is_ok()
+    }
     fn set_working(&mut self, working: bool, cx: &mut Context<Self>) {
         if self.working == working { return; }
         self.working = working;
@@ -722,6 +727,7 @@ pub struct DockWorkspace {
     host_generation: u64,
     host_window: gpui::WindowId,
     deferred_content_panes: Option<HashSet<String>>,
+    task_tabs: Option<crate::dock_task_tabs::TaskTabs>,
 }
 impl EventEmitter<WorkspaceEvent> for DockWorkspace {}
 impl DockWorkspace {
@@ -822,6 +828,7 @@ impl DockWorkspace {
             host_generation: 0,
             host_window: window.window_handle().window_id(),
             deferred_content_panes: None,
+            task_tabs: None,
         }
     }
     pub fn auto_size_panes(&self) -> bool { self.auto_size_panes }
@@ -1199,13 +1206,30 @@ impl DockWorkspace {
         panel.update(cx, |panel, _| panel.lazy_factory = Some(factory));
         Ok(())
     }
+    pub(crate) fn task_tabs_changed(&self, tabs: &crate::dock_task_tabs::TaskTabs) -> bool {
+        self.task_tabs.as_ref().is_none_or(|old| !old.same_publication(tabs))
+    }
+    pub(crate) fn sync_task_tabs(&mut self, tabs: &crate::dock_task_tabs::TaskTabs, cx: &mut Context<Self>) {
+        for (id, panel) in self.panels.borrow().iter() {
+            let Some(tab) = tabs.changed_tab(id, self.task_tabs.as_ref()) else { continue; };
+            panel.update(cx, |panel, cx| {
+                if panel.spec.title.as_ref() != tab.title.as_str() {
+                    panel.spec.title = tab.title.clone().into();
+                    if let Some(group) = panel.dock_group.as_ref().and_then(|group| group.upgrade()) {
+                        group.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }
+                // Materialized chat panes publish their own working status.
+                if panel.is_lazy() { panel.set_working(tab.working, cx); }
+            });
+        }
+        self.task_tabs = Some(tabs.clone());
+    }
     pub fn set_lazy_working(&mut self, id: &str, working: bool, cx: &mut Context<Self>) {
         if let Some(panel) = self.panels.borrow().get(id).cloned() {
             panel.update(cx, |panel, cx| {
-                if panel.lazy_factory.is_some()
-                    || panel.spec.content.clone().downcast::<LazyPanePlaceholder>().is_ok()
-                    || panel.spec.content.clone().downcast::<LazyPaneError>().is_ok()
-                { panel.set_working(working, cx); }
+                if panel.is_lazy() { panel.set_working(working, cx); }
             });
         }
     }
