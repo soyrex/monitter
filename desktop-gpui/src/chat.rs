@@ -6101,10 +6101,13 @@ impl Render for ChatPane {
                 });
             }
         }
-        let away_from_bottom = self
+        let can_jump_to_bottom = self
             .transcripts
             .get(&self.task_id())
-            .is_some_and(|state| !state.list.is_following_tail());
+            .is_some_and(|state| {
+                !state.list.is_following_tail()
+                    && (state.has_pending_live() || !transcript_view::at_displayed_bottom(&state.list))
+            });
         let attachments_for_paste = self.attachments.clone();
         let git_docked = self.composer_git.read(cx).has_visible_strip();
         let slash_menu = self.slash.clone();
@@ -6511,7 +6514,7 @@ impl Render for ChatPane {
             )
             .into_any_element()
         });
-        if ((away_from_bottom && self.bottom_jump.is_none()) || self.bottom_button_exit.is_some())
+        if ((can_jump_to_bottom && self.bottom_jump.is_none()) || self.bottom_button_exit.is_some())
             && !(self.compact_detail && detail_mounted)
             && !conversation_presented
         {

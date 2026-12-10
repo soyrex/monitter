@@ -490,6 +490,14 @@ impl TranscriptViewport {
         cx.notify();
     }
 }
+/// Layout can clamp a reading anchor to the end without enabling tail-follow.
+/// The bottom-aligned list's end sentinel also works when earlier rows are
+/// unmeasured, or when all messages fit and there is no scroll range.
+pub(super) fn at_displayed_bottom(list: &ListState) -> bool {
+    list.logical_scroll_top().item_ix == list.item_count()
+        || list.is_scrolled_to_end() == Some(true)
+}
+
 impl Render for TranscriptViewport {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -557,6 +565,31 @@ impl Render for TranscriptViewport {
         if let Some(list) = self.list.as_ref() {
             transcript =
                 transcript.child(list.clone().cached(StyleRefinement::default().size_full()));
+            if let Some(owner) = self.owner.clone() {
+                let state = list.read(cx).state.clone();
+                let task_id = self.task_id.clone();
+                let was_at_bottom = at_displayed_bottom(&state);
+                // The list may clamp its anchor during layout without a scroll
+                // event or another ChatPane render. Observe after list prepaint.
+                transcript = transcript.child(
+                    canvas(|_, _, _| (), move |_, _, _, cx| {
+                        let at_bottom = at_displayed_bottom(&state);
+                        if was_at_bottom != at_bottom
+                            && !state.is_following_tail()
+                        {
+                            defer_for_task(
+                                owner,
+                                task_id,
+                                |pane| pane.selected.as_deref(),
+                                |_, cx| cx.notify(),
+                                cx,
+                            );
+                        }
+                    })
+                    .absolute()
+                    .inset_0(),
+                );
+            }
             if minimap_enabled {
                 let retained = list.read(cx);
                 let visible = (retained.state.item_count() > 0

@@ -187,6 +187,63 @@ fn scrolled_composer_stays_hidden_through_pane_hover_and_draft(cx: &mut TestAppC
     }
 }
 
+#[gpui_kit::test]
+fn bottom_arrow_disappears_when_reflow_exposes_the_end(cx: &mut TestAppContext) {
+    const ARROW: &str = "chat-back-to-bottom-hit-surface";
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        native_motion::initialize_for_ui_fixture(cx);
+        native_motion::set_preference_for_ui_fixture(MotionPreference::Off, cx);
+    });
+    let source = Rc::new(json!({
+        "settings":{"theme":"dark", "interfaceScale":100, "interfaceFontSize":14},
+        "tasks":[{"id":"reflow", "agentId":"fixture", "title":"Scroll reflow",
+            "provider":"codex", "status":"idle", "queue":[], "hostId":"fixture", "cwd":""}],
+        "agents":[{"id":"fixture", "name":"Fixture", "provider":"codex"}],
+        "messages":(0..10).map(|index| json!({
+            "id":format!("row-{index}"), "taskId":"reflow", "role":"user",
+            "text":format!("Transcript row {index}"), "createdAt":1_700_000_000_000_i64 + index,
+        })).collect::<Vec<_>>(),
+        "events":[], "approvalRequests":[], "sharing":{}, "hosts":[], "channels":[],
+    }));
+    let (host, visual) = cx.add_window_view(move |window, cx| {
+        let pane = cx.new(|cx| ChatPane::performance_fixture("reflow".into(), source, window, cx));
+        ScrollHarness { pane }
+    });
+    visual.simulate_resize(size(px(960.), px(320.)));
+    draw(visual);
+    let pane = host.read_with(visual, |host, _| host.pane.clone());
+    pane.update(visual, |pane, cx| {
+        let list = &pane.transcripts["reflow"].list;
+        list.set_follow_mode(gpui_kit::FollowMode::Normal);
+        list.scroll_to(gpui_kit::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+        pane.invalidate_transcript_list(cx);
+        cx.notify();
+    });
+    draw(visual);
+    assert!(visual.debug_bounds(ARROW).is_some());
+
+    visual.simulate_resize(size(px(960.), px(1400.)));
+    draw(visual);
+    draw(visual);
+    assert!(visual.debug_bounds(ARROW).is_none());
+    pane.read_with(visual, |pane, _| {
+        assert!(!pane.transcripts["reflow"].list.is_following_tail(),
+            "reflow must not change the reader's follow intent");
+    });
+
+    pane.update(visual, |pane, cx| {
+        let state = pane.transcripts.get_mut("reflow").unwrap();
+        state.reconcile(vec![json!({"id":"new-row", "taskId":"reflow", "role":"assistant",
+            "text":"New output", "createdAt":1_700_000_001_000_i64})], false);
+        assert!(state.has_pending_live());
+        cx.notify();
+    });
+    draw(visual);
+    assert!(visual.debug_bounds(ARROW).is_some(), "held output must remain reachable");
+}
+
 fn assert_native_scroll_preserves_input(cx: &mut TestAppContext, motion: MotionPreference) {
     cx.update(|cx| {
         gpui_kit::init(cx);

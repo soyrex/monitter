@@ -54,6 +54,7 @@ fn fixture_key(snapshot: Rc<Value>, rows: Rc<im::Vector<TimelineRow>>) -> Transc
         width: 800.,
         companion_width: 0.,
         companion_visible: false,
+        bubble_radius: None,
         compact_detail: false,
         history_error: None,
         loading: false,
