@@ -1256,6 +1256,9 @@ impl Service {
         let title = crate::collaboration_mcp::pane_title(title)?;
         let run_id = self.collaboration_run_id(task_id)?;
         self.mutate(Some(task_id.into()), |snapshot| {
+            if snapshot.settings.allow_agent_pane_renames != Some(true) {
+                return Err("Agent pane renames are off in Settings → Conversation → Pane naming.".into());
+            }
             let task = snapshot.tasks.iter_mut().find(|task| task.id == task_id)
                 .ok_or("Pane task was not found.")?;
             if task.status != "running" || self.collaboration_run_id(task_id)? != run_id {
@@ -2055,6 +2058,10 @@ mod tests {
         let args = json!({"title":"  Review crash recovery  "});
         assert!(service.protocol(&caller.id, "rename_pane", args.clone()).is_err());
         running(&service, &caller.id);
+        assert!(service.protocol(&caller.id, "rename_pane", args.clone()).unwrap_err().contains("are off"));
+        let mut settings = service.snapshot().unwrap().settings;
+        settings.allow_agent_pane_renames = Some(true);
+        crate::save_settings_blocking(&service, settings).unwrap();
         let before = service.native_ui_delta_patched(None, std::slice::from_ref(&caller.id)).unwrap();
         let changed = service.protocol(&caller.id, "rename_pane", args.clone()).unwrap();
         assert_eq!(changed, json!({"title":"Review crash recovery", "updated":true}));
@@ -2078,16 +2085,30 @@ mod tests {
         assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Invalid\nTitle"})).is_err());
         assert_eq!(service.native_ui_delta_patched(None, &[]).unwrap().revision, update.revision);
 
+        let mut legacy = service.snapshot().unwrap().settings;
+        legacy.allow_agent_pane_renames = None;
+        crate::save_settings_blocking(&service, legacy).unwrap();
+        assert_eq!(service.snapshot().unwrap().settings.allow_agent_pane_renames, Some(true));
+
         service.mutate(None, |snapshot| {
             snapshot.agents.iter_mut().find(|row| row.id == agent.id).unwrap().collaboration_enabled = false;
             Ok(())
         }).unwrap();
         assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Disabled"})).is_err());
+        service.mutate(None, |snapshot| {
+            snapshot.agents.iter_mut().find(|row| row.id == agent.id).unwrap().collaboration_enabled = true;
+            Ok(())
+        }).unwrap();
+        let mut settings = service.snapshot().unwrap().settings;
+        settings.allow_agent_pane_renames = Some(false);
+        crate::save_settings_blocking(&service, settings).unwrap();
+        assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Disabled"})).unwrap_err().contains("are off"));
         service.cleanup(); drop(service);
         let reopened = Service::open(None, dir.clone()).unwrap();
         let snapshot = reopened.snapshot().unwrap();
         assert_eq!(snapshot.tasks.iter().find(|row| row.id == caller.id).unwrap().title, "Review crash recovery");
         assert_eq!(snapshot.tasks.iter().find(|row| row.id == other.id).unwrap().title, "Other pane");
+        assert_eq!(snapshot.settings.allow_agent_pane_renames, Some(false));
         reopened.cleanup(); drop(reopened); let _ = fs::remove_dir_all(dir);
     }
 

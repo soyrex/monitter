@@ -3519,7 +3519,12 @@ Git diff responses include `contextLines`, the applied context count. Legacy ser
 ### Agent-initiated pane titles
 
 The grant-scoped collaboration MCP exposes `rename_pane({title})` to running,
-noninternal collaboration-enabled agents. An agent can call it when the overall
+noninternal collaboration-enabled agents. **Settings → Conversation → Pane naming**
+controls `allowAgentPaneRenames`, which is off by default. It takes effect on
+every call (including on existing grants) and does not revert existing titles.
+The same card provides **Auto-name now** for the selected chat. This uses the
+existing user-triggered Monitter Admin naming command and works with the agent
+setting off. An agent can call the tool when the overall
 purpose of its chat changes, not for routine progress or on a timer. The title
 is a single nonempty line of at most 80 Unicode characters; surrounding spaces
 are trimmed and control characters are rejected. The grant supplies the task

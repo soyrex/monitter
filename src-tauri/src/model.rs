@@ -1400,6 +1400,9 @@ pub struct Settings {
     /// Opt-in project coordination board. Off for existing installations.
     #[serde(default)]
     pub project_board_enabled: bool,
+    /// Optional for older settings writers; absent is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_agent_pane_renames: Option<bool>,
     /// Optional default guidance supplied to agents about project-board coordination.
     #[serde(default)]
     pub board_guidance_text: Option<String>,
@@ -2178,6 +2181,7 @@ pub fn default_snapshot() -> Snapshot {
             system_one_routing: JevRoutingMode::Off,
             auto_approve_monitter_mcp: true,
             project_board_enabled: false,
+            allow_agent_pane_renames: Some(false),
             board_guidance_text: None,
             user_name: String::new(),
             terminal_font_size: default_terminal_font_size(),

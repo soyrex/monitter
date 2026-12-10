@@ -9487,9 +9487,12 @@ fn validate_board_guidance_text(text: &Option<String>, scope: &str) -> Result<()
     Ok(())
 }
 
-fn save_settings_blocking(service: &Service, settings: Settings) -> Result<Snapshot, String> {
+fn save_settings_blocking(service: &Service, mut settings: Settings) -> Result<Snapshot, String> {
     validate_settings(&settings)?;
     let snapshot = service.mutate(None, |snapshot| {
+        if settings.allow_agent_pane_renames.is_none() {
+            settings.allow_agent_pane_renames = snapshot.settings.allow_agent_pane_renames;
+        }
         snapshot.settings = settings;
         Ok(snapshot.clone())
     })?;

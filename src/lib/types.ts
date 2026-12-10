@@ -395,6 +395,7 @@ export interface Settings {
   systemOneRouting?: JevRoutingMode;
   /** Opt-in private coordination board for project tasks. */
   projectBoardEnabled?: boolean;
+  allowAgentPaneRenames?: boolean;
   /** Defaults to true; controls automatic approval of the built-in Monitter MCP tools for Codex and Claude. */
   autoApproveMonitterMcp?: boolean;
   /** Global fallback for editable project-board coordination guidance. */
