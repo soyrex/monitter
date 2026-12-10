@@ -734,10 +734,7 @@ impl Desktop {
         cx.observe_window_bounds(window, |view, window, cx| { window_state::save(window, cx); view.refresh_wallpaper(window, cx); }).detach();
         cx.observe_window_activation(window, |view, window, cx| {
             // Retained pane overlays must repaint on both focus transitions.
-            if !window.is_window_active() { native_pane_highlight::clear(window); }
-            view.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
-            cx.notify();
-            window.refresh();
+            view.refresh_dock_focus_chrome(window, cx);
             if window.is_window_active() {
                 startup_workspace::mark("window-activation-observed");
                 // Visibility can arrive first, so activation must also wake a pending action paint.
@@ -747,6 +744,8 @@ impl Desktop {
             }
         }).detach();
         cx.observe_window_visibility(window, |view, visibility, window, cx| {
+            #[cfg(target_os = "linux")]
+            view.refresh_dock_focus_chrome(window, cx);
             if visibility.is_visible() {
                 startup_workspace::mark("window-visibility-observed");
                 // The hidden first draw can precede AppKit visibility. Schedule
@@ -5550,6 +5549,15 @@ impl Desktop {
 }
 
 impl Desktop {
+    fn refresh_dock_focus_chrome(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            native_pane_highlight::clear(window);
+        }
+        self.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
+        cx.notify();
+        window.refresh();
+    }
+
     fn refresh_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = matches!(self.snapshot["settings"]["windowSurface"].as_str(), Some("glass" | "translucent"));
         self.window.wallpaper_backdrop.update(cx, |backdrop, cx| backdrop.refresh(window, enabled, cx));

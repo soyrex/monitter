@@ -379,12 +379,16 @@ impl Panel for NativePanel {
     }
     fn pane_overlay(&mut self, tab: Rc<Cell<Option<gpui::Bounds<Pixels>>>>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let appearance = self.appearance.get();
-        let focused = appearance.as_ref().is_some_and(|appearance| appearance.show_active_border)
-            && window.is_window_active()
+        let pane_focused = appearance.as_ref().is_some_and(|appearance| appearance.show_active_border)
             && pane_visual_active(&self.spec.focus, window, cx);
+        let focused = pane_focus_outline_visible(pane_focused, window);
         let working = self.working;
-        let candidate = (focused || working) && !crate::preferences_modal::workspace_blocked(cx);
-        crate::native_pane_highlight::observe_candidate(&self.spec.id, candidate, window);
+        let blocked = crate::preferences_modal::workspace_blocked(cx);
+        crate::native_pane_highlight::observe_candidate(&self.spec.id, (focused || working) && !blocked, window);
+        // Linux paints the outline in GPUI. Keep the focus candidate attached
+        // to the retained tile and decide whether to draw it at paint time;
+        // host activation/visibility can change while the tile is retained.
+        let candidate = (focused || working || (cfg!(target_os = "linux") && pane_focused)) && !blocked;
         if !candidate {
             let pane_id = self.spec.id.clone();
             return Some(canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -394,16 +398,16 @@ impl Panel for NativePanel {
         let appearance = appearance.filter(|_| candidate)?;
         let border_width = px(appearance.active_border_width);
         let pane_id = self.spec.id.clone();
-        let mut color = rgb(appearance.active_border_color);
-        color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
         let mut glow_color: Rgba = cx.theme().primary.into();
         if !working { glow_color.a = 0.; }
         if appearance.tile_theme == NativeTileTheme::Tern {
-            let mut color = rgb(appearance.resolved_active_border_color());
-            color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
             return Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
                 crate::pane_blur_regions::observe(&pane_id, bounds, window);
                 if crate::preferences_modal::workspace_blocked(cx) { return; }
+                let focused = pane_focus_outline_visible(pane_focused, window);
+                if !focused && !working { return; }
+                let mut color = rgb(appearance.resolved_active_border_color());
+                color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
                 let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
                 let contour = crate::pane_appearance::rounded_contour(bounds, radius, border_width);
                 // Native and GPUI strokes must not stack their alpha.
@@ -427,6 +431,10 @@ impl Panel for NativePanel {
         Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
             crate::pane_blur_regions::observe(&pane_id, bounds, window);
             if crate::preferences_modal::workspace_blocked(cx) { return; }
+            let focused = pane_focus_outline_visible(pane_focused, window);
+            if !focused && !working { return; }
+            let mut color = rgb(appearance.active_border_color);
+            color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
             let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
             let contour = if radius > px(0.) {
                 crate::pane_appearance::rounded_contour(bounds, radius, border_width).to_vec()
@@ -507,6 +515,10 @@ impl Panel for NativePanel {
             .child(div().flex_1().min_w_0().truncate().child(title))
     }
 }
+fn pane_focus_outline_visible(pane_focused: bool, window: &Window) -> bool {
+    pane_focused && window.is_window_active() && (!cfg!(target_os = "linux") || window.is_visible())
+}
+
 pub(crate) fn pane_visual_active(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
     focus.contains_focused(window, cx)
         || gpui_kit::component::surface_backdrop::popup_focus_origin(window, cx)
@@ -3282,6 +3294,43 @@ fn collect_ids(state: &PanelState, ids: &mut HashSet<String>, depth: usize) -> R
         collect_ids(child, ids, depth + 1)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "visual-export", target_os = "linux"))]
+mod pane_focus_outline_tests {
+    use super::pane_focus_outline_visible;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, WindowVisibility, div};
+
+    struct EmptyPane;
+
+    impl Render for EmptyPane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn pane_outline_requires_a_visible_active_host(cx: &mut TestAppContext) {
+        let (_, visual) = cx.add_window_view(|_, _| EmptyPane);
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        let outline = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, _| pane_focus_outline_visible(true, window))
+        };
+        assert!(outline(visual));
+        assert!(!visual.update(|window, _| pane_focus_outline_visible(false, window)));
+
+        // The workspace can be hidden before keyboard focus is reported lost.
+        visual.simulate_visibility_change(WindowVisibility::Hidden);
+        assert!(!outline(visual));
+        visual.deactivate_window();
+        visual.simulate_visibility_change(WindowVisibility::Visible);
+        assert!(!outline(visual));
+
+        visual.update(|window, _| window.activate_window());
+        visual.run_until_parked();
+        assert!(outline(visual));
+    }
 }
 
 #[cfg(test)]

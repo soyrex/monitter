@@ -565,10 +565,7 @@ impl Desktop {
                         }
                         let _ = activation_weak.update(cx, |desktop, cx| {
                             desktop.with_workspace_window(window, cx, |desktop, window, cx| {
-                                if !window.is_window_active() { native_pane_highlight::clear(window); }
-                                desktop.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
-                                cx.notify();
-                                window.refresh();
+                                desktop.refresh_dock_focus_chrome(window, cx);
                                 if window.is_window_active() {
                                     desktop.refresh_wallpaper(window, cx);
                                 } else {
@@ -579,11 +576,28 @@ impl Desktop {
                             })
                         });
                     });
+                    #[cfg(target_os = "linux")]
+                    let visibility = {
+                        let weak = weak.clone();
+                        let ready = initial_ready.clone();
+                        cx.observe_window_visibility(window, move |_, _, window, cx| {
+                            if ready.get() {
+                                let _ = weak.update(cx, |desktop, cx| {
+                                    desktop.with_workspace_window(window, cx, |desktop, window, cx| {
+                                        desktop.refresh_dock_focus_chrome(window, cx);
+                                    });
+                                });
+                            }
+                        })
+                    };
                     WorkspaceWindowRoot {
                         desktop: weak,
                         ready: initial_ready,
                         _desktop_observer: observer,
-                        _host_observers: vec![bounds, activation],
+                        _host_observers: vec![bounds, activation,
+                            #[cfg(target_os = "linux")]
+                            visibility,
+                        ],
                     }
                 })
             },
@@ -2470,10 +2484,7 @@ impl Desktop {
             .detach();
         let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
             view.with_workspace_window(window, cx, |view, window, cx| {
-                if !window.is_window_active() { native_pane_highlight::clear(window); }
-                view.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
-                cx.notify();
-                window.refresh();
+                view.refresh_dock_focus_chrome(window, cx);
                 if window.is_window_active() {
                     view.refresh_wallpaper(window, cx);
                 }
