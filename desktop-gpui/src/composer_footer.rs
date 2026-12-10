@@ -1090,7 +1090,7 @@ impl ComposerFooterPane {
                 .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).py(px(0.)))
                 .rounded(design::control_radius()), interface_font_ratio, palette, cx)
                 .child(div().min_w_0().flex().items_center().gap(px(design::space::TIGHT))
-                    .child(Icon::default().data(icon_assets::Activity.1).with_size(px(14.)).text_color(rgb(palette.muted)))
+                    .child(Icon::default().data(icon_assets::Activity.1).with_size(px(14.)).text_color(rgb(permission_icon_color(selected))))
                     .child(div().min_w_0().truncate().font_family(cx.theme().font_family.clone())
                         .text_size(design::ui_scaled_px(11.0 * interface_font_ratio)).text_color(rgb(palette.muted)).child(label.clone())))
                 .accessibility_label(format!("{label}. {tip}")).tooltip(tip)
@@ -1141,6 +1141,14 @@ impl ComposerFooterPane {
 
 // Two 7px insets, 14px activity glyph, icon/text gap, and gap to the access tag.
 fn stat_chrome_width() -> Pixels { px(28. + 2. * design::space::TIGHT) }
+
+fn permission_icon_color(selected: &str) -> u32 {
+    match selected {
+        "read-only" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "success").or_else(|| crate::design::monarchy_colors().map(|theme| theme.green)).unwrap_or(0x38d39f),
+        "auto-approve-edits" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").or_else(|| crate::design::monarchy_colors().map(|theme| theme.yellow)).unwrap_or(0xf4a340),
+        _ => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "magenta").or_else(|| crate::design::monarchy_colors().map(|theme| theme.magenta)).unwrap_or(0xd85be8),
+    }
+}
 
 fn footer_tag_style(button: Button, ratio: f32, palette: crate::design::Palette, cx: &App) -> Button {
     button.font_family(cx.theme().font_family.clone())
@@ -1230,7 +1238,7 @@ pub(crate) fn permission_trigger(
                 } else {
                     match selected { "read-only" => icon_assets::Eye.1, "auto-approve-edits" => icon_assets::Pencil.1, _ => icon_assets::ShieldCheck.1 }
                 })
-                .with_size(px(14.)).text_color(rgb(match selected { "read-only" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "success").or_else(|| crate::design::monarchy_colors().map(|theme| theme.green)).unwrap_or(0x38d39f), "auto-approve-edits" => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "warning").or_else(|| crate::design::monarchy_colors().map(|theme| theme.yellow)).unwrap_or(0xf4a340), _ => crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "magenta").or_else(|| crate::design::monarchy_colors().map(|theme| theme.magenta)).unwrap_or(0xd85be8) })),
+                .with_size(px(14.)).text_color(rgb(permission_icon_color(selected))),
         )
         .when(!permission_compact, |content| {
             content.child(
