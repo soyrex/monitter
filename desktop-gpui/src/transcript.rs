@@ -211,10 +211,27 @@ impl TranscriptState {
         self.projection_approvals = approvals.to_vec();
         let next = self.project(approvals);
         let previous = self.projection.as_ref();
-        // Root/settings/activity invalidations re-enter this function even if
-        // the projection is unchanged. Do not issue a scroll command in that
-        // case: it would override an in-progress native wheel gesture.
-        if previous.iter().eq(next.iter()) {
+        // A regroup can return the same prefix (or the same projection).
+        // Compare payloads, not just keys: the last tool group may have grown
+        // under its old identity. Preserve the existing vector and measured
+        // list rows when the only change is new rows after that exact prefix.
+        if previous.len() <= next.len() && previous.iter().zip(&next).all(|(a, b)| a == b) {
+            let start = previous.len();
+            if start != next.len() {
+                self.list.splice(start..start, next.len() - start);
+                if start > 0 {
+                    self.list.remeasure_items(start - 1..start);
+                }
+                Rc::make_mut(&mut self.projection).extend(next.into_iter().skip(start));
+                self.rebuild_body_slots();
+                // A reading anchor within the unchanged prefix retains its
+                // position. Only reassert the bottom for a following reader.
+                if following {
+                    self.list.scroll_to_end();
+                }
+            }
+            // No scroll command for identical content: an input gesture may
+            // already be in progress.
             return;
         }
         let following = self.list.is_following_tail();
@@ -471,38 +488,29 @@ impl TranscriptState {
     }
     fn rebuild_body_slots(&mut self) {
         self.body_slots.clear();
-        let message_indices: HashMap<_, _> = self
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(i, row)| (id(row).to_owned(), i))
-            .collect();
+        let mut message_indices = HashMap::with_capacity(self.messages.len());
+        for (index, row) in self.messages.iter().enumerate() {
+            message_indices.entry(id(row))
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
         let row_indices: HashMap<_, _> = self
             .rows
             .iter()
             .enumerate()
             .filter_map(|(i, row)| match row {
-                TimelineRow::Message(row) => Some((id(row).to_owned(), i)),
+                TimelineRow::Message(row) => Some((id(row), i)),
                 _ => None,
             })
             .collect();
-        let mut duplicates = HashSet::new();
-        let mut seen = HashSet::new();
-        for row in self.messages.iter() {
-            if !seen.insert(id(row)) {
-                duplicates.insert(id(row));
-            }
-        }
         for (projection_index, item) in self.projection.iter().enumerate() {
             if let ConversationItem::Message(row) = item {
                 let key = id(row);
-                if !duplicates.contains(key) {
-                    if let (Some(message), Some(timeline)) =
-                        (message_indices.get(key), row_indices.get(key))
-                    {
-                        self.body_slots
-                            .insert(key.to_owned(), (*message, *timeline, projection_index));
-                    }
+                if let (Some(Some(message)), Some(timeline)) =
+                    (message_indices.get(key), row_indices.get(key))
+                {
+                    self.body_slots
+                        .insert(key.to_owned(), (*message, *timeline, projection_index));
                 }
             }
         }
@@ -783,6 +791,66 @@ mod tests {
 
     fn streamed(id: &str, text: &str, at: i64) -> Value {
         json!({"id":id,"taskId":"task","role":"assistant","streamStatus":"streaming","createdAt":at,"text":text})
+    }
+
+    #[::core::prelude::v1::test]
+    fn append_reuses_prefix_preserves_anchor_and_indexes_new_stream() {
+        let mut state = TranscriptState::default();
+        let first = Rc::new(streamed("first", "old body", 1));
+        let second = Rc::new(streamed("second", "existing", 2));
+        let third = Rc::new(streamed("third", "appended", 3));
+        state.update_shared(vec![first.clone(), second.clone()]);
+        let old_projection = state.projection.clone();
+        state.list.set_follow_mode(FollowMode::Normal);
+        let anchor = ListOffset { item_ix: 1, offset_in_item: px(4.) };
+        state.list.scroll_to(anchor);
+        state.update_shared(vec![first, second, third]);
+        assert_eq!(state.list.logical_scroll_top().item_ix, anchor.item_ix);
+        assert_eq!(state.list.logical_scroll_top().offset_in_item, anchor.offset_in_item);
+        assert_eq!(state.list.item_count(), 3);
+        assert_eq!(state.projection[0], old_projection[0]);
+        assert_eq!(old_projection.len(), 2);
+        assert_eq!(state.body_slots.get("third"), Some(&(2, 2, 2)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn append_does_not_index_duplicate_ids_for_body_patches() {
+        let mut state = TranscriptState::default();
+        let first = Rc::new(streamed("duplicate", "old", 1));
+        state.update_shared(vec![first.clone()]);
+        state.update_shared(vec![first, Rc::new(streamed("duplicate", "new", 2))]);
+        assert_eq!(state.list.item_count(), 2);
+        assert!(!state.body_slots.contains_key("duplicate"));
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "manual transcript CPU benchmark; use an optimized test binary"]
+    fn transcript_append_cpu_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for count in [1_000, 10_000] {
+            let base: Vec<_> = (0..count).map(|i| Rc::new(streamed(
+                &format!("message-{i}"), "A representative message body for the append workload.", i,
+            ))).collect();
+            let mut next = base.clone();
+            next.push(Rc::new(streamed("appended", "New body", count)));
+            let mut state = TranscriptState::default();
+            let mut samples = Vec::new();
+            for i in 0..110 {
+                state.update_shared(base.clone());
+                // Match a prepared viewport retaining the previous projection.
+                let retained = state.projection.clone();
+                let input = next.clone();
+                let started = Instant::now();
+                state.update_shared(input);
+                black_box(&state);
+                let nanos = started.elapsed().as_nanos();
+                black_box(&retained);
+                if i >= 10 { samples.push(nanos); }
+            }
+            samples.sort_unstable();
+            println!("append history={count} samples={} p50_us={:.2} p95_us={:.2}",
+                samples.len(), samples[49] as f64 / 1000., samples[94] as f64 / 1000.);
+        }
     }
 
     #[::core::prelude::v1::test]

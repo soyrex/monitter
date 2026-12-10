@@ -4067,9 +4067,9 @@ impl ChatPane {
                         }
                     }
                 }
-                let message_ids: HashSet<String> = timeline_rows
+                let message_ids: HashSet<String> = source_rows
                     .iter()
-                    .flat_map(|item| item.leaves())
+                    .map(|&(_, item)| item)
                     .filter_map(|item| match item {
                         transcript::ConversationItem::Message(message)
                             if ["user", "assistant"].contains(&field(message, "role").as_str()) =>
@@ -4082,12 +4082,16 @@ impl ChatPane {
                 self.response_details_expanded
                     .borrow_mut()
                     .retain(|id| message_ids.contains(id));
-                self.peer_details_expanded.borrow_mut().retain(|id| {
-                    timeline_rows
+                let mut peer_details = self.peer_details_expanded.borrow_mut();
+                if !peer_details.is_empty() {
+                    let keys: HashSet<_> = source_rows
                         .iter()
-                        .flat_map(|item| item.leaves())
-                        .any(|item| item.exchange_disclosure_key() == *id)
-                });
+                        .map(|&(_, item)| item.exchange_disclosure_key())
+                        .filter(|key| peer_details.contains(key))
+                        .collect();
+                    peer_details.retain(|id| keys.contains(id));
+                }
+                drop(peer_details);
                 self.message_action_focus
                     .retain(|id, _| message_ids.contains(id));
                 self.copy_controls.retain(|id, _| message_ids.contains(id));
@@ -4224,7 +4228,6 @@ impl ChatPane {
                 let bubble_radius = preparation_key.bubble_radius;
                 let transcript_geometry = self.transcript_geometry.clone();
                 let interface_family = interface_family.clone();
-                drop(source_rows);
                 let exchange_tasks = rows(&self.snapshot, "tasks")
                     .iter()
                     .map(|task| field(task, "id"))
@@ -4235,7 +4238,7 @@ impl ChatPane {
                         .map(|item| (field(item, "id"), (*item).clone()))
                         .collect();
                 let mut collaboration_steps: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-                for row in timeline_rows.iter().flat_map(|row| row.leaves()) {
+                for &(_, row) in &source_rows {
                     if let transcript::ConversationItem::Activity(step) = row {
                         if field(step, "kind") == "collaboration" {
                             if let Some(time) =
@@ -4252,6 +4255,7 @@ impl ChatPane {
                         }
                     }
                 }
+                drop(source_rows);
                 let preview_attachment_rows: Rc<
                     std::cell::RefCell<
                         HashMap<(String, u32), Entity<message_attachments::MessageAttachments>>,
