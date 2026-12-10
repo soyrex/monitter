@@ -147,6 +147,7 @@ impl Service {
             "archive_task" => self.archive_task_protocol(caller_task, args),
             "build_queue_list" | "build_request" | "build_request_update" | "build_claim" | "build_complete" | "build_heartbeat" => self.build_queue_protocol(caller_task, tool, args),
             "progress_update" => self.progress_update(caller_task, &required_string(args, "summary")?),
+            "rename_pane" => self.rename_pane(caller_task, &required_string(args, "title")?),
             "work_plan_start" => self.work_plan_start(caller_task, args),
             "work_plan_update" => self.work_plan_update(caller_task, args),
             "work_plan_list" => self.work_plan_list(caller_task),
@@ -1251,6 +1252,33 @@ impl Service {
 }
 
 impl Service {
+    fn rename_pane(&self, task_id: &str, title: &str) -> Result<Value, String> {
+        let title = crate::collaboration_mcp::pane_title(title)?;
+        let run_id = self.collaboration_run_id(task_id)?;
+        self.mutate(Some(task_id.into()), |snapshot| {
+            if snapshot.settings.allow_agent_pane_renames != Some(true) {
+                return Err("Agent pane renames are off in Settings → Conversation → Pane naming.".into());
+            }
+            let task = snapshot.tasks.iter_mut().find(|task| task.id == task_id)
+                .ok_or("Pane task was not found.")?;
+            if task.status != "running" || self.collaboration_run_id(task_id)? != run_id {
+                return Err("Pane rename belongs to a stopped or replaced turn.".into());
+            }
+            // Recheck the live grant policy against the same snapshot being written.
+            if !snapshot.agents.iter().any(|agent| agent.id == task.agent_id
+                && !agent.internal && agent.collaboration_enabled)
+            {
+                return Err("Pane renaming is disabled for this agent.".into());
+            }
+            let updated = task.title != title;
+            if updated {
+                task.title = title.into();
+            }
+            // It is a label change, not chat activity. Do not touch recency.
+            Ok(json!({"title":title,"updated":updated}))
+        })
+    }
+
     fn progress_update(&self, task_id: &str, summary: &str) -> Result<Value, String> {
         if summary.trim().is_empty() || summary.chars().count() > 160 || summary.chars().any(char::is_control) {
             return Err("Progress must be one sentence of at most 160 characters without control characters.".into());
@@ -1413,6 +1441,7 @@ fn validate_tool_args(tool: &str, args: &serde_json::Map<String, Value>) -> Resu
         "build_complete" => &["build_run_id", "status", "summary", "exit_code"],
         "build_heartbeat" => &["build_run_id"],
         "progress_update" => &["summary"],
+        "rename_pane" => &["title"],
         "work_plan_start" => &["request_id", "title", "items"],
         "work_plan_update" => &["plan_id", "item_id", "status", "note"],
         "work_plan_close" => &["plan_id", "summary"],
@@ -2018,6 +2047,69 @@ mod tests {
         assert_eq!(reopened.snapshot().unwrap().work_plans[0].id, plan_id);
         drop(reopened);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pane_rename_is_task_scoped_idempotent_and_publishes_only_title() {
+        let (service, dir) = service("pane-rename");
+        let agent = service.snapshot().unwrap().agents[0].clone();
+        let caller = task(&service, &agent, "Initial title", None, None);
+        let other = task(&service, &agent, "Other pane", None, None);
+        let args = json!({"title":"  Review crash recovery  "});
+        assert!(service.protocol(&caller.id, "rename_pane", args.clone()).is_err());
+        running(&service, &caller.id);
+        assert!(service.protocol(&caller.id, "rename_pane", args.clone()).unwrap_err().contains("are off"));
+        let mut settings = service.snapshot().unwrap().settings;
+        settings.allow_agent_pane_renames = Some(true);
+        crate::save_settings_blocking(&service, settings).unwrap();
+        let before = service.native_ui_delta_patched(None, std::slice::from_ref(&caller.id)).unwrap();
+        let changed = service.protocol(&caller.id, "rename_pane", args.clone()).unwrap();
+        assert_eq!(changed, json!({"title":"Review crash recovery", "updated":true}));
+        let update = service.native_ui_delta_patched(Some(&before.revision), std::slice::from_ref(&caller.id)).unwrap();
+        let delta = update.delta.unwrap();
+        let metadata = delta.metadata_patch.unwrap();
+        assert_eq!(metadata.fields.len(), 1);
+        let crate::ui_sync::MetadataFieldPatch::Rows { upserts, removed, order } = &metadata.fields["tasks"] else {
+            panic!("expected a task row update");
+        };
+        let original = before.snapshot.unwrap().tasks.into_iter().find(|row| row.id == caller.id).unwrap();
+        let mut expected = serde_json::to_value(original).unwrap();
+        expected["title"] = json!("Review crash recovery");
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[&caller.id], expected);
+        assert!(removed.is_empty() && order.is_none());
+        assert!(delta.messages.is_empty());
+        assert_eq!(service.protocol(&caller.id, "rename_pane", args.clone()).unwrap(),
+            json!({"title":"Review crash recovery", "updated":false}));
+        assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Spoof", "task_id":other.id})).is_err());
+        assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Invalid\nTitle"})).is_err());
+        assert_eq!(service.native_ui_delta_patched(None, &[]).unwrap().revision, update.revision);
+
+        let mut legacy = service.snapshot().unwrap().settings;
+        legacy.allow_agent_pane_renames = None;
+        crate::save_settings_blocking(&service, legacy).unwrap();
+        assert_eq!(service.snapshot().unwrap().settings.allow_agent_pane_renames, Some(true));
+
+        service.mutate(None, |snapshot| {
+            snapshot.agents.iter_mut().find(|row| row.id == agent.id).unwrap().collaboration_enabled = false;
+            Ok(())
+        }).unwrap();
+        assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Disabled"})).is_err());
+        service.mutate(None, |snapshot| {
+            snapshot.agents.iter_mut().find(|row| row.id == agent.id).unwrap().collaboration_enabled = true;
+            Ok(())
+        }).unwrap();
+        let mut settings = service.snapshot().unwrap().settings;
+        settings.allow_agent_pane_renames = Some(false);
+        crate::save_settings_blocking(&service, settings).unwrap();
+        assert!(service.protocol(&caller.id, "rename_pane", json!({"title":"Disabled"})).unwrap_err().contains("are off"));
+        service.cleanup(); drop(service);
+        let reopened = Service::open(None, dir.clone()).unwrap();
+        let snapshot = reopened.snapshot().unwrap();
+        assert_eq!(snapshot.tasks.iter().find(|row| row.id == caller.id).unwrap().title, "Review crash recovery");
+        assert_eq!(snapshot.tasks.iter().find(|row| row.id == other.id).unwrap().title, "Other pane");
+        assert_eq!(snapshot.settings.allow_agent_pane_renames, Some(false));
+        reopened.cleanup(); drop(reopened); let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

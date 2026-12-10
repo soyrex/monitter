@@ -340,13 +340,42 @@ pub(super) fn render_conversation(
                     view.patch_settings(json!({"busyMessageMode":if *enabled {"steer"} else {"queue"}}), cx);
                 }))))
         .child(settings_hint("Follow-ups stay queued until the active harness confirms the steer. Queued messages appear above the input box.", palette));
+    let active_chat = desktop.window.selected.as_deref().and_then(|id| {
+        settings_naming_target(&desktop.snapshot, id)
+    });
+    let manual_description = active_chat.as_ref().map_or_else(
+        || "Select a chat pane before opening Settings.".to_owned(),
+        |(_, title)| format!("Generate a title for “{title}” from its recent messages using Monitter Admin."),
+    );
+    let naming = settings_card("Pane naming", "Choose how chat panes get their titles.", palette)
+        .child(toggle(desktop, cx, palette, "Allow agents to rename their panes",
+            "Agents can update their own chat title when the purpose of their work changes. Off leaves all existing titles in place.",
+            "allowAgentPaneRenames", settings["allowAgentPaneRenames"] == true))
+        .child(ui::row("Auto-name current chat", &manual_description, palette).flex_wrap()
+            .child(ui::button("settings-autoname-current-chat").label("Auto-name now")
+                .disabled(desktop.busy || active_chat.is_none())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some((id, _)) = &active_chat {
+                        if view.window.selected.as_deref() == Some(id.as_str())
+                            && settings_naming_target(&view.snapshot, id).is_some()
+                        {
+                            view.command("autoname", json!({"target":{"taskId":id}}), cx);
+                        }
+                    }
+                }))));
     stack()
         .child(messages)
+        .child(naming)
         .child(voice)
         .child(busy)
         .child(streaming_controls(&presentation, cx, palette))
         .child(activity)
         .into_any_element()
+}
+
+fn settings_naming_target(snapshot: &Value, id: &str) -> Option<(String, String)> {
+    let chat = snapshot["tasks"].as_array()?.iter().find(|task| task["id"] == id)?;
+    Some((id.to_owned(), field(chat, "title")))
 }
 
 pub(super) fn render_boards(

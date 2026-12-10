@@ -955,6 +955,7 @@ pub fn agent_instructions(agent: &Agent, user_name: &str) -> String {
     parts.push("Interface preferences can be read with interface_settings_get; inspect its returned schema before use. Change interface settings only when the user asks, using interface_settings_update with the current expected_revision for settings or appearance. Device-local updates require a running native GUI and accept one property per update; read back before retrying an uncertain result. Named custom themes use interface_theme_get/list to inspect schemas and revisions, interface_theme_capture to start from current appearance, interface_theme_update for live draft edits, and interface_theme_save/apply/rename/duplicate/delete for the library. interface_theme_disable restores base preferences; interface_theme_revert restores the previous draft. Theme writes require expected_revision and user authorization.".to_string());
     if agent.collaboration_enabled {
         parts.push(crate::collaboration_mcp::QUESTION_INSTRUCTIONS.to_string());
+        parts.push(crate::collaboration_mcp::PANE_TITLE_INSTRUCTIONS.to_string());
         parts.push(crate::collaboration_mcp::OPENUI_INSTRUCTIONS.to_string());
     }
     if !agent.description.trim().is_empty() {
@@ -1399,6 +1400,9 @@ pub struct Settings {
     /// Opt-in project coordination board. Off for existing installations.
     #[serde(default)]
     pub project_board_enabled: bool,
+    /// Optional for older settings writers; absent is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_agent_pane_renames: Option<bool>,
     /// Optional default guidance supplied to agents about project-board coordination.
     #[serde(default)]
     pub board_guidance_text: Option<String>,
@@ -2177,6 +2181,7 @@ pub fn default_snapshot() -> Snapshot {
             system_one_routing: JevRoutingMode::Off,
             auto_approve_monitter_mcp: true,
             project_board_enabled: false,
+            allow_agent_pane_renames: Some(false),
             board_guidance_text: None,
             user_name: String::new(),
             terminal_font_size: default_terminal_font_size(),
