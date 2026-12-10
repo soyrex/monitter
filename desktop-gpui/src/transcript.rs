@@ -73,6 +73,8 @@ pub struct TranscriptState {
     /// Compact render projection. `messages` and `rows` remain authoritative.
     pub projection: Rc<Vector<ConversationItem>>,
     body_slots: HashMap<String, (usize, usize, usize)>,
+    message_ids: HashSet<String>,
+    visible_blank_reasoning: bool,
     compress_tools: bool,
     exchange_context: Option<ExchangeContext>,
     exchange_boundaries: HashSet<String>,
@@ -106,6 +108,8 @@ impl Default for TranscriptState {
             rows: Rc::new(Vector::new()),
             projection: Rc::new(Vector::new()),
             body_slots: HashMap::new(),
+            message_ids: HashSet::new(),
+            visible_blank_reasoning: false,
             compress_tools: false,
             exchange_context: None,
             exchange_boundaries: HashSet::new(),
@@ -168,8 +172,17 @@ impl TranscriptState {
     /// Approval rows are forwarded from the caller so resolved approvals can
     /// appear inline without leaking pending request state.
     pub fn project(&self, approvals: &[ApprovalRow]) -> Vec<ConversationItem> {
-        let items=project_conversation_with_options(self.rows.iter(), approvals, self.compress_tools);
-        match &self.exchange_context {Some(context)=>transcript_exchanges::group_with_boundaries(items,context,&self.exchange_boundaries),None=>items}
+        self.project_with_append_guard(approvals).0
+    }
+    fn project_with_append_guard(&self, approvals: &[ApprovalRow]) -> (Vec<ConversationItem>, bool) {
+        let (items, visible_blank_reasoning) = transcript_grouping::projection_with_append_guard(
+            self.rows.iter(), approvals, self.compress_tools,
+        );
+        let items = match &self.exchange_context {
+            Some(context) => transcript_exchanges::group_with_boundaries(items, context, &self.exchange_boundaries),
+            None => items,
+        };
+        (items, visible_blank_reasoning)
     }
     pub fn set_exchange_context(&mut self, context: ExchangeContext) {
         if self.exchange_context.as_ref()!=Some(&context) { self.exchange_context=Some(context); self.projection_source=None; }
@@ -209,7 +222,8 @@ impl TranscriptState {
         }
         self.projection_source = Some(self.rows.clone());
         self.projection_approvals = approvals.to_vec();
-        let next = self.project(approvals);
+        let (next, visible_blank_reasoning) = self.project_with_append_guard(approvals);
+        self.visible_blank_reasoning = visible_blank_reasoning;
         let previous = self.projection.as_ref();
         // A regroup can return the same prefix (or the same projection).
         // Compare payloads, not just keys: the last tool group may have grown
@@ -514,6 +528,7 @@ impl TranscriptState {
                 }
             }
         }
+        self.message_ids = message_indices.into_keys().map(str::to_owned).collect();
     }
     fn replace_compact(&mut self, messages: Vector<Rc<Value>>) {
         self.last_compact = messages;
@@ -668,6 +683,10 @@ impl TranscriptState {
                         });
                 }
             }
+            if self.try_append_messages(&messages) {
+                self.replace_compact(self.messages.as_ref().clone());
+                return;
+            }
             self.replace_compact(messages.iter().cloned().collect());
             if !self.messages.is_empty() && !self.list.is_following_tail() {
                 self.pending_live = Some(PendingLive::Replace(messages));
@@ -676,6 +695,60 @@ impl TranscriptState {
                 self.update_shared(messages);
             }
         }
+    }
+    /// Incremental projection only for authoritative, strictly later ordinary
+    /// messages. Old boundaries for ACP tools stay put, and an ordinary
+    /// message is a hard separator for process and peer-exchange grouping.
+    fn try_append_messages(&mut self, messages: &[Rc<Value>]) -> bool {
+        let start = self.messages.len();
+        if start == 0 || messages.len() <= start || self.loading || self.has_pending_live()
+            || !self.list.is_following_tail() || !self.projection_approvals.is_empty()
+            || self.visible_blank_reasoning || !self.exchange_boundaries.is_empty()
+            || !self.projection_source.as_ref().is_some_and(|source| Rc::ptr_eq(source, &self.rows))
+        {
+            return false;
+        }
+        let mut last_time = self.rows.back().map_or(i64::MIN, TimelineRow::at);
+        let mut ids = HashSet::new();
+        for message in &messages[start..] {
+            let key = id(message);
+            let Some(at) = message["createdAt"].as_i64() else { return false; };
+            if at <= last_time || key.is_empty() || self.message_ids.contains(key) || !ids.insert(key)
+                || !matches!(message["role"].as_str(), Some("user" | "assistant"))
+                || self.exchange_context.as_ref().is_some_and(|context| {
+                    context.identity(&ConversationItem::Message(message.clone())).is_some()
+                })
+            {
+                return false;
+            }
+            last_time = at;
+        }
+        if !self.messages.iter().zip(messages).all(|(old, new)| old == new) {
+            return false;
+        }
+
+        let projected = self.projection.len();
+        let timeline = self.rows.len();
+        let tail = &messages[start..];
+        let rows = Rc::make_mut(&mut self.rows);
+        let projection = Rc::make_mut(&mut self.projection);
+        let stored = Rc::make_mut(&mut self.messages);
+        for (i, message) in tail.iter().enumerate() {
+            let key = id(message).to_owned();
+            self.message_ids.insert(key.clone());
+            self.body_slots.insert(key, (start + i, timeline + i, projected + i));
+            stored.push_back(message.clone());
+            rows.push_back(TimelineRow::Message(message.clone()));
+            projection.push_back(ConversationItem::Message(message.clone()));
+        }
+        self.projection_source = Some(self.rows.clone());
+        self.list.splice(projected..projected, tail.len());
+        if projected > 0 {
+            // Its spacing can depend on the kind of the next row.
+            self.list.remeasure_items(projected - 1..projected);
+        }
+        self.list.scroll_to_end();
+        true
     }
     fn merge_latest(&mut self, latest: Vec<Rc<Value>>) {
         let mut merged = self.messages.iter().cloned().collect::<Vec<_>>();
@@ -842,6 +915,110 @@ mod tests {
                 let input = next.clone();
                 let started = Instant::now();
                 state.update_shared(input);
+                black_box(&state);
+                let nanos = started.elapsed().as_nanos();
+                black_box(&retained);
+                if i >= 10 { samples.push(nanos); }
+            }
+            samples.sort_unstable();
+            println!("append history={count} samples={} p50_us={:.2} p95_us={:.2}",
+                samples.len(), samples[49] as f64 / 1000., samples[94] as f64 / 1000.);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn ordinary_appends_match_full_projection_and_keep_live_body_slots() {
+        let mut state = TranscriptState::default();
+        state.set_exchange_context(ExchangeContext::from_snapshot(&Value::Null, "task"));
+        state.set_compress_tools(true);
+        let mut messages = vec![streamed("old", "Old text", 1)];
+        state.reconcile(messages.clone(), true);
+        state.reconcile_activities(vec![
+            json!({"id":"reason", "taskId":"task", "kind":"reasoning", "createdAt":2, "detail":"The reasoning"}),
+            json!({"id":"tool", "taskId":"task", "kind":"tool", "createdAt":3, "detail":"read"}),
+        ], false);
+        let previous_message = state.messages[0].clone();
+        let previous_projection = state.projection.clone();
+        messages.push(json!({"id":"prompt", "taskId":"task", "role":"user", "createdAt":4, "text":"Continue"}));
+        messages.push(streamed("reply", "latest", 5));
+        state.reconcile(messages, false);
+        assert!(Rc::ptr_eq(&state.messages[0], &previous_message));
+        assert!(state.projection.iter().take(previous_projection.len()).eq(previous_projection.iter()));
+        assert_eq!(state.rows.iter().cloned().collect::<Vec<_>>(), timeline(state.messages.iter(), &state.activities));
+        assert!(state.projection.iter().eq(state.project(&[]).iter()));
+        assert_eq!(state.list.item_count(), state.projection.len());
+        assert!(state.list.is_following_tail());
+        assert!(state.reconcile_stream_body_patches(&[streamed("reply", "latest chunk", 5)], |_| true).is_some());
+        assert!(state.projection.iter().eq(state.project(&[]).iter()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn appends_fall_back_for_waiting_rows_peers_edits_and_timestamp_ties() {
+        let first = streamed("old", "Old text", 1);
+        let next = streamed("new", "New text", 3);
+        let mut state = TranscriptState::default();
+        state.reconcile(vec![first.clone()], true);
+        state.reconcile_activities(vec![json!({"id":"wait", "taskId":"task", "kind":"reasoning",
+            "createdAt":2, "title":"Thinking", "detail":""})], false);
+        assert!(state.visible_blank_reasoning);
+        state.reconcile(vec![first.clone(), next.clone()], false);
+        assert!(state.projection.iter().eq(state.project(&[]).iter()));
+        assert!(state.source_index("event:wait").is_none());
+
+        for candidate in [streamed("same-time", "New text", 1), streamed("old", "Duplicate ID", 3),
+            json!({"id":"peer", "taskId":"task", "role":"user", "createdAt":3,
+                "senderAgentId":"peer", "senderTaskId":"peer-task", "text":"Peer text"})] {
+            let mut state = TranscriptState::default();
+            state.set_exchange_context(ExchangeContext::from_snapshot(&Value::Null, "task"));
+            state.reconcile(vec![first.clone()], true);
+            let incoming = [Rc::new(first.clone()), Rc::new(candidate.clone())];
+            assert!(!state.try_append_messages(&incoming));
+            state.reconcile(vec![first.clone(), candidate], false);
+            assert!(state.projection.iter().eq(state.project(&[]).iter()));
+        }
+        state.reconcile(vec![streamed("old", "Edited", 1), next, streamed("newer", "Later", 4)], false);
+        assert_eq!(state.messages[0]["text"], "Edited");
+        assert!(state.projection.iter().eq(state.project(&[]).iter()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn appended_messages_stay_held_when_auto_follow_is_paused() {
+        let mut state = TranscriptState::default();
+        let first = streamed("old", "Old text", 1);
+        state.reconcile(vec![first.clone()], true);
+        state.list.set_follow_mode(FollowMode::Normal);
+        let anchor = ListOffset { item_ix: 0, offset_in_item: px(4.) };
+        state.list.scroll_to(anchor);
+        let before = state.projection.clone();
+        state.reconcile(vec![first, streamed("new", "New text", 2)], false);
+        assert!(state.has_pending_live());
+        assert!(Rc::ptr_eq(&state.projection, &before));
+        let current = state.list.logical_scroll_top();
+        assert_eq!((current.item_ix, current.offset_in_item), (anchor.item_ix, anchor.offset_in_item));
+        assert!(!state.list.is_following_tail());
+        state.release_live();
+        assert_eq!(state.list.item_count(), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "manual transcript CPU benchmark; use an optimized test binary"]
+    fn transcript_reconcile_append_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for count in [1_000, 10_000] {
+            let base: Vec<_> = (0..count).map(|i| streamed(
+                &format!("message-{i}"), "A representative message body for the append workload.", i,
+            )).collect();
+            let mut next = base.clone();
+            next.push(streamed("appended", "New body", count));
+            let mut state = TranscriptState::default();
+            state.set_exchange_context(ExchangeContext::from_snapshot(&Value::Null, "task"));
+            let mut samples = Vec::new();
+            for i in 0..110 {
+                state.reconcile(base.clone(), true);
+                let retained = state.projection.clone();
+                let input = next.clone();
+                let started = Instant::now();
+                state.reconcile(input, false);
                 black_box(&state);
                 let nanos = started.elapsed().as_nanos();
                 black_box(&retained);

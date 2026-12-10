@@ -59,7 +59,7 @@ impl ExchangeContext {
             provenance,
         }
     }
-    fn identity(&self, item: &ConversationItem) -> Option<(String, String)> {
+    pub(super) fn identity(&self, item: &ConversationItem) -> Option<(String, String)> {
         let (value, collaboration) = match item {
             ConversationItem::Message(row)
                 if row["role"] == "user"
