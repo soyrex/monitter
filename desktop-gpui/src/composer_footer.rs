@@ -106,6 +106,7 @@ pub struct ComposerFooterPane {
     catalog: Option<Value>,
     usage_overview: Option<Value>,
     session_cost: Option<Value>,
+    session_unit: session_cost_view::Unit,
     catalog_loading: bool,
     usage_loading: bool,
     saving: bool,
@@ -145,7 +146,7 @@ impl ComposerFooterPane {
             task_id: task_id.into(),
             context_cleared_at: None,
             catalog: None,
-            usage_overview: None, session_cost: None,
+            usage_overview: None, session_cost: None, session_unit: Default::default(),
             catalog_loading: false,
             usage_loading: false,
             saving: false,
@@ -220,6 +221,7 @@ impl ComposerFooterPane {
                     .insert(self.task_id.clone(), previous_queue);
             }
             self.task_id = task_id;
+            self.session_unit = Default::default();
             self.context_cleared_at = None;
             self.session_cost = None;
             self.catalog = None;
@@ -874,7 +876,7 @@ impl ComposerFooterPane {
     }
 
     fn cost_label(&self, task: &Value) -> Option<(String, String)> {
-        session_cost_view::label(self.session_cost.as_ref()?, task, self.context_cleared_at)
+        session_cost_view::label(self.session_cost.as_ref()?, task, self.context_cleared_at, self.session_unit)
     }
 
     /// Measure labels at their configured font size instead of imposing a
@@ -1082,8 +1084,10 @@ impl ComposerFooterPane {
             .gap(px(design::space::TIGHT))
             .child(access);
         if let Some((label, tip)) = cost {
-            left = left.child(div().id("composer-session-cost").min_w_0().truncate()
-                .aria_label(tip.clone()).managed_tooltip(move |window,cx| Tooltip::new(tip.clone()).build(window,cx)).child(label));
+            left = left.child(Button::new("composer-session-cost").ghost().compact().p_0().min_w_0()
+                .child(div().truncate().child(label.clone()))
+                .accessibility_label(format!("{label}. {tip}")).tooltip(tip)
+                .on_click(cx.listener(|pane, _, _, cx| { pane.session_unit.toggle(); cx.notify(); })));
         }
         if let Some(error) = save_error {
             left = left.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
@@ -1939,7 +1943,7 @@ mod permission_label_layout_tests {
             let pane = cx.new(|_| ComposerFooterPane {
                 service: DesktopService::disconnected_for_ui_fixture(),
                 snapshot: Rc::new(json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"label-task","provider":"codex","status":"idle","archived":false,"sandbox":"read-only","model":"fixture-model"}],"agents":[]})),
-                task_id: "label-task".into(), context_cleared_at: None, catalog: None, usage_overview: None, session_cost: None,
+                task_id: "label-task".into(), context_cleared_at: None, catalog: None, usage_overview: None, session_cost: None, session_unit: Default::default(),
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
                 catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,

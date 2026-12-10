@@ -13,7 +13,7 @@ fn freehand_id(id: &str) -> bool {
         && b[9..15].iter().all(u8::is_ascii_digit) && b[16..].iter().all(u8::is_ascii_hexdigit)
 }
 
-pub(crate) fn freehand(root: &Path, id: &str) -> Option<f64> {
+pub(crate) fn freehand(root: &Path, id: &str) -> Option<(f64, Option<u64>)> {
     if !freehand_id(id) { return None; }
     let root = root.canonicalize().ok()?;
     let expected = root.join(id).join(".state/meta.json");
@@ -24,7 +24,10 @@ pub(crate) fn freehand(root: &Path, id: &str) -> Option<f64> {
     if bytes.len() > 16384 { return None; }
     let meta: Value = serde_json::from_slice(&bytes).ok()?;
     if meta["cost_known"] != true { return None; }
-    usd(meta["cost_usd"].as_f64()?)
+    // Cached input and reasoning are already included in Freehand's input/output counts.
+    let tokens = meta["input_tokens"].as_u64().zip(meta["output_tokens"].as_u64())
+        .and_then(|(i,o)| i.checked_add(o));
+    Some((usd(meta["cost_usd"].as_f64()?)?, tokens))
 }
 
 /// Input is canonical (sample IDs already deduplicated), in capture order, for ONE task.
@@ -47,6 +50,19 @@ pub(crate) fn recorded<'a>(samples: impl Iterator<Item=(&'a str,i64,bool,Option<
     if missing_step { return None; }
     if runs.is_empty() { return previously_priced.then_some(0.0); }
     runs.into_values().sum::<Option<f64>>().and_then(usd)
+}
+
+/// Sum distinct-step deltas or the latest cumulative amount for each run. Ignore
+/// empty final markers; incomplete accounting is unavailable rather than a partial total.
+pub(crate) fn recorded_tokens<'a>(samples: impl Iterator<Item=(&'a str, bool, Option<u64>, bool)>) -> Option<u64> {
+    let mut runs = BTreeMap::<&str, Option<u64>>::new();
+    for (run, delta, count, accounting) in samples {
+        let entry = runs.entry(run).or_default();
+        if let Some(count) = count {
+            *entry = Some(if delta { entry.unwrap_or(0).checked_add(count)? } else { count });
+        } else if accounting { return None; }
+    }
+    runs.into_values().try_fold(0u64, |sum, n| sum.checked_add(n?))
 }
 
 /// Claude's total_cost_usd is cumulative for one CLI process, which can serve many user turns.
@@ -86,12 +102,19 @@ mod tests {
             claude_result_cost(&mut prev,&mut result);assert_eq!(result["total_cost_usd"],expected);
         }
     }
+    #[test] fn token_totals_respect_snapshots_missing_steps_and_final_markers() {
+        let rows=[("a",false,Some(10),true),("a",false,Some(12),true),
+            ("b",true,Some(3),true),("b",true,Some(4),true),("b",false,None,false)];
+        assert_eq!(recorded_tokens(rows.into_iter()),Some(19));
+        assert_eq!(recorded_tokens(rows.into_iter().chain([("b",true,None,true)])),None);
+        assert_eq!(recorded_tokens(rows.into_iter().chain([("c",false,None,false)])),None);
+    }
     #[test] fn freehand_reads_only_known_session_summary() {
         let root=std::env::temp_dir().join(format!("monitter-cost-{}",std::process::id()));
         let id="20261210-174652-325f95";
         let dir=root.join(id).join(".state");std::fs::create_dir_all(&dir).unwrap();
-        let meta=dir.join("meta.json");std::fs::write(&meta,r#"{"cost_known":true,"cost_usd":0.125}"#).unwrap();
-        assert_eq!(freehand(&root,id),Some(0.125));assert_eq!(freehand(&root,"../escape"),None);
+        let meta=dir.join("meta.json");std::fs::write(&meta,r#"{"cost_known":true,"cost_usd":0.125,"input_tokens":150,"output_tokens":20,"cached_tokens":75,"reasoning_tokens":5}"#).unwrap();
+        assert_eq!(freehand(&root,id),Some((0.125,Some(170))));assert_eq!(freehand(&root,"../escape"),None);
         std::fs::write(&meta,r#"{"cost_known":false,"cost_usd":0}"#).unwrap();assert_eq!(freehand(&root,id),None);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -132,14 +155,14 @@ pub(crate) fn codex_request(model: &str, fast: bool, usage: &Value) -> Option<Co
 
 /// Cumulative counter is a coverage check, not an amount to price at the current model.
 /// Missing prefixes, compacted/reset counters and unpriced calls cannot yield a full total.
-pub(crate) fn codex_total<'a>(meters: impl Iterator<Item=&'a CodexRequestCost>) -> Option<f64> {
+pub(crate) fn codex_total<'a>(meters: impl Iterator<Item=&'a CodexRequestCost>) -> Option<(f64,u64)> {
     let mut through=0; let mut total=0.; let mut seen=false;
     for meter in meters {
         if seen && meter.through == through { continue; }
         if meter.through.checked_sub(through)? != meter.count { return None; }
         total+=meter.usd?; through=meter.through; seen=true;
     }
-    seen.then_some(total).and_then(usd)
+    seen.then_some(total).and_then(usd).map(|dollars| (dollars, through))
 }
 
 #[cfg(test)]
@@ -150,7 +173,7 @@ mod codex_tests {
         let a=codex_request("gpt-6.2-astra",false,&u).unwrap();
         assert_eq!(a.usd,Some((40.*8.+60.*0.4+10.*40.)/1e6));
         let b=CodexRequestCost {through:220,..a.clone()};
-        assert_eq!(codex_total([&a,&a,&b].into_iter()),a.usd.map(|v|2.*v));
+        assert_eq!(codex_total([&a,&a,&b].into_iter()),a.usd.map(|v|(2.*v,220)));
         assert_eq!(codex_total([&b].into_iter()),None);
         assert!(codex_request("unknown",false,&u).unwrap().usd.is_none());
         assert!(codex_request("gpt-6.2-astra",true,&u).unwrap().usd.is_none());

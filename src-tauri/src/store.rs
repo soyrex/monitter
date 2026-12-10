@@ -248,24 +248,41 @@ impl Store {
     pub(crate) fn work_log_append_recovery(&self,records:&[crate::work_log::PendingRecord])->Result<(),String>{self.require_writable()?;self.database.work_log_append_recovery(records).inspect_err(|_|{self.poisoned.store(true,Ordering::Release);})}
     pub(crate) fn work_log_report(&self,run:&crate::work_log::WorkRun,input:&crate::work_log::ReportInput)->Result<crate::work_log::ReportReceipt,String>{self.require_writable()?;self.database.work_log_report(run,input).inspect_err(|e|{if e.starts_with("Cannot commit work log report"){self.poisoned.store(true,Ordering::Release);}})}
 
-    pub(crate) fn recorded_session_cost(&self, task: &str, clear: Option<i64>) -> Option<f64> {
+    pub(crate) fn recorded_session_cost(&self, task: &str, clear: Option<i64>) -> Option<(f64,Option<u64>)> {
         let usage = self.usage.lock().ok()?;
         let indices = usage.staged.scope_indices(task);
         let rows = || indices.iter().filter_map(|&i| usage.staged.get(i));
         if rows().any(|s| s.codex_request_cost.is_some()) {
             let current = || rows().filter(|s| clear.is_none_or(|t| s.started_at > t));
             if current().next().is_none() {
-                return rows().any(|s| s.codex_request_cost.as_ref().is_some_and(|m| m.usd.is_some())).then_some(0.0);
+                return rows().any(|s| s.codex_request_cost.as_ref().is_some_and(|m| m.usd.is_some())).then_some((0.0,Some(0)));
             }
             // A final marker without a measured request is not a free turn.
             let priced: std::collections::HashSet<_> = current().filter(|s| s.codex_request_cost.is_some()).map(|s| &s.run_id).collect();
             if current().any(|s| !priced.contains(&s.run_id)) { return None; }
-            return crate::session_cost::codex_total(current().filter_map(|s| s.codex_request_cost.as_ref()));
+            return crate::session_cost::codex_total(current().filter_map(|s| s.codex_request_cost.as_ref())).map(|(usd,n)| (usd,Some(n)));
         }
-        crate::session_cost::recorded(indices.iter().filter_map(|&i| usage.staged.get(i)).map(|s| {
+        let usd = crate::session_cost::recorded(rows().map(|s| {
             let delta = s.classification == "delta";
             (s.run_id.as_str(), s.started_at, delta, s.cost_usd, delta && s.cost_usd.is_none())
-        }), clear)
+        }), clear)?;
+        let current = rows().filter(|s| clear.is_none_or(|t| s.started_at > t));
+        let tokens = crate::session_cost::recorded_tokens(current.map(|s| {
+            let t = &s.tokens;
+            let count = t.total.or_else(|| {
+                let mut n = t.input?.checked_add(t.output?)?;
+                if s.provider == "claude" {
+                    // Anthropic reports cache reads/writes separately from uncached input.
+                    n = n.checked_add(t.cache_read.unwrap_or(0))?.checked_add(t.cache_write.unwrap_or(0))?;
+                } else if s.provider == "opencode" {
+                    n = n.checked_add(t.cache_read?)?.checked_add(t.cache_write?)?.checked_add(t.reasoning?)?;
+                }
+                Some(n)
+            }).and_then(|n| u64::try_from(n).ok());
+            (s.run_id.as_str(), s.classification == "delta", count,
+                s.cost_usd.is_some() || t.input.is_some() || t.output.is_some() || s.classification == "delta")
+        }));
+        Some((usd,tokens))
     }
 
     pub fn usage_overview(&self) -> Result<UsageOverview, String> {

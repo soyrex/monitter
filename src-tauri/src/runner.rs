@@ -1184,12 +1184,14 @@ pub fn normalize_usage(
             cache_read: integer(
                 tokens
                     .get("cache_read_input_tokens")
-                    .or_else(|| tokens.get("cacheRead")),
+                    .or_else(|| tokens.get("cacheRead"))
+                    .or_else(|| tokens.pointer("/cache/read")),
             ),
             cache_write: integer(
                 tokens
                     .get("cache_creation_input_tokens")
-                    .or_else(|| tokens.get("cacheWrite")),
+                    .or_else(|| tokens.get("cacheWrite"))
+                    .or_else(|| tokens.pointer("/cache/write")),
             ),
             reasoning: integer(
                 tokens

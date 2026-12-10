@@ -5367,14 +5367,14 @@ impl Service {
         };
         let freehand = task.provider == "acp" && task.acp.as_ref().and_then(|a|
             std::path::Path::new(&a.command).file_name()).is_some_and(|s| s == "freehand");
-        let (amount, source) = if freehand && local {
+        let ((amount, total_tokens), source) = if freehand && local {
             let amount = match task.native_session_id.as_deref() {
                 Some(id) => {
                     let home = std::env::var_os("FREEHAND_HOME").map(std::path::PathBuf::from)
                         .or_else(|| std::env::home_dir().map(|p| p.join(".freehand")))?;
                     session_cost::freehand(&home.join("sessions"), id)?
                 }
-                None if clear.is_some() && task.status != "running" => 0.0,
+                None if clear.is_some() && task.status != "running" => (0.0,Some(0)),
                 None => return None,
             };
             (amount, "Freehand session cost at API prices")
@@ -5384,7 +5384,7 @@ impl Service {
             } else { "Cost reported by the harness; not necessarily billed spend" })
         };
         Some(serde_json::json!({"taskId":task.id,"nativeSessionId":task.native_session_id,
-            "clearedAt":clear,"usd":amount,"source":source}))
+            "clearedAt":clear,"usd":amount,"totalTokens":total_tokens,"source":source}))
     }
 
     fn usage_overview(&self, policy: Option<&str>) -> Result<UsageOverview, String> {

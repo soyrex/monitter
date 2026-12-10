@@ -1954,7 +1954,7 @@ mod native_model_popup_tests {
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"popup-task","provider":"codex","status":"idle","archived":false,"model":"model-0"}],"agents":[]}).into(),
                 task_id: "popup-task".into(), context_cleared_at: None,
                 catalog: Some(json!({"current":{"model":"model-0"},"models":(0..12).map(|index| json!({"id":format!("model-{index}"),"name":format!("Model {index}"),"description":"A model supplied by the loaded catalog.","supportsFast":true,"reasoningEfforts":[{"id":"low","name":"Low","description":"Fast reasoning for straightforward tasks."},{"id":"medium","name":"Medium"},{"id":"high","name":"High","description":"More reasoning for difficult tasks."},{"id":"xhigh","name":"Extra high"},{"id":"max","name":"Max"}]})).collect::<Vec<_>>()})),
-                usage_overview: None, session_cost: None, catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
+                usage_overview: None, session_cost: None, session_unit: Default::default(), catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
                 catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
                 observed_task_marker: None, composed_palette: None, available_width_design: None, retained_height: None,
@@ -2177,7 +2177,7 @@ mod native_model_popup_tests {
             let pane = cx.new(|_| ComposerFooterPane {
                 service: DesktopService::disconnected_for_ui_fixture(),
                 snapshot: json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"permission-task","provider":"codex","status":"running","archived":false,"sandbox":"read-only"}],"agents":[]}).into(),
-                task_id: "permission-task".into(), context_cleared_at: None, catalog: None, usage_overview: None, session_cost: None,
+                task_id: "permission-task".into(), context_cleared_at: None, catalog: None, usage_overview: None, session_cost: None, session_unit: Default::default(),
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
                 catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,
