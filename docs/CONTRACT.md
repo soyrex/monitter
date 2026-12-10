@@ -3516,6 +3516,24 @@ build_request/build_claim or change the shared build-cache target key.
 Git diff responses include `contextLines`, the applied context count. Legacy servers omit it. Clients must require this acknowledgement before treating an expanded-context request as fulfilled; omission preserves the expansion control and shows an unsupported-backend notice.
 
 
+### Agent-initiated pane titles
+
+The grant-scoped collaboration MCP exposes `rename_pane({title})` to running,
+noninternal collaboration-enabled agents. An agent can call it when the overall
+purpose of its chat changes, not for routine progress or on a timer. The title
+is a single nonempty line of at most 80 Unicode characters; surrounding spaces
+are trimmed and control characters are rejected. The grant supplies the task
+identity; no task ID or other target can be passed. The service rechecks the
+running turn and collaboration policy before writing.
+
+The result is `{title, updated}`. An unchanged title returns `updated: false`
+without writing or publishing a new revision. A changed title persists as the
+chat's existing `Task.title`, updates native tabs through normal metadata sync,
+and creates no chat messages or activity. It does not move the chat in recency
+order. Agent guidance says to respect a title the user asked to keep and omit
+private details. This is separate from the user-triggered Auto-name command;
+it does not start a model call and adds no LAN or shared-client tools.
+
 ### Concise agent progress
 
 The grant-scoped collaboration MCP `progress_update({summary})` replaces the caller's current compact status. Summary is one nonempty line of at most 160 Unicode characters; control characters and caller/task/run identity arguments are rejected. The backend derives task and current run identity from its grant, requires a running task, and rechecks the turn before persistence. Exact repeats are no-ops. One `agent_progress` diagnostic event per task (opaque stable ID `agent-progress:{task UUID}`) is replaced through the indexed history update path and persists through SQLite; no chat message, checklist item, permission or completion state is created. Its title is the summary and its JSON detail records the observed run ID. Normal transcript projection excludes this telemetry. The native running control displays the latest task-scoped summary, discarding status older than the latest user message; Starting and Stop queued take precedence, and terminal tasks hide the running control.
