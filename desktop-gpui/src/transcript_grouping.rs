@@ -1160,6 +1160,16 @@ pub fn projection_with_options<'a>(
     approvals: &[ApprovalRow],
     compress_tools: bool,
 ) -> Vec<ConversationItem> {
+    projection_with_append_guard(rows, approvals, compress_tools).0
+}
+
+/// Also reports a currently visible blank reasoning group. A later message
+/// can remove it, potentially changing grouping anywhere in the projection.
+pub(super) fn projection_with_append_guard<'a>(
+    rows: impl IntoIterator<Item = &'a TimelineRow>,
+    approvals: &[ApprovalRow],
+    compress_tools: bool,
+) -> (Vec<ConversationItem>, bool) {
     let mut messages: Vec<Rc<Value>> = Vec::new();
     let mut events: Vec<Rc<Value>> = Vec::new();
     for row in rows {
@@ -1319,25 +1329,30 @@ pub fn projection_with_options<'a>(
 
     // Empty reasoning is a temporary waiting indicator, not transcript content.
     let latest_replacement_at = latest_replacement_at(&messages, &events, approvals, &details);
+    let mut visible_blank_reasoning = false;
     let visible: Vec<ConversationItem> = grouped
         .into_iter()
         .filter(|item| match item {
             ConversationItem::ReasoningGroup(values) => {
-                values.iter().any(|value| !is_blank_reasoning(value, &details))
-                    || values.last().map_or(false, |value| {
-                        let task_id = field(value, "taskId");
-                        latest_replacement_at
-                            .get(&task_id)
-                            .copied()
-                            .unwrap_or(i64::MIN)
-                            < value["createdAt"].as_i64().unwrap_or(0)
-                    })
+                if values.iter().any(|value| !is_blank_reasoning(value, &details)) {
+                    return true;
+                }
+                let visible = values.last().map_or(false, |value| {
+                    let task_id = field(value, "taskId");
+                    latest_replacement_at
+                        .get(&task_id)
+                        .copied()
+                        .unwrap_or(i64::MIN)
+                        < value["createdAt"].as_i64().unwrap_or(0)
+                });
+                visible_blank_reasoning |= visible;
+                visible
             }
             _ => true,
         })
         .collect();
 
-    combine_process_groups(visible, compress_tools, &details)
+    (combine_process_groups(visible, compress_tools, &details), visible_blank_reasoning)
 }
 
 fn latest_replacement_at(
