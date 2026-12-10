@@ -1,6 +1,6 @@
 //! Presentation-only reveal state. Source messages remain authoritative.
 use std::collections::{HashMap, HashSet};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 #[derive(Clone, Copy)]
 pub struct RevealMessage<'a> {
@@ -30,6 +30,23 @@ impl MessageReveal {
             ends: grapheme_ends(message.text),
             visible: if fully_visible { message.text.len() } else { 0 },
             streaming: message.is_streaming && !message.is_interrupted,
+        }
+    }
+    fn append(&mut self, suffix: &str) {
+        // Only the old final cluster can change: appending moves the break
+        // at end-of-text, not an interior break. Give the cursor the full
+        // string for lookbehind (regional indicators, ZWJ, Indic clusters).
+        self.ends.pop();
+        let boundary = self.ends.last().copied().unwrap_or(0);
+        self.source.push_str(suffix);
+        let mut cursor = GraphemeCursor::new(boundary, self.source.len(), true);
+        while let Some(end) = cursor.next_boundary(&self.source, 0).expect("full grapheme input") {
+            self.ends.push(end);
+        }
+        // A combining mark can extend the last visible cluster. Snap to the
+        // new end instead of leaving a torn cluster on screen until the tick.
+        if self.visible > boundary {
+            self.visible = self.ends[self.ends.partition_point(|end| *end < self.visible)];
         }
     }
     fn pending(&self) -> bool {
@@ -67,21 +84,12 @@ impl RevealState {
                 continue;
             };
             if state.source != message.text {
-                let appended = message.text.starts_with(&state.source);
-                state.source = message.text.to_owned();
-                state.ends = grapheme_ends(message.text);
-                if !appended || message.is_interrupted {
-                    state.visible = message.text.len();
+                if let Some(suffix) = message.text.strip_prefix(&state.source)
+                    .filter(|_| !message.is_interrupted)
+                {
+                    state.append(suffix);
                 } else {
-                    // An appended combining mark/ZWJ can extend the last visible
-                    // grapheme. Include its extension rather than split a cluster.
-                    if state.visible > 0 {
-                        if let Some(end) =
-                            state.ends.iter().copied().find(|end| *end >= state.visible)
-                        {
-                            state.visible = end;
-                        }
-                    }
+                    *state = MessageReveal::new(message, true);
                 }
             }
             if message.is_interrupted {
@@ -240,6 +248,53 @@ mod tests {
         assert!(!state.has_pending());
     }
     #[test]
+    fn append_boundaries_match_full_segmentation_at_every_utf8_split() {
+        let examples = [
+            "plain ASCII and a final character",
+            "CRLF\r\nwith\nseveral\rbreaks",
+            "e\u{301}👩‍💻🇦🇺🇨🇦🇯🇵!",
+            "👨‍👩‍👧‍👦👩🏿‍🚀1\u{fe0f}\u{20e3}",
+            "한글क्षिक्‍ष\u{0600}ab",
+        ];
+        for text in examples {
+            let splits: Vec<_> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+            for (i, &before) in splits.iter().enumerate() {
+                for &after in &splits[i + 1..] {
+                    let old_ends = grapheme_ends(&text[..before]);
+                    let next_ends = grapheme_ends(&text[..after]);
+                    for old_visible in std::iter::once(0).chain(old_ends.iter().copied()) {
+                        let mut state = RevealState::default();
+                        state.sync([message(&text[..before], true)]);
+                        state.messages.get_mut("m").unwrap().visible = old_visible;
+                        state.sync([message(&text[..after], true)]);
+                        let expected = if old_visible == 0 { 0 } else {
+                            *next_ends.iter().find(|end| **end >= old_visible).unwrap()
+                        };
+                        assert_eq!(state.visible_bytes("m"), Some(expected), "{text:?} {before}..{after}");
+                        assert_eq!(state.messages["m"].ends, next_ends, "{text:?} {before}..{after}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_small_chunks_preserve_boundaries_across_buffer_growth() {
+        let source = "e\u{301} 👩🏿‍🚀 🇫🇮🇸🇪क्‍ष\r\n".repeat(128);
+        let mut state = RevealState::default();
+        for (i, (offset, ch)) in source.char_indices().enumerate() {
+            state.sync([message(&source[..offset + ch.len_utf8()], true)]);
+            if i % 4 == 0 { state.advance(2); }
+            let current = &state.messages["m"];
+            assert!(current.visible == 0 || current.ends.contains(&current.visible));
+            if i % 29 == 0 { assert_eq!(current.ends, grapheme_ends(&current.source)); }
+        }
+        assert_eq!(state.messages["m"].ends, grapheme_ends(&source));
+        state.advance(usize::MAX);
+        assert_eq!(state.visible_bytes("m"), Some(source.len()));
+    }
+
+    #[test]
     fn appended_combining_mark_keeps_visible_prefix_valid() {
         let mut state = RevealState::default();
         state.sync([message("e", true)]);
@@ -248,5 +303,51 @@ mod tests {
         assert_eq!(state.visible_bytes("m"), Some("e\u{301}".len()));
         state.tick();
         assert_eq!(state.visible_bytes("m"), Some("e\u{301}!".len()));
+    }
+}
+
+#[cfg(test)]
+mod performance_benchmark {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "manual streaming ingest CPU timing"]
+    fn stream_chunk_cpu_benchmark() {
+        let prefix = "Mixed prose e\u{301} and emoji 👩‍💻 🇦🇺.\n";
+        let chunk = "Streaming more text 👋🏾. ";
+        // Measure synchronization of each new chunk; intentionally exclude
+        // reveal pacing, GPUI layout, frame submission, and source construction.
+        for history in [1_000, 10_000] {
+            let initial: String = prefix.graphemes(true).cycle().take(history).collect();
+            for panes in [1, 4] {
+                let mut timings = Vec::new();
+                let mut advances = 0;
+                for _ in 0..5 {
+                    let mut replies = vec![initial.clone(); panes];
+                    let mut states: Vec<_> = replies.iter().map(|text| {
+                        let mut state = RevealState::default();
+                        state.seed([RevealMessage { id: "body", text, is_streaming: true, is_interrupted: false }]);
+                        state
+                    }).collect();
+                    for i in 0..110 {
+                        for text in &mut replies { text.push_str(chunk); }
+                        let started = Instant::now();
+                        for (state, text) in states.iter_mut().zip(&replies) {
+                            state.sync([RevealMessage { id: "body", text, is_streaming: true, is_interrupted: false }]);
+                        }
+                        let elapsed = started.elapsed().as_nanos();
+                        if i >= 10 { timings.push(elapsed); }
+                        for _ in 0..3 {
+                            for state in &mut states { advances += usize::from(state.advance(9)); }
+                        }
+                        black_box(&states);
+                    }
+                }
+                timings.sort_unstable();
+                println!("history={history} panes={panes} samples={} p50_us={:.2} p95_us={:.2} reveal_advances={advances}",
+                    timings.len(), timings[249] as f64 / 1000., timings[474] as f64 / 1000.);
+            }
+        }
     }
 }
