@@ -922,7 +922,7 @@ impl ComposerFooterPane {
         let loading = if self.catalog_loading || self.model_save.desired.is_some() { px(14. + design::space::TIGHT) } else { px(0.) };
         let bars = if steps > 0 { px(steps as f32 * 5. - 2. + design::space::TIGHT) } else { px(0.) };
         let model_width = (measure(label, 11.) + px(14.) + badge + loading + bars).min(px(220.));
-        let cost_width = self.cost_label(&task).map_or(px(0.), |(s,_)| measure(&s, 10.) + px(design::space::TIGHT));
+        let cost_width = self.cost_label(&task).map_or(px(0.), |(s,_)| measure(&s, 11.) + stat_chrome_width());
         let permission_width = measure(permission_label(permission), 11.) + px(14. + design::space::TIGHT + 36.) + cost_width;
         let watch_width = measure("Watch", 11.) + px(11. + 20. + 24. + 2. + design::space::TIGHT);
         px(width) >= permission_width.max(model_width) * 2. + watch_width
@@ -1031,7 +1031,7 @@ impl ComposerFooterPane {
             px(220.)
         };
         let cost = self.cost_label(&task);
-        let cost_reserve = cost.as_ref().map_or(px(0.), |(label,_)| measure(label) + px(design::space::TIGHT));
+        let cost_reserve = cost.as_ref().map_or(px(0.), |(label,_)| measure(label) + stat_chrome_width());
         let error_reserve = cost_reserve + save_error.as_deref().map(&measure).unwrap_or(px(0.))
             + catalog_error.as_deref().map(&measure).unwrap_or(px(0.));
         let permission_compact = available_width_design.is_some_and(|width| {
@@ -1084,8 +1084,15 @@ impl ComposerFooterPane {
             .gap(px(design::space::TIGHT))
             .child(access);
         if let Some((label, tip)) = cost {
-            left = left.child(Button::new("composer-session-cost").ghost().compact().p_0().min_w_0()
-                .child(div().truncate().child(label.clone()))
+            left = left.child(footer_tag_style(Button::new("composer-session-cost")
+                .with_size(Size::Small).compact().h_auto().min_h(px(0.)).min_w_0()
+                .px(px(7.)).py(px(5.))
+                .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).py(px(0.)))
+                .rounded(design::control_radius()), interface_font_ratio, palette, cx)
+                .child(div().min_w_0().flex().items_center().gap(px(design::space::TIGHT))
+                    .child(Icon::default().data(icon_assets::Activity.1).with_size(px(14.)).text_color(rgb(palette.muted)))
+                    .child(div().min_w_0().truncate().font_family(cx.theme().font_family.clone())
+                        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio)).text_color(rgb(palette.muted)).child(label.clone())))
                 .accessibility_label(format!("{label}. {tip}")).tooltip(tip)
                 .on_click(cx.listener(|pane, _, _, cx| { pane.session_unit.toggle(); cx.notify(); })));
         }
@@ -1130,6 +1137,18 @@ impl ComposerFooterPane {
         right = right.child(model_button);
         footer.child(left).child(right).into_any_element()
     }
+}
+
+// Two 7px insets, 14px activity glyph, icon/text gap, and gap to the access tag.
+fn stat_chrome_width() -> Pixels { px(28. + 2. * design::space::TIGHT) }
+
+fn footer_tag_style(button: Button, ratio: f32, palette: crate::design::Palette, cx: &App) -> Button {
+    button.font_family(cx.theme().font_family.clone())
+        .text_size(design::ui_scaled_px(11.0 * ratio))
+        .custom(ButtonCustomVariant::new(cx)
+            .color(rgba(0x00000000).into()).foreground(rgb(palette.muted).into())
+            .hover(crate::design::surface_color(palette.soft).into())
+            .active(crate::design::surface_color(palette.soft).into()))
 }
 
 /// Width of an 11px interface label in the composer controls.
@@ -1233,7 +1252,7 @@ pub(crate) fn permission_trigger(
                 } else { palette.line }))
             })
         ));
-    Button::new("composer-permissions")
+    footer_tag_style(Button::new("composer-permissions")
         .with_size(Size::Small)
         .compact()
         .h_auto()
@@ -1255,16 +1274,7 @@ pub(crate) fn permission_trigger(
                 .py(px(0.))
                 .justify_center()
         })
-        .rounded(design::control_radius())
-        .font_family(cx.theme().font_family.clone())
-        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(rgba(0x00000000).into())
-                .foreground(rgb(palette.muted).into())
-                .hover(crate::design::surface_color(palette.soft).into())
-                .active(crate::design::surface_color(palette.soft).into()),
-        )
+        .rounded(design::control_radius()), interface_font_ratio, palette, cx)
         .accessibility_label(format!(
             "Access Permissions: {}",
             permission_label(selected)
@@ -1335,7 +1345,7 @@ pub(crate) fn model_trigger(
     let effort_step_count = state.effort_steps;
     let effort_bar_count = state.effort_bars;
     let fast = state.fast;
-    Button::new("composer-model-selection")
+    footer_tag_style(Button::new("composer-model-selection")
         .with_size(Size::Small)
         .compact()
         .h_auto()
@@ -1345,16 +1355,7 @@ pub(crate) fn model_trigger(
         .max_w(px(220.))
         .min_w_0()
         .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).px(px(7.)).py(px(0.)))
-        .rounded(design::control_radius())
-        .font_family(cx.theme().font_family.clone())
-        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio))
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(rgba(0x00000000).into())
-                .foreground(rgb(palette.muted).into())
-                .hover(crate::design::surface_color(palette.soft).into())
-                .active(crate::design::surface_color(palette.soft).into()),
-        )
+        .rounded(design::control_radius()), interface_font_ratio, palette, cx)
         .accessibility_label(format!(
             "{}Model: {}",
             if jev_enabled {

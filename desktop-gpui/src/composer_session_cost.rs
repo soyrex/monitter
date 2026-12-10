@@ -38,6 +38,7 @@ pub(super) fn label(meter: &Value, task: &Value, cleared_at: Option<i64>, unit: 
         Unit::Price => (price(usd), format!("{}: ${usd:.6} since the last clear. Click to show tokens.",meter["source"].as_str()?)),
         Unit::Tokens => match meter["totalTokens"].as_u64() {
             Some(n) => (format!("{} {}", grouped(n), if n==1 {"token"} else {"tokens"}), "Total tokens since the last clear. Click to show price.".into()),
+            None if meter.get("totalTokens").is_none() => ("Restart for tokens".into(), "The running Monitter server predates token reporting. Choose ‘Restart Monitter when agents finish’ in the tray, not a window-only restart. Click to show price.".into()),
             None => ("Tokens unavailable".into(), "No complete token count for this session. Click to show price.".into()),
         },
     })
@@ -63,6 +64,8 @@ mod tests {
             assert!(label(&m,&task,Some(43),u).is_none());
         }
         assert_eq!(label(&m,&task,None,Unit::Price).unwrap().0,"~$0.001");
+        assert_eq!(label(&m,&task,None,Unit::Tokens).unwrap().0,"Restart for tokens");
+        m["totalTokens"]=Value::Null;
         assert_eq!(label(&m,&task,None,Unit::Tokens).unwrap().0,"Tokens unavailable");
         m["usd"]=json!(0.0);m["totalTokens"]=json!(0);
         assert_eq!(label(&m,&task,None,Unit::Price).unwrap().0,"~$0.00");
