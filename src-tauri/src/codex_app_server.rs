@@ -682,6 +682,7 @@ fn run(service: Arc<Service>, task_id: String, prompt: String, control: Arc<RunC
             if !ready || control.capture_runtime_process_baseline().is_err() {
                 control.disable_runtime_process_baseline();
             }
+            control.record_launch_model_settings(&task);
             protocol_trace(&trace, "turn/start", "initial_turn", "request", None, None);
             if let Err(error) = control
                 .mark_app_server_turn_request(FIRST_TURN_ID)
@@ -1824,6 +1825,7 @@ fn thread_context_usage_detail(params: &Value, fallback_turn_id: &str) -> String
     let usage = params.get("tokenUsage");
     json!({
         "providerTurnId": params.get("turnId").and_then(Value::as_str).unwrap_or(fallback_turn_id),
+        "requestMeter": {"last": usage.and_then(|v| v.get("last")), "total": usage.and_then(|v| v.get("total"))},
         "usage": {
             "used": usage.and_then(|value| value.pointer("/last/totalTokens")),
             "size": usage.and_then(|value| value.get("modelContextWindow")),

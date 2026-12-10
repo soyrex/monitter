@@ -2067,6 +2067,7 @@ mod tests {
 
     fn usage(id: &str) -> RunUsageSample {
         RunUsageSample {
+            codex_request_cost: None,
             sample_id: id.into(),
             run_id: "run".into(),
             task_id: "task".into(),

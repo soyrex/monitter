@@ -50,6 +50,8 @@ pub(crate) use composer_popup::{
 #[path = "model_save_queue.rs"]
 mod model_save_queue;
 use model_save_queue::{ModelSaveQueue, SaveOutcome};
+#[path = "composer_session_cost.rs"]
+mod session_cost_view;
 #[path = "composer_footer_usage.rs"]
 mod usage_refresh;
 use usage_refresh::UsageRefresh;
@@ -103,6 +105,7 @@ pub struct ComposerFooterPane {
     context_cleared_at: Option<i64>,
     catalog: Option<Value>,
     usage_overview: Option<Value>,
+    session_cost: Option<Value>,
     catalog_loading: bool,
     usage_loading: bool,
     saving: bool,
@@ -142,7 +145,7 @@ impl ComposerFooterPane {
             task_id: task_id.into(),
             context_cleared_at: None,
             catalog: None,
-            usage_overview: None,
+            usage_overview: None, session_cost: None,
             catalog_loading: false,
             usage_loading: false,
             saving: false,
@@ -218,6 +221,7 @@ impl ComposerFooterPane {
             }
             self.task_id = task_id;
             self.context_cleared_at = None;
+            self.session_cost = None;
             self.catalog = None;
             self.catalog_error = None;
             self.save_error = None;
@@ -256,6 +260,7 @@ impl ComposerFooterPane {
         messages: Vec<std::rc::Rc<Value>>,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.context_cleared_at;
         self.context_cleared_at = messages
             .iter()
             .filter(|message| {
@@ -275,6 +280,10 @@ impl ComposerFooterPane {
             })
             .filter_map(|message| message["createdAt"].as_i64())
             .max();
+        if self.context_cleared_at != previous {
+            self.session_cost = None;
+            self.refresh_usage(cx);
+        }
         cx.notify();
     }
 
@@ -468,6 +477,7 @@ impl ComposerFooterPane {
             return;
         };
         let service = self.service.clone();
+        let task_id = self.task_id.clone();
         // Cache reads can wait behind a provider refresh in the backend. Never
         // occupy GPUI's shared GCD executor while waiting on that blocking IPC:
         // retained footers can otherwise starve command acknowledgements.
@@ -476,7 +486,7 @@ impl ComposerFooterPane {
             .name("monitter-composer-usage".into())
             .spawn(move || {
                 let _ = sender
-                    .send(service.invoke("get_usage_overview", json!({"policy":"cache-only"})));
+                    .send(service.invoke("get_usage_overview", json!({"policy":"cache-only", "footerTaskId":task_id})));
             })
         {
             self.usage_refresh
@@ -499,7 +509,10 @@ impl ComposerFooterPane {
                 {
                     pane.usage_loading = false;
                     match result {
-                        Ok(overview) => pane.usage_overview = Some(overview),
+                        Ok(mut overview) => {
+                            pane.session_cost = overview.get_mut("sessionCost").map(Value::take);
+                            pane.usage_overview = Some(overview);
+                        }
                         Err(reason) => pane.usage_error = Some(reason),
                     }
                     cx.notify();
@@ -860,6 +873,10 @@ impl ComposerFooterPane {
         }
     }
 
+    fn cost_label(&self, task: &Value) -> Option<(String, String)> {
+        session_cost_view::label(self.session_cost.as_ref()?, task, self.context_cleared_at)
+    }
+
     /// Measure labels at their configured font size instead of imposing a
     /// pane-width breakpoint. Reserve the same padding, icons and scale bars
     /// as the compact controls. Reserve equal space on either side of Watch
@@ -903,7 +920,8 @@ impl ComposerFooterPane {
         let loading = if self.catalog_loading || self.model_save.desired.is_some() { px(14. + design::space::TIGHT) } else { px(0.) };
         let bars = if steps > 0 { px(steps as f32 * 5. - 2. + design::space::TIGHT) } else { px(0.) };
         let model_width = (measure(label, 11.) + px(14.) + badge + loading + bars).min(px(220.));
-        let permission_width = measure(permission_label(permission), 11.) + px(14. + design::space::TIGHT + 36.);
+        let cost_width = self.cost_label(&task).map_or(px(0.), |(s,_)| measure(&s, 10.) + px(design::space::TIGHT));
+        let permission_width = measure(permission_label(permission), 11.) + px(14. + design::space::TIGHT + 36.) + cost_width;
         let watch_width = measure("Watch", 11.) + px(11. + 20. + 24. + 2. + design::space::TIGHT);
         px(width) >= permission_width.max(model_width) * 2. + watch_width
             + px(2. * design::space::TIGHT + 24.)
@@ -1010,7 +1028,9 @@ impl ComposerFooterPane {
         } else {
             px(220.)
         };
-        let error_reserve = save_error.as_deref().map(&measure).unwrap_or(px(0.))
+        let cost = self.cost_label(&task);
+        let cost_reserve = cost.as_ref().map_or(px(0.), |(label,_)| measure(label) + px(design::space::TIGHT));
+        let error_reserve = cost_reserve + save_error.as_deref().map(&measure).unwrap_or(px(0.))
             + catalog_error.as_deref().map(&measure).unwrap_or(px(0.));
         let permission_compact = available_width_design.is_some_and(|width| {
             !permission_label_fits(
@@ -1061,6 +1081,10 @@ impl ComposerFooterPane {
             .items_center()
             .gap(px(design::space::TIGHT))
             .child(access);
+        if let Some((label, tip)) = cost {
+            left = left.child(div().id("composer-session-cost").min_w_0().truncate()
+                .aria_label(tip.clone()).managed_tooltip(move |window,cx| Tooltip::new(tip.clone()).build(window,cx)).child(label));
+        }
         if let Some(error) = save_error {
             left = left.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
         }
@@ -1915,7 +1939,7 @@ mod permission_label_layout_tests {
             let pane = cx.new(|_| ComposerFooterPane {
                 service: DesktopService::disconnected_for_ui_fixture(),
                 snapshot: Rc::new(json!({"settings":{"interfaceFontSize":14},"tasks":[{"id":"label-task","provider":"codex","status":"idle","archived":false,"sandbox":"read-only","model":"fixture-model"}],"agents":[]})),
-                task_id: "label-task".into(), context_cleared_at: None, catalog: None, usage_overview: None,
+                task_id: "label-task".into(), context_cleared_at: None, catalog: None, usage_overview: None, session_cost: None,
                 catalog_loading: false, usage_loading: false, saving: false, model_save: Default::default(), model_save_queues: Default::default(), busy: false,
                 catalog_error: None, usage_error: None, save_error: None, permission_display_draft: None, model_menu_open: false, permissions_menu_open: false, model_menu_open_generation: 0,
                 catalog_generation: 0, usage_refresh: Default::default(), usage_clock: std::time::Instant::now(), save_generation: 0,

@@ -1456,6 +1456,13 @@ impl BackendService {
         }
         let service = &self.0.service;
         match command {
+            // Private native projection only. Older servers ignore the optional argument.
+            "get_usage_overview" if args["footerTaskId"].is_string() => {
+                let mut view = encode(service.usage_overview(Some("cache-only"))?)?;
+                view["sessionCost"] = service.footer_session_cost(args["footerTaskId"].as_str().unwrap())
+                    .unwrap_or(Value::Null);
+                Ok(view)
+            }
             crate::external_mcp_interactions::OWNER_REVIEW_COMMAND => {
                 crate::external_mcp_interactions::owner_review(service, args)
             }

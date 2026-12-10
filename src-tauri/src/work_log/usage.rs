@@ -386,6 +386,7 @@ mod tests {
         UsageObservation {
             sequence: seq,
             sample: RunUsageSample {
+                codex_request_cost: None,
                 sample_id: id.into(),
                 run_id: run.into(),
                 task_id: "t".into(),

@@ -1202,7 +1202,8 @@ pub fn normalize_usage(
             usage
                 .get("total_cost_usd")
                 .or_else(|| usage.get("cost"))
-                .or_else(|| usage.get("cost_usd")),
+                .or_else(|| usage.get("cost_usd"))
+                .or_else(|| value.get("total_cost_usd")),
         ),
         duration_ms: integer(usage.get("duration_ms")),
         api_duration_ms: integer(usage.get("duration_api_ms")),
@@ -3218,6 +3219,7 @@ impl RunControl {
             "input": [{"type":"text", "text":prompt, "text_elements": []}]
         });
         if let Some(task) = task {
+            self.record_launch_model_settings(task);
             let cwd = self.app_server_cwd().unwrap_or_else(|| task.cwd.clone());
             params["cwd"] = Value::String(cwd.clone());
             params["approvalPolicy"] = Value::String(
@@ -4007,6 +4009,12 @@ impl RunControl {
         if let Ok(mut settings) = self.launch_model_settings.lock() {
             *settings = Some((task.model.clone(), task.model_settings.clone(), task.sandbox.clone()));
         }
+    }
+
+    pub(crate) fn codex_request_meter(&self, usage: &Value) -> Option<crate::session_cost::CodexRequestCost> {
+        let settings = self.launch_model_settings.lock().ok()?;
+        let (model, options, _) = settings.as_ref()?;
+        crate::session_cost::codex_request(model, options.as_ref().and_then(|s| s.fast_mode) == Some(true), usage)
     }
 
     pub(crate) fn needs_model_relaunch(&self, task: &Task) -> Result<bool, String> {
@@ -5578,6 +5586,7 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
             let approval_exit = approval_exit.clone();
             thread::spawn(move || {
                 let mut seen_claude_inputs = HashSet::new();
+                let mut previous_claude_cost = Some(0.0);
                 let mut reader = BufReader::new(stdout);
                 loop {
                     let read = read_provider_line(&mut reader, PROVIDER_STDOUT_LINE_MAX);
@@ -5613,9 +5622,12 @@ pub fn start(service: Arc<Service>, task_id: String, prompt: String, control: Ar
                     };
                     match line {
                         Ok(line) => match serde_json::from_str::<Value>(&line) {
-                            Ok(value) => {
+                            Ok(mut value) => {
                                 let complete_claude_turn = provider == "claude"
                                     && value.get("type").and_then(Value::as_str) == Some("result");
+                                if complete_claude_turn {
+                                    crate::session_cost::claude_result_cost(&mut previous_claude_cost, &mut value);
+                                }
                                 if provider == "claude" {
                                     if adapters::claude::is_user_replay(&value) {
                                         service.claude_steer_replay(&task, &control, &value);

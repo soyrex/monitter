@@ -248,6 +248,26 @@ impl Store {
     pub(crate) fn work_log_append_recovery(&self,records:&[crate::work_log::PendingRecord])->Result<(),String>{self.require_writable()?;self.database.work_log_append_recovery(records).inspect_err(|_|{self.poisoned.store(true,Ordering::Release);})}
     pub(crate) fn work_log_report(&self,run:&crate::work_log::WorkRun,input:&crate::work_log::ReportInput)->Result<crate::work_log::ReportReceipt,String>{self.require_writable()?;self.database.work_log_report(run,input).inspect_err(|e|{if e.starts_with("Cannot commit work log report"){self.poisoned.store(true,Ordering::Release);}})}
 
+    pub(crate) fn recorded_session_cost(&self, task: &str, clear: Option<i64>) -> Option<f64> {
+        let usage = self.usage.lock().ok()?;
+        let indices = usage.staged.scope_indices(task);
+        let rows = || indices.iter().filter_map(|&i| usage.staged.get(i));
+        if rows().any(|s| s.codex_request_cost.is_some()) {
+            let current = || rows().filter(|s| clear.is_none_or(|t| s.started_at > t));
+            if current().next().is_none() {
+                return rows().any(|s| s.codex_request_cost.as_ref().is_some_and(|m| m.usd.is_some())).then_some(0.0);
+            }
+            // A final marker without a measured request is not a free turn.
+            let priced: std::collections::HashSet<_> = current().filter(|s| s.codex_request_cost.is_some()).map(|s| &s.run_id).collect();
+            if current().any(|s| !priced.contains(&s.run_id)) { return None; }
+            return crate::session_cost::codex_total(current().filter_map(|s| s.codex_request_cost.as_ref()));
+        }
+        crate::session_cost::recorded(indices.iter().filter_map(|&i| usage.staged.get(i)).map(|s| {
+            let delta = s.classification == "delta";
+            (s.run_id.as_str(), s.started_at, delta, s.cost_usd, delta && s.cost_usd.is_none())
+        }), clear)
+    }
+
     pub fn usage_overview(&self) -> Result<UsageOverview, String> {
         let usage = self
             .usage
@@ -427,6 +447,7 @@ mod atomic_usage_tests {
 
     fn sample(sample_id: &str, run_id: &str, task_id: &str) -> RunUsageSample {
         RunUsageSample {
+            codex_request_cost: None,
             sample_id: sample_id.into(),
             run_id: run_id.into(),
             task_id: task_id.into(),

@@ -1053,6 +1053,8 @@ pub struct RunUsageSample {
     /// Authoritative adapter reset identity, when reported. Never inferred from a decrease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counter_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_request_cost: Option<crate::session_cost::CodexRequestCost>,
     pub tokens: UsageTokens,
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<i64>,

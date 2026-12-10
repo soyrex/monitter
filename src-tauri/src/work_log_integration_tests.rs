@@ -200,6 +200,7 @@ fn work_log_usage_survives_staged_deletion_and_reopen() {
         crate::store::Store::open(profile.0.clone()).unwrap();
     store.work_log_configure(&settings()).unwrap();
     let sample = RunUsageSample {
+        codex_request_cost: None,
         sample_id: "usage-deleted".into(),
         run_id: "run-deleted".into(),
         task_id: "task-deleted".into(),

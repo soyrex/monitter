@@ -113,6 +113,10 @@ pub fn parse_event(value: &Value) -> Vec<Parsed> {
         }
         "step_finish" if part_type == "step-finish" => {
             let mut usage = serde_json::Map::new();
+            // Keep distinct steps with identical numeric usage from colliding in the ledger.
+            if let Some(id) = part.get("id").and_then(Value::as_str) {
+                usage.insert("stepId".into(), id.into());
+            }
             if let Some(tokens) = part.get("tokens") {
                 usage.insert("tokens".into(), tokens.clone());
             }

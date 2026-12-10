@@ -168,6 +168,7 @@ mod project_roster;
 mod build_queue;
 pub mod profile_init;
 mod runner;
+mod session_cost;
 pub mod runtime_io;
 #[cfg(feature = "tauri-app")]
 pub mod tauri_commands;
@@ -5314,6 +5315,9 @@ impl Service {
             self.record(task_id, "error", "Usage capture warning", "The provider usage payload did not contain supported numeric fields; the run continued.".into());
             return Ok(());
         };
+        let codex_request_cost = if task.provider == "codex" {
+            control.as_ref().and_then(|c| c.codex_request_meter(&value["requestMeter"]))
+        } else { None };
         let (run_id, started_at) = match control {
             Some(control) => (control.current_run_id()?, control.run_started_at()?),
             None => return Ok(()), // Never infer old runs from timestamps/events.
@@ -5328,6 +5332,7 @@ impl Service {
         use std::hash::{Hash, Hasher};
         stable.hash(&mut hasher);
         self.store.stage_usage(RunUsageSample {
+            codex_request_cost,
             sample_id: format!("{run_id}:{:x}", hasher.finish()),
             run_id,
             task_id: task_id.into(),
@@ -5346,6 +5351,40 @@ impl Service {
             provider_turns: normalized.provider_turns,
             context: normalized.context,
         })
+    }
+
+    #[cfg(feature = "experimental-gpui")]
+    fn footer_session_cost(&self, task_id: &str) -> Option<serde_json::Value> {
+        let (task, local, clear) = {
+            let data = self.data.lock().ok()?;
+            let task = data.snapshot.tasks.iter().find(|t| t.id == task_id)?.clone();
+            let local = data.task_hosts.get(task_id)?.kind == "local";
+            let messages = &data.snapshot.messages;
+            let indices = messages.scope_indices(task_id);
+            let clear = indices.iter().rev().filter_map(|&i| messages.get(i))
+                .find(|m| is_context_cleared_message(m)).map(|m| m.created_at);
+            (task, local, clear)
+        };
+        let freehand = task.provider == "acp" && task.acp.as_ref().and_then(|a|
+            std::path::Path::new(&a.command).file_name()).is_some_and(|s| s == "freehand");
+        let (amount, source) = if freehand && local {
+            let amount = match task.native_session_id.as_deref() {
+                Some(id) => {
+                    let home = std::env::var_os("FREEHAND_HOME").map(std::path::PathBuf::from)
+                        .or_else(|| std::env::home_dir().map(|p| p.join(".freehand")))?;
+                    session_cost::freehand(&home.join("sessions"), id)?
+                }
+                None if clear.is_some() && task.status != "running" => 0.0,
+                None => return None,
+            };
+            (amount, "Freehand session cost at API prices")
+        } else {
+            (self.store.recorded_session_cost(task_id, clear)?, if task.provider == "codex" {
+                "Estimated at standard API prices for the configured model"
+            } else { "Cost reported by the harness; not necessarily billed spend" })
+        };
+        Some(serde_json::json!({"taskId":task.id,"nativeSessionId":task.native_session_id,
+            "clearedAt":clear,"usd":amount,"source":source}))
     }
 
     fn usage_overview(&self, policy: Option<&str>) -> Result<UsageOverview, String> {
@@ -5521,6 +5560,7 @@ impl Service {
             };
             let run_id = control.current_run_id()?;
             self.store.stage_usage(RunUsageSample {
+                codex_request_cost: None,
                 sample_id: format!("{run_id}:final"),
                 run_id,
                 task_id: task_id.into(),
@@ -14773,6 +14813,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
             service
                 .store
                 .stage_usage(RunUsageSample {
+                    codex_request_cost: None,
                     sample_id: sid.into(),
                     run_id: rid.into(),
                     task_id: tid.clone(),
