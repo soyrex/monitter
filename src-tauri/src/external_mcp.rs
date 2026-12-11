@@ -342,14 +342,19 @@ where
             if !args.is_object() {
                 return Some(error(id, -32602, "Arguments must be an object"));
             }
-            let (value, is_error) = match call(name, args) {
+            let (mut value, is_error) = match call(name, args) {
                 Ok(value) => (value, false),
                 Err(DispatchError::Invalid(message)) => return Some(error(id, -32602, &message)),
                 Err(DispatchError::Domain(message)) => (json!({"error":message}), true),
             };
+            // Keep the text receipt byte-compatible for legacy clients.
+            let follow_up = value.as_object_mut().and_then(|object| object.remove("follow_up"));
             let mut body =
                 json!({"content":[{"type":"text","text":value.to_string()}],"isError":is_error});
             if version == "2025-06-18" {
+                if let Some(hint) = follow_up {
+                    value["follow_up"] = hint;
+                }
                 body["structuredContent"] = value;
             }
             result(body)
@@ -875,6 +880,12 @@ fn dispatch_journaled(
                 .cloned()
                 .ok_or_else(|| DispatchError::Domain("Invalid replay receipt".into()))?;
             if let Some(object) = result.as_object_mut() {
+                if let Some(hint) = object.get("follow_up") {
+                    let data = service.committed_data().map_err(DispatchError::Domain)?;
+                    if !crate::external_mcp_ops::pending_follow_up(&data.snapshot, hint) {
+                        object.remove("follow_up");
+                    }
+                }
                 object.insert("idempotent_replay".into(), json!(true));
             }
             return Ok(result);

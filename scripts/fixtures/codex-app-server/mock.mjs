@@ -109,6 +109,16 @@ async function configureMcp(params) {
   }
 }
 
+function finishTurn(turnId, itemId, text) {
+  notification('item/completed', { item: { type: 'agentMessage', id: itemId, text: text, phase: null, memoryCitation: null, delivery: null, questions: null }, threadId, turnId, completedAtMs: 1726000001000 });
+  activeTurn = false;
+  pendingRequestKind = null;
+  pendingRequestId = null;
+  pendingRequestGeneration = null;
+  pendingAssistantText = null;
+  notification('turn/completed', { threadId, turn: turn('completed') });
+}
+
 async function beginTurn(id, params) {
   if (!userInputText(params?.input)) return rpcError(id, -32602, 'turn/start input must contain a text UserInput');
   if (process.env.MONITTER_FIXTURE_ERROR === '1') { rpcError(id, -32001, 'fixture injected protocol failure'); process.exitCode = 2; return; }
@@ -144,6 +154,10 @@ async function beginTurn(id, params) {
     arguments: {}, appContext: null, pluginId: null, readOnlyHint: true, durationMs: 1,
     result: { content: [{ type: 'image', data: '/9j/2Q==', mimeType: 'image/jpeg' }], structuredContent: null, _meta: null }, error: null,
   }});
+  if (process.env.MONITTER_FIXTURE_SKIP_INTERACTIONS === '1') {
+    finishTurn(currentTurnId, currentItemId, assistantText);
+    return;
+  }
   // Server requests exercise the adapter's exact request/response routing.
   const approvalId = ++requestNumber;
   pendingRequestKind = 'command';
@@ -246,14 +260,7 @@ rl.on('line', (line) => {
       pendingRequestId = nextId;
       send({ jsonrpc: '2.0', id: nextId, method: 'item/tool/requestUserInput', params: { threadId, turnId, itemId, questions: [{ id: 'confirm', header: 'Confirm', question: 'Continue fixture?', isOther: false, isSecret: false, options: null }], isBlocking: true, autoResolutionMs: null } });
     } else {
-      pendingRequestKind = null;
-      notification('item/completed', { item: { type: 'agentMessage', id: itemId, text: pendingAssistantText ?? 'fixture response', phase: null, memoryCitation: null, delivery: null, questions: null }, threadId, turnId, completedAtMs: 1726000001000 });
-      activeTurn = false;
-      pendingRequestKind = null;
-      pendingRequestId = null;
-      pendingRequestGeneration = null;
-      pendingAssistantText = null;
-      notification('turn/completed', { threadId, turn: turn('completed') });
+      finishTurn(turnId, itemId, pendingAssistantText ?? 'fixture response');
     }
     return;
   }

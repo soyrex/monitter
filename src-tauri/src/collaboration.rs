@@ -469,7 +469,7 @@ impl Service {
                         "request_id was already used with different collaboration details.".into(),
                     );
                 }
-                return Ok(collaboration_value(existing, false));
+                return Ok(collaboration_receipt(&data.snapshot, existing, target_task_arg.is_none()));
             }
             let run_id = self.collaboration_run_id(caller_task)?;
             if let Some(budget) = data.collaboration_turn_budgets.get(caller_task) {
@@ -549,7 +549,7 @@ impl Service {
                 target = Some(context);
             }
         }
-        let collaboration = self.mutate_data(Some(caller_task.to_string()), |data| {
+        self.mutate_data(Some(caller_task.to_string()), |data| {
             let caller = collaboration_caller(&data.snapshot, caller_task)?;
             let target_agent = data
                 .snapshot
@@ -589,7 +589,7 @@ impl Service {
                         "request_id was already used with different collaboration details.".into(),
                     );
                 }
-                return Ok(existing);
+                return Ok(collaboration_receipt(&data.snapshot, &existing, target_task_arg.is_none()));
             }
             if target
                 .as_ref()
@@ -693,9 +693,8 @@ impl Service {
                 detail: collaboration.id.clone().into(),
                 created_at: timestamp,
             }));
-            Ok(collaboration)
-        })?;
-        Ok(collaboration_value(&collaboration, false))
+            Ok(collaboration_receipt(&data.snapshot, &collaboration, target_task_arg.is_none()))
+        })
     }
 
     // Read during preflight and again inside the serialized queue mutation.
@@ -1693,6 +1692,18 @@ fn same_request(
             .and_then(|s| s.requested_effort.as_deref())
             == effort
 }
+/// A delegation can be revisited by its durable collaboration ID. Inbox-only
+/// messages are not evidence of a pending agent turn and have no such hint.
+fn collaboration_receipt(snapshot: &Snapshot, item: &Collaboration, untargeted: bool) -> Value {
+    let mut value = collaboration_value(item, false);
+    if (item.kind == "delegation" || untargeted)
+        && matches!(item.status.as_str(), "queued" | "running")
+        && starts_collaboration_turn(snapshot, item) {
+        value["follow_up"] = json!({"task_id":item.to_task_id,"collaboration_id":item.id,"check_after_s":600});
+    }
+    value
+}
+
 fn collaboration_value(item: &Collaboration, include_result: bool) -> Value {
     let mut value = json!({"collaboration_id":item.id,"id":item.id,"kind":item.kind,"to_agent_id":item.to_agent_id,"to_task_id":item.to_task_id,"status":item.status,"created_at":item.created_at,"updated_at":item.updated_at});
     if let Some(selection) = &item.model_selection {
@@ -1901,6 +1912,33 @@ mod tests {
     }
     fn delegate_args(agent: &Agent, request: &str, body: &str) -> Value {
         json!({"to_agent_id":agent.id,"title":"Review this","message":body,"request_id":request})
+    }
+
+    #[test]
+    fn delegation_follow_up_tracks_pending_receipts_and_excludes_messages() {
+        let (service, dir) = service("follow-up-receipt");
+        let recipient = add_agent(&service, "Reviewer");
+        let caller = service.snapshot().unwrap().agents[0].clone();
+        let root = task(&service, &caller, "Root", None, None);
+        running(&service, &root.id);
+        let args = delegate_args(&recipient, "follow-up", "Review");
+        let receipt = service.protocol(&root.id, "delegate_task", args.clone()).unwrap();
+        assert_eq!(receipt["follow_up"], json!({"task_id":receipt["to_task_id"],"collaboration_id":receipt["collaboration_id"],"check_after_s":600}));
+        assert_eq!(service.protocol(&root.id, "delegate_task", args.clone()).unwrap(), receipt);
+        let message = service.protocol(&root.id, "send_message", json!({"to_agent_id":recipient.id,"task_id":receipt["to_task_id"],"message":"Context","request_id":"message"})).unwrap();
+        assert!(message.get("follow_up").is_none());
+        let started = service.protocol(&root.id, "send_message", json!({"to_agent_id":recipient.id,"message":"Start work","request_id":"new-message"})).unwrap();
+        assert_eq!(started["follow_up"], json!({"task_id":started["to_task_id"],"collaboration_id":started["collaboration_id"],"check_after_s":600}));
+        let id = receipt["collaboration_id"].as_str().unwrap().to_owned();
+        service.mutate(None, |snapshot| {
+            snapshot.collaborations.iter_mut().find(|c| c.id == id).unwrap().status = "completed".into();
+            Ok(())
+        }).unwrap();
+        let completed = service.protocol(&root.id, "delegate_task", args).unwrap();
+        assert!(completed.get("follow_up").is_none());
+        assert_eq!(completed["collaboration_id"], receipt["collaboration_id"]);
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn seed_delegation_catalog(service: &Service, caller: &str, agent: &Agent) {

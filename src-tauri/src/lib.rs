@@ -6499,7 +6499,7 @@ impl Service {
         queued_dispatch: Option<(&str, bool)>,
     ) -> Result<Option<AcceptedTurn>, String> {
         self.accept_send_with_source(task_id, text, attachment_ids, slash_command, delivery_mode, voice_identity, queued_dispatch, None)
-            .map(|(accepted, _)| accepted)
+            .map(|(accepted, _, _)| accepted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6513,7 +6513,7 @@ impl Service {
         voice_identity: Option<(&str, &str, &str, &str)>,
         queued_dispatch: Option<(&str, bool)>,
         source: Option<external_mcp_tasks::ExternalTaskSource>,
-    ) -> Result<(Option<AcceptedTurn>, &'static str), String> {
+    ) -> Result<(Option<AcceptedTurn>, &'static str, String), String> {
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return Err("Message cannot be empty.".into());
         }
@@ -6538,7 +6538,7 @@ impl Service {
         let acp_steering = self
             .available_runtime(&task_id)?
             .is_some_and(|control| control.supports_acp_steer());
-        let (execution_prompt, pending_steer) =
+        let (execution_prompt, pending_steer, message_id) =
             self.with_external_task_source(source.as_ref(), |client| self.mutate_data(Some(task_id.clone()), |data| {
             if let Some(client) = client {
                 let task = external_mcp_tasks::authorize_task(&data.snapshot, client, &task_id)?;
@@ -6654,10 +6654,11 @@ impl Service {
                     };
                     return Ok((
                         None,
-                        Some((append_attachment_paths(prompt, &attachments), queued_message_id, steer)),
+                        Some((append_attachment_paths(prompt, &attachments), queued_message_id.clone(), steer)),
+                        queued_message_id,
                     ));
                 }
-                return Ok((None, None));
+                return Ok((None, None, queued_message_id));
             }
             let message_id = voice_identity
                 .map(|(_, row, _, _)| row.to_owned())
@@ -6670,7 +6671,7 @@ impl Service {
             state.messages.push(Message { stream_status: None, phase: (delivery_mode == Some("orchestrator_idle")).then(|| "orchestrator_cycle".into()), response_metadata: None,
                 sender_agent_id: None,
                 collaboration_id: None,
-                id: message_id,
+                id: message_id.clone(),
                 task_id: task_id.clone(),
                 role: "user".into(),
                 // The real prompt is sent to the harness below and retained in its
@@ -6721,7 +6722,7 @@ impl Service {
                 external_source: source.clone(),
             };
             data.accepted_turns.insert(task_id.clone(), accepted.clone());
-            Ok((Some(accepted), None))
+            Ok((Some(accepted), None, message_id))
         }))?;
         let status = if execution_prompt.is_some() { "accepted" } else if pending_steer.is_some() { "steering" } else { "queued" };
         if let Some((prompt, queued_message_id, provider)) = pending_steer {
@@ -6754,7 +6755,7 @@ impl Service {
                 self.steer_accepted(task_id, prompt, queued_message_id);
             }
         }
-        Ok((execution_prompt, status))
+        Ok((execution_prompt, status, message_id))
     }
 
     fn launch_accepted(self: &Arc<Self>, task_id: String, accepted: Option<AcceptedTurn>) {
@@ -7296,9 +7297,9 @@ impl Service {
             None,
             None,
             None,
-            Some((queued.id.as_str(), voice_linked)),
+            Some((queued.id.as_str(), voice_linked || source.is_some())),
             source,
-        ).map(|(accepted, _)| accepted)
+        ).map(|(accepted, _, _)| accepted)
     }
 
     fn send_queued_user(self: &Arc<Self>, queued: &QueuedMessage) -> Result<Snapshot, String> {

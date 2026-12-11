@@ -56,6 +56,33 @@ header literally named `Bearer`. The header is `Authorization`, and its value is
 during Claude initialization, use the local stdio bridge with client revision
 negotiation.
 
+### Optional follow-up on an acknowledgment
+
+MCP clients can inspect `result.structuredContent.follow_up`. The external
+gateway exposes structured content with protocol revision `2025-06-18`.
+The original text receipt remains available. A client may ignore the hint.
+The suggested delay of 600 seconds is advisory and creates no scheduled work.
+
+- For an in-task delegation or message that starts a child chat, pass
+  `follow_up.collaboration_id` to `get_task_result` or `wait_for_task`. Both
+  use the caller's existing grant. Continue while the collaboration status is
+  `queued` or `running`. Stop when it reaches a terminal status.
+- For an external prompted create or accepted send, use `follow_up.task_id`
+  with `monitter_get_task` and `monitter_wait_for_task`. The
+  `follow_up.message_id` identifies this input. While queued or being steered,
+  look for it in `queuedMessages`. After delivery, find that same user-message
+  ID in `monitter_get_task_messages`, paging with `before_id` if needed.
+  A task may already be running an earlier input when a new one is queued.
+- External waits describe the **task**. A timeout is a checkpoint. Pause for
+  `needs_input` or `needs_approval`, and stop polling at completion, error, or
+  cancellation. In a timeout response also check `taskStatus` for interruption.
+  Use the matching transcript entry to distinguish inputs when several were
+  sent to one task. The latest assistant message alone cannot establish which
+  input produced it. Stop if the client loses access.
+- Retry mutations with the original request ID and arguments. Pending receipts
+  retain the same correlation IDs. Idle creates, rejected launches, and
+  inbox-only deliveries have no follow-up hint.
+
 ## Ownership and compatibility
 
 - Grants remain scoped to the owning task and process. Resident sessions retain

@@ -644,7 +644,7 @@ mod tests {
         let f = Fixture::new(ExternalMcpPreset::TaskRunner);
         let task = f.create("create");
         let source = ExternalTaskSource::persisted(f.client_id().into(), false);
-        let (turn, status) = f
+        let (turn, status, _) = f
             .service()
             .accept_send_with_source(
                 task.clone(),
@@ -684,7 +684,7 @@ mod tests {
         let task = f.create("target");
         let owner_task = f.create("owner-task");
         let source = ExternalTaskSource::persisted(f.client_id().into(), false);
-        let (turn, _) = f
+        let (turn, _, _) = f
             .service()
             .accept_send_with_source(
                 task.clone(),
