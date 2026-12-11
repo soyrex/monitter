@@ -71,13 +71,61 @@ pub enum HistoryDelta {
     Full,
 }
 
+// Almost every history ID is unique. Store its position inline instead of
+// putting an im::Vector (with its inline storage and tree metadata) at every
+// map entry. Duplicate IDs remain detectable, including after point edits
+// and suffix removals. Only that exceptional case allocates a positions list.
+#[derive(Clone)]
+enum IdPositions {
+    One(usize),
+    Multiple(Arc<Vec<usize>>),
+}
+
+impl IdPositions {
+    fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => *self = Self::Multiple(Arc::new(vec![*first, index])),
+            Self::Multiple(indices) => Arc::make_mut(indices).push(index),
+        }
+    }
+
+    /// Return true if the caller should remove the now-empty map entry.
+    fn remove(&mut self, index: usize) -> bool {
+        match self {
+            Self::One(current) => *current == index,
+            Self::Multiple(indices) => {
+                let indices = Arc::make_mut(indices);
+                indices.retain(|candidate| *candidate != index);
+                match indices.as_slice() {
+                    [] => true,
+                    [remaining] => {
+                        *self = Self::One(*remaining);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+type IdIndex = PersistentHashMap<String, IdPositions>;
+
+fn insert_id(ids: &mut IdIndex, id: &str, position: usize) {
+    use im::hashmap::Entry;
+    match ids.entry(id.to_owned()) {
+        Entry::Occupied(mut entry) => entry.get_mut().push(position),
+        Entry::Vacant(entry) => { entry.insert(IdPositions::One(position)); }
+    }
+}
+
 /// A persistent, ordered collection with identity and scope indexes.
 pub struct History<T: HistoryRecord> {
     rows: Vector<T>,
     /// Bodies evicted from the resident view remain authoritative in SQLite.
     /// This is private cache state, never serialized as durable history.
     cold_payload_ids: PersistentHashMap<String, ()>,
-    ids: Mutex<PersistentHashMap<String, Vector<usize>>>,
+    ids: Mutex<IdIndex>,
     scopes: Mutex<PersistentHashMap<String, Vector<usize>>>,
     indexes_dirty: AtomicBool,
     lineage: Arc<HistoryLineage>,
@@ -285,16 +333,11 @@ impl<T: HistoryRecord> History<T> {
     /// error rather than silently replacing an entry in the index.
     pub fn index_of_id(&self, id: &str) -> Result<Option<usize>, HistoryLookupError> {
         self.ensure_indexes();
-        let indexes = self
-            .ids
-            .lock()
-            .expect("history id index poisoned")
-            .get(id)
-            .cloned();
-        match indexes {
+        let ids = self.ids.lock().expect("history id index poisoned");
+        match ids.get(id) {
             None => Ok(None),
-            Some(indexes) if indexes.len() == 1 => Ok(indexes.front().copied()),
-            Some(_) => Err(HistoryLookupError::DuplicateId(id.to_owned())),
+            Some(IdPositions::One(index)) => Ok(Some(*index)),
+            Some(IdPositions::Multiple(_)) => Err(HistoryLookupError::DuplicateId(id.to_owned())),
         }
     }
 
@@ -398,7 +441,7 @@ impl<T: HistoryRecord> History<T> {
             .lock()
             .expect("history id index poisoned")
             .iter()
-            .filter_map(|(id, indexes)| (indexes.len() > 1).then(|| id.clone()))
+            .filter_map(|(id, positions)| matches!(positions, IdPositions::Multiple(_)).then(|| id.clone()))
             .collect()
     }
 
@@ -435,8 +478,7 @@ impl<T: HistoryRecord> History<T> {
             return;
         }
         let mut ids = self.ids.lock().expect("history id index poisoned");
-        let list = ids.entry(id.to_owned()).or_default();
-        list.push_back(index);
+        insert_id(&mut ids, id, index);
     }
 
     fn remove_index(&self, id: &str, index: usize) {
@@ -444,16 +486,7 @@ impl<T: HistoryRecord> History<T> {
             return;
         }
         let mut ids = self.ids.lock().expect("history id index poisoned");
-        let empty = if let Some(list) = ids.get_mut(id) {
-            if list.back().copied() == Some(index) {
-                list.pop_back();
-            } else {
-                list.retain(|candidate| *candidate != index);
-            }
-            list.is_empty()
-        } else {
-            false
-        };
+        let empty = ids.get_mut(id).is_some_and(|positions| positions.remove(index));
         if empty {
             ids.remove(id);
         }
@@ -711,15 +744,13 @@ impl<'de, T: HistoryRecord + Deserialize<'de>> Deserialize<'de> for History<T> {
 fn build_indexes<T: HistoryRecord>(
     rows: &Vector<T>,
 ) -> (
-    PersistentHashMap<String, Vector<usize>>,
+    IdIndex,
     PersistentHashMap<String, Vector<usize>>,
 ) {
     let mut ids = PersistentHashMap::new();
     let mut scopes = PersistentHashMap::new();
     for (index, row) in rows.iter().enumerate() {
-        ids.entry(row.id().to_owned())
-            .or_insert_with(Vector::new)
-            .push_back(index);
+        insert_id(&mut ids, row.id(), index);
         if let Some(scope) = row.scope_id() {
             scopes
                 .entry(scope.to_owned())
@@ -887,6 +918,27 @@ mod tests {
             .update_by_id("id-0", |record| record.value = 100)
             .unwrap();
         assert_eq!(parent_edit, identical_sibling);
+    }
+
+    #[test]
+    fn compact_index_restores_unique_positions_without_changing_shared_snapshots() {
+        let mut history = History::from_vec(vec![row(1, 7, 0), row(2, 8, 0), row(1, 7, 1)]);
+        history.push(row(1, 7, 2));
+        let retained = history.clone();
+        assert_eq!(history.duplicate_ids(), ["id-1"]);
+        assert!(history.index_of_id("id-1").is_err());
+
+        // Rename the middle duplicate, then remove the newest position.
+        history.update_at(2, |record| record.id = "new".into()).unwrap();
+        assert!(history.index_of_id("id-1").is_err());
+        assert_eq!(history.index_of_id("new").unwrap(), Some(2));
+        history.pop();
+        assert_eq!(history.index_of_id("id-1").unwrap(), Some(0));
+        assert!(history.duplicate_ids().is_empty());
+        assert_eq!(history.scope_indices("scope-7").into_iter().collect::<Vec<_>>(), [0, 2]);
+        assert!(retained.index_of_id("id-1").is_err());
+        assert_eq!(retained.index_of_id("new").unwrap(), None);
+        assert_eq!(retained.scope_indices("scope-7").into_iter().collect::<Vec<_>>(), [0, 2, 3]);
     }
 
     #[test]
