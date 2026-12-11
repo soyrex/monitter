@@ -65,7 +65,7 @@ pub(super) enum BarDensity {
     Compact,
     /// Adds the clock and usage rings.
     Reduced,
-    /// Adds split buttons and the Auto Size Panes toggle.
+    /// Adds the resource graph and the Auto Size Panes toggle.
     Full,
 }
 
@@ -1716,7 +1716,7 @@ impl Desktop {
         // Lowest-priority controls leave a narrow bar first. Each hidden action
         // stays reachable: splits through ⌘D/⌘⇧D, Auto Size Panes and the
         // activity overview through the command menu, usage through its route.
-        let show_splits = density >= BarDensity::Full;
+        let show_graph = density >= BarDensity::Full;
         let show_auto_size = density >= BarDensity::Full;
         let show_clock = density >= BarDensity::Reduced;
         let show_usage_rings = density >= BarDensity::Reduced;
@@ -1754,51 +1754,11 @@ impl Desktop {
             .when(show_clock, |controls| controls
                 .child(divider())
                 .children(self.window.workspace_clock.clone()))
-            .when(show_splits && !self.window.activity_overview_open, |controls| controls
+            .when(show_graph, |controls| controls
             .child(divider())
-            .child(Button::new("split-workspace-vertical")
-                    .debug_selector(|| "split-workspace-vertical".into())
-                    .ghost().compact().flex_shrink_0()
-                    .icon(Icon::new(IconName::SquareSplitHorizontal).with_size(px(18.)).text_color(rgb(palette.muted)))
-                    .accessibility_label("Split pane vertically").tooltip("Split the focused pane side by side")
-                    .disabled(!controls_available)
-                    // This row is also the native titlebar drag surface. Keep
-                    // the press on the button, then wait for the ordinary
-                    // click below before mutating the dock.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Mutating the dock on mouse-down invalidates the
-                    // captured hitbox before mouse-up. Let Button complete
-                    // its normal click lifecycle, then defer the split until
-                    // GPUI has finished releasing the captured hitbox.
-                    .on_click(cx.workspace_listener(|view, _, window, cx| {
-                        let weak = cx.weak_entity();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                if let Err(error) = view.split_focused_workspace(true, window, cx) {
-                                    view.window.error = Some(error);
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    })))
-            .child(Button::new("split-workspace-horizontal")
-                    .debug_selector(|| "split-workspace-horizontal".into())
-                    .ghost().compact().flex_shrink_0()
-                    .icon(Icon::new(IconName::SquareSplitVertical).with_size(px(18.)).text_color(rgb(palette.muted)))
-                    .accessibility_label("Split pane horizontally").tooltip("Split the focused pane above and below")
-                    .disabled(!controls_available)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.workspace_listener(|view, _, window, cx| {
-                        let weak = cx.weak_entity();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                if let Err(error) = view.split_focused_workspace(false, window, cx) {
-                                    view.window.error = Some(error);
-                                    cx.notify();
-                                }
-                            });
-                        });
-                    }))));
+            .child(div().debug_selector(|| "workspace-resource-graph".into())
+                .flex_shrink_0().w(px(64.)).h(px(25.))
+                .children(self.window.workspace_resource_graph.clone())));
         let right_controls = div()
             .id("workspace-bar-right-controls")
             .debug_selector(|| "workspace-bar-right-controls".into())
@@ -3532,8 +3492,8 @@ mod workspace_bar_layout_tests {
                     assert!(visual.debug_bounds(always).is_some(), "{always} stays reachable, {context}");
                 }
                 let density = super::workspace_bar_density(width / (f32::from(scale) / 100.));
-                assert_eq!(visual.debug_bounds("split-workspace-vertical").is_some(),
-                    density >= super::BarDensity::Full, "split buttons, {context}");
+                assert_eq!(visual.debug_bounds("workspace-resource-graph").is_some(),
+                    density >= super::BarDensity::Full, "resource graph, {context}");
                 assert_eq!(visual.debug_bounds("activity-overview-toggle").is_some(),
                     density >= super::BarDensity::Compact, "activity toggle, {context}");
             }

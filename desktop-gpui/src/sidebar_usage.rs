@@ -3118,6 +3118,66 @@ pub struct WorkspaceUsageRings {
 }
 /// The title-bar clock is retained separately from the provider rings so the
 /// shell can place it with navigation controls without duplicating polling.
+/// A second view of the existing process sampler. Redraw only on a completed
+/// sample, an availability transition, or a palette change; never poll in render.
+#[derive(PartialEq)]
+struct GraphRevision(Option<i64>, bool, Option<crate::design::Palette>);
+impl GraphRevision {
+    fn read(source: &SidebarUsageWidget) -> Self {
+        Self(source.metrics.as_ref().and_then(|m| m["sampledAt"].as_i64()),
+            source.metrics_error.is_some(), source.composed_palette)
+    }
+}
+
+pub struct WorkspaceResourceGraph {
+    source: Entity<SidebarUsageWidget>,
+    revision: GraphRevision,
+    _subscription: Subscription,
+}
+impl WorkspaceResourceGraph {
+    pub fn new(source: Entity<SidebarUsageWidget>, cx: &mut Context<Self>) -> Self {
+        let revision = GraphRevision::read(source.read(cx));
+        let subscription = cx.observe(&source, |graph: &mut Self, source, cx| {
+            let next = GraphRevision::read(source.read(cx));
+            if next != graph.revision {
+                graph.revision = next;
+                cx.notify();
+            }
+        });
+        Self { source, revision, _subscription: subscription }
+    }
+}
+impl Render for WorkspaceResourceGraph {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = self.source.read(cx);
+        let palette = source.resource_palette(window);
+        let available = source.metrics_error.is_none();
+        let row = |label: &'static str, history: &VecDeque<f64>, ceiling: f64, color: u32| {
+            const BARS: usize = 10;
+            let n = if available { history.len().min(BARS) } else { 0 };
+            let mut plot = div().w(px(39.)).h(px(10.)).flex().items_end().justify_end().gap(px(1.));
+            for value in history.iter().skip(history.len() - n) {
+                let height = if *value > 0. { (10. * value / ceiling).clamp(1., 10.) } else { 0. };
+                plot = plot.child(div().w(px(3.)).h(px(height as f32)).bg(rgb(color)));
+            }
+            let current = if n == 0 { "unavailable".to_owned() } else if label == "CPU" {
+                format_cpu(history.back().copied(), false)
+            } else { format_memory(history[history.len() - 1]) };
+            let scale = if label == "CPU" { "100% = all logical CPUs".to_owned() }
+                else { format!("chart ceiling {}", format_memory(ceiling)) };
+            let hint = format!("Monitter {label}: {current} · GUI, backend and agents · {scale}");
+            div().id(format!("topbar-{label}-bars")).aria_label(hint.clone())
+                .managed_tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .flex().items_center().gap(px(3.)).h(px(12.))
+                .child(div().w(px(22.)).text_size(px(9.)).text_color(rgb(palette.muted)).child(label))
+                .child(plot.bg(rgb(palette.soft)).when(n == 0, |p| p.child(div().text_size(px(8.)).text_color(rgb(palette.muted)).child("—"))))
+        };
+        div().flex().flex_col().gap(px(1.))
+            .child(row("CPU", &source.cpu_history, 100., palette.accent))
+            .child(row("RAM", &source.memory_history, memory_history_ceiling(&source.memory_history), palette.ok()))
+    }
+}
+
 pub struct WorkspaceClock {
     source: Entity<SidebarUsageWidget>,
     last_clock_revision: u64,

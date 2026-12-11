@@ -113,8 +113,9 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
             let tabs = visual.debug_bounds("named-workspace-tabs").expect("centered workspace tabs");
             assert!((tabs.center().x - px(width / 2.)).abs() <= px(1.),
                 "workspace tabs are centered on the full bar: {tabs:?}");
-            assert!(visual.debug_bounds("split-workspace-vertical").is_some());
-            assert!(visual.debug_bounds("split-workspace-horizontal").is_some());
+            assert!(visual.debug_bounds("workspace-resource-graph").is_some());
+            assert!(visual.debug_bounds("split-workspace-vertical").is_none());
+            assert!(visual.debug_bounds("split-workspace-horizontal").is_none());
             assert!(visual.debug_bounds("add-workspace").is_some());
         }
         visual.simulate_click(pill.center(), Modifiers::none());
@@ -174,9 +175,7 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
     assert_eq!(visual.debug_bounds("workspace-tab-other").unwrap(),tab_before,"removing the pill preserves tab bounds");
     assert_eq!(visual.debug_bounds("workspace-tab-empty").unwrap(),following_before,"following workspace tab does not shift");
 
-    // These controls live inside the native title-bar drag surface. Exercise
-    // their real pointer path, not only their accessibility action, so a
-    // bubbling mouse-down cannot silently turn the click into a window drag.
+    // Removing the toolbar buttons must not remove the underlying split actions.
     visual.simulate_resize(size(px(1000.), px(650.)));
     visual.update(|window, cx| {
         desktop.update(cx, |view, cx| {
@@ -187,9 +186,7 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
         });
         window.draw(cx).clear(cx);
     });
-    let vertical = visual.debug_bounds("split-workspace-vertical").unwrap();
-    visual.simulate_mouse_move(vertical.center(), None, Modifiers::none());
-    visual.simulate_click(vertical.center(), Modifiers::none());
+    visual.update(|window, cx| desktop.update(cx, |view, cx| view.split_focused_workspace(true, window, cx).unwrap()));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.read(|cx| {
@@ -209,16 +206,11 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
                 .unwrap()
                 .len(),
             2,
-            "vertical split button inserts a pane");
+            "vertical split action inserts a pane");
         assert!(axes.contains(&0),
-            "vertical split button creates side-by-side panes");
+            "vertical split action creates side-by-side panes");
     });
-    let horizontal = visual.debug_bounds("split-workspace-horizontal").unwrap();
-    // A real pointer necessarily moves between the two controls. Model that
-    // transition so the first control's retained hover/tooltip surface leaves
-    // the dispatch path before the second press.
-    visual.simulate_mouse_move(horizontal.center(), None, Modifiers::none());
-    visual.simulate_click(horizontal.center(), Modifiers::none());
+    visual.update(|window, cx| desktop.update(cx, |view, cx| view.split_focused_workspace(false, window, cx).unwrap()));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.read(|cx| {
@@ -238,10 +230,10 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
                 .unwrap()
                 .len(),
             3,
-            "horizontal split button inserts a pane; current={:?}; vertical={vertical:?}; horizontal={horizontal:?}; layout={layout}",
+            "horizontal split action inserts a pane; current={:?}; layout={layout}",
             view.window.dock_current
         );
-        assert!(axes.contains(&1), "horizontal split button creates stacked panes");
+        assert!(axes.contains(&1), "horizontal split action creates stacked panes");
     });
 }
 #[gpui_kit::test]
