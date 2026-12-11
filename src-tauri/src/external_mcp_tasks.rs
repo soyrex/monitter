@@ -395,6 +395,64 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_active_task_discovery_respects_scope_and_is_read_only() {
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let seed = f.create("active-discovery-seed");
+        f.service().mutate(None, |snapshot| {
+            let template = snapshot.tasks.iter().find(|t| t.id == seed).unwrap().clone();
+            snapshot.tasks.retain(|t| t.id != seed);
+            let mut internal_agent = snapshot.agents.iter().find(|a| a.id == f.agent_id).unwrap().clone();
+            internal_agent.id = "internal-discovery-agent".into();
+            internal_agent.internal = true;
+            snapshot.agents.push(internal_agent);
+            for (id, project, title, status, archived, internal) in [
+                ("z", "p", "Zebra", "running", false, false),
+                ("a", "p", "Apple", "running", false, false),
+                ("other-active", "other", "Beta", "running", false, false),
+                ("completed", "p", "Completed", "completed", false, false),
+                ("archived", "p", "Archived", "running", true, false),
+                ("internal", "p", "Internal", "running", false, true),
+            ] {
+                let mut task = template.clone();
+                task.id = id.into();
+                task.project_id = Some(project.into());
+                task.title = title.into();
+                task.status = status.into();
+                task.archived = archived;
+                if internal { task.agent_id = "internal-discovery-agent".into(); }
+                snapshot.tasks.push(task);
+            }
+            Ok(())
+        }).unwrap();
+        let store = &f.service().external_mcp_store;
+        let set_scope = |scope| {
+            let config = store.projection().unwrap();
+            let mut grant = config.clients[0].grant.clone();
+            grant.preset = ExternalMcpPreset::ReadOnly;
+            grant.project_scope = scope;
+            store.update_client(&config.settings.revision, f.client_id(), grant, model::now()).unwrap();
+        };
+        let list = || f.ok("monitter_list_active_tasks", json!({}));
+        set_scope(ProjectScope::AllProjects);
+        let before = serde_json::to_value(f.service().snapshot().unwrap()).unwrap();
+        assert_eq!(list(), json!({"tasks":[
+            {"task_name":"Apple", "project_name":"Granted"},
+            {"task_name":"Zebra", "project_name":"Granted"},
+            {"task_name":"Beta", "project_name":"Hidden"}
+        ]}));
+        assert_eq!(serde_json::to_value(f.service().snapshot().unwrap()).unwrap(), before);
+        set_scope(ProjectScope::AllowList { project_ids: vec!["p".into()] });
+        assert_eq!(list(), json!({"tasks":[
+            {"task_name":"Apple", "project_name":"Granted"},
+            {"task_name":"Zebra", "project_name":"Granted"}
+        ]}));
+        set_scope(ProjectScope::SelectedTasks { project_id: "p".into(), task_ids: vec!["z".into()] });
+        assert_eq!(list(), json!({"tasks":[{"task_name":"Zebra", "project_name":"Granted"}]}));
+        set_scope(ProjectScope::SelectedTasks { project_id: "p".into(), task_ids: vec!["completed".into()] });
+        assert_eq!(list(), json!({"tasks":[]}));
+    }
+
+    #[test]
     fn selected_tasks_scope_restricts_discovery_mutation_and_replay() {
         let f = Fixture::new(ExternalMcpPreset::TaskRunner);
         let selected = f.create("selected-create");
@@ -429,7 +487,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 7);
         assert!(names.contains(&"monitter_mark_build_ready"));
         assert!(!names.contains(&"monitter_create_task"));
         let list = f.ok("monitter_list_tasks", json!({"project_id":"p"}));

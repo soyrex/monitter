@@ -56,6 +56,15 @@ header literally named `Bearer`. The header is `Authorization`, and its value is
 during Claude initialization, use the local stdio bridge with client revision
 negotiation.
 
+### List active tasks across projects
+
+Call `monitter_list_active_tasks` with `{}` using any external client preset.
+It returns one row per visible, non-archived task whose stored status is
+`running`. A turn waiting for input or approval appears if it still has that
+status. A queued message alone does not make an idle task active. The response
+contains only `project_name` and `task_name`, sorted by project then task name.
+An empty scope or a scope with no active tasks returns `{"tasks":[]}`.
+
 ### Optional follow-up on an acknowledgment
 
 MCP clients can inspect `result.structuredContent.follow_up`. The external

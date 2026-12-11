@@ -36,6 +36,38 @@ pub(crate) fn visible_task(snapshot: &Snapshot, client: &ExternalMcpClient, task
             .any(|a| a.id == task.agent_id && !a.internal)
 }
 
+/// Project names and task membership come from the same committed revision.
+fn active_tasks(snapshot: &Snapshot, client: &ExternalMcpClient) -> Value {
+    use std::collections::{HashMap, HashSet};
+
+    let projects: HashMap<_, _> = snapshot.projects.iter()
+        .filter(|project| project_allowed(client, &project.id))
+        .map(|project| (project.id.as_str(), project.name.as_str()))
+        .collect();
+    let agents: HashSet<_> = snapshot.agents.iter()
+        .filter(|agent| !agent.internal)
+        .map(|agent| agent.id.as_str())
+        .collect();
+    let selected: Option<HashSet<_>> = match &client.project_scope {
+        ProjectScope::SelectedTasks { task_ids, .. } => Some(task_ids.iter().collect()),
+        _ => None,
+    };
+    let mut names: Vec<_> = snapshot.tasks.iter()
+        .filter(|task| !task.archived && task.status == "running")
+        .filter(|task| agents.contains(task.agent_id.as_str()))
+        .filter(|task| selected.as_ref().is_none_or(|ids| ids.contains(&task.id)))
+        .filter_map(|task| {
+            let project_name = projects.get(task.project_id.as_deref()?)?;
+            Some((*project_name, task.title.as_str()))
+        })
+        .collect();
+    names.sort_unstable();
+    let tasks: Vec<_> = names.into_iter().map(|(project_name, task_name)| {
+        json!({"task_name": task_name, "project_name": project_name})
+    }).collect();
+    json!({"tasks": tasks})
+}
+
 fn required<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     args.get(name)
         .and_then(Value::as_str)
@@ -354,6 +386,9 @@ pub(crate) fn dispatch_read(
 ) -> Result<Value, String> {
     if !client.enabled || client.expires_at.is_some_and(|t| crate::model::now() >= t) {
         return Err("Client disabled or expired.".into());
+    }
+    if tool == "monitter_list_active_tasks" {
+        return Ok(active_tasks(&service.committed_data()?.snapshot, client));
     }
     let snapshot = service.snapshot()?;
     match tool {
