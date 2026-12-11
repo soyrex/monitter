@@ -1083,19 +1083,6 @@ impl ComposerFooterPane {
             .items_center()
             .gap(px(design::space::TIGHT))
             .child(access);
-        if let Some((label, tip)) = cost {
-            left = left.child(footer_tag_style(Button::new("composer-session-cost")
-                .with_size(Size::Small).compact().h_auto().min_h(px(0.)).min_w_0()
-                .px(px(7.)).py(px(5.))
-                .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).py(px(0.)))
-                .rounded(design::control_radius()), interface_font_ratio, palette, cx)
-                .child(div().min_w_0().flex().items_center().gap(px(design::space::TIGHT))
-                    .child(Icon::default().data(icon_assets::Activity.1).with_size(px(14.)).text_color(rgb(permission_icon_color(selected))))
-                    .child(div().min_w_0().truncate().font_family(cx.theme().font_family.clone())
-                        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio)).text_color(rgb(palette.muted)).child(label.clone())))
-                .accessibility_label(format!("{label}. {tip}")).tooltip(tip)
-                .on_click(cx.listener(|pane, _, _, cx| { pane.session_unit.toggle(); cx.notify(); })));
-        }
         if let Some(error) = save_error {
             left = left.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
         }
@@ -1134,12 +1121,25 @@ impl ComposerFooterPane {
         if let Some(error) = catalog_error {
             right = right.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
         }
+        if let Some((label, tip)) = cost {
+            right = right.child(footer_tag_style(Button::new("composer-session-cost")
+                .with_size(Size::Small).compact().h_auto().min_h(px(0.)).min_w_0()
+                .px(px(7.)).py(px(5.))
+                .when(compact_footer, |button| button.h(px(28.)).min_h(px(28.)).py(px(0.)))
+                .rounded(design::control_radius()), interface_font_ratio, palette, cx)
+                .child(div().min_w_0().flex().items_center().gap(px(design::space::TIGHT))
+                    .child(Icon::default().data(icon_assets::Activity.1).with_size(px(14.)).text_color(rgb(permission_icon_color(selected))))
+                    .child(div().min_w_0().truncate().font_family(cx.theme().font_family.clone())
+                        .text_size(design::ui_scaled_px(11.0 * interface_font_ratio)).text_color(rgb(palette.muted)).child(label.clone())))
+                .accessibility_label(format!("{label}. {tip}")).tooltip(tip)
+                .on_click(cx.listener(|pane, _, _, cx| { pane.session_unit.toggle(); cx.notify(); })));
+        }
         right = right.child(model_button);
         footer.child(left).child(right).into_any_element()
     }
 }
 
-// Two 7px insets, 14px activity glyph, icon/text gap, and gap to the access tag.
+// Two 7px insets, 14px activity glyph, icon/text gap, and gap to the model tag.
 fn stat_chrome_width() -> Pixels { px(28. + 2. * design::space::TIGHT) }
 
 fn permission_icon_color(selected: &str) -> u32 {
