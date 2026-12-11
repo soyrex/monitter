@@ -94,6 +94,7 @@ fn workspace_restore_waits_for_matching_publication_without_consuming_initial_in
             "model":"fixture","sandbox":"read-only"
         })).unwrap());
             view.native_state.apply(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: "fixture:1".into(),
                 snapshot: Some(snapshot.clone()),
                 delta: None,

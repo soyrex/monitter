@@ -1276,12 +1276,16 @@ impl BackendService {
         message_task_ids: &[String],
     ) -> Result<UiDeltaResponse, String> {
         self.ensure_running()?;
-        self.0.service.native_ui_delta(revision, message_task_ids)
+        let mut response = self.0.service.native_ui_delta(revision, message_task_ids)?;
+        response.mcp_presence = self.0.service.mcp_presence.labels();
+        Ok(response)
     }
 
     pub fn read_native_ui_changes_v2(&self, revision: Option<&str>, message_task_ids: &[String]) -> Result<UiDeltaResponse, String> {
         self.ensure_running()?;
-        self.0.service.native_ui_delta_patched(revision, message_task_ids)
+        let mut response = self.0.service.native_ui_delta_patched(revision, message_task_ids)?;
+        response.mcp_presence = self.0.service.mcp_presence.labels();
+        Ok(response)
     }
 
     /// Read-only local diagnostics for the persistent server's idle collector.
@@ -2141,7 +2145,7 @@ mod tests {
     fn native_projection_falls_back_only_for_exact_legacy_unknown_method() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let unavailable = AtomicBool::new(false);
-        let legacy = || Ok(UiDeltaResponse { revision: "legacy:1".into(), snapshot: None, delta: None });
+        let legacy = || Ok(UiDeltaResponse { mcp_presence: Default::default(), revision: "legacy:1".into(), snapshot: None, delta: None });
         let fallback = native_ui_changes_or_legacy(&unavailable, || Err(ipc::UNKNOWN_PRIVATE_NATIVE_METHOD.into()), legacy).unwrap();
         assert_eq!(fallback.revision, "legacy:1");
         assert!(unavailable.load(Ordering::Acquire));
@@ -2158,7 +2162,7 @@ mod tests {
             assert!(!available.load(Ordering::Acquire));
         }
         let fresh_instance = AtomicBool::new(false);
-        let current = UiDeltaResponse { revision: "native:2".into(), snapshot: None, delta: None };
+        let current = UiDeltaResponse { mcp_presence: Default::default(), revision: "native:2".into(), snapshot: None, delta: None };
         assert_eq!(native_ui_changes_or_legacy(&fresh_instance, || Ok(current), || panic!("must not fall back")).unwrap().revision, "native:2");
         assert!(!fresh_instance.load(Ordering::Acquire));
         assert_eq!(native_ui_changes_or_legacy(&fresh_instance, || Err(ipc::UNKNOWN_PRIVATE_NATIVE_METHOD.into()), || Err("legacy read failed".into())).unwrap_err(), "legacy read failed");

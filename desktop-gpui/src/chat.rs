@@ -7719,6 +7719,9 @@ impl ChatPane {
         } else {
             identity.into_any_element()
         };
+        use gpui_kit::component::tooltip::ManagedTooltipExt as _;
+        let mcp_label = task.and_then(|t| t["id"].as_str())
+            .and_then(|id| cx.try_global::<crate::PaneMcpPresence>()?.0.get(id)).cloned();
         let mut header = div()
             .id("chat-pane-header")
             .debug_selector(|| "chat-pane-header".into())
@@ -7787,8 +7790,17 @@ impl ChatPane {
                 )
             })
             .when(!self.watcher.enabled, |header| {
-                header.child(identity_mark).child(identity)
-            });
+                header.child(identity_mark)
+            })
+            .when_some(mcp_label, |header, label| {
+                header.child(div().id("mcp-presence").debug_selector(|| "chat-header-mcp-presence".into())
+                    .flex_shrink_0().flex().items_center().justify_center().size(px(20.)).rounded_md()
+                    .bg(rgb(design::mix_rgb(palette.panel, design::MCP_SENDER_TINT, 0.22)))
+                    .role(gpui_kit::accesskit::Role::Label).aria_label(label.clone())
+                    .child(Icon::new(IconName::Bot).size(px(14.)).text_color(rgb(palette.ink)))
+                    .managed_tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)))
+            })
+            .when(!self.watcher.enabled, |header| header.child(identity));
 
         if self.watcher.enabled {
             if let Some(group) = self.dock_group.as_ref().and_then(|group| group.upgrade()) {

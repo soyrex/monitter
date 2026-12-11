@@ -403,7 +403,7 @@ impl Service {
     }
 
     fn queue_protocol(
-        &self,
+        self: &Arc<Self>,
         caller_task: &str,
         args: &serde_json::Map<String, Value>,
         kind: &str,
@@ -549,7 +549,9 @@ impl Service {
                 target = Some(context);
             }
         }
-        self.mutate_data(Some(caller_task.to_string()), |data| {
+        #[cfg(feature = "experimental-gpui")]
+        let mut sent_by = None;
+        let receipt = self.mutate_data(Some(caller_task.to_string()), |data| {
             let caller = collaboration_caller(&data.snapshot, caller_task)?;
             let target_agent = data
                 .snapshot
@@ -677,6 +679,8 @@ impl Service {
                 created_at: timestamp,
                 updated_at: timestamp,
             };
+            #[cfg(feature = "experimental-gpui")]
+            if kind == "message" { sent_by = data.snapshot.agents.iter().find(|a| a.id == collaboration.from_agent_id).map(|a| a.name.clone()); }
             data.snapshot.collaborations.push(collaboration.clone());
             let budget = data.collaboration_turn_budgets.entry(caller_task.into())
                 .or_insert_with(|| TurnBudget { run_id: run_id.clone(), requests: 0 });
@@ -694,7 +698,10 @@ impl Service {
                 created_at: timestamp,
             }));
             Ok(collaboration_receipt(&data.snapshot, &collaboration, target_task_arg.is_none()))
-        })
+        })?;
+        #[cfg(feature = "experimental-gpui")]
+        if let (Some(name), Some(task)) = (sent_by, receipt["to_task_id"].as_str()) { self.mcp_pulse(task, &name, true); }
+        Ok(receipt)
     }
 
     // Read during preflight and again inside the serialized queue mutation.
@@ -1141,6 +1148,8 @@ impl Service {
             .and_then(Value::as_f64)
             .unwrap_or(20.0)
             .clamp(1.0, 20.0);
+        #[cfg(feature = "experimental-gpui")]
+        let mut watch = None;
         let deadline = Instant::now() + Duration::from_millis((seconds * 1000.0) as u64);
         loop {
             // Capture the generation before reading state so a concurrent mutation cannot
@@ -1164,6 +1173,12 @@ impl Service {
                 if done || delivered || Instant::now() >= deadline {
                     return Ok(response);
                 }
+            }
+            #[cfg(feature = "experimental-gpui")]
+            if watch.is_none() {
+                let data = self.committed_data()?;
+                let (target, agent) = if item.from_task_id == caller_task { (&item.to_task_id, &item.from_agent_id) } else { (&item.from_task_id, &item.to_agent_id) };
+                if let Some(agent) = data.snapshot.agents.iter().find(|a| &a.id == agent) { watch = self.mcp_watch(target, &agent.name); }
             }
             let guard = self.collaboration_wait.0.lock()
                 .map_err(|_| "Collaboration wait lock failed.".to_string())?;

@@ -722,6 +722,8 @@ fn dispatch_authenticated(
                         },
                     )
                     .map_err(DispatchError::Domain)?;
+                let read_task = matches!(name, "monitter_get_task" | "monitter_get_task_messages")
+                    .then(|| args["task_id"].as_str().map(str::to_owned)).flatten();
                 let result = if name == "monitter_wait_for_task" {
                     let id = request_key
                         .as_deref()
@@ -742,6 +744,9 @@ fn dispatch_authenticated(
                     .with_active_client_revision(&client.id, crate::model::now(), |_, latest| {
                         if latest != revision {
                             return Err("External MCP grant changed during read.".into());
+                        }
+                        if result.is_ok() {
+                            if let Some(task) = &read_task { service.mcp_pulse(task, &current.name, false); }
                         }
                         result
                     })

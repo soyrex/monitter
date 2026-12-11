@@ -24,6 +24,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
 };
+/// Native-only, not persisted in workspace or startup snapshots.
+#[derive(Default)]
+struct PaneMcpPresence(BTreeMap<String,String>);
+impl Global for PaneMcpPresence {}
 mod agents;
 mod archives;
 mod backend_launcher;
@@ -1035,6 +1039,7 @@ impl Desktop {
                 startup_workspace::mark("native-state-attached");
                 match result {
                     Ok((state, ApplyResult::FullReset(changes))) => {
+                        self.publish_mcp_presence(&state.mcp_presence, cx);
                         self.native_state = state;
                         self.queue_native_publication(PublicationChanges::from_changes(true, changes), cx);
                     }
@@ -2342,6 +2347,7 @@ impl Desktop {
     fn recover_backend_connection(&mut self, cx: &mut Context<Self>) {
         if self.reconnecting_backend || self.closing { return; }
         let Some(previous) = self.service.clone() else { return; };
+        self.publish_mcp_presence(&BTreeMap::new(), cx);
         self.reconnecting_backend = true;
         cx.spawn(async move |view, cx| {
             let mut delay = 1;
@@ -2424,6 +2430,15 @@ impl Desktop {
             }
         }).detach();
     }
+    fn publish_mcp_presence(&self, next: &BTreeMap<String,String>, cx: &mut Context<Self>) {
+        let old = cx.try_global::<PaneMcpPresence>().map(|p| &p.0);
+        if old.map_or(next.is_empty(), |old| old == next) { return; }
+        let changed: Vec<_> = self.chat_panes.borrow().iter().filter(|(id,_)| {
+            old.and_then(|m| m.get(*id)) != next.get(*id)
+        }).map(|(_, pane)| pane.clone()).collect();
+        cx.set_global(PaneMcpPresence(next.clone()));
+        for pane in changed { pane.update(cx, |_, cx| cx.notify()); }
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         // Backpressure is one read/apply followed by one publication. Continuous
         // backend events coalesce into one next read rather than starving draws.
@@ -2468,6 +2483,9 @@ impl Desktop {
                         view.window.error = None;
                         cx.notify();
                     }
+                    if let Ok((state, applied)) = &result {
+                        if *applied != ApplyResult::Gap { view.publish_mcp_presence(&state.mcp_presence, cx); }
+                    }
                     match result {
                         Ok((state, applied)) => match applied {
                             ApplyResult::Unchanged => {
@@ -2505,6 +2523,7 @@ impl Desktop {
                             }
                         },
                         Err(error) => {
+                            view.publish_mcp_presence(&BTreeMap::new(), cx);
                             if chat::connection_recovery::backend_restarted(&error) {
                                 view.recover_backend_connection(cx);
                             } else {

@@ -1059,6 +1059,8 @@ adapters safely queue. The next queued item starts only after its owned native r
 restart changes an uncertain `sending` item to `error` and never replays it automatically. Cancelling, kicking,
 archiving or deleting prevents queued follow-ups from launching; task deletion removes their records.
 
+Private native delta responses may include `mcpPresence`, a map from task ID to agent activity label, independently of the history revision. It is not persisted or sent to external MCP clients. An authorized task wait is visible until it returns, including cancellation; successful task reads and accepted sends are visible for six seconds. A connection alone does not count as a watch.
+
 External MCP chat inputs and queued sends carry optional `externalMcpSenderName`: the display name captured from the authenticated grant at admission. It is presentation metadata, not a harness role or authorization credential. Old messages without it are not retrospectively attributed.
 
 External MCP queued sends carry an optional `externalMcpClientId` for durable attribution.

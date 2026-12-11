@@ -15,6 +15,9 @@ const MAX_JOURNAL_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiDeltaResponse {
+    /// Ephemeral owner-only pane labels. Absent for remote/legacy projections.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_presence: BTreeMap<String, String>,
     pub revision: String,
     pub snapshot: Option<Snapshot>,
     pub delta: Option<UiDelta>,
@@ -1061,6 +1064,7 @@ impl crate::Service {
         let current = format!("{}:{}", self.revision_epoch, data.revision);
         if revision == Some(current.as_str()) {
             return Ok(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: current,
                 snapshot: None,
                 delta: None,
@@ -1104,6 +1108,7 @@ impl crate::Service {
                 Some(metadata)
             };
             Ok(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: current,
                 snapshot: None,
                 delta: Some(UiDelta {
@@ -1119,6 +1124,7 @@ impl crate::Service {
             })
         } else {
             Ok(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: current,
                 snapshot: Some(match message_task_ids {
                     Some(scope) => native_projection(&data.snapshot, scope),

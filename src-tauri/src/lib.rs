@@ -68,6 +68,8 @@ mod external_mcp_limits;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_wait;
 #[cfg(feature = "experimental-gpui")]
+mod mcp_presence;
+#[cfg(feature = "experimental-gpui")]
 mod external_mcp_disconnect;
 #[cfg(feature = "experimental-gpui")]
 mod external_mcp_loopback;
@@ -488,6 +490,8 @@ pub(crate) struct Service {
     external_mcp_store: external_mcp_store::ExternalMcpStore,
     #[cfg(feature = "experimental-gpui")]
     external_mcp_wait: external_mcp_wait::WaitRegistry,
+    #[cfg(feature = "experimental-gpui")]
+    mcp_presence: mcp_presence::Presence,
     #[cfg(feature = "experimental-gpui")]
     external_mcp_audit: external_mcp_store::ExternalMcpAudit,
     #[cfg(feature = "experimental-gpui")]
@@ -1012,6 +1016,8 @@ impl Service {
             external_mcp_store: external_mcp_store::ExternalMcpStore::open(&dir)?,
             #[cfg(feature = "experimental-gpui")]
             external_mcp_wait: external_mcp_wait::WaitRegistry::default(),
+            #[cfg(feature = "experimental-gpui")]
+            mcp_presence: Default::default(),
             #[cfg(feature = "experimental-gpui")]
             external_mcp_audit: external_mcp_store::ExternalMcpAudit::new(&dir),
             #[cfg(feature = "experimental-gpui")]
@@ -3682,17 +3688,22 @@ impl Service {
         }
     }
 
-    fn changed(&self, task_id: Option<String>) {
-        self.notify_collaboration_waiters();
-        #[cfg(feature = "experimental-gpui")]
-        self.external_mcp_wait.notify();
-        #[cfg(feature = "experimental-gpui")]
+    #[cfg(feature = "experimental-gpui")]
+    fn notify_native_subscribers(&self) {
         if let Ok(mut subscribers) = self.native_subscribers.lock() {
             subscribers.retain(|sender| match sender.try_send(()) {
                 Ok(()) | Err(async_channel::TrySendError::Full(_)) => true,
                 Err(async_channel::TrySendError::Closed(_)) => false,
             });
         }
+    }
+
+    fn changed(&self, task_id: Option<String>) {
+        self.notify_collaboration_waiters();
+        #[cfg(feature = "experimental-gpui")]
+        self.external_mcp_wait.notify();
+        #[cfg(feature = "experimental-gpui")]
+        self.notify_native_subscribers();
         #[cfg(feature = "tauri-app")]
         if let Some(app) = &self.app {
             let _ = app.emit("monitter:changed", serde_json::json!({ "taskId": task_id }));

@@ -787,6 +787,33 @@ mod tests {
     }
 
     #[test]
+    fn mcp_presence_reads_sends_and_parallel_watches_are_task_scoped() {
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let task = f.create("create");
+        let other = f.create("other");
+        let s = f.service();
+        let revision = s.committed_data().unwrap().revision;
+        assert!(s.mcp_presence.labels().is_empty());
+        assert_eq!(f.call("monitter_get_task_messages", json!({"task_id":"unavailable"}))["result"]["isError"], true);
+        assert!(s.mcp_presence.labels().is_empty());
+        f.ok("monitter_get_task_messages", json!({"task_id":task}));
+        assert_eq!(s.mcp_presence.labels()[&task], "Agent: fixture — recently read this chat");
+        let first = s.mcp_watch(&other, "Peer");
+        let second = s.mcp_watch(&other, "Peer");
+        drop(first);
+        assert_eq!(s.mcp_presence.labels()[&other], "Agent: Peer — watching");
+        drop(second);
+        assert!(!s.mcp_presence.labels().contains_key(&other));
+        assert_eq!(s.committed_data().unwrap().revision, revision);
+        s.mutate(None, |snap| { snap.tasks.iter_mut().find(|t| t.id == task).unwrap().status = "running".into(); Ok(()) }).unwrap();
+        f.ok("monitter_send_task_message", json!({"task_id":task,"text":"queued","delivery_mode":"queue","request_id":"send"}));
+        assert_eq!(s.mcp_presence.labels()[&task], "Agent: fixture — sent a message");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !s.mcp_presence.labels().is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(s.mcp_presence.labels().is_empty());
+    }
+
+    #[test]
     fn external_mcp_queued_grant_survives_reopen_and_revoked_work_cannot_launch() {
         let mut f = Fixture::new(ExternalMcpPreset::TaskRunner);
         let task = f.create("create");

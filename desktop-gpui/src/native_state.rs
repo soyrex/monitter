@@ -30,6 +30,7 @@ pub enum ApplyResult {
 }
 #[derive(Default, Clone)]
 pub struct NativeState {
+    pub mcp_presence: BTreeMap<String,String>,
     snapshot: Option<Snapshot>,
     revision: Option<String>,
 }
@@ -104,6 +105,7 @@ impl NativeState {
     }
     pub fn apply(&mut self, response: UiDeltaResponse) -> ApplyResult {
         let UiDeltaResponse {
+            mcp_presence: presence,
             revision,
             snapshot,
             delta,
@@ -112,6 +114,7 @@ impl NativeState {
         if revision.is_empty() || (snapshot.is_some() && delta.is_some()) {
             return ApplyResult::Gap;
         }
+        self.mcp_presence = presence;
         if let Some(snapshot) = snapshot {
             let mut changes = ChangeSet::default();
             changes.changed_task_message_ids =
@@ -460,6 +463,7 @@ mod tests {
         let mut state = NativeState::default();
         assert!(matches!(
             state.apply(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: "e:1".into(),
                 snapshot: Some(fixture()),
                 delta: None
@@ -486,6 +490,7 @@ mod tests {
     }
     fn response(delta: UiDelta) -> UiDeltaResponse {
         UiDeltaResponse {
+            mcp_presence: Default::default(),
             revision: "e:2".into(),
             snapshot: None,
             delta: Some(delta),
@@ -497,6 +502,7 @@ mod tests {
         let before = state.snapshot().unwrap().clone();
         assert_eq!(
             state.apply(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: "e:1".into(),
                 snapshot: None,
                 delta: None
@@ -610,6 +616,7 @@ mod tests {
         fresh.channels.clear();
         fresh.subagent_transcripts.clear();
         let result = state.apply(UiDeltaResponse {
+            mcp_presence: Default::default(),
             revision: "other:0".into(),
             snapshot: Some(fresh),
             delta: None,
@@ -659,6 +666,7 @@ mod tests {
             reset: true,
         }];
         let result = state.apply(UiDeltaResponse {
+            mcp_presence: Default::default(),
             revision: "e:3".into(),
             snapshot: None,
             delta: Some(edit),
@@ -684,6 +692,7 @@ mod tests {
         edit.from_revision = "e:2".into();
         edit.retained_subagent_transcript_ids.clear();
         let result = state.apply(UiDeltaResponse {
+            mcp_presence: Default::default(),
             revision: "e:3".into(),
             snapshot: None,
             delta: Some(edit),
@@ -745,6 +754,7 @@ mod tests {
         let edit = delta(&state);
         assert_eq!(
             state.apply(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: "e:2".into(),
                 snapshot: Some(fixture()),
                 delta: Some(edit)

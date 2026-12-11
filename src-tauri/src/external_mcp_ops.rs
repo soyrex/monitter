@@ -244,6 +244,7 @@ pub(crate) fn dispatch_task_mutation(
                     Some(source),
                 ) {
                     Ok((accepted, _, message_id)) => {
+                        service.mcp_pulse(&task.id, &client.name, true);
                         result["task"]["status"] = json!("running");
                         result["follow_up"] = follow_up(&task.id, &message_id);
                         service.launch_accepted(task.id, accepted);
@@ -270,6 +271,7 @@ pub(crate) fn dispatch_task_mutation(
                 Some(source),
             )?;
             let data = service.committed_data()?;
+            service.mcp_pulse(task_id, &client.name, true);
             let task_status = data
                 .snapshot
                 .tasks
@@ -1168,6 +1170,7 @@ pub(crate) fn wait_for_task(
             .clamp(5, 60),
         None => 30,
     };
+    let watch = std::cell::OnceCell::new();
     let inspect = || -> Result<Option<Value>, String> {
         if service.stopping.load(Ordering::Acquire) || !transport_running.load(Ordering::Acquire) {
             return Err("Server stopping.".into());
@@ -1184,6 +1187,7 @@ pub(crate) fn wait_for_task(
             .iter()
             .find(|task| task.id == task_id && visible_task(snapshot, &client, task))
             .ok_or("Task not found or not permitted.")?;
+        watch.get_or_init(|| service.mcp_watch(task_id, &client.name));
         let pending: Vec<_> = snapshot
             .approval_requests
             .iter()
@@ -1346,6 +1350,11 @@ mod wait_tests {
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             )
         });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while service.mcp_presence.labels().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(service.mcp_presence.labels().get("t").map(String::as_str), Some("Agent: fixture — watching"));
         service
             .mutate(Some("t".into()), |s| {
                 s.tasks.iter_mut().find(|t| t.id == "t").unwrap().status = "completed".into();
@@ -1353,6 +1362,7 @@ mod wait_tests {
             })
             .unwrap();
         assert_eq!(worker.join().unwrap().unwrap()["outcome"], "completed");
+        assert!(service.mcp_presence.labels().is_empty());
         service
             .external_mcp_store
             .delete_client(&client.config.settings.revision, &id)

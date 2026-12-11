@@ -1243,6 +1243,7 @@ mod tests {
         let mut current = NativeState::default();
         assert!(matches!(
             current.apply(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: "epoch:7".into(),
                 snapshot: Some(snapshot),
                 delta: None
@@ -1436,6 +1437,7 @@ mod tests {
         use monitter_lib::experimental_desktop::UiDeltaResponse;
         let mut native = NativeState::default();
         let ApplyResult::FullReset(changes) = native.apply(UiDeltaResponse {
+            mcp_presence: Default::default(),
             revision: "epoch:7".into(),
             snapshot: Some(default_snapshot()),
             delta: None,
@@ -1454,6 +1456,7 @@ mod tests {
         assert!(queue.start().is_none()); // No completion-driven retry loop.
         assert_eq!(
             native.apply(UiDeltaResponse {
+                mcp_presence: Default::default(),
                 revision: "epoch:7".into(),
                 snapshot: None,
                 delta: None
