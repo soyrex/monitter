@@ -968,6 +968,13 @@ fn native_sparkline<I>(values: I, ceiling: f64, accent: u32) -> AnyElement
 where
     I: IntoIterator<Item = f64>,
 {
+    sparkline_at_height(values, ceiling, accent, 14.)
+}
+
+fn sparkline_at_height<I>(values: I, ceiling: f64, accent: u32, height_px: f32) -> AnyElement
+where
+    I: IntoIterator<Item = f64>,
+{
     let values: Vec<f64> = values.into_iter().collect();
     canvas(
         move |bounds, _, _| bounds,
@@ -1014,7 +1021,7 @@ where
         },
     )
     .w_full()
-    .h(px(14.))
+    .h(px(height_px))
     .into_any_element()
 }
 
@@ -3117,6 +3124,7 @@ impl GraphRevision {
 }
 
 pub struct WorkspaceResourceGraph {
+    lines: bool,
     source: Entity<SidebarUsageWidget>,
     revision: GraphRevision,
     _subscription: Subscription,
@@ -3131,7 +3139,7 @@ impl WorkspaceResourceGraph {
                 cx.notify();
             }
         });
-        Self { source, revision, _subscription: subscription }
+        Self { source, lines: false, revision, _subscription: subscription }
     }
 }
 impl Render for WorkspaceResourceGraph {
@@ -3139,29 +3147,44 @@ impl Render for WorkspaceResourceGraph {
         let source = self.source.read(cx);
         let palette = source.resource_palette(window);
         let available = source.metrics_error.is_none();
+        let action = if self.lines { "Show bar graphs" } else { "Show line graphs" };
         let row = |label: &'static str, history: &VecDeque<f64>, ceiling: f64, color: u32| {
-            const BARS: usize = 10;
-            let n = if available { history.len().min(BARS) } else { 0 };
+            const SAMPLES: usize = 10;
+            let n = if available { history.len().min(SAMPLES) } else { 0 };
             let mut plot = div().w(px(39.)).h(px(10.)).flex().items_end().justify_end().gap(px(1.));
-            for value in history.iter().skip(history.len() - n) {
-                let height = if *value > 0. { (10. * value / ceiling).clamp(1., 10.) } else { 0. };
-                plot = plot.child(div().w(px(3.)).h(px(height as f32)).bg(rgb(color)));
+            let samples = history.iter().skip(history.len() - n).copied();
+            if self.lines && n > 0 {
+                // The first sample is a point, not yet a trend. Keep it at the
+                // right edge and extend the trace leftward as history fills.
+                let width = (4 * n - 1) as f32;
+                let values = samples.chain((n == 1).then(|| history[history.len() - 1]));
+                plot = plot.child(div().flex_shrink_0().w(px(width)).h(px(10.))
+                    .child(sparkline_at_height(values, ceiling, color, 10.)));
+            } else {
+                for value in samples {
+                    let height = if value > 0. { (10. * value / ceiling).clamp(1., 10.) } else { 0. };
+                    plot = plot.child(div().w(px(3.)).h(px(height as f32)).bg(rgb(color)));
+                }
             }
             let current = if n == 0 { "unavailable".to_owned() } else if label == "CPU" {
                 format_cpu(history.back().copied(), false)
             } else { format_memory(history[history.len() - 1]) };
             let scale = if label == "CPU" { "100% = all logical CPUs".to_owned() }
                 else { format!("chart ceiling {}", format_memory(ceiling)) };
-            let hint = format!("Monitter {label}: {current} · GUI, backend and agents · {scale}");
-            div().id(format!("topbar-{label}-bars")).aria_label(hint.clone())
+            let hint = format!("Monitter {label}: {current} · GUI, backend and agents · {scale} · {action}");
+            div().id(format!("topbar-{label}-plot")).aria_label(hint.clone())
                 .managed_tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 .flex().items_center().gap(px(3.)).h(px(12.))
                 .child(div().w(px(22.)).text_size(px(9.)).text_color(rgb(palette.muted)).child(label))
                 .child(plot.bg(rgb(palette.soft)).when(n == 0, |p| p.child(div().text_size(px(8.)).text_color(rgb(palette.muted)).child("—"))))
         };
-        div().flex().flex_col().gap(px(1.))
-            .child(row("CPU", &source.cpu_history, 100., palette.accent))
-            .child(row("RAM", &source.memory_history, memory_history_ceiling(&source.memory_history), palette.ok()))
+        Button::new("workspace-resource-graph-toggle").ghost().compact().p_0()
+            .flex_shrink_0().w(px(64.)).h(px(25.)).accessibility_label(format!("CPU and RAM usage. {action}"))
+            .child(div().flex().flex_col().gap(px(1.))
+                .child(row("CPU", &source.cpu_history, 100., palette.accent))
+                .child(row("RAM", &source.memory_history, memory_history_ceiling(&source.memory_history), palette.ok())))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|graph, _, _, cx| { graph.lines = !graph.lines; cx.notify(); }))
     }
 }
 
