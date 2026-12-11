@@ -487,7 +487,8 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
+        assert!(names.contains(&"monitter_get_uptime"));
         assert!(names.contains(&"monitter_mark_build_ready"));
         assert!(!names.contains(&"monitter_create_task"));
         let list = f.ok("monitter_list_tasks", json!({"project_id":"p"}));

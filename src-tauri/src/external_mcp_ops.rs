@@ -387,6 +387,9 @@ pub(crate) fn dispatch_read(
     if !client.enabled || client.expires_at.is_some_and(|t| crate::model::now() >= t) {
         return Err("Client disabled or expired.".into());
     }
+    if tool == "monitter_get_uptime" {
+        return Ok(json!({"uptime_seconds": service.backend_started_at.elapsed().as_secs()}));
+    }
     if tool == "monitter_list_active_tasks" {
         return Ok(active_tasks(&service.committed_data()?.snapshot, client));
     }

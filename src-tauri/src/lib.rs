@@ -481,6 +481,8 @@ fn approval_session_scope(input: &CreateApprovalRequest) -> Option<String> {
 
 pub(crate) struct Service {
     #[cfg(feature = "experimental-gpui")]
+    backend_started_at: std::time::Instant,
+    #[cfg(feature = "experimental-gpui")]
     external_mcp_store: external_mcp_store::ExternalMcpStore,
     #[cfg(feature = "experimental-gpui")]
     external_mcp_wait: external_mcp_wait::WaitRegistry,
@@ -973,6 +975,10 @@ fn command_capabilities(surface: &str) -> Result<CommandCapabilities, String> {
 
 impl Service {
     fn open(app: Option<AppHandle>, dir: PathBuf) -> Result<Arc<Self>, String> {
+        #[cfg(feature = "experimental-gpui")]
+        static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        #[cfg(feature = "experimental-gpui")]
+        let backend_started_at = *PROCESS_START.get_or_init(std::time::Instant::now);
         let (store, mut snapshot, task_hosts, attachments) = store::Store::open(dir.clone())?;
         let extensions = extensions::ExtensionStore::open(&dir)?;
         let pinned_legacy_codex_homes = pin_legacy_local_codex_task_homes(
@@ -998,6 +1004,8 @@ impl Service {
         }
         let shortcut_mode = native_shortcut_mode_code(&snapshot.settings.shortcut_mode);
         let service = Arc::new(Self {
+            #[cfg(feature = "experimental-gpui")]
+            backend_started_at,
             #[cfg(feature = "experimental-gpui")]
             external_mcp_store: external_mcp_store::ExternalMcpStore::open(&dir)?,
             #[cfg(feature = "experimental-gpui")]

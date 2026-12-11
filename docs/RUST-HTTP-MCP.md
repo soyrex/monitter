@@ -56,6 +56,14 @@ header literally named `Bearer`. The header is `Authorization`, and its value is
 during Claude initialization, use the local stdio bridge with client revision
 negotiation.
 
+### Backend process uptime
+
+Call `monitter_get_uptime` with `{}` over HTTP or stdio using any authenticated
+client preset. The response, for example `{"uptime_seconds":42}`, contains
+whole seconds from a monotonic clock started at the first backend service
+initialization in this process. Restarting the backend resets the clock.
+Opening another MCP session or reconnecting the gateway preserves it.
+
 ### List active tasks across projects
 
 Call `monitter_list_active_tasks` with `{}` using any external client preset.

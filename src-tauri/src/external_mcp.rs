@@ -59,6 +59,7 @@ macro_rules! tool {
 
 /// This explicit catalog is the authority for both listing and invoking tools.
 pub(crate) const TOOLS: &[Tool] = &[
+    tool!("monitter_get_uptime", ReadOnly, false, "Read whole seconds elapsed since backend process initialization. Resets on backend restart and persists across MCP sessions."),
     tool!("monitter_list_active_tasks", ReadOnly, false, "List non-archived tasks whose status is running across all projects visible to this grant. Returns only task_name and project_name."),
     tool!("monitter_list_projects", ReadOnly, false, "List projects visible to this client and their IDs."),
     tool!("monitter_get_project_overview", ReadOnly, false, "Read project context and recent task activity."),
@@ -94,6 +95,7 @@ pub(crate) fn authorized_tool<'a>(grants: &Grants, name: &'a str) -> Option<&'st
             || matches!(
                 name,
                 "monitter_list_projects"
+                    | "monitter_get_uptime"
                     | "monitter_list_active_tasks"
                     | "monitter_list_tasks"
                     | "monitter_get_task"
@@ -175,7 +177,7 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_group_boundaries_are_explicit() {
         let names: std::collections::HashSet<_> = TOOLS.iter().map(|t| t.name).collect();
-        assert_eq!(TOOLS.len(), 27);
+        assert_eq!(TOOLS.len(), 28);
         assert_eq!(names.len(), TOOLS.len());
         let read = grants(Preset::ReadOnly);
         assert!(authorized_tool(&read, "monitter_list_projects").is_some());
@@ -472,7 +474,7 @@ fn resource_route(uri: &str) -> Option<(&'static str, serde_json::Value)> {
 fn input_schema(name: &str) -> Option<serde_json::Value> {
     use serde_json::json;
     let (properties, required) = match name {
-        "monitter_list_active_tasks" | "monitter_list_projects" | "monitter_list_pending_interactions" => (json!({}), vec![]),
+        "monitter_get_uptime" | "monitter_list_active_tasks" | "monitter_list_projects" | "monitter_list_pending_interactions" => (json!({}), vec![]),
         "monitter_answer_question" => (
             json!({"task_id":{"type":"string"},"question_id":{"type":"string"},"grant_id":{"type":"string"},"response":{"type":"object","properties":{"answers":{"type":"object","additionalProperties":{"type":"object","properties":{"answers":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["answers"],"additionalProperties":false}}},"required":["answers"],"additionalProperties":false},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
             vec!["task_id", "question_id", "request_id"],
@@ -663,6 +665,7 @@ fn dispatch_authenticated(
     }
     let grants = Grants::from(&client);
     const READS: &[&str] = &[
+        "monitter_get_uptime",
         "monitter_list_active_tasks",
         "monitter_list_projects",
         "monitter_get_project_overview",
