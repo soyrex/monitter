@@ -48,6 +48,31 @@ class ModelTest(unittest.TestCase):
                 return reply
         self.fail("Freehand exited before replying")
 
+    def test_fast_round_trip(self):
+        self.stop(self.server)
+        model = "gpt-6.2-astra"
+        config = {"provider": "openai-responses", "auth": "chatgpt", "model": model,
+                  "reasoning_effort": "high"}
+        self.settings.write_text(json.dumps({**config, "active_connection": "fixture",
+            "connections": {"fixture": {"config": config, "models": [model]}}}))
+        before = self.settings.read_bytes()
+        self.start()
+        params = {"cwd": str(self.root), "mcpServers": []}
+        sid = self.rpc("session/new", params)["result"]["sessionId"]
+        for mode, tier in (("fast", "priority"), ("effort", None)):
+            chosen = f"freehand-acp/{mode}/high/{model}"
+            result = self.rpc("session/set_config_option",
+                              {"sessionId": sid, "configId": "model", "value": chosen})["result"]
+            self.assertEqual(result["configOptions"][0]["currentValue"], chosen)
+            saved = json.loads((self.root / "sessions" / sid / "config.json").read_text())
+            self.assertEqual((saved["model"], saved["reasoning_effort"], saved.get("service_tier")),
+                             (model, "high", tier))
+            self.stop(self.server)
+            self.start()
+            loaded = self.rpc("session/load", {**params, "sessionId": sid})["result"]
+            self.assertEqual(loaded["configOptions"][0]["currentValue"], chosen)
+        self.assertEqual(self.settings.read_bytes(), before)
+
     def test_select_and_resume(self):
         params = {"cwd": str(self.root), "mcpServers": []}
         new = self.rpc("session/new", params)["result"]

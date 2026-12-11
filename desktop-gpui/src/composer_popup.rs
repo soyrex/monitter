@@ -981,7 +981,7 @@ impl ModelPopupState {
         if !model["reasoningEfforts"].as_array().is_some_and(|levels|
             levels.iter().any(|level| level["id"].as_str() == Some(&effort_id))) { return; }
         let fast = if model["supportsFast"].as_bool() == Some(true) { self.settings()["fastMode"].clone() } else { Value::Null };
-        let variant = model["reasoningEfforts"].as_array().and_then(|levels| levels.iter().find(|level| level["id"] == effort_id)).and_then(|level| level["variantId"].as_str());
+        let variant = model["reasoningEfforts"].as_array().and_then(|levels| levels.iter().find(|level| level["id"] == effort_id)).and_then(|level| if fast_selected(self.settings()) { level["fastVariantId"].as_str().or(level["variantId"].as_str()) } else { level["variantId"].as_str() });
         self.draft = Some(if let Some(variant) = variant {
             json!({"model":variant,"reasoningEffort":null,"fastMode":null})
         } else if model["_thinkingModel"].is_string() {
@@ -1004,7 +1004,16 @@ impl ModelPopupState {
     fn save_fast_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.props.disabled || !self.selected_model().is_some_and(|model| model["supportsFast"].as_bool() == Some(true)) { return; }
         let mut next = self.settings().clone();
-        next["fastMode"] = json!(enabled);
+        let model = self.selected_model().unwrap();
+        if let Some(levels) = model["reasoningEfforts"].as_array().filter(|levels| levels.iter().any(|l| l["fastVariantId"].is_string())) {
+            let effort = self.selected_effort_id(levels);
+            let Some(level) = levels.iter().find(|l| l["id"] == effort) else { return; };
+            next["model"] = level[if enabled { "fastVariantId" } else { "variantId" }].clone();
+            next["reasoningEffort"] = Value::Null;
+            next["fastMode"] = Value::Null;
+        } else {
+            next["fastMode"] = json!(enabled);
+        }
         self.draft = Some(next);
         cx.notify();
     }
@@ -1032,7 +1041,7 @@ impl ModelPopupState {
             self.close(cx); return true;
         }
         if key == "f" {
-            self.save_fast_mode(self.settings()["fastMode"].as_bool() != Some(true), cx);
+            self.save_fast_mode(!fast_selected(self.settings()), cx);
             return true;
         }
         if !matches!(key, "left" | "right" | "up" | "down") { return false; }
@@ -1087,7 +1096,7 @@ impl ModelPopupState {
             self.choose_model_effort(model, choice.clone(), cx);
         } else {
             let moved = (drag.value - drag.start).abs() > 3.;
-            self.save_fast_mode(if moved { choice == "on" } else { self.settings()["fastMode"].as_bool() != Some(true) }, cx);
+            self.save_fast_mode(if moved { choice == "on" } else { !fast_selected(self.settings()) }, cx);
         }
         cx.notify();
     }
@@ -1095,8 +1104,13 @@ impl ModelPopupState {
 
 pub(super) fn variant_effort<'a>(model: &'a Value, selected: &Value) -> Option<&'a str> {
     model["reasoningEfforts"].as_array()?.iter().find(|level|
-        level["variantId"].is_string() && level["variantId"] == *selected
+        level["variantId"].is_string() && (level["variantId"] == *selected || (level["fastVariantId"].is_string() && level["fastVariantId"] == *selected))
     )?["id"].as_str()
+}
+
+pub(super) fn fast_selected(settings: &Value) -> bool {
+    settings["fastMode"].as_bool() == Some(true)
+        || settings["model"].as_str().is_some_and(|id| id.starts_with("freehand-acp/fast/"))
 }
 
 fn freehand_variant(model: &Value) -> Option<(&str, &str, bool)> {
@@ -1122,13 +1136,20 @@ pub(super) fn model_choices(catalog: Option<&Value>) -> Vec<Value> {
                 variants.entry(base).or_default().push((variant, effort, default));
             }
         }
+        let fast_variants: std::collections::HashMap<_, _> = models.iter().filter_map(|m| {
+            if m["description"] != "Freehand fast effort" { return None; }
+            let key = m["id"].as_str()?.strip_prefix("freehand-acp/fast/")?.split_once('/')?;
+            Some((key, &m["id"]))
+        }).collect();
         let mut result = Vec::new();
         for model in &models {
+            if model["description"] == "Freehand fast effort" && model["id"].as_str().is_some_and(|id| id.starts_with("freehand-acp/fast/")) { continue; }
             if freehand_variant(model).is_some_and(|(base, _, _)| base_ids.contains(base)) { continue; }
             if let Some(levels) = model["id"].as_str().and_then(|id| variants.get(id)) {
                 let mut row = model.clone();
                 row["reasoningEfforts"] = json!(levels.iter().map(|(variant, effort, _)|
-                    json!({"id":effort,"name":effort,"variantId":variant["id"]})).collect::<Vec<_>>());
+                    json!({"id":effort,"name":effort,"variantId":variant["id"],"fastVariantId":fast_variants.get(&(*effort, model["id"].as_str().unwrap_or_default()))})).collect::<Vec<_>>());
+                row["supportsFast"] = json!(row["reasoningEfforts"].as_array().is_some_and(|levels| levels.iter().all(|l| l["fastVariantId"].is_string())));
                 if let Some((_, effort, _)) = levels.iter().find(|(_, _, default)| *default) {
                     row["defaultEffort"] = json!(effort);
                 }
@@ -1570,7 +1591,7 @@ impl Render for ModelPopupState {
                 .unwrap_or("Faster responses with increased usage.")
                 .to_owned();
             let popup_state = popup_state.clone();
-            let fast_on = props.settings.get("fastMode").and_then(Value::as_bool) == Some(true);
+            let fast_on = fast_selected(&props.settings);
             let travel = (fast_rail_height - 40.).max(0.);
             let target = self.drag.as_ref().filter(|drag| drag.model.is_none()).map(|drag| drag.value)
                 .unwrap_or(if fast_on { 0. } else { travel });
@@ -1615,7 +1636,7 @@ impl Render for ModelPopupState {
                     .border_1()
                     .border_color(edge)
                     .gap_y(popup_px(2.))
-                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(foreground).child(effort_name.to_owned())).when(props.settings["fastMode"].as_bool() == Some(true), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).opacity(0.15)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
+                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(foreground).child(effort_name.to_owned())).when(fast_selected(&props.settings), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).opacity(0.15)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
                     .when(!description.is_empty(), |this| {
                         this.child(
                             div()
@@ -2260,10 +2281,14 @@ mod curation_note_tests {
     fn freehand_groups_advertised_levels_by_model_and_restores_selection() {
         let catalog = json!({"models":[{"id":"a/b","name":"A"},{"id":"other"},
             {"id":"freehand-acp/effort/low/a/b","description":"Freehand effort"},
-            {"id":"freehand-acp/effort/max/a/b","description":"Freehand default effort"}]});
+            {"id":"freehand-acp/effort/max/a/b","description":"Freehand default effort"},
+            {"id":"freehand-acp/fast/max/a/b","description":"Freehand fast effort"},
+            {"id":"freehand-acp/fast/low/a/b","description":"Freehand fast effort"}]});
         let rows = model_choices(Some(&catalog));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["defaultEffort"], "max");
+        assert_eq!(rows[0]["supportsFast"], true);
+        assert_eq!(super::variant_effort(&rows[0], &catalog["models"][4]["id"]), Some("max"));
         assert_eq!(rows[0]["reasoningEfforts"][0]["id"], "low");
         assert_eq!(super::variant_effort(&rows[0], &catalog["models"][3]["id"]), Some("max"));
         assert!(rows[1]["reasoningEfforts"].is_null());

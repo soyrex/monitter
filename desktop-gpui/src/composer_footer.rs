@@ -1334,7 +1334,7 @@ pub(crate) fn model_trigger_state(catalog: Option<&Value>, settings: &Value) -> 
     let effort_bars = levels.and_then(|levels| levels.iter().position(|level| level["id"].as_str() == effort)).map_or(0, |index| index + 1);
     let fast = selected_model
         .is_some_and(|model| model.get("supportsFast").and_then(Value::as_bool) == Some(true))
-        && settings.get("fastMode").and_then(Value::as_bool) == Some(true);
+        && composer_popup::fast_selected(settings);
     ModelTriggerState { label, effort_steps, effort_bars, fast }
 }
 

@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
 """Freehand 0.1.5 launch profile for Monitter. Run with Freehand's Python."""
+import json
 import sys
 
 from freehand import acp, cli, session, ui
-from freehand.runtime.agent import SessionBusy
+from freehand.runtime.agent import SessionBusy, plan_signs
+
+
+FAST_MODELS = {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra"}
+
+
+def set_session_tier(ctl, tier):
+    path = ctl.dir / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg["service_tier"] = tier
+    session._atomic_write_json(path, cfg)
+    ctl.agent.cfg["service_tier"] = tier
 
 
 class ModelServer(acp.Server):
@@ -24,13 +36,18 @@ class ModelServer(acp.Server):
         conversation.variants = {}
         # A model variant travels through older Monitter backends as one selection.
         # Reserve room for the separate ACP thought-level control.
+        chatgpt = not config.get("gateway") and plan_signs(config)
         for model in conversation.model_choices:
             change = session.model_changes(config, model) if model != current else {}
             target = {**config, **change, "model": model}
             for effort in session.model_efforts(target):
                 value = f"freehand-acp/effort/{effort}/{model}"
                 if len(value.encode()) <= 512 and value not in choices and len(conversation.variants) + len(conversation.model_choices) < 4090:
-                    conversation.variants[value] = (model, effort, effort == target.get("reasoning_effort"))
+                    default = effort == target.get("reasoning_effort")
+                    conversation.variants[value] = (model, effort, default, False)
+                    fast = f"freehand-acp/fast/{effort}/{model}"
+                    if chatgpt and model in FAST_MODELS and fast not in choices and len(conversation.variants) + len(conversation.model_choices) < 4090:
+                        conversation.variants[fast] = (model, effort, default, True)
         result["configOptions"] = self.options(conversation)
         return result
 
@@ -43,10 +60,10 @@ class ModelServer(acp.Server):
         effort = cfg.get("reasoning_effort")
         choices = [{"value": m, "name": m} for m in conversation.model_choices]
         selected = current
-        for value, (model, level, default) in conversation.variants.items():
-            choices.append({"value": value, "name": f"{model} · {level}",
-                            "description": "Freehand default effort" if default else "Freehand effort"})
-            if (model, level) == (current, effort):
+        for value, (model, level, default, fast) in conversation.variants.items():
+            choices.append({"value": value, "name": f"{model} · {level}" + (" · Fast" if fast else ""),
+                            "description": "Freehand fast effort" if fast else ("Freehand default effort" if default else "Freehand effort")})
+            if (model, level) == (current, effort) and (not fast or cfg.get("service_tier") == "priority"):
                 selected = value
         result = [{"id": "model", "category": "model", "type": "select", "name": "Model",
                    "currentValue": selected, "options": choices}]
@@ -69,10 +86,11 @@ class ModelServer(acp.Server):
             if conversation.active or ctl.busy:
                 raise acp.RpcError(-32000, "Change model settings between turns.")
             model, effort = ctl.agent.cfg.get("model"), None
+            fast = None
             if params.get("configId") == "effort" and value in session.model_efforts(ctl.agent.cfg):
                 effort = value
             elif params.get("configId") == "model" and value in conversation.variants:
-                model, effort, _ = conversation.variants[value]
+                model, effort, _, fast = conversation.variants[value]
             elif params.get("configId") == "model" and value in conversation.model_choices:
                 model = value
             else:
@@ -83,6 +101,12 @@ class ModelServer(acp.Server):
                         ctl.configure("model", model)
                     if effort is not None and effort != ctl.agent.cfg.get("reasoning_effort"):
                         ctl.configure("reasoning_effort", effort)
+                    if fast is not None:
+                        tier = ctl.agent.cfg.get("service_tier")
+                        if fast and tier != "priority":
+                            set_session_tier(ctl, "priority")
+                        elif not fast and tier == "priority":
+                            set_session_tier(ctl, None)
             except SessionBusy:
                 raise acp.RpcError(-32000, "Session is busy in another process.") from None
         return {"configOptions": self.options(conversation)}
