@@ -32,6 +32,7 @@ pub enum NativeEvent {
     Error(String),
 }
 struct Frame {
+    private: bool,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
@@ -122,6 +123,7 @@ fn read_output(output: impl Read, incoming: Arc<Mutex<Incoming>>) {
                 incoming.frames.insert(
                     id,
                     Frame {
+                        private: event["private"].as_bool().unwrap_or(false),
                         width: w as u32,
                         height: h as u32,
                         rgba,
@@ -330,6 +332,9 @@ impl NativeWebView {
     pub fn load_url(&self, url: &str) -> anyhow::Result<()> {
         self.cmd(json!({"op":"load","url":url}))
     }
+    pub fn toggle_bitwarden(&self) -> anyhow::Result<()> {
+        self.cmd(json!({"op":"bitwarden"}))
+    }
     pub fn reload(&self) -> anyhow::Result<()> {
         self.cmd(json!({"op":"reload"}))
     }
@@ -413,7 +418,8 @@ impl NativeWebView {
                 }
                 Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]))
             });
-            *self.0.frame.borrow_mut() = rgba;
+            // Only the live view may display password-manager and auth frames.
+            *self.0.frame.borrow_mut() = if frame.private { None } else { rgba };
         }
         for e in events {
             let s = |key: &str| e[key].as_str().unwrap_or_default().to_owned();
@@ -632,7 +638,13 @@ impl Render for WebView {
             .on_mouse_up(MouseButton::Middle, move |e: &MouseUpEvent, _, _| { let (x,y)=xy(bounds,e.position); let _=raw_middle_up.cmd(json!({"op":"mouse","kind":"release","x":x,"y":y,"button":"middle","buttons":[],"modifiers":modifiers(e.modifiers)})); })
             .on_mouse_move(move |e: &MouseMoveEvent, _, _| { let (x,y)=xy(bounds,e.position); let buttons: Vec<_> = e.pressed_button.map(button).into_iter().collect(); let _=raw_move.cmd(json!({"op":"mouse","kind":"move","x":x,"y":y,"button":"","buttons":buttons,"modifiers":modifiers(e.modifiers)})); })
             .on_scroll_wheel(move |e: &ScrollWheelEvent, _, _| { let (x,y)=xy(bounds,e.position); let (dx,dy)=match e.delta { ScrollDelta::Pixels(p)=>(f32::from(p.x),f32::from(p.y)), ScrollDelta::Lines(p)=>(p.x*40.,p.y*40.) }; let _=raw_wheel.cmd(json!({"op":"wheel","x":x,"y":y,"dx":dx,"dy":dy,"modifiers":modifiers(e.modifiers)})); })
-            .on_key_down(move |e: &KeyDownEvent, _, cx| { let k=&e.keystroke; if app_shortcut(k) { return; } if k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform { let action = match k.key.as_str() { "c" => Some("copy"), "x" => Some("cut"), "v" => Some("paste"), "a" => Some("selectAll"), _ => None }; if let Some(action) = action { let text = if action == "paste" { cx.read_from_clipboard().and_then(|v| v.text()).unwrap_or_default() } else { String::new() }; let _ = raw_key.cmd(json!({"op":"edit","action":action,"text":text})); cx.stop_propagation(); return; } } if e.prefer_character_input || (!k.modifiers.control && !k.modifiers.alt && (k.key.chars().count() == 1 || k.key == "space")) { return; } let _=raw_key.cmd(json!({"op":"key","kind":"press","key":k.key,"text":k.key_char.as_deref().unwrap_or(""),"modifiers":modifiers(k.modifiers)})); })
+            .on_key_down(move |e: &KeyDownEvent, _, cx| { let k=&e.keystroke; if app_shortcut(k) { return; }
+                if k.modifiers.control && k.modifiers.shift && !k.modifiers.alt && k.key.eq_ignore_ascii_case("y") {
+                    if !e.is_held { let _ = raw_key.toggle_bitwarden(); }
+                    cx.stop_propagation();
+                    return;
+                }
+                if k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform { let action = match k.key.as_str() { "c" => Some("copy"), "x" => Some("cut"), "v" => Some("paste"), "a" => Some("selectAll"), _ => None }; if let Some(action) = action { let text = if action == "paste" { cx.read_from_clipboard().and_then(|v| v.text()).unwrap_or_default() } else { String::new() }; let _ = raw_key.cmd(json!({"op":"edit","action":action,"text":text})); cx.stop_propagation(); return; } } if e.prefer_character_input || (!k.modifiers.control && !k.modifiers.alt && (k.key.chars().count() == 1 || k.key == "space")) { return; } let _=raw_key.cmd(json!({"op":"key","kind":"press","key":k.key,"text":k.key_char.as_deref().unwrap_or(""),"modifiers":modifiers(k.modifiers)})); })
             .on_key_up(move |e: &KeyUpEvent, _, _| { let k=&e.keystroke; if app_shortcut(k) { return; } let _=raw_key_up.cmd(json!({"op":"key","kind":"release","key":k.key,"text":k.key_char.as_deref().unwrap_or(""),"modifiers":modifiers(k.modifiers)})); });
         if let Some(image) = image {
             content = content.child(img(image).size_full());

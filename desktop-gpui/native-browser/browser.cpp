@@ -1,4 +1,7 @@
+#include "bitwarden.h"
 #include <QApplication>
+#include <QWebEngineLoadingInfo>
+#include <QWebEngineProfileBuilder>
 #include <QAuthenticator>
 #include <QClipboard>
 #include <QEventLoop>
@@ -365,6 +368,7 @@ int main(int argc, char **argv) {
   qunsetenv("DISPLAY");
   qputenv("QT_SCALE_FACTOR", "1");
   qunsetenv("QT_SCREEN_SCALE_FACTORS");
+  Bitwarden::configureEngine();
   QApplication app(argc, argv);
   app.setQuitOnLastWindowClosed(false);
   QString data, cache;
@@ -380,11 +384,16 @@ int main(int argc, char **argv) {
     return 2;
   }
   LocalResourcePolicy localResourcePolicy;
-  QWebEngineProfile profile("monitter-native-browser");
+  // Set storage paths before Chromium creates the extension store.
+  QWebEngineProfileBuilder builder;
+  builder.setPersistentStoragePath(data)
+      .setCachePath(cache)
+      .setPersistentCookiesPolicy(QWebEngineProfile::AllowPersistentCookies);
+  std::unique_ptr<QWebEngineProfile> storage(builder.createProfile("monitter-native-browser"));
+  if (!storage) return 2;
+  auto &profile = *storage;
   profile.setUrlRequestInterceptor(&localResourcePolicy);
-  profile.setPersistentStoragePath(data);
-  profile.setCachePath(cache);
-  profile.setPersistentCookiesPolicy(QWebEngineProfile::AllowPersistentCookies);
+  Bitwarden vault(&profile);
   QObject::connect(&profile, &QWebEngineProfile::downloadRequested,
                    [](QWebEngineDownloadRequest *d) { d->cancel(); });
   QHash<quint64, View *> views;
@@ -423,8 +432,9 @@ int main(int argc, char **argv) {
                        [](QWebEnginePermission p) { p.deny(); });
       QObject::connect(
           p, &QWebEnginePage::renderProcessTerminated,
-          [id, error](QWebEnginePage::RenderProcessTerminationStatus, int) {
-            error(id, "Browser render process terminated");
+          [id, error](QWebEnginePage::RenderProcessTerminationStatus status, int) {
+            if (status != QWebEnginePage::NormalTerminationStatus)
+              error(id, "Browser render process terminated");
           });
 
       QObject::connect(
@@ -436,15 +446,18 @@ int main(int argc, char **argv) {
              {"loading", true},
              {"url", p->url().toString()}});
       });
-      QObject::connect(p, &QWebEnginePage::loadFinished,
-                       [p, id, error](bool ok) {
-                         out({{"event", "load"},
-                              {"id", id},
-                              {"loading", false},
-                              {"url", p->url().toString()}});
-                         if (!ok)
-                           error(id, "Page load failed");
-                       });
+      QObject::connect(p, &QWebEnginePage::loadFinished, [p, id](bool) {
+        out({{"event", "load"}, {"id", id}, {"loading", false},
+             {"url", p->url().toString()}});
+      });
+      // loadFinished(false) also covers cancellations and server-rendered
+      // HTTP error documents. Only flag actual navigation failures.
+      QObject::connect(p, &QWebEnginePage::loadingChanged, [id, error](const QWebEngineLoadingInfo &info) {
+        if (info.status() != QWebEngineLoadingInfo::LoadFailedStatus ||
+            (info.errorDomain() == QWebEngineLoadingInfo::HttpStatusCodeDomain && !info.isErrorPage()))
+          return;
+        error(id, QString("Page load failed (code %1)").arg(info.errorCode()));
+      });
       QObject::connect(p, &QWebEnginePage::urlChanged, [id](QUrl u) {
         out({{"event", "location"}, {"id", id}, {"url", u.toString()}});
       });
@@ -465,7 +478,11 @@ int main(int argc, char **argv) {
                          cancelAuth(v);
                        });
       QObject::connect(p, &QWebEnginePage::authenticationRequired,
-                       [v](const QUrl &url, QAuthenticator *auth) {
+                       [v, &vault](const QUrl &url, QAuthenticator *auth) {
+                         if (vault.showing(v->widget)) {
+                           *auth = QAuthenticator();
+                           return;
+                         }
                          authenticate(v, url, auth);
                        });
       // Proxy credentials must never be requested through the page prompt.
@@ -485,6 +502,7 @@ int main(int argc, char **argv) {
       return;
     }
     if (op == "close") {
+      vault.dismiss(v->widget);
       views.remove(quint64(id));
       if (v->authLoop) {
         v->closing = true;
@@ -498,7 +516,10 @@ int main(int argc, char **argv) {
     }
     if (op == "visible") {
       v->visible = o["value"].toBool();
-      if (!v->visible) cancelAuth(v);
+      if (!v->visible) {
+        cancelAuth(v);
+        vault.dismiss(v->widget);
+      }
       v->hash.clear();
       return;
     }
@@ -512,6 +533,7 @@ int main(int argc, char **argv) {
       }
       v->scale = s;
       v->widget->resize(qRound(w * s), qRound(h * s));
+      vault.resize(v->widget, s);
       positionAuth(v);
       v->page->setZoomFactor(s);
       v->hash.clear();
@@ -520,7 +542,10 @@ int main(int argc, char **argv) {
     if (op == "focus") {
       if (!v->visible) return;
       if (o["value"].toBool()) {
-        if (v->authOverlay && v->widget->focusWidget())
+        vault.select(v->widget);
+        if (vault.showing(v->widget)) {
+          if (vault.popup()) vault.popup()->setFocus();
+        } else if (v->authOverlay && v->widget->focusWidget())
           v->widget->focusWidget()->setFocus();
         else
           v->widget->setFocus();
@@ -529,6 +554,8 @@ int main(int argc, char **argv) {
       }
       return;
     }
+    if (op == "load" || op == "reload" || op == "back" || op == "forward")
+      vault.dismiss(v->widget);
     if (v->authLoop && (op == "load" || op == "reload" || op == "back" ||
                         op == "forward" || op == "stop")) {
       if (op == "load" && !valid(o["url"].toString())) {
@@ -565,6 +592,20 @@ int main(int argc, char **argv) {
     }
     if (!v->visible && (op == "edit" || op == "mouse" || op == "wheel" ||
                         op == "text" || op == "key" || op == "focus")) return;
+    const bool key = op == "key";
+    if (op == "bitwarden" || (key && keycode(o["key"].toString()) == Qt::Key_Y &&
+        mods(o["modifiers"].toArray()) == (Qt::ControlModifier | Qt::ShiftModifier))) {
+      if (v->visible && !v->authLoop && (!key || o["kind"] == "press"))
+        vault.toggle(v->widget, v->scale);
+      return;
+    }
+    const bool panel = vault.showing(v->widget);
+    if (panel && key && keycode(o["key"].toString()) == Qt::Key_Escape) {
+      if (o["kind"] == "press") vault.dismiss(v->widget);
+      return;
+    }
+    auto inputView = panel ? vault.popup() : v->widget;
+    if (panel && !inputView && (key || op == "text" || op == "edit")) return;
     if (op == "edit") {
       QString action = o["action"].toString();
       if (v->authLoop) {
@@ -581,13 +622,13 @@ int main(int argc, char **argv) {
       }
       if (action == "paste") {
         QApplication::clipboard()->setText(o["text"].toString());
-        v->page->triggerAction(QWebEnginePage::Paste);
+        inputView->page()->triggerAction(QWebEnginePage::Paste);
       } else if (action == "selectAll")
-        v->page->triggerAction(QWebEnginePage::SelectAll);
+        inputView->page()->triggerAction(QWebEnginePage::SelectAll);
       else if (action == "copy" || action == "cut") {
-        v->page->triggerAction(action == "copy" ? QWebEnginePage::Copy
+        inputView->page()->triggerAction(action == "copy" ? QWebEnginePage::Copy
                                                 : QWebEnginePage::Cut);
-        QTimer::singleShot(100, v->page, [id] {
+        QTimer::singleShot(100, inputView->page(), [id] {
           out({{"event", "clipboard"},
                {"id", id},
                {"text", QApplication::clipboard()->text()}});
@@ -610,19 +651,21 @@ int main(int argc, char **argv) {
                              });
       return;
     }
-    auto widget = v->authOverlay ? v->widget->focusWidget() : v->widget->focusProxy();
+    auto widget = v->authOverlay ? v->widget->focusWidget() :
+                  inputView ? inputView->focusProxy() : nullptr;
     if (v->authOverlay && (!widget || !v->authOverlay->isAncestorOf(widget))) {
       widget = v->authOverlay->findChild<QLineEdit *>();
       if (widget) widget->setFocus();
     }
     if (!widget)
-      widget = v->authOverlay ? v->authOverlay : v->widget;
+      widget = v->authOverlay ? v->authOverlay : inputView;
     if (op == "mouse") {
       QString kind = o["kind"].toString();
       auto type = kind == "press"     ? QEvent::MouseButtonPress
                   : kind == "release" ? QEvent::MouseButtonRelease
                                       : QEvent::MouseMove;
       QPointF pos(o["x"].toDouble() * v->scale, o["y"].toDouble() * v->scale);
+      if (panel && vault.handlePointer(type, pos, button(o["button"].toString()))) return;
       Qt::MouseButtons buttons;
       for (auto b : o["buttons"].toArray())
         buttons |= button(b.toString());
@@ -642,6 +685,7 @@ int main(int argc, char **argv) {
     }
     if (op == "wheel") {
       QPointF pos(o["x"].toDouble() * v->scale, o["y"].toDouble() * v->scale);
+      if (panel && vault.handlePointer(QEvent::Wheel, pos, Qt::NoButton)) return;
       v->wheelX += o["dx"].toDouble() * v->scale;
       v->wheelY += o["dy"].toDouble() * v->scale;
       int dx = int(v->wheelX), dy = int(v->wheelY);
@@ -755,6 +799,7 @@ int main(int argc, char **argv) {
       v->hash = hash;
       out({{"event", "frame"},
            {"id", double(it.key())},
+           {"private", vault.showing(v->widget) || v->authOverlay != nullptr},
            {"width", img.width()},
            {"height", img.height()},
            {"bytes", double(img.sizeInBytes())}});

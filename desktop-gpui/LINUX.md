@@ -322,9 +322,34 @@ form with a masked password, keyboard navigation and cancellation on hide, close
 or navigation. Credentials are held in the helper/browser session, never saved to
 disk or added to browser metadata, URLs or page JavaScript. Proxy authentication
 is rejected. File chooser, downloads, JavaScript dialogs, permission requests and
-new-window popups are rejected;
-media permissions, extensions, drag-and-drop and accessibility bridging remain
-unimplemented. Use the system browser for workflows requiring these features.
+new-window popups are rejected. Media permissions, drag-and-drop and accessibility
+bridging remain unimplemented. Use the system browser for these workflows.
+
+### Bitwarden
+
+With a page open, hover at the top of the browser pane and click the key icon,
+or focus the page and press **Ctrl+Shift+Y**. Choose **Enable Bitwarden** and sign
+in inside the pane. **Escape** or **Close** returns to the page. **Disable**
+turns off the extension for this Monitter profile, retaining its local data.
+After enabling, reload an already open page to let the extension attach its
+content scripts.
+
+This integration supports Bitwarden in Google Chrome’s Default profile. Install
+the extension in Chrome first. The helper looks for its Manifest V3 package
+under `$XDG_CONFIG_HOME/google-chrome/Default/Extensions` (normally
+`~/.config/google-chrome/Default/Extensions`). It checks the ID derived from
+the manifest’s public key and trusts the local Chrome installation for package
+integrity. On each browser helper start it takes a temporary copy of the latest
+installed extension code. Chrome cookies, extension storage and vault sessions
+stay separate. Bitwarden has permission to read and modify browser pages in
+Monitter once enabled. Its popup is a separate extension page, excluded from
+tab metadata, page evaluation and saved snapshots.
+
+The helper uses the Omaweb Qt WebEngine at `/usr/lib/omaweb/lib` when available
+at build time. Bitwarden needs its active-tab API (`setSelectedPage`). A stock
+Qt build still supports ordinary browsing. Use `CONFIG+=stock_webengine` with
+qmake to opt out of the private engine. Other extensions, extension pop-out
+windows and sign-in flows requiring external windows are unsupported.
 
 The helper smoke test uses temporary profiles and tests real rendering, HiDPI,
 input, clipboard, multiple views, URL policy and history without connecting to the
@@ -334,6 +359,11 @@ Monitter backend:
 python3 desktop-gpui/native-browser/smoke.py \
   .cargo-target/gpui/debug/monitter-native-browser
 python3 desktop-gpui/native-browser/auth_smoke.py \
+  .cargo-target/gpui/debug/monitter-native-browser
+python3 -B desktop-gpui/native-browser/load_smoke.py \
+  .cargo-target/gpui/debug/monitter-native-browser
+# Requires the Omaweb engine and Chrome’s Bitwarden package for its public ID.
+python3 -B desktop-gpui/native-browser/bitwarden_smoke.py \
   .cargo-target/gpui/debug/monitter-native-browser
 ```
 

@@ -518,6 +518,14 @@ impl BrowserTab {
         // Initial about:blank callbacks can arrive after an actual navigation
         // was requested. They must neither start nor finish that navigation.
         if self.unloaded || location == "about:blank" { return; }
+        // A new document can start from an in-page link or history step,
+        // without passing through open_url's error reset.
+        #[cfg(target_os = "linux")]
+        if loading && self.error.as_deref().is_some_and(|error| {
+            error.starts_with("Page load failed") || error == "Browser render process terminated"
+        }) {
+            self.error = None;
+        }
         self.set_loading(loading, cx);
     }
 
@@ -1689,7 +1697,32 @@ impl Render for BrowserTab {
                     .rounded(px(14.))
                     .border_1()
                     .border_color(rgb(toolbar_ink).opacity(0.10))
-                    .child(drag)
+                    .child(drag);
+                #[cfg(target_os = "linux")]
+                let toolbar = toolbar.when(!self.unloaded && self.webview.is_some(), |toolbar| {
+                    toolbar.child(
+                        Button::new("browser-bitwarden")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .p_0()
+                            .custom(button_style)
+                            .icon(IconName::KeyRound)
+                            .tooltip("Bitwarden (Ctrl+Shift+Y)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.visible || this.unloaded || crate::session_lock::locked(cx) {
+                                    return;
+                                }
+                                if let Some(view) = &this.webview {
+                                    view.read(cx).focus_handle(cx).focus(window, cx);
+                                    if let Err(error) = view.read(cx).raw().toggle_bitwarden() {
+                                        this.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    )
+                });
+                let toolbar = toolbar
                     .children(
                         gpui_kit::component::dock::pane_zoom_control(&context, cx).map(|button| {
                             button
@@ -3006,6 +3039,15 @@ mod tests {
                 assert!(!tab.is_loading());
                 tab.page_load(true, "https://example.com/", cx);
                 assert!(tab.is_loading());
+                #[cfg(target_os = "linux")]
+                {
+                    tab.error = Some("Page load failed (code -105)".into());
+                    tab.page_load(true, "https://example.com/next", cx);
+                    assert!(tab.error.is_none());
+                    tab.error = Some("Browser metadata was not saved".into());
+                    tab.page_load(true, "https://example.com/next", cx);
+                    assert!(tab.error.is_some());
+                }
                 tab.page_load(false, "about:blank", cx);
                 assert!(tab.is_loading(), "late initial blank must not finish a real load");
                 tab.page_load(false, "https://example.com/", cx);
