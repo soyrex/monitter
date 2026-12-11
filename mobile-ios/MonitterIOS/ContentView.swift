@@ -30,6 +30,7 @@ struct ContentView: View {
     @State private var pageError: String?
     @State private var editingAddress = false
     @State private var startingPage = true
+    @State private var offerPairing = false
 
     var body: some View {
         Group {
@@ -59,6 +60,26 @@ struct ContentView: View {
                             StartupSplashView()
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .ignoresSafeArea()
+                                .overlay(alignment: .bottom) {
+                                    if offerPairing, case .paired = mode, let pairedURL {
+                                        Button("Pair a new desktop") {
+                                            let url = pairedURL.appending(queryItems: [URLQueryItem(name: "pair", value: "new")])
+                                            if webURL == url {
+                                                webView?.load(URLRequest(url: url))
+                                            } else {
+                                                webURL = url
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .padding(.bottom, 32)
+                                    }
+                                }
+                                .task(id: webURL) {
+                                    offerPairing = false
+                                    do { try await Task.sleep(for: .seconds(8)) }
+                                    catch { return }
+                                    offerPairing = true
+                                }
                         }
 
                         if let currentPageError = pageError {

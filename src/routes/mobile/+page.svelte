@@ -207,8 +207,11 @@
   onMount(()=>{
     androidSpeechBridge=nativeSpeechPlatform()==='android';
     let disposed=false;
+    // A user who chose a different desktop must be able to scan its QR code
+    // even if returning from the camera or foregrounding triggers a reconnect.
+    const pairNew = ownerWorkspaceMode && new URLSearchParams(location.search).get('pair') === 'new';
     const stopScaleWatch=watchViewerInterfaceScales();
-    const restore=async(force=false)=>{if(disposed||connecting||preparingPairing)return;const current=connectionGeneration;if(session){if(status==='rejected')return;if(force||status!=='connected')try{await session.reconnectNow();}catch(reason){if(current===connectionGeneration)error=String(reason);}return;}try{const record=await loadMobilePairing();if(!record||disposed||current!==connectionGeneration)return;await openPairing(record,false);}catch(reason){if(current===connectionGeneration)error=`Could not restore secure pairing: ${String(reason)}`;}finally{restoringPairing=false;}};
+    const restore=async(force=false)=>{if(disposed||connecting||preparingPairing)return;const current=connectionGeneration;if(session){if(status==='rejected')return;if(force||status!=='connected')try{await session.reconnectNow();}catch(reason){if(current===connectionGeneration)error=String(reason);}return;}if(pairNew)return;try{const record=await loadMobilePairing();if(!record||disposed||current!==connectionGeneration)return;await openPairing(record,false);}catch(reason){if(current===connectionGeneration)error=`Could not restore secure pairing: ${String(reason)}`;}finally{restoringPairing=false;}};
     const qr=(event:Event)=>{const value=(event as CustomEvent<string>).detail;if(typeof value==='string'&&value.length<=4096)void connect(value);};
     const qrError=(event:Event)=>{error=String((event as CustomEvent<string>).detail||'Scanner unavailable. Enter the device key instead.');};
     (window as any).monitterHandleBack=()=>{if(selected||selectedChannelId||selectedTerminalId){backToMenu();return true;}if(menu!=='workspace'){menu='workspace';return true;}return false;};
@@ -216,7 +219,8 @@
     window.addEventListener('monitter:qr',qr);window.addEventListener('monitter:qr-error',qrError);
     let pendingPin = '';
     if (ownerWorkspaceMode) try { pendingPin = sessionStorage.getItem('monitter-pairing-pin') ?? ''; sessionStorage.removeItem('monitter-pairing-pin'); } catch { /* Manual PIN entry remains available. */ }
-    if (/^\d{9}$/.test(pendingPin)) { restoringPairing=false; deviceKey = pendingPin; void connect(); }
+    if (pairNew) restoringPairing=false;
+    else if (/^\d{9}$/.test(pendingPin)) { restoringPairing=false; deviceKey = pendingPin; void connect(); }
     else void restore();
     const timer=setInterval(()=>{if(!ownerWorkspaceMode&&session&&status==='connected'&&!document.hidden){void refresh();if(selectedTerminalId)void readTerminal(selectedTerminalId,terminalSeq);}},2000);
     return()=>{disposed=true;stopReconnectEvents();stopScaleWatch();clearInterval(timer);window.removeEventListener('monitter:qr',qr);window.removeEventListener('monitter:qr-error',qrError);delete (window as any).monitterHandleBack;connectionGeneration++;session?.close();unsubscribe?.();};

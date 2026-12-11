@@ -130,6 +130,14 @@ try {
     await page.screenshot({ path: `${artifacts}/${path.startsWith('/mobile') ? 'remembered-mobile' : 'owner-gate'}-waiting.png` });
     await page.close();
   }
+  const replacement = await nativePage({}, true);
+  await replacement.goto(base + '/mobile?owner=1&pair=new');
+  await expect(replacement.getByRole('button', { name: 'Scan desktop QR code' })).toBeVisible();
+  await replacement.evaluate(() => window.dispatchEvent(new Event('monitter:resume')));
+  await expect.poll(() => replacement.evaluate(() => window.__startupReady.map(entry => entry.value))).toEqual(['ready']);
+  assert.equal(await replacement.evaluate(() => window.__pairingLoads), 0);
+  await replacement.close();
+
   const storageError = await nativePage({}, 'storage-error');
   await storageError.goto(`${base}/?monitter-owner-relay=1`, { waitUntil: 'domcontentloaded' });
   await expect(storageError.getByRole('alert')).toContainText('Test secure storage unavailable');
