@@ -36,6 +36,38 @@ pub(crate) fn visible_task(snapshot: &Snapshot, client: &ExternalMcpClient, task
             .any(|a| a.id == task.agent_id && !a.internal)
 }
 
+/// Project names and task membership come from the same committed revision.
+fn active_tasks(snapshot: &Snapshot, client: &ExternalMcpClient) -> Value {
+    use std::collections::{HashMap, HashSet};
+
+    let projects: HashMap<_, _> = snapshot.projects.iter()
+        .filter(|project| project_allowed(client, &project.id))
+        .map(|project| (project.id.as_str(), project.name.as_str()))
+        .collect();
+    let agents: HashSet<_> = snapshot.agents.iter()
+        .filter(|agent| !agent.internal)
+        .map(|agent| agent.id.as_str())
+        .collect();
+    let selected: Option<HashSet<_>> = match &client.project_scope {
+        ProjectScope::SelectedTasks { task_ids, .. } => Some(task_ids.iter().collect()),
+        _ => None,
+    };
+    let mut names: Vec<_> = snapshot.tasks.iter()
+        .filter(|task| !task.archived && task.status == "running")
+        .filter(|task| agents.contains(task.agent_id.as_str()))
+        .filter(|task| selected.as_ref().is_none_or(|ids| ids.contains(&task.id)))
+        .filter_map(|task| {
+            let project_name = projects.get(task.project_id.as_deref()?)?;
+            Some((*project_name, task.title.as_str()))
+        })
+        .collect();
+    names.sort_unstable();
+    let tasks: Vec<_> = names.into_iter().map(|(project_name, task_name)| {
+        json!({"task_name": task_name, "project_name": project_name})
+    }).collect();
+    json!({"tasks": tasks})
+}
+
 fn required<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     args.get(name)
         .and_then(Value::as_str)
@@ -68,6 +100,23 @@ fn task_summary(snapshot: &Snapshot, task: &Task) -> Value {
         "archived":task.archived,"pinned":task.pinned,"cwd":task.cwd,
         "createdAt":task.created_at,"updatedAt":task.updated_at, "hasPendingApproval":has_approval,"hasPendingInput":has_input})
 }
+fn follow_up(task_id: &str, message_id: &str) -> Value {
+    json!({"task_id":task_id,"message_id":message_id,"check_after_s":600})
+}
+
+/// Replay the original admission IDs only while this delivery is still pending.
+pub(super) fn pending_follow_up(snapshot: &Snapshot, hint: &Value) -> bool {
+    let (Some(task_id), Some(message_id)) = (hint["task_id"].as_str(), hint["message_id"].as_str()) else {
+        return false;
+    };
+    if let Some(row) = snapshot.queued_messages.iter().find(|row| row.task_id == task_id && row.id == message_id) {
+        return matches!(row.status.as_str(), "queued" | "sending");
+    }
+    snapshot.tasks.iter().any(|task| task.id == task_id && task.status == "running")
+        && snapshot.messages.iter().rev().find(|message| message.task_id == task_id && message.role == "user")
+            .is_some_and(|message| message.id == message_id)
+}
+
 fn require_runner(client: &ExternalMcpClient) -> Result<(), String> {
     if client.preset == ExternalMcpPreset::ReadOnly {
         Err("Task runner capability required.".into())
@@ -194,8 +243,9 @@ pub(crate) fn dispatch_task_mutation(
                     None,
                     Some(source),
                 ) {
-                    Ok((accepted, _)) => {
+                    Ok((accepted, _, message_id)) => {
                         result["task"]["status"] = json!("running");
+                        result["follow_up"] = follow_up(&task.id, &message_id);
                         service.launch_accepted(task.id, accepted);
                     }
                     Err(error) => result["launch_error"] = json!(error),
@@ -209,7 +259,7 @@ pub(crate) fn dispatch_task_mutation(
             if !matches!(mode, None | Some("queue" | "steer")) {
                 return Err("delivery_mode must be queue or steer.".into());
             }
-            let (accepted, status) = service.accept_send_with_source(
+            let (accepted, status, message_id) = service.accept_send_with_source(
                 task_id.into(),
                 required(args, "text")?.into(),
                 vec![],
@@ -228,7 +278,7 @@ pub(crate) fn dispatch_task_mutation(
                 .map(|task| task.status.as_str())
                 .ok_or("Task was not found.")?;
             let result =
-                json!({"idempotent_replay":false,"status":status,"task_status":task_status});
+                json!({"idempotent_replay":false,"status":status,"task_status":task_status,"follow_up":follow_up(task_id, &message_id)});
             service.launch_accepted(task_id.into(), accepted);
             Ok(result)
         }
@@ -336,6 +386,12 @@ pub(crate) fn dispatch_read(
 ) -> Result<Value, String> {
     if !client.enabled || client.expires_at.is_some_and(|t| crate::model::now() >= t) {
         return Err("Client disabled or expired.".into());
+    }
+    if tool == "monitter_get_uptime" {
+        return Ok(json!({"uptime_seconds": service.backend_started_at.elapsed().as_secs()}));
+    }
+    if tool == "monitter_list_active_tasks" {
+        return Ok(active_tasks(&service.committed_data()?.snapshot, client));
     }
     let snapshot = service.snapshot()?;
     match tool {

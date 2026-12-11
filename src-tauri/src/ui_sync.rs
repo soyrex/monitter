@@ -5,6 +5,7 @@ use crate::history::{History, HistoryRecord};
 use crate::model::{ChannelMessage, Message, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
 
 pub const LIVE_MESSAGES_PER_TASK: usize = 64;
 pub const MAX_MESSAGE_PAGE: usize = 100;
@@ -80,13 +81,15 @@ impl MetadataPatch {
         }
         field!(hosts);
         field!(agents);
-        field!(tasks);
+        if before.tasks != after.tasks {
+            fields.insert("tasks".into(), task_metadata_patch(&before.tasks, &after.tasks)?);
+        }
         field!(mail_batches);
         field!(work_plans);
         field!(build_requests);
         field!(build_runs);
-        field!(events);
-        field!(channels);
+
+
         field!(project_board_messages);
         field!(projects);
         field!(settings);
@@ -94,12 +97,37 @@ impl MetadataPatch {
         field!(subagent_sessions);
         field!(subagent_transcripts);
         field!(queued_messages);
-        field!(approval_requests);
-        field!(approval_rules);
+
+
         field!(schedules);
         field!(chat_archive_rules);
         field!(schedule_runs);
         field!(pending_throwaway_task_ids);
+        // Only these fields need transformation before comparing them. Do not
+        // construct two cloned Snapshot projections for every durable update.
+        macro_rules! projected {
+            ($name:ident, $old:expr, $new:expr) => {{
+                let old = $old;
+                let new = $new;
+                if old != new {
+                    fields.insert(stringify!($name).into(), metadata_field_patch(
+                        serde_json::to_value(old)?, serde_json::to_value(new)?,
+                    ));
+                }
+            }};
+        }
+        if before.events != after.events || !running_tasks_unchanged(before, after) {
+            projected!(events, compact_events(before), compact_events(after));
+        }
+        if before.channels != after.channels {
+            projected!(channels, channel_headers(before), channel_headers(after));
+        }
+        if before.approval_requests != after.approval_requests {
+            projected!(approval_requests, approval_requests(before), approval_requests(after));
+        }
+        if before.approval_rules != after.approval_rules {
+            projected!(approval_rules, approval_rules(before), approval_rules(after));
+        }
         Ok(Self { fields })
     }
 
@@ -311,13 +339,74 @@ fn metadata_field_patch(old: serde_json::Value, new: serde_json::Value) -> Metad
     MetadataFieldPatch::Replace { value: new }
 }
 
-/// Match delta metadata's independent channel-message handling.
-fn metadata_projection(snapshot: &Snapshot) -> Snapshot {
-    let mut result = projection(snapshot, false);
-    for channel in &mut result.channels {
-        channel.messages.clear();
+fn task_metadata_patch(
+    old: &[crate::model::Task],
+    new: &[crate::model::Task],
+) -> Result<MetadataFieldPatch, serde_json::Error> {
+    fn index(rows: &[crate::model::Task]) -> BTreeMap<&str, &crate::model::Task> {
+        rows.iter().map(|task| (task.id.as_str(), task)).collect()
     }
-    result
+    let (before, after) = (index(old), index(new));
+    // Duplicate IDs already use a full replacement in the wire format.
+    if before.len() != old.len() || after.len() != new.len() {
+        return Ok(metadata_field_patch(serde_json::to_value(old)?, serde_json::to_value(new)?));
+    }
+    let removed = before.keys().filter(|id| !after.contains_key(*id))
+        .map(|id| (*id).to_owned()).collect();
+    let mut upserts = BTreeMap::new();
+    for (id, task) in after {
+        if before.get(id) != Some(&task) {
+            upserts.insert(id.to_owned(), serde_json::to_value(task)?);
+        }
+    }
+    let order = (!old.iter().map(|task| &task.id).eq(new.iter().map(|task| &task.id)))
+        .then(|| new.iter().map(|task| task.id.clone()).collect());
+    Ok(MetadataFieldPatch::Rows { upserts, removed, order })
+}
+
+fn running_tasks_unchanged(before: &Snapshot, after: &Snapshot) -> bool {
+    fn running_ids(snapshot: &Snapshot) -> impl Iterator<Item = &str> {
+        snapshot.tasks.iter().filter(|task| task.status == "running").map(|task| task.id.as_str())
+    }
+    running_ids(before).eq(running_ids(after))
+}
+
+fn channel_headers(snapshot: &Snapshot) -> Vec<crate::model::Channel> {
+    snapshot.channels.iter().cloned().map(|mut channel| {
+        channel.messages = History::new();
+        channel
+    }).collect()
+}
+
+fn approval_requests(snapshot: &Snapshot) -> Vec<crate::model::ApprovalRequest> {
+    snapshot.approval_requests.iter().map(|request| request.ui_projection()).collect()
+}
+
+fn approval_rules(snapshot: &Snapshot) -> Vec<crate::model::ApprovalRule> {
+    snapshot.approval_rules.iter().map(|rule| rule.ui_projection()).collect()
+}
+
+/// Legacy clients receive metadata with channel messages delivered separately.
+fn metadata_projection(snapshot: &Snapshot) -> Snapshot {
+    projection_inner(snapshot, false, false)
+}
+
+/// A journal size check must not allocate another copy of the encoded reply.
+fn journal_wire_size(value: &impl Serialize) -> usize {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let next = self.0.saturating_add(data.len());
+            if next > MAX_JOURNAL_BYTES {
+                return Err(io::Error::other("Journal payload exceeds the wire byte limit"));
+            }
+            self.0 = next;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut count = Counter(0);
+    serde_json::to_writer(&mut count, value).map_or(MAX_JOURNAL_BYTES + 1, |()| count.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,8 +459,7 @@ impl Journal {
         let bytes = changes.as_ref().map_or(0, |(messages, removed)| {
             // Attachment metadata is part of a message; use its actual wire
             // size to cap retained payloads, including data URLs.
-            serde_json::to_vec(messages).map_or(MAX_JOURNAL_BYTES + 1, |data| data.len())
-                + removed.iter().map(String::len).sum::<usize>()
+            removed.iter().fold(journal_wire_size(messages), |bytes, id| bytes.saturating_add(id.len()))
         });
         let (changes, bytes) = if bytes > MAX_JOURNAL_BYTES {
             (None, 0)
@@ -398,7 +486,7 @@ impl Journal {
     pub fn record_snapshot(&mut self, number: u64, before: &Snapshot, after: &Snapshot) {
         self.record(number, message_changes(before, after));
         let metadata_patch =
-            MetadataPatch::between(&metadata_projection(before), &metadata_projection(after)).ok();
+            MetadataPatch::between(before, after).ok();
         let channel_changes: Vec<_> = after
             .channels
             .iter()
@@ -420,11 +508,9 @@ impl Journal {
             })
             .collect();
         if let Some(revision) = self.revisions.back_mut() {
-            let channel_bytes = serde_json::to_vec(&channel_changes)
-                .map_or(MAX_JOURNAL_BYTES + 1, |value| value.len());
+            let channel_bytes = journal_wire_size(&channel_changes);
             let patch_bytes = match &metadata_patch {
-                Some(patch) => serde_json::to_vec(patch)
-                    .map_or(MAX_JOURNAL_BYTES + 1, |value| value.len()),
+                Some(patch) => journal_wire_size(patch),
                 None => 0,
             };
             let extra = channel_bytes.saturating_add(patch_bytes);
@@ -702,6 +788,10 @@ fn channel_tail(messages: &History<ChannelMessage>) -> Vec<ChannelMessage> {
 /// The work here is bounded per task, regardless of the amount of retained
 /// history. Each scope index is persistent and only its newest rows are read.
 pub fn projection(snapshot: &Snapshot, include_messages: bool) -> Snapshot {
+    projection_inner(snapshot, include_messages, true)
+}
+
+fn projection_inner(snapshot: &Snapshot, include_messages: bool, include_channel_messages: bool) -> Snapshot {
     let mut output = snapshot.clone();
     let mut messages = Vec::new();
     for task in &snapshot.tasks {
@@ -716,20 +806,16 @@ pub fn projection(snapshot: &Snapshot, include_messages: bool) -> Snapshot {
         .map(|index| snapshot.messages[index].clone())
         .collect();
     for channel in &mut output.channels {
-        channel.messages = channel_tail(&channel.messages).into();
+        channel.messages = if include_channel_messages {
+            channel_tail(&channel.messages).into()
+        } else {
+            History::new()
+        };
     }
     output.events = compact_events(snapshot);
     // Private approval scope fingerprints stay in durable state only.
-    output.approval_requests = snapshot
-        .approval_requests
-        .iter()
-        .map(|request| request.ui_projection())
-        .collect();
-    output.approval_rules = snapshot
-        .approval_rules
-        .iter()
-        .map(|rule| rule.ui_projection())
-        .collect();
+    output.approval_requests = approval_requests(snapshot);
+    output.approval_rules = approval_rules(snapshot);
     output
 }
 
@@ -1553,6 +1639,134 @@ mod tests {
 
         drop(service);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn synthetic_task(snapshot: &Snapshot, id: &str) -> crate::model::Task {
+        let agent = &snapshot.agents[0];
+        let mut task = crate::model::task_from_agent(agent, &crate::model::CreateTaskInput {
+            agent_id: agent.id.clone(), title: "Synthetic chat".into(), native_session_id: None,
+            parent_task_id: None, channel_id: None, project_id: None, cwd: None, model_settings: None,
+            sandbox: None,
+        });
+        task.id = id.into();
+        task
+    }
+
+    #[test]
+    fn journal_patch_matches_legacy_projection_for_mixed_changes() {
+        let mut before = crate::model::default_snapshot();
+        before.tasks = ["a", "b", "c"].iter().map(|id| synthetic_task(&before, id)).collect();
+        before.tasks[0].status = "running".into();
+        before.events.push(std::sync::Arc::new(crate::model::RunEvent {
+            id: "agent-progress:a".into(), task_id: "a".into(), kind: "agent_progress".into(),
+            title: "Synthetic progress".into(), detail: "{}".into(), created_at: 1,
+        }));
+        before.channels = vec![channel("chan", "old body")];
+        let mut after = before.clone();
+        after.tasks[0].status = "completed".into();
+        after.tasks[1].title = "Renamed".into();
+        after.tasks.pop();
+        after.tasks.swap(0, 1);
+        after.tasks.push(synthetic_task(&before, "new"));
+        after.channels[0].messages[0].text = "new body".into();
+        let legacy = |snapshot: &Snapshot| {
+            let mut projected = projection(snapshot, false);
+            for channel in &mut projected.channels { channel.messages.clear(); }
+            projected
+        };
+        let (old_view, new_view) = (legacy(&before), legacy(&after));
+        let patch = MetadataPatch::between(&before, &after).unwrap();
+        assert_eq!(patch.fields.keys().cloned().collect::<Vec<_>>(), ["events", "tasks"]);
+        for (field, old, new) in [
+            ("tasks", serde_json::to_value(&old_view.tasks).unwrap(), serde_json::to_value(&new_view.tasks).unwrap()),
+            ("events", serde_json::to_value(&old_view.events).unwrap(), serde_json::to_value(&new_view.events).unwrap()),
+        ] {
+            assert_eq!(serde_json::to_value(&patch.fields[field]).unwrap(),
+                serde_json::to_value(metadata_field_patch(old, new)).unwrap());
+        }
+        assert_eq!(serde_json::to_value(patch.apply(&old_view).unwrap()).unwrap(),
+            serde_json::to_value(&new_view).unwrap());
+        after.channels[0].name = "Renamed channel".into();
+        let patch = MetadataPatch::between(&before, &after).unwrap();
+        assert_eq!(serde_json::to_value(patch.apply(&old_view).unwrap()).unwrap(),
+            serde_json::to_value(legacy(&after)).unwrap());
+    }
+
+    #[test]
+    fn duplicate_task_ids_preserve_full_replacement_fallback() {
+        let mut before = crate::model::default_snapshot();
+        before.tasks = vec![synthetic_task(&before, "same"); 2];
+        let mut after = before.clone();
+        after.tasks[1].title = "Changed".into();
+        let patch = MetadataPatch::between(&before, &after).unwrap();
+        assert!(matches!(patch.fields["tasks"], MetadataFieldPatch::Replace { .. }));
+    }
+
+    #[test]
+    fn journal_byte_counter_matches_json_and_caps_oversized_values() {
+        let value = serde_json::json!({"text": "é 🐈 \r\n \t \u{2028}", "value": [1, null, true]});
+        assert_eq!(journal_wire_size(&value), serde_json::to_vec(&value).unwrap().len());
+        assert_eq!(journal_wire_size(&"x".repeat(MAX_JOURNAL_BYTES - 2)), MAX_JOURNAL_BYTES);
+        assert_eq!(journal_wire_size(&"x".repeat(MAX_JOURNAL_BYTES - 1)), MAX_JOURNAL_BYTES + 1);
+    }
+
+    #[test]
+    #[ignore = "manual synthetic backend CPU benchmark"]
+    fn title_only_update_cpu_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let mut before = crate::model::default_snapshot();
+        for i in 0..500 {
+            let task = synthetic_task(&before, &format!("task-{i}"));
+            for n in 0..16 {
+                before.events.push(std::sync::Arc::new(crate::model::RunEvent {
+                    id: format!("event-{i}-{n}"), task_id: task.id.clone(), kind: "tool".into(),
+                    title: "Synthetic event".into(), detail: "x".repeat(128).into(), created_at: n,
+                }));
+            }
+            before.tasks.push(task);
+        }
+        for i in 0..32 { before.channels.push(channel(&format!("channel-{i}"), &"x".repeat(16_384))); }
+        let mut after = before.clone();
+        after.tasks[0].title = "New synthetic title".into();
+        let old_projection = |snapshot: &Snapshot| {
+            let mut projected = projection(snapshot, false);
+            for channel in &mut projected.channels { channel.messages.clear(); }
+            projected
+        };
+        let reference = || {
+            let old = old_projection(black_box(&before));
+            let new = old_projection(black_box(&after));
+            // Only tasks change in this workload. Match the old projected
+            // comparison plus the old JSON task patch and size accounting.
+            assert!(old.events == new.events && old.channels == new.channels);
+            let change = metadata_field_patch(serde_json::to_value(old.tasks).unwrap(),
+                serde_json::to_value(new.tasks).unwrap());
+            let patch = MetadataPatch { fields: BTreeMap::from([("tasks".into(), change)]) };
+            black_box(serde_json::to_vec(&patch).unwrap().len());
+            patch
+        };
+        let candidate = || {
+            let patch = MetadataPatch::between(black_box(&before), black_box(&after)).unwrap();
+            black_box(journal_wire_size(&patch));
+            patch
+        };
+        assert_eq!(serde_json::to_value(reference()).unwrap(), serde_json::to_value(candidate()).unwrap());
+        let mut baseline = Vec::new();
+        let mut optimized = Vec::new();
+        for i in 0..110 {
+            for old in [i % 2 == 0, i % 2 != 0] {
+                let start = Instant::now();
+                drop(black_box(if old { reference() } else { candidate() }));
+                if i >= 10 {
+                    let elapsed = start.elapsed().as_nanos();
+                    if old { baseline.push(elapsed); } else { optimized.push(elapsed); }
+                }
+            }
+        }
+        baseline.sort_unstable();
+        optimized.sort_unstable();
+        println!("Synthetic title-only journal metadata: baseline p95 {:.3} ms; candidate p95 {:.3} ms",
+            baseline[94] as f64 / 1e6, optimized[94] as f64 / 1e6);
     }
 
     #[test]

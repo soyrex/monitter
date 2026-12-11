@@ -5,6 +5,8 @@ mod external_mcp_private_file;
 #[path = "../../../src-tauri/src/external_mcp_remote.rs"]
 #[allow(dead_code)]
 mod external_mcp_remote;
+#[path = "../../../src-tauri/src/external_mcp_protocol.rs"]
+mod protocol;
 #[path = "monitter-mcp/mode_c.rs"]
 mod mode_c;
 #[path = "../pairing_crypto.rs"]
@@ -196,14 +198,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if line.len() > MAX_REQUEST || !line.ends_with(b"\n") {
             return Err("stdio request exceeds limit or lacks newline".into());
         }
-        let value: serde_json::Value = serde_json::from_slice(&line)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&line)?;
         let id = value.get("id").cloned();
         let method = value.get("method").and_then(|v| v.as_str());
         if method == Some("initialize") {
             if protocol.is_some() || id.is_none() {
                 return Err("invalid repeated initialize".into());
             }
-            let body = forward(&client, url.clone(), &token, line, None)?;
+            // Older deployed gateways require an exact revision in the initial offer.
+            let requested = value.pointer("/params/protocolVersion").and_then(|v| v.as_str());
+            let offer = requested.and_then(protocol::negotiate).ok_or("Missing protocol version")?;
+            value["params"]["protocolVersion"] = offer.into();
+            let body = forward(&client, url.clone(), &token, serde_json::to_vec(&value)?, None)?;
             let reply: serde_json::Value = serde_json::from_slice(&body)?;
             protocol = Some(verify_initialize(
                 &reply,

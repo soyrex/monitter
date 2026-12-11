@@ -15,6 +15,91 @@ negotiate a supported version. Requests require `Content-Length` (chunked upload
 are not supported), are limited to 128 KiB, and must accept JSON and event-stream
 responses. Headers are limited to 16 KiB and concurrent requests to sixteen.
 
+## Control Monitter from a standalone local CLI
+
+Use **Settings → Extensions → External MCP Server** in a release that includes
+the external gateway. Enable it and create a named client for the CLI. Select
+its projects and preset. Task Runner can launch and follow tasks. Orchestrator
+adds project coordinator configuration, start, run now, and pause. Question
+and approval responses require separate grants. Save the one-time token in
+your local secret manager and export it as `MONITTER_MCP_TOKEN` to the CLI.
+
+For Codex, register the local HTTP endpoint once (adjust the port if changed).
+
+```sh
+codex mcp add monitter --url http://127.0.0.1:19439/mcp --bearer-token-env-var MONITTER_MCP_TOKEN
+```
+
+For Claude Code, register the local stdio bridge in the directory where you
+want to use it. Supply the absolute installed bridge path if it is outside
+your PATH. The bridge defaults to the same loopback URL and accepts a custom
+`MONITTER_MCP_URL`. Claude expands the token reference from its environment.
+
+```sh
+claude mcp add-json --scope local monitter '{"type":"stdio","command":"monitter-mcp","env":{"MONITTER_MCP_TOKEN":"${MONITTER_MCP_TOKEN}"}}'
+claude mcp get monitter
+```
+
+Open a fresh CLI session and ask it to call `monitter_list_projects`. To verify
+task control, select a permitted project and agent, call `monitter_create_task`,
+send a message, wait for the outcome, and read the assistant message. Reuse
+the same request ID and arguments when retrying a mutation. A create response
+can include a task ID and a launch error, so inspect it before retrying.
+Tool discovery reflects the grant. Plans and build queues support inspection,
+while marking a build ready requires a selected-task grant. The gateway also
+exposes project boards, ideas, task history, pending interactions, and scoped
+resources. The in-task collaboration broker has its own tool catalog.
+
+An HTTP 401 with a configured client can mean that the token was placed in a
+header literally named `Bearer`. The header is `Authorization`, and its value is
+`Bearer <token>`. If an older server returns “Unsupported protocol version”
+during Claude initialization, use the local stdio bridge with client revision
+negotiation.
+
+### Backend process uptime
+
+Call `monitter_get_uptime` with `{}` over HTTP or stdio using any authenticated
+client preset. The response, for example `{"uptime_seconds":42}`, contains
+whole seconds from a monotonic clock started at the first backend service
+initialization in this process. Restarting the backend resets the clock.
+Opening another MCP session or reconnecting the gateway preserves it.
+
+### List active tasks across projects
+
+Call `monitter_list_active_tasks` with `{}` using any external client preset.
+It returns one row per visible, non-archived task whose stored status is
+`running`. A turn waiting for input or approval appears if it still has that
+status. A queued message alone does not make an idle task active. The response
+contains only `project_name` and `task_name`, sorted by project then task name.
+An empty scope or a scope with no active tasks returns `{"tasks":[]}`.
+
+### Optional follow-up on an acknowledgment
+
+MCP clients can inspect `result.structuredContent.follow_up`. The external
+gateway exposes structured content with protocol revision `2025-06-18`.
+The original text receipt remains available. A client may ignore the hint.
+The suggested delay of 600 seconds is advisory and creates no scheduled work.
+
+- For an in-task delegation or message that starts a child chat, pass
+  `follow_up.collaboration_id` to `get_task_result` or `wait_for_task`. Both
+  use the caller's existing grant. Continue while the collaboration status is
+  `queued` or `running`. Stop when it reaches a terminal status.
+- For an external prompted create or accepted send, use `follow_up.task_id`
+  with `monitter_get_task` and `monitter_wait_for_task`. The
+  `follow_up.message_id` identifies this input. While queued or being steered,
+  look for it in `queuedMessages`. After delivery, find that same user-message
+  ID in `monitter_get_task_messages`, paging with `before_id` if needed.
+  A task may already be running an earlier input when a new one is queued.
+- External waits describe the **task**. A timeout is a checkpoint. Pause for
+  `needs_input` or `needs_approval`, and stop polling at completion, error, or
+  cancellation. In a timeout response also check `taskStatus` for interruption.
+  Use the matching transcript entry to distinguish inputs when several were
+  sent to one task. The latest assistant message alone cannot establish which
+  input produced it. Stop if the client loses access.
+- Retry mutations with the original request ID and arguments. Pending receipts
+  retain the same correlation IDs. Idle creates, rejected launches, and
+  inbox-only deliveries have no follow-up hint.
+
 ## Ownership and compatibility
 
 - Grants remain scoped to the owning task and process. Resident sessions retain

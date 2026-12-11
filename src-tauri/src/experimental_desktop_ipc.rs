@@ -72,6 +72,7 @@ fn read_frame<T: DeserializeOwned>(reader: &mut impl std::io::Read) -> Result<T,
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::listener_wake::ListenerWake;
     use std::{
         fs::{File, OpenOptions},
         io::ErrorKind,
@@ -420,6 +421,7 @@ mod unix {
         state: Arc<ServerState>,
         socket: PathBuf,
         accept: Mutex<Option<thread::JoinHandle<()>>>,
+        wake: ListenerWake,
     }
     impl DesktopServer {
         pub fn start() -> Result<Self, String> {
@@ -456,6 +458,8 @@ mod unix {
                 connections: Arc::new(AtomicUsize::new(0)),
                 _lease: lease,
             });
+            let (wake, wait) = ListenerWake::pair()
+                .map_err(|e| format!("Cannot create private IPC shutdown wake: {e}"))?;
             state.backend.start_external_mcp_remote();
             let worker = Arc::clone(&state);
             let accept = thread::Builder::new()
@@ -495,7 +499,7 @@ mod unix {
                                 }
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(25))
+                                if !matches!(wait.ready(&listener), Ok(true)) { break; }
                             }
                             Err(_) => break,
                         }
@@ -506,6 +510,7 @@ mod unix {
                 state,
                 socket,
                 accept: Mutex::new(Some(accept)),
+                wake,
             })
         }
         pub fn prepare_replacement(&self) -> Result<(), String> { self.state.backend.prepare_replacement() }
@@ -521,6 +526,7 @@ mod unix {
             if self.state.stopping.swap(true, Ordering::AcqRel) {
                 return;
             }
+            self.wake.stop();
             self.state.backend.shutdown();
             if let Ok(mut join) = self.accept.lock() {
                 if let Some(join) = join.take() {

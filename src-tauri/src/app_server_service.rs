@@ -577,7 +577,7 @@ impl Service {
             )?;
             let voice_linked = self.store.voice_queue_linked(task_id, &queued.id)?;
             data.snapshot.messages.push(Message {
-                id: if voice_linked { queued.id.clone() } else { id() },
+                id: if voice_linked || queued.external_mcp_client_id.is_some() { queued.id.clone() } else { id() },
                 task_id: task_id.into(),
                 role: "user".into(),
                 text: queued.text,
@@ -694,7 +694,7 @@ impl Service {
                 &queued.attachment_ids,
             )?;
             data.snapshot.messages.push(Message {
-                id: id(),
+                id: if queued.external_mcp_client_id.is_some() { queued.id.clone() } else { id() },
                 task_id: task_id.into(),
                 role: "user".into(),
                 text: queued.text,
