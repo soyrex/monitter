@@ -474,7 +474,15 @@ pub(crate) fn dispatch_with_guidance(task: &str, handler: &Handler, message: Val
             };
             let result = match call {
                 Ok(v) => {
-                    json!({"content":[{"type":"text","text":serde_json::to_string(&v).unwrap_or_else(|_|"null".into())}]})
+                    // Keep the existing text representation unchanged for older
+                    // clients; expose advisory metadata in MCP structured content.
+                    if v.get("follow_up").is_some() {
+                        let mut legacy = v.clone();
+                        if let Some(object) = legacy.as_object_mut() { object.remove("follow_up"); }
+                        json!({"content":[{"type":"text","text":serde_json::to_string(&legacy).unwrap_or_else(|_|"null".into())}],"structuredContent":v})
+                    } else {
+                        json!({"content":[{"type":"text","text":serde_json::to_string(&v).unwrap_or_else(|_|"null".into())}]})
+                    }
                 }
                 Err(message) => {
                     let message = message.chars().take(4_096).collect::<String>();
@@ -489,6 +497,16 @@ pub(crate) fn dispatch_with_guidance(task: &str, handler: &Handler, message: Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn follow_up_metadata_preserves_legacy_text() {
+        let legacy = json!({"collaboration_id":"c","status":"queued"});
+        let mut with_hint = legacy.clone();
+        with_hint["follow_up"] = json!({"task_id":"t","collaboration_id":"c","check_after_s":600});
+        let handler = move |_: &str, _: &str, _: Value| Ok(with_hint.clone());
+        let response = dispatch("caller", &handler, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"to_agent_id":"a","title":"t","message":"m","request_id":"r"}}})).unwrap();
+        assert_eq!(response["result"]["content"][0]["text"], serde_json::to_string(&legacy).unwrap());
+        assert_eq!(response["result"]["structuredContent"]["follow_up"]["check_after_s"], 600);
+    }
     #[test]
     fn interface_settings_catalog_validates_outer_arguments() {
         assert!(valid("interface_settings_get", &json!({})));

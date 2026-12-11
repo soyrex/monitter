@@ -861,7 +861,7 @@ impl Service {
                 None,
                 source,
             )
-            .map(|(accepted, _)| self.launch_accepted(task, accepted));
+            .map(|(accepted, _, _)| self.launch_accepted(task, accepted));
         if let Err(error) = sent {
             let r = &mut next[index];
             r.enabled = false;
