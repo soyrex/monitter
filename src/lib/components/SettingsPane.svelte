@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { iosConnectionHandler } from '$lib/ios-connection';
   import UserRound from '@lucide/svelte/icons/user-round';
   import Palette from '@lucide/svelte/icons/palette';
   import PanelsTopLeft from '@lucide/svelte/icons/panels-top-left';
@@ -88,7 +89,7 @@
   let mobileNativeSpeechAvailable = $state(false);
   let mobileSpeechDevice = $state('phone');
   onMount(() => {
-    iosConnectionAvailable = !!(window as Window & { webkit?: { messageHandlers?: { changeConnection?: { postMessage: (value: null) => void } } } }).webkit?.messageHandlers?.changeConnection;
+    iosConnectionAvailable = !!iosConnectionHandler();
     const platform = nativeSpeechPlatform();
     androidConnectionAvailable = platform === 'android' && isOwnerRelayBrowser();
     mobileNativeSpeechAvailable = platform !== null && isOwnerRelayBrowser();
@@ -307,7 +308,7 @@
   }
 
   function changeIOSConnection() {
-    (window as Window & { webkit?: { messageHandlers?: { changeConnection?: { postMessage: (value: null) => void } } } }).webkit?.messageHandlers?.changeConnection?.postMessage(null);
+    iosConnectionHandler()?.postMessage(null);
   }
   function manageAndroidPairing() { window.location.assign('/mobile?owner=1'); }
 </script>

@@ -86,16 +86,6 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
 
-                        Button { editingAddress = true } label: {
-                            Image(systemName: "rectangle.connected.to.line.below")
-                                .font(.system(size: 16, weight: .semibold))
-                                .padding(11)
-                                .background(.regularMaterial, in: Circle())
-                        }
-                        .accessibilityLabel("Change connection")
-                        .padding(.top, 8)
-                        .padding(.trailing, 12)
-
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
                 }

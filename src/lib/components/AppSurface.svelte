@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { iosConnectionHandler } from '$lib/ios-connection';
+  import Monitor from '@lucide/svelte/icons/monitor';
   import { localUuid, isLanBrowser, isOwnerRelayBrowser, isOwnerRelayReconnecting, isOwnerRelayDisconnectedError, isOwnerRelayReconnectPersistent, OwnerRelayDisconnectedError, subscribeOwnerRelayConnection } from '$lib/lan';
   import { OWNER_RELAY_DISCONNECTED_MESSAGE } from '$lib/owner-relay-error.js';
   import { workspaceShareOpen, workspaceShareTaskId } from '$lib/workspace-panels';
@@ -5458,7 +5460,11 @@
         {#if pane === 'project' && focusedProject}{@const ProjectIcon = projectIconComponent(focusedProject.icon)}<div class="tab-entry active"><button class="tab active" aria-pressed="true"><ProjectIcon size={13} style={`color:${focusedProject.color}`}/>{focusedProject.name}</button></div>{/if}
         </div>
       </nav>
-      {#if (pane==='empty' && (embedded || paneIds(layout).length>1)) || (mobileSidebar && ((pane==='task' && selectedTask) || (pane==='channel' && activeChannel)))}
+      {#if pane === 'settings' && iosConnectionHandler()}
+      <div class="top-actions">
+        <button class="icon" type="button" aria-label="Change computer connection" title="Change computer connection" onclick={() => iosConnectionHandler()?.postMessage(null)}><Monitor size={20}/></button>
+      </div>
+      {:else if (pane==='empty' && (embedded || paneIds(layout).length>1)) || (mobileSidebar && ((pane==='task' && selectedTask) || (pane==='channel' && activeChannel)))}
       <div class="top-actions" data-tauri-drag-region>
         {#if pane==='empty' && (embedded || paneIds(layout).length>1)}<button class="icon" aria-label="Close empty pane" title="Close pane" onclick={closeOverview}><X size={16}/></button>{/if}
         {#if mobileSidebar && ((pane==='task' && selectedTask) || (pane==='channel' && activeChannel))}

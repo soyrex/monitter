@@ -159,6 +159,8 @@ try {
       window.webkit ??= {};
       window.webkit.messageHandlers ??= {};
       window.webkit.messageHandlers.monitterSpeech = nativeSpeech;
+      window.__connectionChooserCalls = 0;
+      window.webkit.messageHandlers.changeConnection = { postMessage: () => { window.__connectionChooserCalls++; } };
     }
   });
   // The shell's fixed private origin must enter owner bootstrap even if a
@@ -186,7 +188,18 @@ try {
   // A phone must only write a preference after user input, and the saved
   // state must come back through the same authenticated workspace.
   const openSettings = phone.getByRole('button', { name: 'Open Settings', exact: true });
+  const connectionButton = phone.locator('.topbar').getByRole('button', { name: 'Change computer connection' });
+  await expect(connectionButton).toHaveCount(0);
   await openSettings.click();
+  if (!android) {
+    await expect(connectionButton).toBeVisible();
+    const box = await connectionButton.boundingBox();
+    assert.ok(box && box.x + box.width > 350, 'connection control belongs at the right edge of the phone top bar');
+    await connectionButton.click();
+    assert.equal(await phone.evaluate(() => window.__connectionChooserCalls), 1);
+  } else {
+    await expect(connectionButton).toHaveCount(0);
+  }
   const theme = phone.getByRole('region', { name: 'Appearance mode', exact: true });
   await expect(theme.getByRole('button', { name: 'dark', exact: true })).toHaveAttribute('aria-pressed', 'true');
   assert.equal(ownerCommands.includes('invoke_ui_mutation') || ownerCommands.includes('save_settings'), false,
