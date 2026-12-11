@@ -1,6 +1,8 @@
 //! Presentation-only reveal state. Source messages remain authoritative.
 use std::collections::{HashMap, HashSet};
-use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use unicode_segmentation::GraphemeCursor;
+#[cfg(test)]
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy)]
 pub struct RevealMessage<'a> {
@@ -18,7 +20,6 @@ pub struct RevealState {
 struct MessageReveal {
     // One current snapshot per live message; no chunk/history accumulation.
     source: String,
-    ends: Vec<usize>,
     visible: usize,
     streaming: bool,
 }
@@ -27,37 +28,43 @@ impl MessageReveal {
     fn new(message: RevealMessage<'_>, fully_visible: bool) -> Self {
         Self {
             source: message.text.to_owned(),
-            ends: grapheme_ends(message.text),
             visible: if fully_visible { message.text.len() } else { 0 },
             streaming: message.is_streaming && !message.is_interrupted,
-        }
-    }
-    fn append(&mut self, suffix: &str) {
-        // Only the old final cluster can change: appending moves the break
-        // at end-of-text, not an interior break. Give the cursor the full
-        // string for lookbehind (regional indicators, ZWJ, Indic clusters).
-        self.ends.pop();
-        let boundary = self.ends.last().copied().unwrap_or(0);
-        self.source.push_str(suffix);
-        let mut cursor = GraphemeCursor::new(boundary, self.source.len(), true);
-        while let Some(end) = cursor.next_boundary(&self.source, 0).expect("full grapheme input") {
-            self.ends.push(end);
-        }
-        // A combining mark can extend the last visible cluster. Snap to the
-        // new end instead of leaving a torn cluster on screen until the tick.
-        if self.visible > boundary {
-            self.visible = self.ends[self.ends.partition_point(|end| *end < self.visible)];
         }
     }
     fn pending(&self) -> bool {
         self.visible < self.source.len()
     }
-}
 
-fn grapheme_ends(text: &str) -> Vec<usize> {
-    text.grapheme_indices(true)
-        .map(|(start, g)| start + g.len())
-        .collect()
+    fn append(&mut self, suffix: &str) {
+        let at_end = !self.pending() && self.visible != 0;
+        self.source.push_str(suffix);
+        // Only a break at the old end can move. A combining mark, flag or
+        // ZWJ sequence may extend the last already-visible grapheme.
+        if at_end {
+            let mut cursor = GraphemeCursor::new(self.visible, self.source.len(), true);
+            if !cursor.is_boundary(&self.source, 0).expect("complete source") {
+                self.visible = cursor.next_boundary(&self.source, 0)
+                    .expect("complete source").unwrap_or(self.source.len());
+            }
+        }
+    }
+
+    fn advance(&mut self, characters: usize) {
+        // Walk only this frame's budget. Keep the full source available for
+        // Unicode lookbehind without a boundary table for the entire reply.
+        if characters >= self.source.len() - self.visible {
+            self.visible = self.source.len();
+            return;
+        }
+        let mut cursor = GraphemeCursor::new(self.visible, self.source.len(), true);
+        for _ in 0..characters {
+            let Some(end) = cursor.next_boundary(&self.source, 0).expect("complete source") else {
+                break;
+            };
+            self.visible = end;
+        }
+    }
 }
 
 impl RevealState {
@@ -75,7 +82,7 @@ impl RevealState {
     pub fn sync<'a>(&mut self, messages: impl IntoIterator<Item = RevealMessage<'a>>) {
         let mut present = HashSet::new();
         for message in messages {
-            present.insert(message.id.to_owned());
+            present.insert(message.id);
             let Some(state) = self.messages.get_mut(message.id) else {
                 self.messages.insert(
                     message.id.to_owned(),
@@ -97,7 +104,7 @@ impl RevealState {
             }
             state.streaming = message.is_streaming && !message.is_interrupted;
         }
-        self.messages.retain(|id, _| present.contains(id));
+        self.messages.retain(|id, _| present.contains(id.as_str()));
     }
 
     /// Advance exactly one extended Unicode grapheme per pending message.
@@ -114,9 +121,7 @@ impl RevealState {
         let mut changed = false;
         for state in self.messages.values_mut() {
             if state.pending() {
-                let next = state.ends.partition_point(|end| *end <= state.visible);
-                let end = next.saturating_add(characters).min(state.ends.len()) - 1;
-                state.visible = state.ends[end];
+                state.advance(characters);
                 changed = true;
             }
         }
@@ -161,6 +166,22 @@ impl RevealState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn grapheme_ends(text: &str) -> Vec<usize> {
+        text.grapheme_indices(true)
+            .map(|(start, g)| start + g.len())
+            .collect()
+    }
+
+    fn assert_remaining_boundaries(state: &MessageReveal, ends: &[usize]) {
+        let mut replay = MessageReveal::new(message(&state.source, true), false);
+        replay.visible = state.visible;
+        for &end in ends.iter().filter(|&&end| end > state.visible) {
+            replay.advance(1);
+            assert_eq!(replay.visible, end);
+        }
+        assert!(!replay.pending());
+    }
+
     fn message(text: &str, streaming: bool) -> RevealMessage<'_> {
         RevealMessage {
             id: "m",
@@ -271,7 +292,7 @@ mod tests {
                             *next_ends.iter().find(|end| **end >= old_visible).unwrap()
                         };
                         assert_eq!(state.visible_bytes("m"), Some(expected), "{text:?} {before}..{after}");
-                        assert_eq!(state.messages["m"].ends, next_ends, "{text:?} {before}..{after}");
+                        assert_remaining_boundaries(&state.messages["m"], &next_ends);
                     }
                 }
             }
@@ -286,10 +307,13 @@ mod tests {
             state.sync([message(&source[..offset + ch.len_utf8()], true)]);
             if i % 4 == 0 { state.advance(2); }
             let current = &state.messages["m"];
-            assert!(current.visible == 0 || current.ends.contains(&current.visible));
-            if i % 29 == 0 { assert_eq!(current.ends, grapheme_ends(&current.source)); }
+            let ends = grapheme_ends(&current.source);
+            assert!(current.visible == 0 || ends.contains(&current.visible));
+            if i % 29 == 0 {
+                assert_remaining_boundaries(current, &ends);
+            }
         }
-        assert_eq!(state.messages["m"].ends, grapheme_ends(&source));
+        assert_remaining_boundaries(&state.messages["m"], &grapheme_ends(&source));
         state.advance(usize::MAX);
         assert_eq!(state.visible_bytes("m"), Some(source.len()));
     }
