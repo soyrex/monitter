@@ -8,17 +8,21 @@
   let surface = $state<AppSurface>();
   onMount(() => {
     let off: (() => void) | undefined;
+    let hydratedDeliveries = 0;
     const refresh = async () => { snapshot = await bridge.getSnapshot(); };
     void (async () => {
       await refresh();
       await tick();
       surface!.openTask(snapshot!.tasks[0]);
       off = await bridge.onChanged(hydrated => {
-        if (hydrated) snapshot = hydrated;
-        else void refresh();
+        if (hydrated) {
+          hydratedDeliveries++;
+          snapshot = hydrated;
+        } else void refresh();
       });
       (window as any).__appHistory = {
         messages: () => snapshot!.messages,
+        hydratedDeliveries: () => hydratedDeliveries,
         refresh,
         page: async (before?: string) => {
           const page = await bridge.getTaskMessages!(snapshot!.tasks[0].id, before, 64);

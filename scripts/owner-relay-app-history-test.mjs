@@ -36,6 +36,8 @@ try {
   });
   await page.goto(`http://127.0.0.1:${address.port}/?monitter-owner-relay=1`);
   await expect(page.getByText('app-history-100', { exact: true })).toBeVisible();
+  assert.ok(await page.evaluate(() => window.__appHistory.hydratedDeliveries()) > 0,
+    'the bridge publishes reconciled history directly to the workspace');
   assert.equal(await page.evaluate(() => window.__historyServer.counts().pageLimits[0]), 16,
     'first paint should request only the newest messages');
   await expect.poll(() => page.evaluate(() => window.__appHistory?.messages().length)).toBe(64);
