@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { packageFreehandAcp } from './package-freehand-acp.mjs';
 import { runCargo } from './gpui-toolchain.mjs';
 import { buildLinuxBrowser } from './build-linux-browser.mjs';
 import { buildLinuxTray } from './build-linux-tray.mjs';
@@ -83,6 +84,7 @@ if (!existsSync(binary)) throw new Error(`Cargo succeeded but the GPUI executabl
 if (!existsSync(serverBinary)) throw new Error(`Cargo succeeded but the GPUI server is missing: ${serverBinary}`);
 if (!existsSync(mcpBinary)) throw new Error(`Cargo succeeded but the MCP bridge is missing: ${mcpBinary}`);
 if (process.platform === 'linux') {
+  const freehandLauncher = packageFreehandAcp(root, dirname(binary));
   const webBuild = join(root, 'build');
   if (existsSync(join(webBuild, 'index.html'))) {
     publishLanWeb(webBuild, join(lanProfile(), 'lan-web'));
@@ -91,7 +93,7 @@ if (process.platform === 'linux') {
   }
   const artifacts = join(root, 'artifacts', 'gpui', profile);
   mkdirSync(artifacts, { recursive: true });
-  writeFileSync(join(artifacts, 'latest.json'), `${JSON.stringify({ app: binary, serverApp: serverBinary, mcpBridge: mcpBinary, browserHelper: join(targetDir, profile, 'monitter-native-browser'), trayHelper: join(targetDir, profile, 'monitter-tray'), profile, platform: 'linux', visualExport, performanceProfiling, sourceCommit, sourceDirty, builtAt: new Date().toISOString() }, null, 2)}\n`);
+  writeFileSync(join(artifacts, 'latest.json'), `${JSON.stringify({ app: binary, serverApp: serverBinary, freehandLauncher, mcpBridge: mcpBinary, browserHelper: join(targetDir, profile, 'monitter-native-browser'), trayHelper: join(targetDir, profile, 'monitter-tray'), profile, platform: 'linux', visualExport, performanceProfiling, sourceCommit, sourceDirty, builtAt: new Date().toISOString() }, null, 2)}\n`);
   console.log(`Built Linux GUI: ${binary}`);
   console.log(`Built independent Linux backend: ${serverBinary}`);
   process.exit(0);

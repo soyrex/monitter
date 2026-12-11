@@ -929,6 +929,8 @@ impl Render for AgentHostPane {
                 ("opencode", "acp", "OpenCode", Some("opencode"), Some("acp")),
                 ("hermes", "acp", "Hermes Agent", Some("hermes"), Some("acp")),
                 ("omp", "acp", "OMP (Oh My Pi)", Some("omp"), Some("acp")),
+                #[cfg(target_os = "linux")]
+                ("freehand", "acp", "Freehand", None, Some("acp")),
                 ("mona", "acp", "Mona", Some("mona-acp"), Some("")),
                 ("minimax", "acp", "MiniMax", Some("mcode"), Some("acp")),
                 (
@@ -950,15 +952,28 @@ impl Render for AgentHostPane {
                     ui::button(key)
                         .compact()
                         .label(label)
-                        .disabled(self.busy)
+                        .disabled(self.busy || (key == "freehand" && !items(&self.snapshot, "hosts").iter().any(|host| host["id"] == draft["hostId"] && host["kind"] == "local")))
                         .on_click(cx.listener(move |pane, _, window, cx| {
+                            let executable = if key == "freehand" {
+                                let bundled = std::env::current_exe().ok().and_then(|exe| {
+                                    Some(exe.parent()?.join("freehand-acp/freehand"))
+                                });
+                                let Some(path) = bundled.filter(|path| path.is_file()) else {
+                                    pane.error = Some("The packaged Freehand launcher is missing.".into());
+                                    cx.notify();
+                                    return;
+                                };
+                                path.to_string_lossy().into_owned()
+                            } else {
+                                command.unwrap_or_default().into()
+                            };
                             select_agent_provider(&mut pane.agent, provider);
                             pane.catalog = None;
                             pane.verification = None;
                             pane.candidates.clear();
                             pane.agent_form.set(
                                 "acpCommand",
-                                command.unwrap_or_default().into(),
+                                executable,
                                 window,
                                 cx,
                             );

@@ -2,7 +2,9 @@
 
 This launch profile extends the Python Freehand 0.1.5 ACP server. Monitter discovers the active Freehand connection’s models through its existing ACP picker. Selecting a model between turns updates the Freehand session and persists through reload. Each new chat starts with the connection default. If discovery is offline the adapter offers the saved current model when available.
 
-For a uv tool installation on Linux, run these commands from the Monitter checkout to install a private launcher. The isolated interpreter flag keeps the task working directory off Python’s import path.
+In the Linux GPUI build, open **Agents**, choose a local host, select **Freehand**, and save. The packaged launcher uses the installed Freehand uv or pipx environment. Copy the complete `freehand-acp/` directory alongside the desktop executable when relocating a Linux build.
+
+For a manual uv tool installation on Linux, run these commands from the Monitter checkout to install a private launcher. The isolated interpreter flag keeps the task working directory off Python’s import path.
 
 ```sh
 python_bin="$(uv tool dir)/freehand-ai/bin/python"
