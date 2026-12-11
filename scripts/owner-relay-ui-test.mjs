@@ -57,6 +57,7 @@ try {
     events: [], channels: [], projects: [],
     collaborations: [], queuedMessages: [], approvalRequests: [], settings: { theme: 'dark', accent: '#00A8F0' },
   };
+  let rejectMetrics = false;
   const desktopOptions = {
     relayUrl,
     identity: { keyPair: await generatePairingKeyPair(), room: bytesToBase64url(randomBytes(18)) },
@@ -78,6 +79,10 @@ try {
     onOwnerWorkspaceAccess: () => {},
     onOwnerInvoke: async (command, args) => {
       ownerCommands.push(command);
+      if (command === 'get_process_metrics') {
+        if (rejectMetrics) throw new Error('Temporary metrics failure');
+        return { sampledAt: Date.now(), cpuTimeMs: 200, residentMemoryBytes: 512 * 1024 * 1024, rootPid: 1, processes: [] };
+      }
       if (command === 'transcribe_voice_message') {
         ownerVoiceCalls.push(args);
         return { text: 'Transcript from iPhone' };
@@ -87,7 +92,7 @@ try {
         version: 1, appTheme: { light: 'monitter', dark: 'monitter', accent: null, contrast: 0 },
         surfaceTint: 3, terminalTheme: 'monitter',
       };
-      if (command === 'get_command_capabilities') return { protocolVersion: 1, commands: ['get_snapshot', 'save_settings', 'invoke_ui_mutation', 'get_usage_overview', 'list_codex_accounts', 'send_message', 'transcribe_voice_message', 'get_task_git_status', 'get_task_goal', 'list_terminals', 'get_task_model_settings', 'get_task_slash_commands'] };
+      if (command === 'get_command_capabilities') return { protocolVersion: 1, commands: ['get_snapshot', 'get_process_metrics', 'save_settings', 'invoke_ui_mutation', 'get_usage_overview', 'list_codex_accounts', 'send_message', 'transcribe_voice_message', 'get_task_git_status', 'get_task_goal', 'list_terminals', 'get_task_model_settings', 'get_task_slash_commands'] };
       if (command === 'invoke_ui_mutation') {
         assert.equal(args.command, 'save_settings');
         snapshot.settings = args.args.settings;
@@ -215,6 +220,19 @@ try {
     'the phone did not read back the saved settings');
   await phone.getByRole('button', { name: 'Open chats menu', exact: true }).click();
   console.log('Owner settings saved once and read back after a fresh phone pairing.');
+  const metrics = phone.locator('.sidebar-statistics .process-metrics');
+  await expect(metrics).toContainText('512 MB');
+  const metricsReads = () => ownerCommands.filter(command => command === 'get_process_metrics').length;
+  const beforeFailure = metricsReads();
+  rejectMetrics = true;
+  await expect.poll(metricsReads).toBeGreaterThanOrEqual(beforeFailure + 3);
+  await expect(metrics).toContainText('512 MB');
+  await expect(metrics.locator('.metrics-error')).toHaveCount(0);
+  await expect(metrics.locator('.metrics-error')).toBeVisible({ timeout: 36_000 });
+  rejectMetrics = false;
+  await expect(metrics).toContainText('512 MB');
+  await expect(metrics.locator('.metrics-error')).toHaveCount(0);
+  console.log('Metrics held the last good reading, expired on sustained failure, then recovered.');
   // Awaiting controller approval is also a normal, transient part of every
   // remembered encrypted handshake. Exercise the actual trust boundary,
   // including revoked trust that must remain available for manual approval.
@@ -279,8 +297,8 @@ try {
     await expect(phone.locator('.workspace-loading-screen')).toHaveCount(0);
   }
   // iOS can report native resume, online and pageshow together. Exercise the
-  // real owner route, including a currently-connected socket, and retain the
-  // page and saved owner trust while the encrypted session is replaced once.
+  // real owner route. Retain the healthy transport, then drop a heartbeat
+  // and verify a single replacement with the same page and owner trust.
   await phone.waitForTimeout(500);
   const snapshotsBeforeResume = ownerCommands.filter(command => command === 'get_snapshot').length;
   let resumedConnections = 0;
@@ -288,8 +306,21 @@ try {
   resumedConnections = 0;
   await phone.evaluate(() => {
     window.__networkRecoveryPage = 'same-page';
+    window.__probeCount = 0;
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (data) {
+      if (data === '{"type":"ping"}') {
+        window.__probeCount++;
+        if (window.__dropProbe) { window.__dropProbe = false; return; }
+      }
+      return send.call(this, data);
+    };
     for (const type of ['monitter:resume', 'online', 'pageshow']) window.dispatchEvent(new Event(type));
   });
+  await expect.poll(() => phone.evaluate(() => window.__probeCount)).toBeGreaterThan(0);
+  await phone.waitForTimeout(1000);
+  assert.equal(resumedConnections, 0, 'a path update replaced a healthy socket');
+  await phone.evaluate(() => { window.__dropProbe = true; window.dispatchEvent(new Event('monitter:resume')); });
   await expect.poll(() => resumedConnections).toBe(1);
   await expect(phone.locator('.app-shell')).toHaveCount(1);
   await expect.poll(() => ownerCommands.filter(command => command === 'get_snapshot').length).toBeGreaterThan(snapshotsBeforeResume);

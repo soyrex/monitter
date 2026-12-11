@@ -50,6 +50,8 @@ export interface DesktopSession {
   close(): void;
 }
 export interface MobileSession {
+  /** Returns false if this transport cannot check liveness in place. */
+  probeRelay(): boolean;
   getStatus(): RemoteConnectionStatus;
   getVerificationCode(): string | null;
   /** True only when this connected desktop advertised durable device trust. */
@@ -157,6 +159,15 @@ function collaborator(value: unknown): CollaboratorIdentity | null {
   return /^[\p{L}\p{N}][\p{L}\p{N} ._'’-]{1,47}$/u.test(name) ? { name, role: 'visitor' } : null;
 }
 
+// Only fixed categories cross the iOS logging bridge. Never send peer text,
+// close reasons, command arguments, pairing material or endpoint URLs.
+type LinkEvent = 'probe' | 'probe-ok' | 'heartbeat-timeout' | 'socket-error' | 'socket-closed' | 'peer-left' | 'rate-limit' | 'lease-expired' | 'protocol-error';
+function noteLinkEvent(event: LinkEvent) {
+  if (typeof window === 'undefined') return;
+  const host = window as Window & { webkit?: { messageHandlers?: { monitterLink?: { postMessage: (value: LinkEvent) => void } } } };
+  try { host.webkit?.messageHandlers?.monitterLink?.postMessage(event); } catch { /* Diagnostics must not interrupt recovery. */ }
+}
+
 class PairingConnection {
   protected socket: WebSocket | null = null;
   protected channel: SecureChannel | null = null;
@@ -173,6 +184,7 @@ class PairingConnection {
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatDeadline: ReturnType<typeof setTimeout> | null = null;
   private heartbeatEnabled = false;
+  private probing = false;
   private joined = false;
   private lastError: string | undefined;
   private closed = false;
@@ -194,18 +206,32 @@ class PairingConnection {
     if (this.heartbeatDeadline) clearTimeout(this.heartbeatDeadline);
     this.heartbeatTimer = null; this.heartbeatDeadline = null; this.heartbeatEnabled = false;
   }
+  probeRelay(): boolean {
+    if (this.closed || this.status !== 'connected' || !this.heartbeatEnabled) return false;
+    // Repeated path notifications must never extend an outstanding deadline.
+    if (!this.probing) {
+      this.probing = true;
+      noteLinkEvent('probe');
+    }
+    if (!this.heartbeatDeadline) {
+      if (this.heartbeatTimer) clearTimeout(this.heartbeatTimer);
+      this.pingRelay();
+    }
+    return true;
+  }
   private pingRelay() {
     if (this.closed || !this.heartbeatEnabled) return;
     this.heartbeatTimer = null;
     this.heartbeatDeadline = setTimeout(() => {
       this.heartbeatDeadline = null;
-      this.fail('The relay connection stopped responding.');
+      this.fail('The relay connection stopped responding.', 'heartbeat-timeout');
     }, RELAY_HEARTBEAT_TIMEOUT_MS);
     try { this.sendRaw({ type: 'ping' }); }
     catch { this.fail('The relay connection was interrupted.'); }
   }
   private receivePong() {
     if (this.closed || !this.heartbeatEnabled || !this.heartbeatDeadline) return;
+    if (this.probing) { this.probing = false; noteLinkEvent('probe-ok'); }
     clearTimeout(this.heartbeatDeadline); this.heartbeatDeadline = null;
     this.heartbeatTimer = setTimeout(() => this.pingRelay(), RELAY_HEARTBEAT_INTERVAL_MS);
   }
@@ -237,8 +263,13 @@ class PairingConnection {
       if (event.data === RELAY_PONG && this.heartbeatEnabled) { this.receivePong(); return; }
       this.receiveQueue = this.receiveQueue.then(() => this.receive(event.data)).catch(() => this.fail());
     };
-    this.socket.onerror = () => { if (!this.closed) this.fail('The secure connection to the pairing relay failed. Check your network connection and try again.'); };
-    this.socket.onclose = () => { if (this.closed) return; this.disconnect(); if (this.status !== 'rejected' && this.status !== 'error') this.setStatus('closed'); };
+    this.socket.onerror = () => { if (!this.closed) this.fail('The secure connection to the pairing relay failed. Check your network connection and try again.', 'socket-error'); };
+    this.socket.onclose = event => {
+      if (this.closed) return;
+      noteLinkEvent(event.reason === 'rate limit' ? 'rate-limit' : event.reason === 'heartbeat timeout' ? 'lease-expired' : 'socket-closed');
+      this.disconnect();
+      if (this.status !== 'rejected' && this.status !== 'error') this.setStatus('closed');
+    };
   }
   protected sendRaw(value: unknown) { if (!this.closed && this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(value)); }
   private async waitForRelayBudget() {
@@ -286,7 +317,7 @@ class PairingConnection {
       else await this.sendV2Commit();
       return;
     }
-    if (data.type === 'peer_left') { this.close(); return; }
+    if (data.type === 'peer_left') { noteLinkEvent('peer-left'); this.close(); return; }
     if (data.type === 'hello') { await this.receiveHello(data); return; }
     if (data.type === 'secure') {
       if (!this.channel || typeof data.seq !== 'number' || typeof data.ciphertext !== 'string') return this.fail();
@@ -342,7 +373,11 @@ class PairingConnection {
       await this.onChannelReady();
     } catch { this.fail(); }
   }
-  protected fail(error?: string) { if (this.closed) return; this.disconnect(); this.setStatus('error', error); this.socket?.close(); }
+  protected fail(error?: string, event: LinkEvent = error ? 'socket-error' : 'protocol-error') {
+    if (this.closed) return;
+    noteLinkEvent(event);
+    this.disconnect(); this.setStatus('error', error); this.socket?.close();
+  }
   protected async onChannelReady(): Promise<void> {}
   protected async onSecure(_message: unknown): Promise<void> {}
   protected onDisconnected(): void {}

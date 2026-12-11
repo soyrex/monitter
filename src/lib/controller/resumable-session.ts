@@ -134,6 +134,7 @@ export async function createResumableMobileSession(options: ResumableMobileOptio
   return {
     getStatus: () => current?.getStatus() ?? 'closed', getVerificationCode: () => current?.getVerificationCode() ?? null,
     supportsRememberedDevices: () => current?.supportsRememberedDevices() ?? false,
+    probeRelay: () => current?.probeRelay() ?? false,
     supportsMessagePages: () => current?.supportsMessagePages() ?? false,
     supportsOwnerWorkspace: () => current?.supportsOwnerWorkspace() ?? false,
     getOwnerWorkspaceState: () => current?.getOwnerWorkspaceState() ?? 'none',

@@ -22,6 +22,16 @@
   let memoryHistory = $state<number[]>([]);
   let metricsError = $state('');
   let metricsLoading = false;
+  const metricsGraceMs = 30_000;
+  let unavailableTimer: number | undefined;
+  let lastFailure = '';
+
+  function clearMetricsDeadline() {
+    window.clearTimeout(unavailableTimer);
+    unavailableTimer = undefined;
+    lastFailure = '';
+    metricsError = '';
+  }
 
   const hourAngle = $derived(((now.getHours() % 12) + now.getMinutes() / 60) * 30);
   const minuteAngle = $derived((now.getMinutes() + now.getSeconds() / 60) * 6);
@@ -90,6 +100,13 @@
   async function updateMetrics() {
     if ((!expanded && !compact && !metricsModalOpen) || metricsLoading) return;
     metricsLoading = true;
+    // One deadline across failed polls, including a request stuck in the
+    // relay queue. Only a real reading restarts the grace period.
+    if (unavailableTimer === undefined) {
+      unavailableTimer = window.setTimeout(() => {
+        metricsError = lastFailure || 'Process metrics are not responding.';
+      }, metricsGraceMs);
+    }
     try {
       const sample = await bridge.getProcessMetrics();
       // Keep the compact widget usable while a newly hot-reloaded frontend is
@@ -111,9 +128,10 @@
       metrics = next;
       metricSamples = [...metricSamples, next].slice(-90);
       memoryHistory = append(memoryHistory, next.residentMemoryBytes / (1024 * 1024));
-      metricsError = '';
+      clearMetricsDeadline();
     } catch (reason) {
-      metricsError = String(reason || 'Process metrics are unavailable.');
+      lastFailure = String(reason || 'Process metrics are unavailable.');
+      if (metricsError) metricsError = lastFailure;
     } finally {
       metricsLoading = false;
     }
@@ -133,6 +151,7 @@
     return () => {
       window.clearInterval(clockTimer);
       window.clearInterval(metricsTimer);
+      clearMetricsDeadline();
     };
   });
 

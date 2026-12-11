@@ -447,6 +447,7 @@ private struct WebContentView: UIViewRepresentable {
         configuration.userContentController.add(context.coordinator, name: "monitterSpeech")
         configuration.userContentController.add(context.coordinator, name: "monitterCompanion")
         configuration.userContentController.add(context.coordinator, name: "monitterStartup")
+        configuration.userContentController.add(context.coordinator, name: "monitterLink")
         let view = MonitterWebView(frame: .zero, configuration: configuration)
         view.allowsBackForwardNavigationGestures = true
         view.navigationDelegate = context.coordinator
@@ -630,7 +631,7 @@ private struct WebContentView: UIViewRepresentable {
             DispatchQueue.main.async { self.navigationError(error.localizedDescription) }
         }
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            if message.name == "monitterStartup" {
+            if message.name == "monitterStartup" || message.name == "monitterLink" {
                 guard pairedMode, requestedURL != nil,
                       message.frameInfo.isMainFrame,
                       message.frameInfo.securityOrigin.protocol == "http",
@@ -638,7 +639,17 @@ private struct WebContentView: UIViewRepresentable {
                       message.frameInfo.securityOrigin.port == 31977,
                       let page = message.webView?.url,
                       page.scheme == "http", page.host == "127.0.0.1", page.port == 31977,
-                      let value = message.body as? String, value == "ready" else { return }
+                      let value = message.body as? String else { return }
+                if message.name == "monitterLink" {
+                    switch value {
+                    case "probe", "probe-ok", "heartbeat-timeout", "socket-error", "socket-closed",
+                         "peer-left", "rate-limit", "lease-expired", "protocol-error":
+                        NSLog("Monitter link %@", value)
+                    default: break
+                    }
+                    return
+                }
+                guard value == "ready" else { return }
                 DispatchQueue.main.async { self.navigationLoading(false) }
                 return
             }

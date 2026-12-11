@@ -169,9 +169,9 @@
     }, 10_000);
     const stopReconnectEvents = watchReconnectEvents(() => {
       const current = session;
-      // Reopen even apparently-connected transports: Wi-Fi/cellular changes
-      // can leave a WebSocket blackholed until an application heartbeat lands.
-      if (!closed && current) {
+      // iOS reports route changes even on a working network. Probe first:
+      // a missed pong takes the normal automatic reconnect path.
+      if (!closed && current && !current.probeRelay()) {
         void current.reconnectNow().catch(reason => {
           if (!closed && session === current) error = String(reason);
         });
