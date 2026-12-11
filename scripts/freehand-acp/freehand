@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Freehand 0.1.5 launch profile for Monitter. Run with Freehand's Python."""
+import sys
+
+from freehand import acp, cli, session, ui
+from freehand.runtime.agent import SessionBusy
+
+
+class ModelServer(acp.Server):
+    def open(self, params, *, load):
+        result = super().open(params, load=load)
+        sid = params["sessionId"] if load else result["sessionId"]
+        conversation = self.sessions[sid]
+        config = conversation.ctl.agent.cfg
+        try:
+            available = ui.offered_models(config)
+        except Exception:
+            # Discovery is optional. Offline sessions still open using their saved model.
+            available = []
+        current = config.get("model")
+        choices = dict.fromkeys(m for m in [current, *available]
+                                if isinstance(m, str) and m and len(m.encode()) <= 512)
+        conversation.model_choices = list(choices)[:4096]
+        result["configOptions"] = self.options(conversation)
+        return result
+
+    @staticmethod
+    def options(conversation):
+        current = conversation.ctl.agent.cfg.get("model")
+        if current not in conversation.model_choices:
+            return []
+        return [{"id": "model", "category": "model", "type": "select", "name": "Model",
+                 "currentValue": current,
+                 "options": [{"value": m, "name": m} for m in conversation.model_choices]}]
+
+    def dispatch(self, method, params, rid):
+        if method != "session/set_config_option" or not self.initialized:
+            return super().dispatch(method, params, rid)
+        conversation = self.sessions.get(acp.string(params, "sessionId"))
+        if conversation is None:
+            raise acp.RpcError(-32602, "Unknown session.")
+        model = acp.string(params, "value")
+        if params.get("configId") != "model" or model not in conversation.model_choices:
+            raise acp.RpcError(-32602, "Select an advertised model.")
+        ctl = conversation.ctl
+        with conversation.lock, ctl.lock:
+            if conversation.active or ctl.busy:
+                raise acp.RpcError(-32000, "Change models between turns.")
+            try:
+                with ctl.agent._session_lock():
+                    if model != ctl.agent.cfg.get("model"):
+                        ctl.configure("model", model)
+            except SessionBusy:
+                raise acp.RpcError(-32000, "Session is busy in another process.") from None
+        return {"configOptions": self.options(conversation)}
+
+
+native_cmd_acp = cli.cmd_acp
+
+
+def start_model_server(args):
+    # Reuse the native wire, MCP broker, model routing and controller. Within
+    # this worker only, configure() saves the session without changing CLI defaults.
+    acp.Server = ModelServer
+    session.save_session_setting = lambda config, key, value: None
+    return native_cmd_acp(args)
+
+
+if __name__ == "__main__":
+    cli.cmd_acp = start_model_server
+    sys.exit(cli.main())
