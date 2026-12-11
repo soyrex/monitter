@@ -40,6 +40,7 @@ try {
 
   const controllerTrusted = new Set();
   const ownerTrusted = new Set();
+  let controllerHandshakes = 0;
   let holdControllerTrust = false;
   let controllerTrustWaiters = [];
   let holdOwnerTrust = false;
@@ -65,6 +66,7 @@ try {
       listTerminals: async () => [], readTerminal: async () => ({ chunks: [], nextSeq: 0, status: 'exited', exitCode: 0, truncated: false }),
     },
     isTrustedController: async key => {
+      controllerHandshakes++;
       if (holdControllerTrust) await new Promise(resolve => controllerTrustWaiters.push(resolve));
       return controllerTrusted.has(key);
     },
@@ -167,11 +169,13 @@ try {
   const phoneKey = desktop.getPeerControllerPublicKey();
   assert.ok(phoneKey, 'phone identity was missing');
   ownerTrusted.add(phoneKey);
+  const handshakesAtApproval = controllerHandshakes;
   await desktop.approveOwnerWorkspace();
   await phone.waitForURL(url => url.pathname === '/', { timeout: 30_000 });
   await expect(phone.locator('.app-shell')).toHaveCount(1);
   await expect.poll(() => ownerCommands.includes('get_owner_appearance')).toBe(true);
   await expect.poll(() => ownerCommands.includes('get_snapshot')).toBe(true);
+  assert.equal(controllerHandshakes, handshakesAtApproval, 'opening the workspace repeated the phone handshake');
   await expect(phone.locator('.app-shell')).not.toHaveAttribute('inert', '');
   assert.equal(limitedSnapshotCalls, 0, 'iOS owner bootstrap fell back to the limited controller after approval');
   // Awaiting controller approval is also a normal, transient part of every

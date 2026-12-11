@@ -19,6 +19,7 @@
   import Unplug from "@lucide/svelte/icons/unplug";
   import type { Message, SidebarView, Snapshot, Task, TerminalSession } from '$lib/types';
   import { createResumableMobileSession, type ResumableMobileSession } from '$lib/controller/resumable-session';
+  import { openOwnerWorkspace } from '$lib/controller/owner-session-handoff';
   import { watchReconnectEvents } from '$lib/controller/reconnect-events';
   import { clearMobilePairing, getOrCreateMobileIdentity, loadMobilePairing, saveMobilePairing, type MobilePairingRecord } from '$lib/controller/pairing-store';
   import { redeemPairingCode } from '$lib/controller/pairing-code';
@@ -174,7 +175,21 @@
       if(!saved||!active())return;
       try { localStorage.setItem('monitter-owner-pairing', '1'); } catch { /* URL still selects the approved relay gate. */ }
       handingOff=true;
-      window.location.replace('/?monitter-owner-relay=1');
+      // The gate takes ownership of this authenticated socket during navigation.
+      // Detach it from this page before its onMount cleanup runs.
+      unsubscribe?.();
+      unsubscribe=undefined;
+      session=null;
+      try {
+        await openOwnerWorkspace(current);
+      } catch (reason) {
+        if (generation===connectionGeneration && persistenceEpoch===pairingEpoch) {
+          handingOff=false;
+          remembered=true;
+          status='disconnected';
+          error=`Could not open your workspace: ${String(reason)}`;
+        }
+      }
     }catch(reason){if(ownerAttempt===ownerRequestEpoch&&current===session&&generation===connectionGeneration&&persistenceEpoch===pairingEpoch)error=`Full workspace access was not approved: ${String(reason)}`;}
     finally{clearTimeout(approvalTimer);if(ownerAttempt===ownerRequestEpoch&&current===session&&generation===connectionGeneration&&persistenceEpoch===pairingEpoch){ownerRequestPending=false;ownerApprovalWaiting=false;}}
   }
@@ -211,7 +226,7 @@
     // even if returning from the camera or foregrounding triggers a reconnect.
     const pairNew = ownerWorkspaceMode && new URLSearchParams(location.search).get('pair') === 'new';
     const stopScaleWatch=watchViewerInterfaceScales();
-    const restore=async(force=false)=>{if(disposed||connecting||preparingPairing)return;const current=connectionGeneration;if(session){if(status==='rejected')return;if(force||status!=='connected')try{await session.reconnectNow();}catch(reason){if(current===connectionGeneration)error=String(reason);}return;}if(pairNew)return;try{const record=await loadMobilePairing();if(!record||disposed||current!==connectionGeneration)return;await openPairing(record,false);}catch(reason){if(current===connectionGeneration)error=`Could not restore secure pairing: ${String(reason)}`;}finally{restoringPairing=false;}};
+    const restore=async(force=false)=>{if(disposed||handingOff||connecting||preparingPairing)return;const current=connectionGeneration;if(session){if(status==='rejected')return;if(force||status!=='connected')try{await session.reconnectNow();}catch(reason){if(current===connectionGeneration)error=String(reason);}return;}if(pairNew)return;try{const record=await loadMobilePairing();if(!record||disposed||current!==connectionGeneration)return;await openPairing(record,false);}catch(reason){if(current===connectionGeneration)error=`Could not restore secure pairing: ${String(reason)}`;}finally{restoringPairing=false;}};
     const qr=(event:Event)=>{const value=(event as CustomEvent<string>).detail;if(typeof value==='string'&&value.length<=4096)void connect(value);};
     const qrError=(event:Event)=>{error=String((event as CustomEvent<string>).detail||'Scanner unavailable. Enter the device key instead.');};
     (window as any).monitterHandleBack=()=>{if(selected||selectedChannelId||selectedTerminalId){backToMenu();return true;}if(menu!=='workspace'){menu='workspace';return true;}return false;};

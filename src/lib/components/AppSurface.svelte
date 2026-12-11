@@ -2746,7 +2746,11 @@
           });
           if (mounted) unlistenBeforeQuit = stopBeforeQuit; else { stopBeforeQuit(); return; }
         }
-        const stopListening = await bridge.onChanged(debouncedReload);
+        const stopListening = await bridge.onChanged(hydrated => {
+          if (!mounted) return;
+          if (hydrated) applySnapshot(hydrated, ++snapshotIssued);
+          else debouncedReload();
+        });
         if (!mounted) {
           stopListening();
           return;

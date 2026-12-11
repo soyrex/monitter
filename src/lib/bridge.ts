@@ -1,6 +1,6 @@
 import { invokeCommand } from './command-invoke';
 import { COMMAND_CONTRACT_PROTOCOL_VERSION, type CommandArgs, type CommandName, type CommandResults } from './generated-command-contract';
-import { isLanBrowser, lanInvoke } from './lan';
+import { isLanBrowser, isOwnerRelayBrowser, lanInvoke, OwnerRelayDisconnectedError, subscribeOwnerRelayConnection } from './lan';
 import { applyUiDelta, mergeChannelMessagesPage, mergeTaskMessagesPage } from './ui-sync';
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -186,7 +186,7 @@ export interface MonitterBridge {
   readAttachmentFile(sourcePath: string): Promise<AttachmentFileData>;
   readAttachmentAudio(attachmentId: string): Promise<AttachmentFileData>;
   readAttachmentImage(attachmentId: string): Promise<AttachmentFileData>;
-  onChanged(handler: () => void): Promise<UnlistenFn>;
+  onChanged(handler: (snapshot?: Snapshot) => void): Promise<UnlistenFn>;
 }
 
 export interface TestBridge {
@@ -271,7 +271,17 @@ let cachedRevision: string | undefined;
 let snapshotRequest: Promise<Snapshot> | null = null;
 let capabilityRequest: Promise<Set<string> | null> | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-const changedSubscribers = new Set<() => void>();
+const changedSubscribers = new Set<(snapshot?: Snapshot) => void>();
+let ownerConnectionGeneration = 0;
+let ownerCommands: Set<string> | null = null;
+subscribeOwnerRelayConnection(() => {
+  ownerConnectionGeneration++;
+  ownerCommands = null;
+});
+
+export function ownerHistoryRevision(): string | undefined {
+  return cachedRevision;
+}
 
 function invokeUiDelta(revision?: string): Promise<UiDeltaResponse> {
   return invoke('get_ui_delta', { ...(revision === undefined ? {} : { revision }), metadataPatch: true });
@@ -347,12 +357,15 @@ async function getDeltaSnapshot(): Promise<Snapshot> {
 
 function getCommandCapabilities(): Promise<Set<string> | null> {
   if (capabilityRequest) return capabilityRequest;
+  const generation = ownerConnectionGeneration;
   capabilityRequest = invoke('get_command_capabilities')
     .then(result => {
       if (result.protocolVersion !== COMMAND_CONTRACT_PROTOCOL_VERSION) {
         throw new Error(`Unsupported Monitter command protocol ${result.protocolVersion}; this client supports ${COMMAND_CONTRACT_PROTOCOL_VERSION}.`);
       }
-      return new Set(result.commands);
+      const commands = new Set(result.commands);
+      if (isOwnerRelayBrowser() && generation === ownerConnectionGeneration) ownerCommands = commands;
+      return commands;
     })
     .catch(reason => {
       if (isUnknownCommand(reason)) return null;
@@ -393,7 +406,23 @@ function getCachedSnapshot(): Promise<Snapshot> {
 }
 
 async function getTaskMessages(taskId: string, beforeId?: string, limit?: number): Promise<TaskMessagesPage> {
-  const commands = await getCommandCapabilities();
+  const ownerTail = isOwnerRelayBrowser() && beforeId === undefined;
+  const generation = ownerConnectionGeneration;
+  // A negotiated owner session already knows its command set. Each invoke
+  // still passes the transport's compatibility and authorization checks.
+  const commands = (ownerTail && ownerCommands) || await getCommandCapabilities();
+  function checkConnection() {
+    if (ownerTail && generation !== ownerConnectionGeneration) throw new OwnerRelayDisconnectedError();
+  }
+  function publishHistory() {
+    if (ownerTail && cachedSnapshot) {
+      // The page and any following delta have already committed in order.
+      // Publishing here avoids polling the desktop again just to paint them.
+      for (const notify of changedSubscribers) notify(cachedSnapshot);
+    } else {
+      scheduleSnapshotRefresh();
+    }
+  }
   if (!commands?.has('get_task_messages')) throw new Error('Earlier transcript history is unavailable on this desktop version.');
   if (!cachedSnapshot || !cachedRevision) await getCachedSnapshot();
   if (!commands.has('get_ui_delta')) {
@@ -405,8 +434,9 @@ async function getTaskMessages(taskId: string, beforeId?: string, limit?: number
       if (page.messages.some(message => message.taskId !== taskId)) throw new Error('Monitter returned a message for a different task.');
       if (page.revision !== cachedRevision) throw new Error('Transcript history changed while loading. Please try again.');
     }
+    checkConnection();
     if (cachedSnapshot) cachedSnapshot = mergeTaskMessagesPage(cachedSnapshot, page);
-    scheduleSnapshotRefresh();
+    publishHistory();
     return page;
   }
   return withSnapshotCache(async () => {
@@ -414,10 +444,11 @@ async function getTaskMessages(taskId: string, beforeId?: string, limit?: number
       const base = cachedSnapshot, revision = cachedRevision;
       const page = await invokeTaskMessages(taskId, beforeId, limit);
       if (page.messages.some(message => message.taskId !== taskId)) throw new Error('Monitter returned a message for a different task.');
+      checkConnection();
       if (cachedSnapshot !== base || cachedRevision !== revision) continue;
       if (page.revision === revision && base) {
         cachedSnapshot = mergeTaskMessagesPage(base, page);
-        scheduleSnapshotRefresh();
+        publishHistory();
         return page;
       }
       if (!commands.has('get_ui_delta') || !base || !revision) break;
@@ -425,6 +456,7 @@ async function getTaskMessages(taskId: string, beforeId?: string, limit?: number
       // unchanged. Stage the page, then replay a delta requested AFTER the page
       // so newer edits and removals win. Never publish the intermediate cache.
       const response = await invokeUiDelta(revision);
+      checkConnection();
       if (cachedSnapshot !== base || cachedRevision !== revision) continue;
       const applied = applyUiDelta(mergeTaskMessagesPage(base, page), revision, response);
       if (applied.kind === 'gap') continue;
@@ -442,7 +474,7 @@ async function getTaskMessages(taskId: string, beforeId?: string, limit?: number
       // the same requested boundary instead of losing the remaining cursor.
       if (page.nextBeforeId && reconciled.messages.length === 0) continue;
       if (reconciled.nextBeforeId) reconciled.nextBeforeId = reconciled.messages[0]?.id ?? null;
-      scheduleSnapshotRefresh();
+      publishHistory();
       return reconciled;
     }
     throw new Error('Transcript history changed while loading. Please try again.');
@@ -939,7 +971,7 @@ export function getBridge(): MonitterBridge {
       readAttachmentFile: sourcePath => test.invoke("read_attachment_file", {sourcePath}) as Promise<AttachmentFileData>,
       readAttachmentAudio: attachmentId => test.invoke('read_attachment_audio', { attachmentId }) as Promise<AttachmentFileData>,
       readAttachmentImage: attachmentId => test.invoke('read_attachment_image', {attachmentId}) as Promise<AttachmentFileData>,
-      onChanged: (handler) => test.listen("monitter:changed", handler),
+      onChanged: (handler) => test.listen("monitter:changed", () => handler()),
     };
   }
   return nativeBridge.available ? nativeBridge : previewBridge;

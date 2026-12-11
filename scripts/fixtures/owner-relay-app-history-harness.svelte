@@ -13,7 +13,10 @@
       await refresh();
       await tick();
       surface!.openTask(snapshot!.tasks[0]);
-      off = await bridge.onChanged(refresh);
+      off = await bridge.onChanged(hydrated => {
+        if (hydrated) snapshot = hydrated;
+        else void refresh();
+      });
       (window as any).__appHistory = {
         messages: () => snapshot!.messages,
         refresh,

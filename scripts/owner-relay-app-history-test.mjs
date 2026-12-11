@@ -35,8 +35,10 @@ try {
     if (String(error) !== 'ResizeObserver loop completed with undelivered notifications.') errors.push(String(error));
   });
   await page.goto(`http://127.0.0.1:${address.port}/?monitter-owner-relay=1`);
-  await expect.poll(() => page.evaluate(() => window.__appHistory?.messages().length)).toBe(64);
   await expect(page.getByText('app-history-100', { exact: true })).toBeVisible();
+  assert.equal(await page.evaluate(() => window.__historyServer.counts().pageLimits[0]), 16,
+    'first paint should request only the newest messages');
+  await expect.poll(() => page.evaluate(() => window.__appHistory?.messages().length)).toBe(64);
   await expect(page.getByText('Transcript history changed while loading.', { exact: false })).toHaveCount(0);
   await page.evaluate(() => window.__appHistory.refresh());
   assert.equal(await page.evaluate(() => window.__appHistory.messages().length), 64, 'metadata refresh retains hydrated history');

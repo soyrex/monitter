@@ -18,6 +18,7 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   import Share2 from "@lucide/svelte/icons/share-2";
   import Terminal from "@lucide/svelte/icons/terminal";
   import type { Agent, ApprovalRequest, Collaboration, ComputerActivity, Goal, MailBatch, Message, QueuedMessage, RunEvent, Snapshot, Task, TaskGitStatus, TaskMessagesPage } from '$lib/types';
+  import { ownerHistoryRevision } from '$lib/bridge';
   import type { UnifiedSubagent } from '$lib/unified-subagents';
   import type { OptimisticMessage } from '$lib/pane-outbox-types';
   import { autonaming } from '$lib/autoname-state';
@@ -213,6 +214,8 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
   let relayHistoryPending = 0;
   let relayHistoryGeneration = 0;
   let relayHistoryTaskId = '';
+  let lastFullTailRevision: string | undefined;
+  let lastFullTailAt = 0;
   let loadedEarlierHistory = false;
   let retryEarlierAfterReconnect = false;
   // The owner relay starts with metadata only. Refresh just this open chat's
@@ -221,8 +224,13 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
     if (!getTaskMessages || !taskId || relayHistoryPending === generation || isOwnerRelayReconnecting()) return;
     relayHistoryPending = generation;
     try {
-      const page = await getTaskMessages(taskId, undefined, 64);
+      const limit = relayHistoryReady ? 64 : 16;
+      const page = await getTaskMessages(taskId, undefined, limit);
       if (generation !== relayHistoryGeneration || taskId !== relayHistoryTaskId) return;
+      if (limit === 64 || page.nextBeforeId === null) {
+        lastFullTailRevision = page.revision;
+        lastFullTailAt = Date.now();
+      }
       if (!loadedEarlierHistory) nextHistoryCursor = page.nextBeforeId;
       relayHistoryReady = true;
       relayHistoryError = '';
@@ -240,6 +248,7 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
     relayHistoryError = '';
     nextHistoryCursor = undefined;
     loadedEarlierHistory = false;
+    lastFullTailRevision = undefined;
     olderMessages = [];
     historyLoading = false;
     historyError = '';
@@ -252,7 +261,13 @@ import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
     const stopConnection = subscribeOwnerRelayConnection(connected => {
       if (connected) untrack(refreshConnectedHistory);
     });
-    const timer = setInterval(refreshConnectedHistory, 2000);
+    const timer = setInterval(() => {
+      // Workspace metadata polls advance this revision when any message
+      // changes. Still refresh periodically if metadata polling stalls.
+      if (lastFullTailRevision && lastFullTailRevision === ownerHistoryRevision()
+        && Date.now() - lastFullTailAt < 10_000) return;
+      refreshConnectedHistory();
+    }, 2000);
     return () => { stopConnection(); clearInterval(timer); if (relayHistoryGeneration === generation) relayHistoryGeneration++; };
   });
   const displayExchangeGroups = $derived(transcriptExchangeGroups(display.conversationItems));

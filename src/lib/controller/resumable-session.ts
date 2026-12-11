@@ -142,7 +142,24 @@ export async function createResumableMobileSession(options: ResumableMobileOptio
     reconnectNow: async () => {
       cancelRetry();
       if (opening) return opening;
-      generation += 1; unsubscribeState?.(); unsubscribeState = null; const previous = current; current = null; previous?.close(); await open();
+      generation += 1;
+      unsubscribeState?.();
+      unsubscribeState = null;
+      const previous = current;
+      current = null;
+      // The old socket no longer delivers status after we unsubscribe. Tell
+      // callers immediately so the owner gate withdraws its command invoker.
+      notify({ status: 'connecting' });
+      previous?.close();
+      try {
+        await open();
+      } catch (reason) {
+        if (!permanentlyClosed) {
+          notify({ status: 'error', error: reason instanceof Error ? reason.message : 'Controller reconnection failed.' });
+          scheduleRetry(generation);
+        }
+        throw reason;
+      }
     },
     close: () => { permanentlyClosed = true; generation += 1; cancelRetry(); unsubscribeState?.(); unsubscribeState = null; const previous = current; current = null; previous?.close(); notify({ status: 'closed' }); },
     getSnapshot: () => requireCurrent().getSnapshot(), sendMessage: (id, text) => requireCurrent().sendMessage(id, text) as Promise<Snapshot | ControllerSendReceipt>,

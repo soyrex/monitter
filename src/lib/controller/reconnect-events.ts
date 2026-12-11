@@ -6,11 +6,16 @@ export function watchReconnectEvents(reconnect: () => void): () => void {
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(() => { timer = undefined; if (document.visibilityState !== 'hidden') reconnect(); }, 250);
   };
-  const events = ['online', 'pageshow', 'monitter:resume'] as const;
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) schedule();
+  };
+  window.addEventListener('pageshow', onPageShow);
+  const events = ['online', 'monitter:resume'] as const;
   for (const event of events) window.addEventListener(event, schedule);
   document.addEventListener('visibilitychange', schedule);
   return () => {
     if (timer !== undefined) clearTimeout(timer);
+    window.removeEventListener('pageshow', onPageShow);
     for (const event of events) window.removeEventListener(event, schedule);
     document.removeEventListener('visibilitychange', schedule);
   };

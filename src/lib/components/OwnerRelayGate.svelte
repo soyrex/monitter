@@ -3,6 +3,7 @@
   import { onMount, type Snippet } from 'svelte';
   import { loadMobilePairing } from '$lib/controller/pairing-store';
   import { createResumableMobileSession, type ResumableMobileSession } from '$lib/controller/resumable-session';
+  import { takeOwnerSession } from '$lib/controller/owner-session-handoff';
   import { watchReconnectEvents } from '$lib/controller/reconnect-events';
   import { setOwnerRelayInvoker, noteOwnerRelayReconnectOutcome } from '$lib/lan';
   import { appTheme } from '$lib/app-theme';
@@ -125,10 +126,14 @@
     };
     void (async () => {
       try {
-        const saved = await loadMobilePairing();
-        if (closed) return;
-        if (!saved) { window.location.replace('/mobile?owner=1'); return; }
-        const current = await createResumableMobileSession({ invitation: saved.invitation, identity: saved.identity });
+        let initial = takeOwnerSession();
+        if (!initial) {
+          const saved = await loadMobilePairing();
+          if (closed) return;
+          if (!saved) { window.location.replace('/mobile?owner=1'); return; }
+          initial = await createResumableMobileSession({ invitation: saved.invitation, identity: saved.identity });
+        }
+        const current = initial;
         if (closed) { current.close(); return; }
         session = current;
         stop = current.subscribe(state => {
