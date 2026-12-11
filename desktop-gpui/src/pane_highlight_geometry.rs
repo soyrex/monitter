@@ -53,16 +53,38 @@ pub(crate) fn contour(
     points
 }
 
-/// Paint outside the contour, preserving tab cutouts and rounded corners.
-/// Static one-pixel bands need no blur texture, timer, or content invalidation.
-pub(crate) fn paint_outward_glow(
-    contour: &[Point<Pixels>],
-    mut color: gpui_kit::Rgba,
-    window: &mut gpui_kit::Window,
-) {
-    if contour.len() < 3 {
-        return;
+/// Keep the exact tessellated one-pixel bands per pane. GPUI still submits the
+/// paths each paint with the current clipping, scale, opacity and theme color.
+#[derive(Default)]
+pub(crate) struct GlowCache {
+    contour: Vec<Point<Pixels>>,
+    bands: Vec<(gpui_kit::Path<Pixels>, f32)>,
+}
+impl GlowCache {
+    fn paths(&mut self, contour: &[Point<Pixels>]) -> &[(gpui_kit::Path<Pixels>, f32)] {
+        // Effective geometry includes bounds, tab cutout, radius and stroke.
+        // Paths are in logical pixels; paint_path applies current display scale.
+        if self.contour != contour {
+            self.contour.clear();
+            self.contour.extend_from_slice(contour);
+            self.bands = build_glow_paths(contour);
+        }
+        &self.bands
     }
+
+    pub(crate) fn paint(&mut self, contour: &[Point<Pixels>], mut color: gpui_kit::Rgba, window: &mut gpui_kit::Window) {
+        for (path, alpha) in self.paths(contour) {
+            color.a = *alpha;
+            window.paint_path(path.clone(), color);
+        }
+    }
+}
+
+fn build_glow_paths(contour: &[Point<Pixels>]) -> Vec<(gpui_kit::Path<Pixels>, f32)> {
+    if contour.len() < 3 {
+        return Vec::new();
+    }
+    let mut bands = Vec::with_capacity(20);
     let points: Vec<(f32, f32)> = contour.iter().map(|p| (p.x.into(), p.y.into())).collect();
     let area: f32 = points
         .iter()
@@ -73,7 +95,7 @@ pub(crate) fn paint_outward_glow(
     let direction = if area >= 0. { -1. } else { 1. };
     for band in 0..20 {
         let distance = band as f32 + 0.5;
-        color.a = 0.18 * (1. - distance / 20.).powi(2);
+        let alpha = 0.18 * (1. - distance / 20.).powi(2);
         let mut path = gpui_kit::PathBuilder::stroke(gpui_kit::px(1.));
         for i in 0..points.len() {
             let previous = points[(i + points.len() - 1) % points.len()];
@@ -99,9 +121,10 @@ pub(crate) fn paint_outward_glow(
         }
         path.close();
         if let Ok(path) = path.build() {
-            window.paint_path(path, color);
+            bands.push((path, alpha));
         }
     }
+    bands
 }
 
 #[cfg(test)]
@@ -111,6 +134,63 @@ mod tests {
     fn pane() -> Bounds<Pixels> {
         Bounds::new(point(px(20.), px(10.)), size(px(500.), px(400.)))
     }
+    #[test]
+    fn glow_reuses_paths_until_effective_geometry_changes() {
+        let tab = Bounds::new(point(px(20.), px(10.)), size(px(180.), px(34.)));
+        let mut cache = GlowCache::default();
+        let original = contour(pane(), Some(tab), px(1.));
+        let first = cache.paths(&original);
+        assert_eq!(first.len(), 20);
+        let same_buffer = first.as_ptr();
+        let expected = build_glow_paths(&original);
+        for ((path, alpha), (reference, reference_alpha)) in first.iter().zip(&expected) {
+            assert_eq!(path.vertices.len(), reference.vertices.len());
+            assert_eq!(path.bounds, reference.bounds);
+            assert_eq!(alpha, reference_alpha);
+        }
+        assert_eq!(cache.paths(&original).as_ptr(), same_buffer);
+        let moved_tab = contour(pane(), Some(Bounds::new(point(px(90.), px(10.)), tab.size)), px(1.));
+        let next_buffer = cache.paths(&moved_tab).as_ptr();
+        assert_ne!(same_buffer, next_buffer);
+        assert_eq!(cache.contour, moved_tab);
+        let bigger = Bounds::new(pane().origin, size(px(700.), px(450.)));
+        let resized = contour(bigger, Some(tab), px(2.));
+        assert_ne!(cache.paths(&resized).as_ptr(), next_buffer);
+        assert_eq!(cache.contour, resized);
+        assert!(cache.paths(&[]).is_empty());
+    }
+
+    #[test]
+    #[ignore = "manual glow geometry CPU benchmark"]
+    fn glow_geometry_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let contours: Vec<_> = (0..4).map(|i| {
+            let pane = Bounds::new(point(px(i as f32 * 350.), px(20.)), size(px(350.), px(400.)));
+            contour(pane, Some(Bounds::new(pane.origin, size(px(145.), px(34.)))), px(1.))
+        }).collect();
+        let mut caches: Vec<_> = (0..4).map(|_| GlowCache::default()).collect();
+        for (cache, shape) in caches.iter_mut().zip(&contours) { cache.paths(shape); }
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..1_000 {
+            // Include the path clone used for submission on cache hits, but
+            // not scene submission, GPU work, or the shared contour creation.
+            let start = Instant::now();
+            for shape in &contours { black_box(build_glow_paths(black_box(shape))); }
+            old.push(start.elapsed().as_nanos());
+            let start = Instant::now();
+            for (cache, shape) in caches.iter_mut().zip(&contours) {
+                for (path, alpha) in black_box(cache.paths(black_box(shape))) {
+                    black_box((path.clone(), *alpha));
+                }
+            }
+            new.push(start.elapsed().as_nanos());
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        println!("four-pane glow geometry p95: uncached {:.2} us, cached {:.2} us", old[949] as f64 / 1000., new[949] as f64 / 1000.);
+    }
+
     #[test]
     fn pane_highlight_contour_follows_first_tab_cutout() {
         let tab = Bounds::new(point(px(20.), px(10.)), size(px(180.), px(34.)));

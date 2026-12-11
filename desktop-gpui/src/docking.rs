@@ -156,6 +156,7 @@ struct NativePanel {
     working: bool,
     _activity_subscription: Option<Subscription>,
     dock_group: Option<WeakEntity<TabGroup>>,
+    working_glow: Rc<RefCell<crate::pane_highlight_geometry::GlowCache>>,
 }
 impl NativePanel {
     fn install_lazy_spec(&mut self, spec: PaneSpec, window: &mut Window, cx: &mut Context<Self>) {
@@ -403,6 +404,7 @@ impl Panel for NativePanel {
         let appearance = appearance.filter(|_| candidate)?;
         let border_width = px(appearance.active_border_width);
         let pane_id = self.spec.id.clone();
+        let working_glow = self.working_glow.clone();
         let mut glow_color: Rgba = cx.theme().primary.into();
         if !working { glow_color.a = 0.; }
         if appearance.tile_theme == NativeTileTheme::Tern {
@@ -425,7 +427,7 @@ impl Panel for NativePanel {
                     &contour,
                     window,
                 ) {
-                    if working { crate::pane_highlight_geometry::paint_outward_glow(&contour, glow_color, window); }
+                    if working { working_glow.borrow_mut().paint(&contour, glow_color, window); }
                     let mut outline = gpui::outline(bounds, color, gpui::BorderStyle::Solid)
                         .corner_radii(radius);
                     outline.border_widths = border_width.into();
@@ -455,7 +457,7 @@ impl Panel for NativePanel {
                 &contour,
                 window,
             ) {
-                if working { crate::pane_highlight_geometry::paint_outward_glow(&contour, glow_color, window); }
+                if working { working_glow.borrow_mut().paint(&contour, glow_color, window); }
             }
             let mut path = gpui::PathBuilder::stroke(border_width);
             if let Some(first) = contour.first() {
@@ -1188,6 +1190,7 @@ impl DockWorkspace {
                 retaining_layout: self.retaining_layout.clone(),
                 appearance: self.appearance.clone(), auto_hide_tabs: self.auto_hide_tabs.clone(),
                 background: None, working, _activity_subscription: activity_subscription, dock_group: None,
+                working_glow: Default::default(),
             }
         });
         self.panels.borrow_mut().insert(id, panel.clone());

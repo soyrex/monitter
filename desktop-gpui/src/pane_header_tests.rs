@@ -74,6 +74,7 @@ fn native_panel(
         }))),
         auto_hide_tabs: Rc::new(Cell::new(false)),
         background: None, working: false, _activity_subscription: None, dock_group: None,
+        working_glow: Default::default(),
     })
 }
 

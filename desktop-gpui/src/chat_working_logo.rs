@@ -2,16 +2,17 @@
 #[cfg(feature = "performance-profiling")]
 use gpui_kit::EntityId;
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, Image, IntoElement, Pixels, Render, Styled as _,
+    Context, Image, IntoElement, Pixels, Render, Styled as _,
     Transformation, Window, div, ease_in_out, img, percentage,
 };
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::Instant};
 
 #[derive(Default)]
 pub(super) struct WorkingLogo {
     image: Option<Arc<Image>>,
     size: Pixels,
     animate: bool,
+    spin_started: Option<Instant>,
     #[cfg(feature = "performance-profiling")]
     owner_pane: Option<EntityId>,
 }
@@ -39,6 +40,9 @@ impl WorkingLogo {
         }
         self.image = image;
         self.size = size;
+        if self.animate != animate || self.image.is_none() {
+            self.spin_started = None;
+        }
         self.animate = animate;
         cx.notify();
     }
@@ -61,6 +65,7 @@ impl Render for WorkingLogo {
         let animation_enabled = image_present
             && animation_requested
             && !static_override
+            && window.is_visible()
             && !cx.reduce_motion()
             && crate::native_motion::motion_allowed();
         #[cfg(feature = "performance-profiling")]
@@ -79,25 +84,18 @@ impl Render for WorkingLogo {
         };
         let image = img(image).w(self.size).h(self.size).flex_shrink_0();
         if animation_enabled {
-            image
-                .with_animation(
-                    "pane-header-logo-spin",
-                    Animation::new(Duration::from_millis(1500))
-                        .repeat()
-                        .with_max_fps(30.)
-                        .with_easing(ease_in_out),
-                    move |image, progress| {
-                        #[cfg(feature = "performance-profiling")]
-                        if let Some(owner) = owner_pane {
-                            crate::performance_chat::animation_evaluation(
-                                window_id, owner, logo_id,
-                            );
-                        }
-                        image.with_transformation(Transformation::rotate(percentage(progress)))
-                    },
-                )
-                .into_any_element()
+            // Only wakeups are shared: every logo keeps its own start phase.
+            let start = self.spin_started.get_or_insert_with(Instant::now);
+            let progress = ease_in_out((start.elapsed().as_secs_f64() % 1.5 / 1.5) as f32);
+            let id = cx.entity_id();
+            crate::pane_animation_clock::request(window, cx, id);
+            #[cfg(feature = "performance-profiling")]
+            if let Some(owner) = owner_pane {
+                crate::performance_chat::animation_evaluation(window_id, owner, logo_id);
+            }
+            image.with_transformation(Transformation::rotate(percentage(progress))).into_any_element()
         } else {
+            self.spin_started = None;
             image.into_any_element()
         }
     }
