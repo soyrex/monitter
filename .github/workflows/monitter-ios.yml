@@ -53,9 +53,14 @@ jobs:
           path: ${{ runner.temp }}/MonitterIOS-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
-      - name: Verify iPhone relay handoff and chat history in WebKit
-        run: |
-          npx playwright install webkit
-          npm run test:owner-relay-ui
-          node scripts/owner-relay-history-test.mjs
-          node scripts/owner-relay-app-history-test.mjs
+      - name: Install WebKit for verification
+        id: webkit
+        run: npx playwright install webkit
+      - name: Verify iPhone relay handoff and recovery
+        run: npm run test:owner-relay-ui
+      - name: Verify chat history paging and reconnect
+        if: ${{ !cancelled() && steps.webkit.outcome == 'success' }}
+        run: node scripts/owner-relay-history-test.mjs
+      - name: Verify workspace history delivery
+        if: ${{ !cancelled() && steps.webkit.outcome == 'success' }}
+        run: node scripts/owner-relay-app-history-test.mjs

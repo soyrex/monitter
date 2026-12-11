@@ -544,9 +544,11 @@ async function sendChannelMessageWithProtocol(channelId: string, text: string, a
 }
 
 const nativeBridge: MonitterBridge = {
-  available:
-    typeof window !== "undefined" &&
-    (Boolean((window as any).__TAURI_INTERNALS__) || isLanBrowser()),
+  get available() {
+    // The bundled app navigates from /mobile to the owner route in the same document.
+    return typeof window !== "undefined" &&
+      (Boolean((window as any).__TAURI_INTERNALS__) || isLanBrowser());
+  },
   getSnapshot: () => getCachedSnapshot(),
   getLegacySnapshot,
   getTaskMessages,
