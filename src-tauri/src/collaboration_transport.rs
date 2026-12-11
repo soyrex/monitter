@@ -1,5 +1,7 @@
 //! Loopback-only, stateless Streamable HTTP transport for collaboration MCP.
 use crate::{collaboration_mcp, jev_decisions_mcp, mail_mcp};
+#[cfg(unix)]
+use crate::listener_wake::ListenerWake;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -39,6 +41,8 @@ pub struct Broker {
     grants: Arc<Mutex<HashMap<String, GrantIdentity>>>,
     running: Arc<AtomicBool>,
     listener: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    wake: ListenerWake,
 }
 #[derive(Clone, Copy)]
 enum Catalogue {
@@ -77,6 +81,9 @@ impl Broker {
         let r = running.clone();
         let a = active.clone();
         let guidance = guidance.unwrap_or_else(|| Arc::new(|_| String::new()));
+        #[cfg(unix)]
+        let (wake, wait) = ListenerWake::pair()
+            .map_err(|e| format!("Could not create loopback MCP shutdown wake: {e}"))?;
         let listener = thread::Builder::new()
             .name("monitter-collaboration-mcp".into())
             .spawn(move || {
@@ -107,7 +114,10 @@ impl Broker {
                             });
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10))
+                            #[cfg(unix)]
+                            if !matches!(wait.ready(&socket), Ok(true)) { break; }
+                            #[cfg(not(unix))]
+                            thread::sleep(Duration::from_millis(10));
                         }
                         Err(_) => break,
                     }
@@ -119,6 +129,8 @@ impl Broker {
             grants,
             running,
             listener: Some(listener),
+            #[cfg(unix)]
+            wake,
         })
     }
     pub fn session(&self, task: &str, enabled_tools: Vec<String>) -> SessionGrant {
@@ -141,6 +153,8 @@ impl Broker {
 impl Drop for Broker {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        #[cfg(unix)]
+        self.wake.stop();
         if let Ok(mut g) = self.grants.lock() {
             g.clear()
         }

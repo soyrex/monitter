@@ -98,6 +98,8 @@ pub mod custom_themes;
 mod interface_themes;
 mod collaboration_runtime;
 mod collaboration_transport;
+#[cfg(unix)]
+mod listener_wake;
 mod jev_decisions;
 mod jev_decisions_mcp;
 mod deletion;
