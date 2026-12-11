@@ -28,12 +28,8 @@ fn deletion_keys(word: &str) -> Vec<String> {
         })
         .collect()
 }
-fn tokens(query: &str) -> Vec<String> {
-    query
-        .chars()
-        .take(256)
-        .collect::<String>()
-        .to_lowercase()
+fn tokens(normalized: &str) -> Vec<String> {
+    normalized
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .take(32)
@@ -123,11 +119,10 @@ impl PaletteSearch {
         self.snippets.clear();
         Ok(())
     }
-    pub(super) fn snippets(&self) -> &HashMap<String, String> {
-        &self.snippets
+    pub(super) fn take_snippets(&mut self) -> HashMap<String, String> {
+        std::mem::take(&mut self.snippets)
     }
-    fn expression(&self, query: &str, fuzzy: bool) -> Option<String> {
-        let terms = tokens(query);
+    fn expression(&self, terms: &[String], fuzzy: bool) -> Option<String> {
         if terms.is_empty() {
             return None;
         }
@@ -164,46 +159,58 @@ impl PaletteSearch {
         category: PaletteCategory,
         query: &str,
     ) -> Vec<usize> {
-        let mut content = HashMap::new();
         self.snippets.clear();
-        // Exact token/prefix hits outrank vocabulary-expanded typo hits, regardless
-        // of catalog order. Title and descriptor matches retain scores 0..5.
-        for (fuzzy, score) in [(false, 6), (true, 7)] {
-            if let (Some(db), Some(expression)) = (&self.connection, self.expression(query, fuzzy))
-            {
+        let normalized = query.chars().take(256).collect::<String>().to_lowercase();
+        let normalized = normalized.trim();
+        if normalized.is_empty() {
+            return super::unfiltered_entries(entries, category);
+        }
+        let terms: Vec<_> = normalized.split_whitespace().take(32).collect();
+        let tokens = tokens(normalized);
+        let exact = self.expression(&tokens, false);
+        let fuzzy = self.expression(&tokens, true);
+        let mut content = HashMap::new();
+        // Keep the first score and first nonempty snippet per SQLite row.
+        // Short prefixes often expand to exactly the same query.
+        if let Some(db) = &self.connection {
+            for (expression, score) in [(exact.as_ref(), 6), (fuzzy.as_ref(), 7)] {
+                let Some(expression) = expression else { continue };
+                if score == 7 && exact == fuzzy {
+                    continue;
+                }
                 let hits = (|| -> rusqlite::Result<Vec<(i64, String)>> {
                     db.prepare("SELECT rowid, snippet(content,0,'','',' … ',24) FROM content WHERE content MATCH ?1")?
                         .query_map([expression], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
                 })();
                 if let Ok(hits) = hits {
-                    let ids: HashMap<_, _> = self
-                        .documents
-                        .iter()
-                        .map(|(id, (rowid, _, _))| (*rowid, id))
-                        .collect();
                     for (rowid, snippet) in hits {
-                        if let Some(id) = ids.get(&rowid) {
-                            content.entry((*id).clone()).or_insert(score);
-                            if !snippet.trim().is_empty() {
-                                self.snippets.entry((*id).clone()).or_insert_with(|| {
-                                    snippet.split_whitespace().collect::<Vec<_>>().join(" ")
-                                });
-                            }
+                        let (_, first) = content.entry(rowid).or_insert((score, None));
+                        if first.is_none() && !snippet.trim().is_empty() {
+                            *first = Some(snippet);
                         }
                     }
                 }
             }
         }
-        let mut ranked: Vec<_> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| category.includes_entry(entry))
-            .filter_map(|(i, entry)| {
-                match_score(entry, query)
-                    .or_else(|| content.get(&entry.id).copied())
-                    .map(|score| (entry.open_priority, score, i))
-            })
-            .collect();
+        let mut ranked = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if !category.includes_entry(entry) {
+                continue;
+            }
+            let hit = self.documents.get(&entry.id)
+                .and_then(|(rowid, _, _)| content.get(rowid));
+            if let Some((_, Some(snippet))) = hit {
+                self.snippets.insert(
+                    entry.id.clone(),
+                    snippet.split_whitespace().collect::<Vec<_>>().join(" "),
+                );
+            }
+            if let Some(score) = match_score(entry, normalized, &terms)
+                .or_else(|| hit.map(|(score, _)| *score))
+            {
+                ranked.push((entry.open_priority, score, i));
+            }
+        }
         ranked.sort_unstable();
         ranked.into_iter().map(|(_, _, i)| i).collect()
     }
@@ -269,7 +276,7 @@ mod tests {
             index.ranked(&entries, PaletteCategory::All, "authentication callback"),
             vec![0]
         );
-        assert!(index.snippets()["Authentication"].contains("callback"));
+        assert!(index.take_snippets()["Authentication"].contains("callback"));
         entries[0].search_text = "replacement".into();
         index.update(&entries);
         assert_eq!(index.documents["Authentication"].0, rowid);

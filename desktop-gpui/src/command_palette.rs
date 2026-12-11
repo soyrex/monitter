@@ -11,7 +11,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use std::{collections::{HashMap, HashSet}, sync::Arc};
+use std::{collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 #[path = "palette_search.rs"]
 mod palette_search;
 use palette_search::PaletteSearch;
@@ -195,20 +195,11 @@ fn subsequence(text: &str, term: &str) -> bool {
 }
 /// Tauri's ranking: exact title, prefix, substring, title words, descriptor,
 /// then ordered subsequences. Bounds keep local typing work predictable.
-fn match_score(entry: &PaletteEntry, query: &str) -> Option<u8> {
-    let normalized = query.chars().take(256).collect::<String>().to_lowercase();
-    let normalized = normalized.trim();
-    let terms: Vec<_> = normalized.split_whitespace().take(32).collect();
+fn match_score(entry: &PaletteEntry, normalized: &str, terms: &[&str]) -> Option<u8> {
     if terms.is_empty() {
         return Some(0);
     }
     let label = bounded_text(&entry.label);
-    let descriptor = format!(
-        "{} {} {}",
-        bounded_text(&entry.subtitle),
-        bounded_text(&entry.keywords),
-        entry.kind.label().to_lowercase()
-    );
     if label == normalized {
         Some(0)
     } else if label.starts_with(normalized) {
@@ -217,19 +208,25 @@ fn match_score(entry: &PaletteEntry, query: &str) -> Option<u8> {
         Some(2)
     } else if terms.iter().all(|term| label.contains(term)) {
         Some(3)
-    } else if descriptor.contains(normalized) || terms.iter().all(|term| descriptor.contains(term))
-    {
-        Some(4)
     } else {
+        let descriptor = format!(
+            "{} {} {}",
+            bounded_text(&entry.subtitle),
+            bounded_text(&entry.keywords),
+            entry.kind.label().to_lowercase()
+        );
+        if descriptor.contains(normalized) || terms.iter().all(|term| descriptor.contains(term)) {
+            return Some(4);
+        }
         let text = format!("{label} {descriptor}");
-        terms
-            .iter()
-            .all(|term| subsequence(&text, term))
-            .then_some(5)
+        terms.iter().all(|term| subsequence(&text, term)).then_some(5)
     }
 }
+#[cfg(test)]
 fn matches(entry: &PaletteEntry, query: &str) -> bool {
-    match_score(entry, query).is_some()
+    !PaletteSearch::default()
+        .ranked(std::slice::from_ref(entry), PaletteCategory::All, query)
+        .is_empty()
 }
 #[cfg(test)]
 fn ranked_entries(entries: &[PaletteEntry], category: PaletteCategory, query: &str) -> Vec<usize> {
@@ -243,39 +240,34 @@ fn moved_selection(
     current: Option<usize>,
     forward: bool,
 ) -> Option<usize> {
-    let enabled: Vec<_> = visible
-        .iter()
-        .copied()
-        .filter(|index| !entries[*index].disabled)
-        .collect();
-    if enabled.is_empty() {
-        return None;
+    let enabled = |index: &usize| !entries[*index].disabled;
+    let position = current.and_then(|index| {
+        visible.iter().position(|candidate| *candidate == index && enabled(candidate))
+    });
+    let split = position.map_or(0, |i| if forward { i + 1 } else { i });
+    let (before, after) = visible.split_at(split);
+    let mut wrapped = after.iter().chain(before).copied();
+    if forward {
+        wrapped.find(enabled)
+    } else {
+        wrapped.rev().find(enabled)
     }
-    let selected =
-        current.and_then(|index| enabled.iter().position(|candidate| *candidate == index));
-    Some(match selected {
-        None => {
-            if forward {
-                enabled[0]
-            } else {
-                *enabled.last().unwrap()
-            }
-        }
-        Some(position) => {
-            enabled[if forward {
-                (position + 1) % enabled.len()
-            } else {
-                (position + enabled.len() - 1) % enabled.len()
-            }]
-        }
-    })
+}
+
+/// Blank queries need only the category and priority, even on a cold index.
+fn unfiltered_entries(entries: &[PaletteEntry], category: PaletteCategory) -> Vec<usize> {
+    let mut indices: Vec<_> = entries.iter().enumerate()
+        .filter_map(|(i, entry)| category.includes_entry(entry).then_some(i))
+        .collect();
+    indices.sort_by_key(|i| entries[*i].open_priority);
+    indices
 }
 
 pub struct CommandPalette {
     query: Entity<InputState>,
-    entries: Vec<PaletteEntry>,
+    entries: Arc<Vec<PaletteEntry>>,
     search: PaletteSearch,
-    search_catalog: Arc<Vec<PaletteEntry>>,
+    snippets: Rc<HashMap<String, String>>,
     search_revision: u64,
     search_indexed_revision: Option<u64>,
     search_generation: u64,
@@ -283,7 +275,7 @@ pub struct CommandPalette {
     search_pending: bool,
     generation: u64,
     async_content: HashMap<String, String>,
-    visible: Vec<usize>,
+    visible: Rc<Vec<usize>>,
     selected: Option<usize>,
     mode: PaletteMode,
     category: PaletteCategory,
@@ -324,9 +316,9 @@ impl CommandPalette {
         );
         Self {
             query,
-            entries: vec![],
+            entries: Arc::default(),
             search: PaletteSearch::default(),
-            search_catalog: Arc::new(vec![]),
+            snippets: Rc::default(),
             search_revision: 0,
             search_indexed_revision: None,
             search_generation: 0,
@@ -334,7 +326,7 @@ impl CommandPalette {
             search_pending: false,
             generation: 0,
             async_content: HashMap::new(),
-            visible: vec![],
+            visible: Rc::default(),
             selected: None,
             mode: PaletteMode::Switch,
             category: PaletteCategory::All,
@@ -362,8 +354,8 @@ impl CommandPalette {
         self.generation = self.generation.wrapping_add(1);
         self.async_content.clear();
         self.mode = mode;
-        self.entries = entries;
-        self.search_catalog_changed();
+        self.entries = Arc::new(entries);
+        self.search_revision = self.search_revision.wrapping_add(1);
         self.selected = None;
         self.refilter(cx);
         self.query.update(cx, |input, cx| input.focus(window, cx));
@@ -389,9 +381,9 @@ impl CommandPalette {
                 entry.search_text.clone_from(text);
             }
         }
-        if self.entries == entries { return Ok(()); }
-        self.entries = entries;
-        self.search_catalog_changed();
+        if *self.entries == entries { return Ok(()); }
+        self.entries = Arc::new(entries);
+        self.search_revision = self.search_revision.wrapping_add(1);
         self.selected =
             selected.and_then(|id| self.entries.iter().position(|entry| entry.id == id));
         self.refilter(cx);
@@ -411,16 +403,17 @@ impl CommandPalette {
         if !self.open || generation != self.generation {
             return;
         }
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
+        let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return;
         };
-        self.async_content.insert(id.to_owned(), text.clone());
-        if entry.search_text == text {
+        if self.entries[index].search_text == text {
+            self.async_content.insert(id.to_owned(), text);
             return;
         }
-        entry.search_text = text;
+        self.async_content.insert(id.to_owned(), text.clone());
+        Arc::make_mut(&mut self.entries)[index].search_text = text;
         let followed_top = self.selected == self.visible.first().copied();
-        self.search_catalog_changed();
+        self.search_revision = self.search_revision.wrapping_add(1);
         // An asynchronously discovered pane should become the default result,
         // while a selection moved further down the list remains stable.
         if followed_top {
@@ -469,32 +462,45 @@ impl CommandPalette {
     }
     fn refilter(&mut self, cx: &mut Context<Self>) {
         self.search_generation = self.search_generation.wrapping_add(1);
-        self.search_pending = true;
-        // Old indices may refer to a replaced catalog. Never show or activate
-        // results for a query/category whose ranking is still pending.
-        self.visible.clear();
+        self.snippets = Rc::default();
+        if self.query.read(cx).value().trim().is_empty() {
+            // Show the catalog immediately. The worker can warm the index
+            // without blocking navigation or overwriting this selection.
+            self.publish_results(unfiltered_entries(&self.entries, self.category));
+        } else {
+            self.search_pending = true;
+            self.visible = Rc::default();
+        }
         self.start_search(cx);
         cx.notify();
     }
-    fn search_catalog_changed(&mut self) {
-        self.search_revision = self.search_revision.wrapping_add(1);
-        self.search_catalog = Arc::new(self.entries.clone());
+    fn publish_results(&mut self, visible: Vec<usize>) {
+        self.visible = Rc::new(visible);
+        self.search_pending = false;
+        if !self.selected.is_some_and(|index| {
+            self.visible.contains(&index) && !self.entries[index].disabled
+        }) {
+            self.selected = moved_selection(&self.entries, &self.visible, None, true);
+        }
+        self.reveal();
     }
     fn start_search(&mut self, cx: &mut Context<Self>) {
-        if !self.open || self.search_running || !self.search_pending { return; }
-        self.search_running = true;
-        let generation = self.search_generation;
         let revision = self.search_revision;
         let update_index = self.search_indexed_revision != Some(revision);
-        let entries = self.search_catalog.clone();
-        let query = self.query.read(cx).value().to_string();
+        if !self.open || self.search_running || !(self.search_pending || update_index) {
+            return;
+        }
+        self.search_running = true;
+        let generation = self.search_generation;
+        let entries = self.entries.clone();
+        let query = self.search_pending.then(|| self.query.read(cx).value().to_string());
         let category = self.category;
         // The SQLite connection and its index belong exclusively to this one
         // job until it returns. Typing queues only the latest generation.
         let mut search = std::mem::take(&mut self.search);
         let worker = cx.background_executor().spawn(async move {
             if update_index { search.update(&entries); }
-            let visible = search.ranked(&entries, category, &query);
+            let visible = query.map(|query| search.ranked(&entries, category, &query));
             (search, visible)
         });
         cx.spawn(async move |palette, cx| {
@@ -503,13 +509,11 @@ impl CommandPalette {
                 palette.search = search;
                 palette.search_running = false;
                 palette.search_indexed_revision = Some(revision);
-                if palette.open && palette.search_generation == generation {
-                    palette.visible = visible;
-                    palette.search_pending = false;
-                    if !palette.selected.is_some_and(|index| palette.visible.contains(&index) && !palette.entries[index].disabled) {
-                        palette.selected = moved_selection(&palette.entries, &palette.visible, None, true);
-                    }
-                    palette.reveal();
+                if palette.open && palette.search_generation == generation
+                    && let Some(visible) = visible
+                {
+                    palette.snippets = Rc::new(palette.search.take_snippets());
+                    palette.publish_results(visible);
                     cx.notify();
                 }
                 // At most one running job and one implicit latest request;
@@ -591,24 +595,10 @@ impl Render for CommandPalette {
         let weak = cx.weak_entity();
         let viewport_height = window.viewport_size().height;
         let (palette_top, list_height) = palette_layout(viewport_height);
-        // Rows need presentation metadata only; content snapshots can be large.
-        let entries: Vec<_> = self
-            .entries
-            .iter()
-            .map(|entry| PaletteEntry {
-                id: entry.id.clone(),
-                label: entry.label.clone(),
-                subtitle: entry.subtitle.clone(),
-                kind: entry.kind,
-                keywords: String::new(),
-                search_text: String::new(),
-                open_priority: entry.open_priority,
-                disabled: entry.disabled,
-                checked: entry.checked,
-                keyboard_hint: entry.keyboard_hint.clone(),
-            })
-            .collect();
-        let snippets = self.search.snippets().clone();
+        // Retain one immutable snapshot for this list. Only viewport rows
+        // clone display strings, even while navigating a large catalog.
+        let entries = self.entries.clone();
+        let snippets = self.snippets.clone();
         let visible = self.visible.clone();
         let selected = self.selected;
         let foreground = cx.theme().foreground;
@@ -948,6 +938,9 @@ mod tests {
         assert_eq!(moved_selection(&entries, &visible, Some(0), false), Some(2));
         assert_eq!(moved_selection(&entries, &[1], None, true), None);
         assert_eq!(moved_selection(&entries, &[], None, true), None);
+        assert_eq!(moved_selection(&entries, &visible, Some(1), false), Some(2));
+        assert_eq!(moved_selection(&entries, &[2, 1], Some(0), true), Some(2));
+        assert_eq!(moved_selection(&entries, &[2, 1], Some(2), false), Some(2));
     }
     #[::core::prelude::v1::test]
     fn duplicate_or_empty_entry_ids_cannot_emit_ambiguous_intents() {
@@ -1011,14 +1004,50 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn blank_query_is_ready_before_indexing_and_survives_stale_results(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (palette, cx) = cx.add_window_view(|window, cx| CommandPalette::new(window, cx));
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                let mut pane = entry("pane", "Beta", false);
+                pane.open_priority = 0;
+                let entries = vec![entry("first", "Alpha", false), pane, entry("last", "Gamma", false)];
+                palette.open(PaletteMode::Switch, entries, window, cx).unwrap();
+                assert!(!palette.search_pending);
+                assert_eq!(*palette.visible, vec![1, 0, 2]);
+                assert_eq!(palette.selected, Some(1));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                palette.query.update(cx, |input, cx| input.set_value("Alpha", window, cx));
+                palette.refilter(cx);
+                assert!(palette.search_pending && palette.visible.is_empty());
+                palette.query.update(cx, |input, cx| input.set_value(" ", window, cx));
+                palette.refilter(cx);
+                assert!(!palette.search_pending);
+                palette.selected = Some(2);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let palette = palette.read(cx);
+            assert_eq!(*palette.visible, vec![1, 0, 2]);
+            assert_eq!(palette.selected, Some(2));
+            assert!(palette.snippets.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
     fn browser_snapshots_are_scoped_to_opening_and_survive_catalog_refresh(
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_kit::init);
         let (palette, cx) = cx.add_window_view(|window, cx| CommandPalette::new(window, cx));
+        let catalog = vec![entry("browser", "Browser", false)];
         cx.update(|window, cx| {
             palette.update(cx, |palette, cx| {
-                let catalog = vec![entry("browser", "Browser", false)];
                 palette
                     .open(PaletteMode::Switch, catalog.clone(), window, cx)
                     .unwrap();
@@ -1027,12 +1056,16 @@ mod tests {
                 assert_eq!(palette.entries[0].search_text, "snapshotneedle");
                 palette.set_entries(catalog.clone(), cx).unwrap();
                 assert_eq!(palette.entries[0].search_text, "snapshotneedle");
-                assert_eq!(
-                    palette
-                        .search
-                        .ranked(&palette.entries, PaletteCategory::All, "snapshotneedle"),
-                    vec![0]
-                );
+                palette.query.update(cx, |input, cx| input.set_value("snapshotneedle", window, cx));
+                palette.refilter(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            palette.update(cx, |palette, cx| {
+                assert_eq!(*palette.visible, vec![0]);
+                assert!(palette.snippets["browser"].contains("snapshotneedle"));
+                let first = palette.generation();
                 palette
                     .open(PaletteMode::Switch, catalog.clone(), window, cx)
                     .unwrap();
@@ -1055,13 +1088,16 @@ mod tests {
                 assert!(palette.async_content.is_empty());
                 palette.set_entries(catalog, cx).unwrap();
                 assert!(palette.entries[0].search_text.is_empty());
-                assert!(
-                    palette
-                        .search
-                        .ranked(&palette.entries, PaletteCategory::All, "removedneedle")
-                        .is_empty()
-                );
+                palette.query.update(cx, |input, cx| input.set_value("removedneedle", window, cx));
+                palette.refilter(cx);
             });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let palette = palette.read(cx);
+            assert!(!palette.search_pending);
+            assert!(palette.visible.is_empty());
+            assert!(palette.snippets.is_empty());
         });
     }
 
@@ -1102,11 +1138,11 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             palette.update(cx, |palette, cx| {
-                assert_eq!(palette.visible, vec![1, 0]);
+                assert_eq!(*palette.visible, vec![1, 0]);
                 assert_eq!(palette.selected, Some(1));
                 // A background refresh still preserves an explicit lower-ranked selection.
                 palette.selected = Some(0);
-                palette.set_entries(palette.entries.clone(), cx).unwrap();
+                palette.set_entries(palette.entries.as_ref().clone(), cx).unwrap();
                 assert_eq!(palette.selected, Some(0));
             });
         });
