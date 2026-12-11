@@ -18,7 +18,7 @@ struct ContentView: View {
     @AppStorage("persistentPairingFlowVersion") private var pairingFlowVersion = 0
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var connectionRecovery = WebConnectionRecovery()
-    @State private var mode: ConnectionMode = .paired
+    @State private var mode: ConnectionMode = .chooser
     @State private var address = ""
     @State private var scannerPresented = false
     @State private var webView: WKWebView?
@@ -30,10 +30,10 @@ struct ContentView: View {
     @State private var pageError: String?
     @State private var editingAddress = false
     @State private var startingPage = true
-    @State private var offerPairing = false
+    @State private var pairingNewDesktop = false
 
     var body: some View {
-        Group {
+        ZStack {
             switch mode {
             case .chooser:
                 connectionChooser
@@ -60,26 +60,6 @@ struct ContentView: View {
                             StartupSplashView()
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .ignoresSafeArea()
-                                .overlay(alignment: .bottom) {
-                                    if offerPairing, case .paired = mode, let pairedURL {
-                                        Button("Pair a new desktop") {
-                                            let url = pairedURL.appending(queryItems: [URLQueryItem(name: "pair", value: "new")])
-                                            if webURL == url {
-                                                webView?.load(URLRequest(url: url))
-                                            } else {
-                                                webURL = url
-                                            }
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .padding(.bottom, 32)
-                                    }
-                                }
-                                .task(id: webURL) {
-                                    offerPairing = false
-                                    do { try await Task.sleep(for: .seconds(8)) }
-                                    catch { return }
-                                    offerPairing = true
-                                }
                         }
 
                         if let currentPageError = pageError {
@@ -106,20 +86,15 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
 
-                        // The live LAN page may be older than this iPhone build.
-                        // Keep its escape hatch until the Settings action is
-                        // published there; paired mode uses the bundled page.
-                        if case .lan = mode {
-                            Button { editingAddress = true } label: {
-                                Image(systemName: "rectangle.connected.to.line.below")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .padding(11)
-                                    .background(.regularMaterial, in: Circle())
-                            }
-                            .accessibilityLabel("Change connection")
-                            .padding(.top, 8)
-                            .padding(.trailing, 12)
+                        Button { editingAddress = true } label: {
+                            Image(systemName: "rectangle.connected.to.line.below")
+                                .font(.system(size: 16, weight: .semibold))
+                                .padding(11)
+                                .background(.regularMaterial, in: Circle())
                         }
+                        .accessibilityLabel("Change connection")
+                        .padding(.top, 8)
+                        .padding(.trailing, 12)
 
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
@@ -128,13 +103,10 @@ struct ContentView: View {
         }
         .background(Color(uiColor: StartupSplashView.background).ignoresSafeArea())
         .task {
-            // Migrate old manual-network launches to the bundled QR flow once.
-            // Retain the old address in Settings, and respect later explicit choices.
-            if pairingFlowVersion < 1 {
-                pairingFlowVersion = 1
-                savedMode = "paired"
-                mode = .paired
-            } else if savedMode == "lan", !savedLANAddress.isEmpty, let url = LANAddress.parse(savedLANAddress) {
+            // Present the native chooser on upgrade or first launch. Reopen it
+            // until the user explicitly chooses a connection.
+            guard pairingFlowVersion >= 2 else { return }
+            if savedMode == "lan", let url = LANAddress.parse(savedLANAddress) {
                 mode = .lan(url)
                 webURL = url
             } else {
@@ -168,7 +140,8 @@ struct ContentView: View {
                     Text("Your saved phone pairing reconnects through the Monitter relay wherever this phone has internet access. No network or IP address selection is needed.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Button("Use paired workspace") { usePairedMode() }
+                    Button("Pair a new desktop") { usePairedMode(fresh: true) }
+                    Button("Use saved pairing") { usePairedMode(fresh: false) }
                 }
                 Section("Advanced: local network workspace") {
                     TextField("http://192.168.1.20:18436", text: $address)
@@ -206,6 +179,7 @@ struct ContentView: View {
     private func connectToLAN() {
         guard let url = LANAddress.parse(address) else { return }
         savedLANAddress = url.absoluteString
+        pairingFlowVersion = 2
         savedMode = "lan"
         mode = .lan(url)
         webURL = url
@@ -215,15 +189,28 @@ struct ContentView: View {
         editingAddress = false
     }
 
-    private func usePairedMode() {
+    private func entryURL(_ url: URL) -> URL {
+        pairingNewDesktop ? url.appending(queryItems: [URLQueryItem(name: "pair", value: "new")]) : url
+    }
+
+    private func usePairedMode(fresh: Bool) {
+        pairingFlowVersion = 2
+        pairingNewDesktop = fresh
         savedMode = "paired"
         mode = .paired
         editingAddress = false
         startError = nil
         pairedError = nil
         pageError = nil
-        webURL = pairedURL
-        if pairedURL == nil { startServerIfNeeded() }
+        if let pairedURL {
+            let target = entryURL(pairedURL)
+            if webURL == target {
+                webView?.load(URLRequest(url: target))
+            }
+            webURL = target
+        } else {
+            startServerIfNeeded()
+        }
     }
 
     private func retryPairedMode() {
@@ -254,7 +241,7 @@ struct ContentView: View {
                 if case .paired = mode {
                     startError = nil
                     pairedError = nil
-                    webURL = url
+                    webURL = entryURL(url)
                 }
             }, onFailure: { message in
                 guard self.server === newServer else { return }
