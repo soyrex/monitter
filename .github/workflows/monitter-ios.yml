@@ -40,7 +40,7 @@ jobs:
           app=Payload/MonitterIOS.app
           test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = com.soyrex.monitter.ios
           test "$(plutil -extract DTPlatformName raw "$app/Info.plist")" = iphoneos
-          lipo -verify_arch arm64 "$app/MonitterIOS"
+          lipo "$app/MonitterIOS" -verify_arch arm64
           test -s "$app/Web/index.html"
           test -d "$app/LaunchScreen.storyboardc"
           test -s "$app/Assets.car"
