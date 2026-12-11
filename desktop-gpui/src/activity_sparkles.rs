@@ -175,6 +175,8 @@ pub(crate) struct ChatDecorationBounds {
     pub composer: PaintBounds,
     pub working_anchor: PaintBounds,
     pub chat_column: PaintBounds,
+    /// Live grab position for the secondary sidebar, only while engaged.
+    pub sidebar_resize: PaintBounds,
 }
 
 /// Retain one instance per visible running surface. Updating an equal config

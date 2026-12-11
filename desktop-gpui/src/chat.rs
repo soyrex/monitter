@@ -6759,6 +6759,8 @@ impl Render for ChatPane {
             );
         }
 
+        // A hidden, sliding or compact sidebar has no active resize indicator.
+        self.decoration_bounds.sidebar_resize.set(None);
         let pane_content = if self.watcher.enabled {
             self.render_watcher(palette, user_question_form.take(), window, cx)
         } else if self.compact_detail {
@@ -6826,7 +6828,7 @@ impl Render for ChatPane {
             }
             container.into_any_element()
         } else if let Some(rail) = rail {
-            let resize_appearance = gpui_kit::component::resizable::resize_handle_appearance();
+            let resize_bounds = self.decoration_bounds.sidebar_resize.clone();
             div()
                 .flex_1()
                 .min_h_0()
@@ -6837,18 +6839,16 @@ impl Render for ChatPane {
                         self.task_id()
                     )))
                     .with_state(&self.companion_resize)
-                    // The sliding detail frame owns its left divider. Keep the
-                    // split's grab band, but only paint its resize feedback
-                    // when the sidebar is settled and the handle is engaged.
-                    .with_handle_appearance(Rc::new(move |handle, window, cx| {
-                        if detail_progress >= 1.
-                            && handle.state() != gpui_kit::base::ResizeHandleState::Idle
-                        {
-                            resize_appearance(handle, window, cx)
-                        } else {
-                            // None would restore the base handle's fixed line.
-                            Some(div().size_full().into_any_element())
-                        }
+                    // This split starts below the header. Keep its hit area and
+                    // let the pane overlay paint the full-height indicator.
+                    .with_handle_appearance(Rc::new(move |handle, _, _| {
+                        let engaged = detail_progress >= 1.
+                            && handle.state() != gpui_kit::base::ResizeHandleState::Idle;
+                        let resize_bounds = resize_bounds.clone();
+                        Some(canvas(
+                            move |bounds, _, _| resize_bounds.set(engaged.then_some(bounds)),
+                            |_, _, _, _| (),
+                        ).size_full().into_any_element())
                     }))
                     .child(
                         resizable_panel().size_range(px(0.)..Pixels::MAX).child(

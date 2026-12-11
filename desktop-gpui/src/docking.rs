@@ -395,27 +395,32 @@ impl Panel for NativePanel {
         // to the retained tile and decide whether to draw it at paint time;
         // host activation/visibility can change while the tile is retained.
         let candidate = (focused || working || (cfg!(target_os = "linux") && pane_focused)) && !blocked;
-        if !candidate {
-            let pane_id = self.spec.id.clone();
-            return Some(canvas(|_, _, _| (), move |bounds, _, window, _| {
-                crate::pane_blur_regions::observe(&pane_id, bounds, window);
-            }).absolute().inset_0().into_any_element());
-        }
-        let appearance = appearance.filter(|_| candidate)?;
-        let (border_color, border_width) = appearance.active_border_stroke();
+        let sidebar_resize = self.spec.content.clone().downcast::<crate::chat::ChatPane>()
+            .ok().map(|chat| chat.read(cx).decoration_bounds.sidebar_resize.clone());
         let pane_id = self.spec.id.clone();
         let working_glow = self.working_glow.clone();
         let mut glow_color: Rgba = cx.theme().primary.into();
         if !working { glow_color.a = 0.; }
-        if appearance.tile_theme == NativeTileTheme::Tern {
-            return Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
-                crate::pane_blur_regions::observe(&pane_id, bounds, window);
-                if crate::preferences_modal::workspace_blocked(cx) { return; }
-                let focused = pane_focus_outline_visible(pane_focused, window);
-                if !focused && !working { return; }
-                let mut color = border_color;
-                if !focused { color.a = 0.; }
-                let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
+        Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
+            crate::pane_blur_regions::observe(&pane_id, bounds, window);
+            let Some(appearance) = appearance else { return };
+            let handle = sidebar_resize.as_ref().and_then(|slot| slot.get());
+            if (!candidate && handle.is_none()) || crate::preferences_modal::workspace_blocked(cx) {
+                return;
+            }
+            let (mut color, border_width) = appearance.active_border_stroke();
+            if let Some(handle) = handle {
+                let line = Bounds::new(
+                    point(handle.center().x - border_width / 2., bounds.top()),
+                    size(border_width, bounds.size.height),
+                );
+                window.paint_quad(fill(line.intersect(&bounds), color));
+            }
+            let focused = pane_focus_outline_visible(pane_focused, window);
+            if !candidate || (!focused && !working) { return; }
+            if !focused { color.a = 0.; }
+            let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
+            if appearance.tile_theme == NativeTileTheme::Tern {
                 let contour = crate::pane_appearance::rounded_contour(bounds, radius, border_width);
                 // Native and GPUI strokes must not stack their alpha.
                 if !crate::native_pane_highlight::paint(
@@ -433,16 +438,8 @@ impl Panel for NativePanel {
                     outline.border_widths = border_width.into();
                     window.paint_quad(outline);
                 }
-            }).absolute().inset_0().into_any_element());
-        }
-        Some(canvas(|_, _, _| (), move |bounds, _, window, cx| {
-            crate::pane_blur_regions::observe(&pane_id, bounds, window);
-            if crate::preferences_modal::workspace_blocked(cx) { return; }
-            let focused = pane_focus_outline_visible(pane_focused, window);
-            if !focused && !working { return; }
-            let mut color = border_color;
-            if !focused { color.a = 0.; }
-            let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
+                return;
+            }
             let contour = if radius > px(0.) {
                 crate::pane_appearance::rounded_contour(bounds, radius, border_width).to_vec()
             } else {
@@ -1080,8 +1077,6 @@ impl DockWorkspace {
             settings, palette,
         ));
         let appearance = next.expect("pane appearance constructed above");
-        let (color, width) = appearance.active_border_stroke();
-        self.skin.set_split_highlight(color.into(), width, cx);
         self.skin.set_tile_style(match appearance.tile_theme {
             NativeTileTheme::Monitter if !crate::pane_appearance::tile_is_rounded(appearance.tile_theme) => DockTileStyle::Contiguous,
             NativeTileTheme::Monitter => DockTileStyle::Rounded {
