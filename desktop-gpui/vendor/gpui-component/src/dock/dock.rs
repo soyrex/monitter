@@ -9,7 +9,7 @@ use gpui::{
     Stateful, Style, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_base::{
-    HandleEdge, ResizeHandleContext,
+    HandleEdge, ResizeHandleContext, ResizeHandleState,
     dock::{
         DockAreaRenderer, DockContext, DockEvent, DockPlacement, NodeId, PanelState, PanelView,
         TabGroupRenderer,
@@ -36,7 +36,7 @@ impl Render for ResizePanel {
     }
 }
 
-/// Rounded tiles keep the base grab band, but never paint a full-length rule.
+/// Default appearance for peripheral docks and unstyled or idle pane dividers.
 fn render_dock_resize_handle(
     style: DockTileStyle,
     handle: &ResizeHandleContext,
@@ -82,7 +82,24 @@ impl DockAreaRenderer for DockSkin {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        Some(render_dock_resize_handle(self.shared.tile_style(), handle, window, cx))
+        let style = self.shared.tile_style();
+        if let Some((color, width)) = self.shared.split_highlight.get()
+            && handle.state() != ResizeHandleState::Idle
+        {
+            // A tile owns half a gutter at each end. Center the stroke in the
+            // handle's content box without changing the draggable area.
+            let inset = match style {
+                DockTileStyle::Contiguous => gpui::px(0.),
+                DockTileStyle::Rounded { gutter, .. } => gutter / 2.,
+            };
+            let frame = div().size_full().flex_none().flex().items_center().justify_center();
+            let line = div().flex_none().bg(color);
+            return Some(match handle.axis() {
+                Axis::Horizontal => frame.py(inset).child(line.w(width).h_full()),
+                Axis::Vertical => frame.px(inset).child(line.h(width).w_full()),
+            }.into_any_element());
+        }
+        Some(render_dock_resize_handle(style, handle, window, cx))
     }
 
     fn split_frame(&self, node: NodeId, _: Axis, _: &mut Window, _: &mut App) -> Stateful<Div> {

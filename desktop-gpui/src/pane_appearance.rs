@@ -67,6 +67,13 @@ impl PaneAppearance {
         panel
     }
 
+    /// The pane outline and its resize indicator share one scaled stroke.
+    pub(crate) fn active_border_stroke(&self) -> (Rgba, Pixels) {
+        let mut color = rgb(self.resolved_active_border_color());
+        color.a = self.resolved_active_border_opacity();
+        (color, crate::design::ui_scaled_px(self.active_border_width))
+    }
+
     /// Color used by the active pane outline and its matching header divider.
     pub(crate) fn resolved_active_border_color(&self) -> u32 {
         // Omarchy supplies the exact window focus color. Its strength is

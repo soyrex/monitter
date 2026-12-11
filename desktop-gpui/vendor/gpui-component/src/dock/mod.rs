@@ -84,6 +84,7 @@ pub(crate) struct SkinShared {
     close_button_visible: Cell<bool>,
     tab_bar_style: Cell<TabBarStyle>,
     tile_style: Cell<DockTileStyle>,
+    split_highlight: Cell<Option<(Hsla, Pixels)>>,
     tab_bar_height: Cell<Pixels>,
     tab_padding_x: Cell<Pixels>,
     tab_max_width: Cell<Pixels>,
@@ -209,6 +210,7 @@ impl DockSkin {
                 close_button_visible: Cell::new(false),
                 tab_bar_style: Cell::new(TabBarStyle::Classic),
                 tile_style: Cell::new(DockTileStyle::Contiguous),
+                split_highlight: Cell::new(None),
                 tab_bar_height: Cell::new(px(32.)),
                 tab_padding_x: Cell::new(px(12.)),
                 tab_max_width: Cell::new(px(210.)),
@@ -225,6 +227,14 @@ impl DockSkin {
     /// Change presentation without rebuilding the retained dock tree.
     pub fn set_tile_style(&self, style: DockTileStyle, cx: &mut App) {
         if self.shared.tile_style.replace(style) != style {
+            self.shared.notify(cx);
+        }
+    }
+
+    /// Override the visible stroke of an engaged pane divider, keeping its grab band intact.
+    pub fn set_split_highlight(&self, color: Hsla, width: Pixels, cx: &mut App) {
+        let stroke = Some((color, width));
+        if self.shared.split_highlight.replace(stroke) != stroke {
             self.shared.notify(cx);
         }
     }

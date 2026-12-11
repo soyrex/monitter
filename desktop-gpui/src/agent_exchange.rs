@@ -168,7 +168,7 @@ pub(crate) fn render(
                     .compact()
                     .w_full()
                     .h(px(28.))
-                    .px(px(0.))
+                    .px(px(if incoming { 12. } else { 0. }))
                     .accessibility_label(format!(
                         "{} exchange details: {route}",
                         if expanded { "Hide" } else { "Show" }

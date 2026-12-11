@@ -402,7 +402,7 @@ impl Panel for NativePanel {
             }).absolute().inset_0().into_any_element());
         }
         let appearance = appearance.filter(|_| candidate)?;
-        let border_width = px(appearance.active_border_width);
+        let (border_color, border_width) = appearance.active_border_stroke();
         let pane_id = self.spec.id.clone();
         let working_glow = self.working_glow.clone();
         let mut glow_color: Rgba = cx.theme().primary.into();
@@ -413,8 +413,8 @@ impl Panel for NativePanel {
                 if crate::preferences_modal::workspace_blocked(cx) { return; }
                 let focused = pane_focus_outline_visible(pane_focused, window);
                 if !focused && !working { return; }
-                let mut color = rgb(appearance.resolved_active_border_color());
-                color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
+                let mut color = border_color;
+                if !focused { color.a = 0.; }
                 let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
                 let contour = crate::pane_appearance::rounded_contour(bounds, radius, border_width);
                 // Native and GPUI strokes must not stack their alpha.
@@ -440,8 +440,8 @@ impl Panel for NativePanel {
             if crate::preferences_modal::workspace_blocked(cx) { return; }
             let focused = pane_focus_outline_visible(pane_focused, window);
             if !focused && !working { return; }
-            let mut color = rgb(appearance.active_border_color);
-            color.a = if focused { appearance.resolved_active_border_opacity() } else { 0. };
+            let mut color = border_color;
+            if !focused { color.a = 0.; }
             let radius = crate::pane_appearance::tile_radius(appearance.tile_theme);
             let contour = if radius > px(0.) {
                 crate::pane_appearance::rounded_contour(bounds, radius, border_width).to_vec()
@@ -1080,6 +1080,8 @@ impl DockWorkspace {
             settings, palette,
         ));
         let appearance = next.expect("pane appearance constructed above");
+        let (color, width) = appearance.active_border_stroke();
+        self.skin.set_split_highlight(color.into(), width, cx);
         self.skin.set_tile_style(match appearance.tile_theme {
             NativeTileTheme::Monitter if !crate::pane_appearance::tile_is_rounded(appearance.tile_theme) => DockTileStyle::Contiguous,
             NativeTileTheme::Monitter => DockTileStyle::Rounded {
