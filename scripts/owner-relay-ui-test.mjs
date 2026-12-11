@@ -87,7 +87,12 @@ try {
         version: 1, appTheme: { light: 'monitter', dark: 'monitter', accent: null, contrast: 0 },
         surfaceTint: 3, terminalTheme: 'monitter',
       };
-      if (command === 'get_command_capabilities') return { protocolVersion: 1, commands: ['get_snapshot', 'get_usage_overview', 'list_codex_accounts', 'send_message', 'transcribe_voice_message', 'get_task_git_status', 'get_task_goal', 'list_terminals', 'get_task_model_settings', 'get_task_slash_commands'] };
+      if (command === 'get_command_capabilities') return { protocolVersion: 1, commands: ['get_snapshot', 'save_settings', 'invoke_ui_mutation', 'get_usage_overview', 'list_codex_accounts', 'send_message', 'transcribe_voice_message', 'get_task_git_status', 'get_task_goal', 'list_terminals', 'get_task_model_settings', 'get_task_slash_commands'] };
+      if (command === 'invoke_ui_mutation') {
+        assert.equal(args.command, 'save_settings');
+        snapshot.settings = args.args.settings;
+        return { accepted: true };
+      }
       if (command === 'get_snapshot' || command === 'send_message') return snapshot;
       if (command === 'list_codex_accounts' || command === 'list_terminals' || command === 'get_task_slash_commands') return [];
       if (command === 'get_usage_overview') return { generatedAt: Date.now(), capturedSince: null, subscriptions: [], providerTotals: [], recentRuns: [] };
@@ -178,6 +183,25 @@ try {
   assert.equal(controllerHandshakes, handshakesAtApproval, 'opening the workspace repeated the phone handshake');
   await expect(phone.locator('.app-shell')).not.toHaveAttribute('inert', '');
   assert.equal(limitedSnapshotCalls, 0, 'iOS owner bootstrap fell back to the limited controller after approval');
+  // A phone must only write a preference after user input, and the saved
+  // state must come back through the same authenticated workspace.
+  const openSettings = phone.getByRole('button', { name: 'Open Settings', exact: true });
+  await openSettings.click();
+  const theme = phone.getByRole('region', { name: 'Appearance mode', exact: true });
+  await expect(theme.getByRole('button', { name: 'dark', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  assert.equal(ownerCommands.includes('invoke_ui_mutation') || ownerCommands.includes('save_settings'), false,
+    'opening preferences wrote settings before any edit');
+  const light = theme.getByRole('button', { name: 'light', exact: true });
+  await light.click();
+  await expect(phone.locator('.settings-pane .save-state')).toHaveText('Saved');
+  await expect(light).toHaveAttribute('aria-pressed', 'true');
+  assert.deepEqual(snapshot.settings, { theme: 'light', accent: '#00A8F0' });
+  assert.equal(ownerCommands.filter(command => command === 'invoke_ui_mutation').length, 1);
+  assert.equal(ownerCommands.includes('save_settings'), false, 'the edit was replayed as a legacy mutation');
+  assert.ok(ownerCommands.lastIndexOf('get_snapshot') > ownerCommands.indexOf('invoke_ui_mutation'),
+    'the phone did not read back the saved settings');
+  await phone.getByRole('button', { name: 'Open chats menu', exact: true }).click();
+  console.log('Owner settings saved once and read back after a fresh phone pairing.');
   // Awaiting controller approval is also a normal, transient part of every
   // remembered encrypted handshake. Exercise the actual trust boundary,
   // including revoked trust that must remain available for manual approval.
