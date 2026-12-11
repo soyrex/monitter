@@ -4,7 +4,7 @@ export type ComposerContextUsage =
   | { status: 'available'; used: number; size: number; usedPercent: number; model: string | null }
   | { status: 'unavailable'; reason: string };
 
-const contextCleared = (message: Message) =>
+export const contextCleared = (message: Message) =>
   message.role === 'system'
   && message.text === 'Context Cleared'
   && !message.senderAgentId

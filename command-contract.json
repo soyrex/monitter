@@ -519,6 +519,13 @@
           "rustType": "Option<String>",
           "tsType": "UsageRefreshPolicy",
           "optional": true
+        },
+        {
+          "name": "footerTaskId",
+          "rustName": "footer_task_id",
+          "rustType": "Option<String>",
+          "tsType": "string | null",
+          "optional": true
         }
       ],
       "resultRustType": "UsageOverview",

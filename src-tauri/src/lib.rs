@@ -2360,8 +2360,9 @@ impl Service {
                         .map_err(|_| "Invalid limit.")?,
                 )?,
             ),
-            "get_usage_overview" => value(self.usage_overview(
+            "get_usage_overview" => value(self.owner_usage_overview(
                 args.get("policy").and_then(serde_json::Value::as_str),
+                args.get("footerTaskId").and_then(serde_json::Value::as_str),
             )?),
             "list_codex_accounts" => value(self.list_codex_accounts()?),
             "save_host" => {
@@ -5384,7 +5385,19 @@ impl Service {
         })
     }
 
-    #[cfg(feature = "experimental-gpui")]
+    // Only the owner composer asks for a session meter. Never run account
+    // probes as a side effect of a footer read.
+    fn owner_usage_overview(
+        &self,
+        policy: Option<&str>,
+        footer_task_id: Option<&str>,
+    ) -> Result<UsageOverview, String> {
+        let Some(id) = footer_task_id else { return self.usage_overview(policy) };
+        let mut overview = self.usage_overview(Some("cache-only"))?;
+        overview.session_cost = Some(self.footer_session_cost(id).unwrap_or(serde_json::Value::Null));
+        Ok(overview)
+    }
+
     fn footer_session_cost(&self, task_id: &str) -> Option<serde_json::Value> {
         let (task, local, clear) = {
             let data = self.data.lock().ok()?;
@@ -10531,7 +10544,12 @@ mod tests {
             Ok(())
         }).unwrap();
         let refresh = service.quota_refresh_lock.lock().unwrap();
-        assert!(service.usage_overview(Some("cache-only")).is_ok());
+        let ordinary = service.lan_invoke("get_usage_overview", serde_json::json!({"policy":"cache-only"})).unwrap();
+        assert!(ordinary.get("sessionCost").is_none());
+        let footer = service.lan_invoke("get_usage_overview", serde_json::json!({
+            "footerTaskId": "missing", "policy": "refresh"
+        })).unwrap();
+        assert_eq!(footer.get("sessionCost"), Some(&serde_json::Value::Null));
         drop(refresh);
         let writer = service.state_writes.lock().unwrap();
         assert!(service.task_events(&task.id, None, None).is_ok());

@@ -39,7 +39,12 @@ export interface RunUsageAggregate {
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning: number; total: number };
   costUsd: number | null; durationMs: number | null;
 }
+export interface SessionMeter {
+  taskId: string; nativeSessionId: string | null; clearedAt: number | null;
+  usd: number; source: string; totalTokens?: number | null;
+}
 export interface UsageOverview {
+  sessionCost?: SessionMeter | null;
   generatedAt: number; capturedSince: number | null; subscriptions: SubscriptionUsageSource[];
   providerTotals: RunUsageAggregate[]; recentRuns: RunUsageSummary[];
 }
@@ -335,7 +340,7 @@ export interface SendAccepted { accepted: true; }
 /** Full diagnostic activity is deliberately loaded only when its pane is opened. */
 export interface TaskEventsPage { events: RunEvent[]; nextBefore: number | null; }
 export interface ProcessMetricsProcess { pid: number; parentPid: number; name: string; commandLine: string; startedAt: number; cpuTimeMs: number; residentMemoryBytes: number; chatTitle?: string; }
-export interface ProcessMetricsSample { cpuTimeMs: number; residentMemoryBytes: number; sampledAt: number; rootPid: number; processes: ProcessMetricsProcess[]; }
+export interface ProcessMetricsSample { logicalCpuCount?: number; cpuTimeMs: number; residentMemoryBytes: number; sampledAt: number; rootPid: number; processes: ProcessMetricsProcess[]; }
 export interface SystemFontFamily { family: string; monospace: boolean; }
 export interface EventDetailChunk { chunk: string; nextOffset: number | null; totalBytes: number; }
 /** A local Markdown document explicitly scoped to one local task folder. */

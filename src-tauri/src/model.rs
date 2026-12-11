@@ -1164,6 +1164,8 @@ pub struct SubscriptionUsageSource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageOverview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost: Option<serde_json::Value>,
     pub generated_at: i64,
     pub captured_since: Option<i64>,
     pub subscriptions: Vec<SubscriptionUsageSource>,

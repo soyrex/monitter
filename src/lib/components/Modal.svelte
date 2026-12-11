@@ -8,6 +8,8 @@
     open = false,
     wide = false,
     globalLayer = false,
+    headerActions,
+    fixedBody = false,
     onclose,
     children,
   }: {
@@ -15,6 +17,8 @@
     open?: boolean;
     wide?: boolean;
     globalLayer?: boolean;
+    headerActions?: import("svelte").Snippet;
+    fixedBody?: boolean;
     onclose: () => void;
     children: import("svelte").Snippet;
   } = $props();
@@ -169,6 +173,7 @@
 {#if visible}
   <div
     class="backdrop"
+    class:fixedBody
     class:closing
     use:escapeScrollContainers={globalLayer}
     role="presentation"
@@ -187,6 +192,7 @@
     >
       <header>
         <h2>{title}</h2>
+        {@render headerActions?.()}
         <button class="icon" aria-label="Close" onclick={requestClose}
           ><X size={18} /></button
         >
@@ -273,5 +279,36 @@
     .modal {
       max-height: calc(100dvh - max(24px, calc(env(safe-area-inset-top) + env(safe-area-inset-bottom))));
     }
+  }
+  /* Top-layer popovers inherit the shell zoom but dvw/dvh still refer
+     to the unscaled viewport. Also follow the keyboard on mobile Safari. */
+  .backdrop.fixedBody {
+    top:var(--scaled-mobile-viewport-top,0px);
+    width:calc(100dvw * var(--browser-interface-scale-inverse,1));
+    height:var(--scaled-mobile-viewport-height,calc(100dvh * var(--browser-interface-scale-inverse,1)));
+    grid-template: minmax(0,1fr) / minmax(0,1fr);
+    padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
+  .fixedBody .modal {
+    container: resource / size;
+    box-sizing: border-box;
+    display: grid;
+    grid-template: auto minmax(0,1fr) / minmax(0,1fr);
+    width: min(760px,100%);
+    height: min(594px,100%);
+    max-height: 100%;
+    overflow: hidden;
+  }
+  .fixedBody header { gap:8px; padding: 9px 14px 9px 20px; }
+  .fixedBody h2 { margin-right:auto; }
+  .fixedBody .icon { color:var(--muted); background:transparent; border:none; cursor:pointer; border-radius:7px; }
+  .fixedBody .icon:hover { background:var(--soft); }
+  .fixedBody .body { padding:0; min-height:0; }
+  @media (max-width: 600px), (pointer:coarse) {
+    .fixedBody header { padding:4px 4px 4px 12px; gap:4px; }
+    .fixedBody .icon { width:44px; height:44px; flex:none; }
+  }
+  @container resource (max-width:300px) {
+    .fixedBody h2 { font-size:14px; }
   }
 </style>

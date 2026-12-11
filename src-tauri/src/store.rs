@@ -441,6 +441,7 @@ fn aggregate_usage(samples: Vec<RunUsageSample>, captured_since: Option<i64>) ->
         }
     }
     UsageOverview {
+        session_cost: None,
         generated_at: now(),
         captured_since,
         subscriptions: vec![],

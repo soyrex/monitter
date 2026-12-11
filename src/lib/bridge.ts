@@ -85,7 +85,7 @@ export interface MonitterBridge {
   recordJevRoute(taskId: string, traceId: string): Promise<void>;
   planJevCommand(query: string, candidates: JevCommandCandidate[]): Promise<JevCommandPlan>;
   getTaskEvents(taskId: string, before?: number, limit?: number): Promise<TaskEventsPage>;
-  getUsageOverview(policy?: UsageRefreshPolicy): Promise<UsageOverview>;
+  getUsageOverview(policy?: UsageRefreshPolicy, footerTaskId?: string): Promise<UsageOverview>;
   listCodexAccounts(): Promise<CodexAccount[]>;
   getProcessMetrics(): Promise<ProcessMetricsSample>;
   listSystemFonts(): Promise<SystemFontFamily[]>;
@@ -228,6 +228,11 @@ const snapshotMutationCommands = new Set<string>([
   'stop_channel_agent_conversation', 'save_settings', 'save_channel',
   'set_channel_membership', 'set_task_model_settings', 'set_task_sandbox',
 ]);
+
+function usageArgs(policy?: UsageRefreshPolicy, footerTaskId?: string) {
+  if (footerTaskId) return { policy: 'cache-only' as const, footerTaskId };
+  return policy === undefined ? {} : { policy };
+}
 
 async function invoke<C extends CommandName>(
   command: C,
@@ -580,7 +585,7 @@ const nativeBridge: MonitterBridge = {
   recordJevRoute: (taskId, traceId) => isLanBrowser() ? desktopOnly() : invoke('record_jev_route', { taskId, traceId }),
   planJevCommand: (query, candidates) => isLanBrowser() ? desktopOnly() : invoke('plan_jev_command', { query, candidates }),
   getTaskEvents: (taskId, before, limit) => invoke('get_task_events', { taskId, ...(before === undefined ? {} : { before }), ...(limit === undefined ? {} : { limit }) }),
-  getUsageOverview: (policy) => invoke('get_usage_overview', policy === undefined ? {} : { policy }),
+  getUsageOverview: (policy, footerTaskId) => invoke('get_usage_overview', usageArgs(policy, footerTaskId)),
   listCodexAccounts: () => invoke('list_codex_accounts'),
   getProcessMetrics: () => invoke('get_process_metrics'),
   listSystemFonts: () => isLanBrowser() ? Promise.resolve([]) : invoke('list_system_fonts'),
@@ -889,7 +894,7 @@ export function getBridge(): MonitterBridge {
         return page;
       } } : {}),
       getTaskEvents: (taskId, before, limit) => test.invoke('get_task_events', { taskId, ...(before === undefined ? {} : { before }), ...(limit === undefined ? {} : { limit }) }) as Promise<TaskEventsPage>,
-      getUsageOverview: (policy) => test.invoke('get_usage_overview', policy === undefined ? {} : { policy }) as Promise<UsageOverview>,
+      getUsageOverview: (policy, footerTaskId) => test.invoke('get_usage_overview', usageArgs(policy, footerTaskId)) as Promise<UsageOverview>,
       planJevRoute: (agentId, prompt) => test.invoke('plan_jev_route', { agentId, prompt }) as Promise<JevRoutePlan>,
       recordJevRoute: (taskId, traceId) => test.invoke('record_jev_route', { taskId, traceId }) as Promise<void>,
       planJevCommand: (query, candidates) => test.invoke('plan_jev_command', { query, candidates }) as Promise<JevCommandPlan>,

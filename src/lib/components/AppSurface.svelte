@@ -180,6 +180,8 @@
   import ProviderIcon from '$lib/components/ProviderIcon.svelte';
   import SlashCommandPalette, { type SlashPaletteItem } from '$lib/components/SlashCommandPalette.svelte';
   import { usageRingMap } from '$lib/usage-ring-data';
+  import SessionCost from '$lib/components/SessionCost.svelte';
+  import { contextCleared } from '$lib/context-usage-data';
   import ContextUsageBar from '$lib/components/ContextUsageBar.svelte';
   import { composerContextUsage } from '$lib/context-usage-data';
   import ApprovalDock from "$lib/components/ApprovalDock.svelte";
@@ -5892,6 +5894,8 @@
             </div>
             <div class="composer-footer">
               <div class="composer-left">{@render voiceStatus()}<AccessPicker provider={selectedTask.provider} sandbox={selectedTask.sandbox} disabled={busy||(selectedTask.status==='running' && selectedTask.provider!=='codex')} appliesNextTurn={selectedTask.status==='running' && selectedTask.provider==='codex'} onchange={changeSandbox}/></div>
+              <SessionCost task={selectedTask} clearedAt={messages.findLast(contextCleared)?.createdAt ?? null}
+                read={id => bridge.getUsageOverview('cache-only', id)}/>
               <div class="composer-right">
                 <ModelPicker target={{taskId:selectedTask.id,codexHome:selectedTask.provider==='codex'?selectedTask.codexHome??null:null}} settings={selectedTask.modelSettings??null} fallbackModel={selectedTask.model} disabled={busy||(selectedTask.status==='running' && selectedTask.provider!=='codex')} appliesNextTurn={selectedTask.status==='running' && selectedTask.provider==='codex'} jevMode={!selectedAgent?.jevRouting || selectedAgent.jevRouting === 'inherit' ? snapshot?.settings.systemOneRouting ?? 'off' : selectedAgent.jevRouting} onchange={changeModel}/>
               </div>
@@ -8454,6 +8458,7 @@
   }
   .composer-footer {
     display: flex;
+    flex-wrap: wrap;
     flex-shrink: 0;
     align-items: center;
     justify-content: space-between;

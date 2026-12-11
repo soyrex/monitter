@@ -1,11 +1,19 @@
 use serde::Serialize;
 
+// Count logical CPUs on the sampling host, never on a remote display.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn logical_cpu_count() -> usize {
+    let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if count > 0 { count as usize } else { std::thread::available_parallelism().map_or(1, usize::from) }
+}
+
 #[cfg(target_os = "macos")]
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessMetricsSample {
+    pub logical_cpu_count: usize,
     pub cpu_time_ms: u64,
     pub resident_memory_bytes: u64,
     pub sampled_at: i64,
@@ -269,6 +277,7 @@ pub fn sample() -> Result<ProcessMetricsSample, String> {
     }
 
     Ok(ProcessMetricsSample {
+        logical_cpu_count: logical_cpu_count(),
         cpu_time_ms: cpu_time_ns / 1_000_000,
         resident_memory_bytes,
         sampled_at: crate::model::now(),
@@ -429,6 +438,7 @@ pub fn sample() -> Result<ProcessMetricsSample, String> {
         chat_title: None,
     }).collect();
     Ok(ProcessMetricsSample {
+        logical_cpu_count: logical_cpu_count(),
         cpu_time_ms,
         resident_memory_bytes: processes.iter().fold(0_u64, |sum, p| sum.saturating_add(p.resident_memory_bytes)),
         sampled_at: crate::model::now(), root_pid: root, processes,
@@ -442,6 +452,7 @@ mod tests {
     fn samples_the_process_tree() {
         let sample = super::sample().expect("process metrics should be readable");
         assert!(sample.sampled_at > 0);
+        assert!(sample.logical_cpu_count > 0);
         assert!(sample.resident_memory_bytes > 0);
         assert_eq!(sample.processes[0].pid, sample.root_pid);
     }

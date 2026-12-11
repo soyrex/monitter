@@ -87,6 +87,7 @@ export interface CommandArgs {
   };
   "get_usage_overview": {
   policy?: UsageRefreshPolicy;
+  footerTaskId?: string | null;
   };
   "list_codex_accounts": {  };
   "get_task_event_detail": {

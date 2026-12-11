@@ -394,7 +394,8 @@ reconnection and a new authoritative snapshot.
   at most 100 events and 128 KiB of detail. Appending newer records preserves older
   cursors. The native pane's Events tab loads these pages while visible, refreshes
   its head every second, and exposes older pages on demand.
-- `get_process_metrics {}` -> `{ cpuTimeMs, residentMemoryBytes, sampledAt, rootPid, processes[] }`.
+- `get_process_metrics {}` -> `{ cpuTimeMs, logicalCpuCount, residentMemoryBytes, sampledAt, rootPid, processes[] }`.
+  Divide the interval CPU time by elapsed time and the host’s logicalCpuCount to display the share of available CPU. Older hosts omit the count and use a one-core scale.
   Read-only native/LAN sample of the Monitter process tree, including live CLI/ACP harnesses and
   their descendants. CPU time is cumulative, including reaped child CPU, so clients can calculate
   interval usage without shared sampling state; resident memory is the current sum for live
@@ -441,8 +442,8 @@ reconnection and a new authoritative snapshot.
   task-folder containment rules as `read_markdown_file`, accepting `.pdf`, `.html`, and `.htm`
   regular files up to 24 MiB (and rejecting encoded payloads over 30 MiB on LAN/relay to stay under
   the 32 MiB relay ceiling).
-- `get_usage_overview { policy?: "cache-only" | "if-stale" | "refresh" }` -> `UsageOverview`.
-  The native desktop footer may request `footerTaskId` with cache-only policy. Its private response adds `sessionCost` (task/native session ID, last clear timestamp, USD, source and nullable `totalTokens`), or null when unavailable. No shared-view permission or account probe is added. The figure is session-scoped, not an invoice; clearing does not erase historical usage.
+- `get_usage_overview { policy?: "cache-only" | "if-stale" | "refresh", footerTaskId?: string }` -> `UsageOverview`.
+  The native and owner web/mobile composers may request `footerTaskId`, which forces cache-only policy. Its private response adds `sessionCost` (task/native session ID, last clear timestamp, USD, source and nullable `totalTokens`), or null when unavailable. No shared-view permission or account probe is added. The figure is session-scoped, not an invoice; clearing does not erase historical usage.
   Owner desktop/LAN only. It combines the durable, locally observed per-run usage ledger with
   cached subscription allowance sources. A refresh may perform bounded, read-only local CLI
   probes, never sends a model prompt, changes authentication, or exposes account identifiers.

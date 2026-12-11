@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { cpuPercentBetween, sameHost } from '$lib/process-metrics';
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import { onMount } from 'svelte';
   import { getBridge } from '$lib/bridge';
@@ -99,14 +100,14 @@
         rootPid: sample.rootPid ?? 0,
         processes: sample.processes ?? [],
       };
-      if (previousMetrics) {
-        const elapsed = next.sampledAt - previousMetrics.sampledAt;
-        const cpuElapsed = next.cpuTimeMs - previousMetrics.cpuTimeMs;
-        if (elapsed > 0 && cpuElapsed >= 0) {
-          cpuPercent = Math.max(0, cpuElapsed / elapsed * 100);
-          cpuHistory = append(cpuHistory, cpuPercent);
-        }
+      if (previousMetrics && !sameHost(next, previousMetrics)) {
+        previousMetrics = null;
+        metricSamples = [];
+        cpuHistory = [];
+        memoryHistory = [];
       }
+      cpuPercent = previousMetrics ? cpuPercentBetween(next, previousMetrics) : null;
+      if (cpuPercent !== null) cpuHistory = append(cpuHistory, cpuPercent);
       previousMetrics = next;
       metrics = next;
       metricSamples = [...metricSamples, next].slice(-90);
@@ -188,7 +189,7 @@
               <line x1="1" y1={sparkHeight - 1} x2={sparkWidth - 1} y2={sparkHeight - 1} />
               {#if cpuPoints}<polyline points={cpuPoints} />{/if}
             </svg>
-            <span>CPU</span><strong>{compact ? compactCpuText : cpuText}</strong>
+            <span title={metrics?.logicalCpuCount ? 'All host CPUs' : '100% = one logical core'}>CPU</span><strong>{compact ? compactCpuText : cpuText}</strong>
           </span>
           <span class="metric-row" class:level-low={memoryLevel==='low'} class:level-medium={memoryLevel==='medium'} class:level-high={memoryLevel==='high'} class:level-critical={memoryLevel==='critical'} title={`Monitter RAM: ${memoryText}`}>
             <svg class="sparkline" viewBox={`0 0 ${sparkWidth} ${sparkHeight}`} preserveAspectRatio="none" aria-hidden="true">

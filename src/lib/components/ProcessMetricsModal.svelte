@@ -1,12 +1,13 @@
 <script lang="ts">
-  import Bot from "@lucide/svelte/icons/bot";
-  import Code from "@lucide/svelte/icons/code";
-  import Monitor from "@lucide/svelte/icons/monitor";
-  import Network from "@lucide/svelte/icons/network";
-  import Terminal from "@lucide/svelte/icons/terminal";
-  import Wrench from "@lucide/svelte/icons/wrench";
+  import Pause from '@lucide/svelte/icons/pause';
+  import Play from '@lucide/svelte/icons/play';
+  import Search from '@lucide/svelte/icons/search';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Monitor from '@lucide/svelte/icons/monitor';
+  import Bot from '@lucide/svelte/icons/bot';
   import Modal from './Modal.svelte';
-  import type { ProcessMetricsProcess, ProcessMetricsSample } from '$lib/types';
+  import { report, type Row, type Group } from '$lib/process-metrics';
+  import type { ProcessMetricsSample } from '$lib/types';
 
   let { open = false, samples = [], error = '', onclose }: {
     open?: boolean;
@@ -15,245 +16,266 @@
     onclose: () => void;
   } = $props();
 
-  const chartWidth = 640;
-  const chartHeight = 112;
-  const latest = $derived(samples.at(-1) ?? null);
-  const previous = $derived(samples.at(-2) ?? null);
-  let expandedTrees = $state<Record<string, boolean>>({});
-  const processKey = (process: ProcessMetricsProcess) => `${process.pid}:${process.startedAt}`;
-  const processCommand = (process: ProcessMetricsProcess) => process.commandLine?.trim() || process.name || 'Process';
-  type MetricRow = { process: ProcessMetricsProcess; depth: number; cpu: number | null; inclusiveCpu: number | null; inclusiveMemoryBytes: number };
-  type AgentTree = { id: string; label: string; root: MetricRow; children: MetricRow[] };
-  function processIcon(process: ProcessMetricsProcess) {
-    if (process.pid === latest?.rootPid) return Monitor;
-    const name = process.name.toLowerCase();
-    if (/codex|claude|opencode|open-code|hermes|acp|agent|minimax|mmx/.test(name)) return Bot;
-    if (/node|npm|npx|bun|deno|python|ruby|perl|java/.test(name)) return Code;
-    if (/ssh|sshd|tunnel|relay|websocket/.test(name)) return Network;
-    if (/zsh|bash|fish|shell|terminal|(^|\/)sh$/.test(name)) return Terminal;
-    return Wrench;
-  }
-  const formatMemory = (bytes: number) => {
-    const mib = bytes / (1024 * 1024);
-    return mib >= 1024 ? `${(mib / 1024).toFixed(2)} GB` : `${Math.round(mib)} MB`;
-  };
-  const memoryLevel = (bytes: number) => bytes > 500 * 1024 * 1024 ? 'critical' : bytes > 250 * 1024 * 1024 ? 'warning' : 'normal';
-  const formatCpu = (value: number | null) => value === null ? '···' : `${value.toFixed(value >= 100 ? 0 : 1)}%`;
-  function cpuDelta(current: ProcessMetricsSample, before: ProcessMetricsSample) {
-    const elapsed = current.sampledAt - before.sampledAt;
-    const cpu = current.cpuTimeMs - before.cpuTimeMs;
-    return elapsed > 0 && cpu >= 0 ? cpu / elapsed * 100 : null;
-  }
-  function processCpu(current: ProcessMetricsSample, before: ProcessMetricsSample, process: ProcessMetricsProcess) {
-    const prior = before.processes.find(item => processKey(item) === processKey(process));
-    const elapsed = current.sampledAt - before.sampledAt;
-    const cpu = prior ? process.cpuTimeMs - prior.cpuTimeMs : -1;
-    return elapsed > 0 && cpu >= 0 ? cpu / elapsed * 100 : null;
-  }
-  const totalCpu = $derived(latest && previous ? cpuDelta(latest, previous) : null);
-  const cpuHistory = $derived(samples.slice(1).flatMap((sample, index) => {
-    const value = cpuDelta(sample, samples[index]);
-    return value === null ? [] : [value];
-  }));
-  const memoryHistory = $derived(samples.map(sample => sample.residentMemoryBytes / (1024 * 1024)));
-  const cpuCeiling = $derived(Math.max(100, ...cpuHistory) * 1.08);
-  const memoryCeiling = $derived(Math.max(128, ...memoryHistory) * 1.08);
-  function chartPoints(values: number[], ceiling: number, width = chartWidth, height = chartHeight) {
-    if (!values.length) return '';
-    const xRange = width - 4, yRange = height - 6, divisor = Math.max(1, values.length - 1);
-    return values.map((value, index) => {
-      const x = 2 + index / divisor * xRange;
-      const y = 3 + (1 - Math.min(Math.max(value, 0), ceiling) / ceiling) * yRange;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    }).join(' ');
-  }
-  const cpuPoints = $derived(chartPoints(cpuHistory, cpuCeiling));
-  const memoryPoints = $derived(chartPoints(memoryHistory, memoryCeiling));
-  const historyLabel = $derived(samples.length < 2 ? 'Collecting history…' : `${Math.max(0, Math.round((samples.at(-1)!.sampledAt - samples[0].sampledAt) / 1000))}s history`);
+  let frozen = $state.raw<ProcessMetricsSample[] | null>(null);
+  let expanded = $state<Record<string, boolean>>({});
+  let search = $state('');
+  let grouped = $state(true);
+  let order = $state<'cpu' | 'memory'>('cpu');
+  let descending = $state(true);
+  const data = $derived(open ? report(frozen ?? samples) : null);
+  const query = $derived(search.trim().toLowerCase());
+  const flat = $derived(!grouped || !!query);
+  const scale = $derived(data?.latest.logicalCpuCount);
+  const stamp = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-  const processTree = $derived.by(() => {
-    if (!latest) return { root: null as MetricRow | null, agents: [] as AgentTree[], other: [] as MetricRow[] };
-    const previousByKey = new Map(previous?.processes.map(process => [processKey(process), process]) ?? []);
-    const children = new Map<number, ProcessMetricsProcess[]>();
-    for (const process of latest.processes) {
-      const siblings = children.get(process.parentPid) ?? [];
-      siblings.push(process);
-      children.set(process.parentPid, siblings);
-    }
-    const cpu = (process: ProcessMetricsProcess) => {
-      const prior = previousByKey.get(processKey(process));
-      const elapsed = latest.sampledAt - (previous?.sampledAt ?? latest.sampledAt);
-      return prior && elapsed > 0 ? Math.max(0, process.cpuTimeMs - prior.cpuTimeMs) / elapsed * 100 : null;
-    };
-    const inclusive = new Map<number, { cpu: number | null; memoryBytes: number }>();
-    const visiting = new Set<number>();
-    const subtreeUsage = (process: ProcessMetricsProcess): { cpu: number | null; memoryBytes: number } => {
-      const cached = inclusive.get(process.pid);
-      if (cached) return cached;
-      if (visiting.has(process.pid)) return { cpu: null, memoryBytes: 0 };
-      visiting.add(process.pid);
-      let totalCpu = cpu(process);
-      let memoryBytes = process.residentMemoryBytes;
-      for (const child of children.get(process.pid) ?? []) {
-        if (child.pid === process.pid) continue;
-        const usage = subtreeUsage(child);
-        if (usage.cpu !== null) totalCpu = (totalCpu ?? 0) + usage.cpu;
-        memoryBytes += usage.memoryBytes;
-      }
-      visiting.delete(process.pid);
-      const usage = { cpu: totalCpu, memoryBytes };
-      inclusive.set(process.pid, usage);
-      return usage;
-    };
-    const row = (process: ProcessMetricsProcess, depth: number): MetricRow => {
-      const usage = subtreeUsage(process);
-      return { process, depth, cpu: cpu(process), inclusiveCpu: usage.cpu, inclusiveMemoryBytes: usage.memoryBytes };
-    };
-    const processByPid = new Map(latest.processes.map(process => [process.pid, process]));
-    const agentLabel = (process: ProcessMetricsProcess) => {
-      const name = process.name.toLowerCase();
-      if (/mona|mona-acp/.test(name)) return 'Mona';
-      if (/codex/.test(name)) return 'Codex';
-      if (/claude/.test(name)) return 'Claude';
-      if (/opencode|open-code/.test(name)) return 'OpenCode';
-      if (/hermes/.test(name)) return 'Hermes';
-      if (/minimax|mmx/.test(name)) return 'MiniMax';
-      return null;
-    };
-    const candidates = latest.processes.filter(process => process.pid !== latest.rootPid && agentLabel(process));
-    const candidatePids = new Set(candidates.map(process => process.pid));
-    const hasAgentAncestor = (process: ProcessMetricsProcess) => {
-      let parent = processByPid.get(process.parentPid);
-      while (parent) {
-        if (candidatePids.has(parent.pid)) return true;
-        parent = processByPid.get(parent.parentPid);
-      }
-      return false;
-    };
-    const roots = candidates.filter(process => !hasAgentAncestor(process));
-    const descendants = (root: ProcessMetricsProcess) => {
-      const output: MetricRow[] = [];
-      const visited = new Set<number>([root.pid]);
-      const visit = (process: ProcessMetricsProcess, depth: number) => {
-        if (visited.has(process.pid)) return;
-        visited.add(process.pid);
-        output.push(row(process, depth));
-        for (const child of (children.get(process.pid) ?? []).toSorted((a, b) => (cpu(b) ?? -1) - (cpu(a) ?? -1))) visit(child, depth + 1);
-      };
-      for (const child of (children.get(root.pid) ?? []).toSorted((a, b) => (cpu(b) ?? -1) - (cpu(a) ?? -1))) visit(child, 1);
-      return output;
-    };
-    const assigned = new Set<number>([latest.rootPid]);
-    const agents = roots.map(root => {
-      const children = descendants(root);
-      assigned.add(root.pid);
-      children.forEach(row => assigned.add(row.process.pid));
-      return { id: `${agentLabel(root)}:${processKey(root)}`, label: agentLabel(root)!, root: row(root, 0), children };
-    }).sort((a, b) => (b.root.cpu ?? -1) - (a.root.cpu ?? -1));
-    const root = latest.processes.find(process => process.pid === latest.rootPid);
-    const other: MetricRow[] = [];
-    const visited = new Set<number>(assigned);
-    const visitOther = (process: ProcessMetricsProcess, depth: number) => {
-      if (visited.has(process.pid)) return;
-      visited.add(process.pid);
-      other.push(row(process, depth));
-      for (const child of (children.get(process.pid) ?? []).toSorted((a, b) => (cpu(b) ?? -1) - (cpu(a) ?? -1))) visitOther(child, depth + 1);
-    };
-    for (const process of latest.processes.filter(process => process.pid !== latest.rootPid && !assigned.has(process.pid) && process.parentPid === latest.rootPid)) visitOther(process, 1);
-    return { root: root ? row(root, 0) : null, agents, other };
+  function close() {
+    frozen = null;
+    search = '';
+    expanded = {};
+    onclose();
+  }
+  function sort(by: typeof order) {
+    descending = order !== by || !descending;
+    order = by;
+  }
+  function compare(a: number | null, b: number | null) {
+    if (a === null || b === null) return Number(a === null) - Number(b === null);
+    return descending ? b - a : a - b;
+  }
+  const sorted = $derived.by(() => {
+    if (!data) return [];
+    const value = (row: Row) => order === 'cpu' ? row.cpu : row.process.residentMemoryBytes;
+    const byValue = (a: Row, b: Row) => compare(value(a), value(b));
+    const single = (row: Row) => ({ row, group: null as Group | null });
+    if (flat) return data.rows.filter(({process: p, label}) =>
+      [label, p.name, p.chatTitle, String(p.pid)].some(v => v?.toLowerCase().includes(query))
+    ).sort(byValue).map(single);
+    const groups = [...data.groups].sort((a,b) => compare(a[order], b[order]));
+    if (data.main) groups.unshift(data.main);
+    return groups.flatMap(group => [
+      { row: group.head, group },
+      ...(expanded[group.head.id] ? [...group.members].sort(byValue).map(single) : []),
+    ]);
   });
 
-  function processHistory(process: ProcessMetricsProcess) {
-    const values: number[] = [];
-    for (let index = 1; index < samples.length; index += 1) {
-      const current = samples[index], before = samples[index - 1];
-      const currentProcess = current.processes.find(item => processKey(item) === processKey(process));
-      if (!currentProcess) continue;
-      const value = processCpu(current, before, currentProcess);
-      if (value !== null) values.push(value);
-    }
-    return chartPoints(values, Math.max(100, ...values) * 1.08, 92, 24);
+  function memory(bytes: number) {
+    const mib = bytes / 1048576;
+    return mib >= 1024 ? (mib / 1024).toFixed(2) + ' GB' : Math.round(mib) + ' MB';
+  }
+  const level = (n: number) => n > 500 * 1048576 ? 'critical' : n > 250 * 1048576 ? 'warning' : 'normal';
+  const percent = (n: number | null) => n === null ? '—' : n.toFixed(n >= 100 ? 0 : 1) + '%';
+  function points(values: number[]) {
+    const peak = Math.max(1, ...values);
+    return values.map((n,i) => (300 * i / (values.length - 1)).toFixed(1) + ',' + (49 - n / peak * 45).toFixed(1)).join(' ');
   }
 </script>
 
-<Modal title="Resource usage" {open} {onclose} wide globalLayer>
+{#snippet graph(values: number[], name: string)}
+  <svg viewBox="0 0 300 52" preserveAspectRatio="none" role="img" aria-label={name + ' over time'}>
+    <path d="M0 13H300M0 26H300M0 39H300" stroke="currentColor" opacity=".14" stroke-dasharray="3 4"/>
+    {#if values.length > 1}
+      {@const line = points(values)}
+      <polygon points={'0,52 ' + line + ' 300,52'} fill="currentColor" opacity=".13"/>
+      <polyline points={line} fill="none" stroke="currentColor" stroke-width="1.7" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+    {/if}
+  </svg>
+{/snippet}
+
+<Modal title="Resource usage" {open} onclose={close} globalLayer fixedBody>
+  {#snippet headerActions()}
+    <span class="status" class:idle={!!frozen || !!error || !data}>
+      {frozen ? 'Paused' : error ? 'Offline' : data ? 'Live' : 'Waiting'}
+    </span>
+    <button class="pause" type="button" disabled={!data} aria-label={frozen ? 'Resume updates' : 'Pause updates'}
+      onclick={() => frozen = frozen ? null : samples}>
+      {#if frozen}<Play size={14}/><span>Resume</span>{:else}<Pause size={14}/><span>Pause</span>{/if}
+    </button>
+  {/snippet}
   <div class="resource-modal">
-    {#if error}<p class="metrics-error" role="alert">{error}</p>{/if}
-    {#if latest}
-      <div class="summary" aria-label="Current resource totals">
-        <div><span>CPU</span><strong>{formatCpu(totalCpu)}</strong><small>Monitter + harnesses</small></div>
-        <div><span>RAM</span><strong class="memory-value" data-memory-level={memoryLevel(latest.residentMemoryBytes)}>{formatMemory(latest.residentMemoryBytes)}</strong><small>{latest.processes.length} live {latest.processes.length === 1 ? 'process' : 'processes'}</small></div>
-        <div><span>WINDOW</span><strong>{historyLabel}</strong><small>Updated every 2 seconds</small></div>
-      </div>
+    {#if error && !frozen}<div class="error" role="alert">{error}</div>{/if}
+    {#if data}
+      {@const {latest, totalCpu, memoryHistory, cpuHistory} = data}
       <div class="charts">
-        <section aria-label={`CPU usage graph, currently ${formatCpu(totalCpu)}`}>
-          <header><span>CPU usage</span><strong>{formatCpu(totalCpu)}</strong></header>
-          <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} preserveAspectRatio="none" role="img" aria-label="CPU usage over time">
-            <line x1="0" y1={chartHeight - 1} x2={chartWidth} y2={chartHeight - 1}/>
-            {#if cpuPoints}<polyline points={cpuPoints}/>{/if}
-          </svg>
+        <section>
+          <div class="caption">CPU <span>Peak {percent(cpuHistory.length ? Math.max(...cpuHistory) : null)}</span></div>
+          <div class="reading"><strong>{percent(totalCpu)}</strong>
+            <span>{scale ? (totalCpu === null ? '—' : (totalCpu * scale / 100).toFixed(2)) + ' / ' + scale + ' cores' : 'Per core'}</span>
+          </div>
+          {@render graph(cpuHistory, 'CPU usage')}
         </section>
-        <section class="memory-chart" aria-label={`RAM usage graph, currently ${formatMemory(latest.residentMemoryBytes)}`}>
-          <header><span>RAM usage</span><strong class="memory-value" data-memory-level={memoryLevel(latest.residentMemoryBytes)}>{formatMemory(latest.residentMemoryBytes)}</strong></header>
-          <svg viewBox={`0 0 ${chartWidth} ${chartHeight}`} preserveAspectRatio="none" role="img" aria-label="RAM usage over time">
-            <line x1="0" y1={chartHeight - 1} x2={chartWidth} y2={chartHeight - 1}/>
-            {#if memoryPoints}<polyline points={memoryPoints}/>{/if}
-          </svg>
+        <section>
+          <div class="caption">Memory <span>Peak {memory(Math.max(...memoryHistory))}</span></div>
+          <div class="reading"><strong>{memory(latest.residentMemoryBytes)}</strong>
+            <span>{data.rows.length} {data.rows.length === 1 ? 'process' : 'processes'}</span>
+          </div>
+          {@render graph(memoryHistory, 'Resident memory')}
         </section>
+      </div>
+      <div class="tools">
+        <label><Search size={15}/><input type="search" aria-label="Filter processes" placeholder="Name or PID" bind:value={search}/></label>
+        <div class="switch">
+          <button type="button" aria-pressed={!flat} onclick={() => { grouped = true; search = ''; }}>Grouped</button>
+          <button type="button" aria-pressed={flat} onclick={() => grouped = false}>All</button>
+        </div>
       </div>
       <section class="process-list" aria-label="Live process breakdown">
-        <header><span>PROCESS</span><span>CPU</span><span>RAM</span><span>RECENT CPU</span></header>
-        <div class="process-scroll">
-          {#if processTree.root}
-            {@const root = processTree.root}
-            {@const rootPoints=processHistory(root.process)}
-            {@const RootIcon=processIcon(root.process)}
-            <button class="process-row process-group-row process-tree-toggle" type="button" aria-expanded={expandedTrees.__monitter === true} onclick={() => expandedTrees = {...expandedTrees, __monitter: expandedTrees.__monitter !== true}}>
-              <div class="process-name"><span class="process-chevron" class:open={expandedTrees.__monitter === true} aria-hidden="true">›</span><span class="process-icon" aria-hidden="true"><RootIcon size={14}/></span><span class="process-label"><strong>Monitter</strong><small title={processCommand(root.process)}>{processCommand(root.process)}</small></span></div>
-              <strong>{formatCpu(expandedTrees.__monitter ? root.cpu : root.inclusiveCpu)}</strong><strong class="memory-value" data-memory-level={memoryLevel(expandedTrees.__monitter ? root.process.residentMemoryBytes : root.inclusiveMemoryBytes)}>{formatMemory(expandedTrees.__monitter ? root.process.residentMemoryBytes : root.inclusiveMemoryBytes)}</strong>
-              <svg class="process-sparkline" viewBox="0 0 92 24" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="23" x2="92" y2="23"/>{#if rootPoints}<polyline points={rootPoints}/>{/if}</svg>
+        <div class="columns">
+          <span>Process</span><span class="pid">PID</span>
+          {#each ['cpu', 'memory'] as field}
+            <button type="button" class:active={order === field} onclick={() => sort(field === 'cpu' ? 'cpu' : 'memory')}
+              aria-label={'Sort by ' + field + (order === field ? (descending ? ', descending' : ', ascending') : '')}>
+              {field === 'cpu' ? 'CPU' : 'Memory'}{order === field ? (descending ? ' ↓' : ' ↑') : ''}
             </button>
-            {#each processTree.agents as tree (tree.id)}
-              {@const points=processHistory(tree.root.process)}
-              {@const AgentIcon=processIcon(tree.root.process)}
-              <button class="process-row process-group-row process-tree-toggle" type="button" aria-expanded={expandedTrees[tree.id] === true} onclick={() => expandedTrees = {...expandedTrees, [tree.id]: expandedTrees[tree.id] !== true}}>
-                <div class="process-name"><span class="process-chevron" class:open={expandedTrees[tree.id] === true} aria-hidden="true">›</span><span class="process-icon" aria-hidden="true"><AgentIcon size={14}/></span><span class="process-label"><strong>{tree.label}</strong><small title={processCommand(tree.root.process)}>{processCommand(tree.root.process)}</small></span></div>
-                <strong>{formatCpu(expandedTrees[tree.id] ? tree.root.cpu : tree.root.inclusiveCpu)}</strong><strong class="memory-value" data-memory-level={memoryLevel(expandedTrees[tree.id] ? tree.root.process.residentMemoryBytes : tree.root.inclusiveMemoryBytes)}>{formatMemory(expandedTrees[tree.id] ? tree.root.process.residentMemoryBytes : tree.root.inclusiveMemoryBytes)}</strong>
-                <svg class="process-sparkline" viewBox="0 0 92 24" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="23" x2="92" y2="23"/>{#if points}<polyline points={points}/>{/if}</svg>
-              </button>
-              {#if expandedTrees[tree.id]}
-                {#each tree.children as row (processKey(row.process))}
-                  {@const childPoints=processHistory(row.process)}
-                  {@const ChildIcon=processIcon(row.process)}
-                  <div class="process-row process-child-row"><div class="process-name" style:padding-left={`${(row.depth + 1) * 17}px`}><i aria-hidden="true"></i><span class="process-icon" aria-hidden="true"><ChildIcon size={14}/></span><span class="process-label"><strong>{row.process.name || 'Process'}</strong><small title={processCommand(row.process)}>{processCommand(row.process)}</small></span></div><strong>{formatCpu(row.cpu)}</strong><strong class="memory-value" data-memory-level={memoryLevel(row.process.residentMemoryBytes)}>{formatMemory(row.process.residentMemoryBytes)}</strong><svg class="process-sparkline" viewBox="0 0 92 24" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="23" x2="92" y2="23"/>{#if childPoints}<polyline points={childPoints}/>{/if}</svg></div>
-                {/each}
-              {/if}
-            {/each}
-            {#if expandedTrees.__monitter && processTree.other.length}
-              {#each processTree.other as row (processKey(row.process))}
-                {@const points=processHistory(row.process)}
-                {@const ProcessIcon=processIcon(row.process)}
-                <div class="process-row process-child-row"><div class="process-name" style:padding-left={`${(row.depth + 1) * 17}px`}><i aria-hidden="true"></i><span class="process-icon" aria-hidden="true"><ProcessIcon size={14}/></span><span class="process-label"><strong>{row.process.name || 'Process'}</strong><small title={processCommand(row.process)}>{processCommand(row.process)}</small></span></div><strong>{formatCpu(row.cpu)}</strong><strong class="memory-value" data-memory-level={memoryLevel(row.process.residentMemoryBytes)}>{formatMemory(row.process.residentMemoryBytes)}</strong><svg class="process-sparkline" viewBox="0 0 92 24" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="23" x2="92" y2="23"/>{#if points}<polyline points={points}/>{/if}</svg></div>
-              {/each}
-            {/if}
+          {/each}
+          <span class="recent">Recent CPU</span>
+        </div>
+        <div class="process-scroll">
+          {#each sorted as {row, group} (row.id)}
+            {@const p = row.process}
+            {@const isOpen = expanded[row.id] === true}
+            {@const bytes = group && !isOpen ? group.memory : p.residentMemoryBytes}
+            {@const command = p.commandLine || p.name}
+            <button type="button" class="process-row" class:process-group-row={!!group} class:process-child-row={!group}
+              aria-expanded={isOpen} onclick={() => expanded[row.id] = !isOpen}>
+              <span class="identity">
+                <span class="arrow" class:turned={isOpen}><ChevronRight size={14}/></span>
+                {#if group}<span class="badge">{#if group === data.main}<Monitor size={15}/>{:else}<Bot size={15}/>{/if}</span>{/if}
+                <span class="name"><b>{row.label}</b><small title={command}><span class="mobile-pid">{p.pid} · </span>{p.chatTitle || command}</small></span>
+              </span>
+              <span class="pid">{p.pid}</span>
+              <span>{percent(group && !isOpen ? group.cpu : row.cpu)}</span>
+              <span class="memory-value" data-memory-level={level(bytes)}>{memory(bytes)}</span>
+              <span class="recent">{@render graph(group === data.main && !isOpen ? cpuHistory : row.history, 'Process CPU')}</span>
+            </button>
+            {#if isOpen}<div class="detail">PID {p.pid} · {command}</div>{/if}
           {:else}
-            <p class="process-empty">Per-process details will appear after the native app is rebuilt and relaunched.</p>
-          {/if}
+            <p>{query ? 'No matching processes' : 'No process details available'}</p>
+          {/each}
         </div>
       </section>
+      <footer>
+        <span>{data.seconds ? 'Last ' + data.seconds + 's · ' : ''}100% = {scale ? 'all ' + scale + ' host CPUs' : 'one core'}</span>
+        <span>{frozen ? 'Paused' : 'Updated'} {stamp.format(latest.sampledAt)}</span>
+      </footer>
     {:else if !error}
-      <p class="empty">Collecting the first process sample…</p>
+      <p>Waiting for the first sample…</p>
     {/if}
   </div>
 </Modal>
 
 <style>
-  .resource-modal{display:grid;gap:18px}.metrics-error,.empty{margin:0;padding:24px;color:var(--muted);text-align:center}.metrics-error{color:var(--danger)}
-  .memory-value[data-memory-level="warning"]{color:light-dark(#a95a0d,#ffb15c)}
-  .memory-value[data-memory-level="critical"]{color:light-dark(#b82f3e,#ff727b)}
-  .summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.summary>div{display:grid;gap:3px;padding:12px 14px;border:1px solid var(--line);border-radius:9px;background:var(--soft)}.summary span,.process-list>header{color:var(--muted);font:600 calc(9px * var(--interface-font-ratio,1)) var(--mono);letter-spacing:.08em}.summary strong{font:600 calc(19px * var(--interface-font-ratio,1)) var(--mono)}.summary small{overflow:hidden;color:var(--muted);font-size:calc(10px * var(--interface-font-ratio,1));text-overflow:ellipsis;white-space:nowrap}
-  .charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}.charts section{min-width:0;padding:11px 12px 8px;border:1px solid var(--line);border-radius:9px;background:color-mix(in srgb,var(--panel) 84%,var(--soft))}.charts header{display:flex;justify-content:space-between;gap:10px;margin-bottom:7px;font-size:calc(11px * var(--interface-font-ratio,1))}.charts header span{color:var(--muted)}.charts header strong{font:500 calc(11px * var(--interface-font-ratio,1)) var(--mono)}.charts svg{display:block;width:100%;height:112px;overflow:visible}.charts line,.process-sparkline line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}.charts polyline,.process-sparkline polyline{fill:none;stroke:var(--accent);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}.memory-chart polyline{stroke:#6e9f82}
-  .process-list{overflow:hidden;border:1px solid var(--line);border-radius:9px}.process-list>header,.process-row{display:grid;grid-template-columns:minmax(190px,1fr) 72px 82px 100px;align-items:center;gap:10px}.process-list>header{padding:8px 12px;border-bottom:1px solid var(--line);background:var(--soft)}.process-list>header span:not(:first-child){text-align:right}.process-scroll{max-height:min(36vh,360px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.process-row{min-height:42px;padding:4px 12px;border:0;border-bottom:1px solid color-mix(in srgb,var(--line) 65%,transparent);color:var(--ink);background:transparent;text-align:left}.process-row:last-child{border-bottom:0}.process-row>strong{text-align:right;font:500 calc(11px * var(--interface-font-ratio,1)) var(--mono)}.process-tree-toggle{width:100%;cursor:pointer}.process-tree-toggle:hover,.process-tree-toggle:focus-visible{background:var(--soft)}.process-name{position:relative;display:flex;align-items:center;gap:8px;min-width:0}.process-name i{position:absolute;left:3px;width:9px;height:9px;border-bottom:1px solid var(--line);border-left:1px solid var(--line)}.process-label{display:grid;min-width:0;gap:2px}.process-label strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:calc(12px * var(--interface-font-ratio,1));font-weight:500}.process-label small{overflow:hidden;color:var(--muted);font:calc(9px * var(--interface-font-ratio,1)) var(--mono);text-overflow:ellipsis;white-space:nowrap}.process-chevron{display:grid;flex:none;width:10px;color:var(--muted);font-size:20px;line-height:1;transform:rotate(0deg);transition:transform .14s ease}.process-chevron.open{transform:rotate(90deg)}.process-icon{display:grid;flex:none;place-items:center;width:24px;height:24px;border:1px solid color-mix(in srgb,var(--line) 78%,transparent);border-radius:6px;color:var(--muted);background:color-mix(in srgb,var(--soft) 68%,transparent)}.process-sparkline{justify-self:end;width:92px;height:24px}
-  .process-empty{margin:0;padding:24px;color:var(--muted);font-size:calc(11px * var(--interface-font-ratio,1));line-height:1.5;text-align:center}
-  @media(max-width:700px){.summary{grid-template-columns:1fr}.charts{grid-template-columns:1fr}.process-list>header,.process-row{grid-template-columns:minmax(130px,1fr) 58px 72px}.process-list>header span:last-child,.process-sparkline{display:none}}
+  .resource-modal {
+    --pad:20px;
+    --cpu:light-dark(#087c92,#56cce1);
+    --memory:light-dark(#19824f,#68d69c);
+    --columns:minmax(0,1fr) 64px 78px 100px 104px;
+    display:flex; flex-direction:column; height:100%; min-width:0;
+    color:var(--ink); font-size:calc(13px * var(--interface-font-ratio,1)); font-variant-numeric:tabular-nums;
+  }
+  .resource-modal *, .pause { box-sizing:border-box; }
+  button { border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; cursor:pointer; padding:0; box-shadow:none; }
+  button:hover { background:var(--soft); }
+  .pause, .status { display:flex; align-items:center; gap:6px; font-size:12px; }
+  .status { color:var(--muted); margin-right:6px; }
+  .status::before { content:''; width:7px; height:7px; border-radius:50%; background:#35bb78; }
+  .idle::before { background:var(--muted); }
+  .pause { height:30px; padding:0 10px; border:1px solid var(--line); justify-content:center; }
+  .charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; padding:16px var(--pad) 0; }
+  .charts section {
+    --tint:var(--cpu);
+    border-radius:10px; overflow:hidden; padding-top:12px;
+    background:color-mix(in srgb,var(--tint) 4%,var(--panel));
+    border:1px solid color-mix(in srgb,var(--tint) 23%,var(--line));
+  }
+  .charts section + section { --tint:var(--memory); }
+  .caption, .reading { display:flex; align-items:baseline; gap:9px; margin:0 14px; font-weight:600; }
+  .caption { justify-content:space-between; color:var(--tint); }
+  .reading { margin-top:4px; }
+  .reading strong { font-size:1.9em; letter-spacing:-.035em; }
+  .reading span, .caption span { font-size:.88em; color:var(--muted); font-weight:400; }
+  svg { display:block; height:52px; width:100%; color:var(--tint,var(--cpu)); }
+  .tools, label, .switch { display:flex; align-items:center; gap:8px; }
+  .tools { justify-content:space-between; padding:12px var(--pad); }
+  label { padding:0 10px; min-width:0; border:1px solid var(--line); border-radius:7px; color:var(--muted); height:34px; }
+  label :global(svg) { flex:none; }
+  label:focus-within { border-color:var(--accent); }
+  input { min-width:0; width:100%; height:100%; border:none; padding:0; color:var(--ink); background:transparent; font:inherit; outline:none; }
+  .switch { padding:3px; border-radius:8px; background:var(--soft); gap:2px; color:var(--muted); font-size:.93em; }
+  .switch button { padding:0 12px; height:28px; }
+  .switch button[aria-pressed=true] { color:var(--ink); background:var(--panel); box-shadow:0 1px 3px #0002; }
+  .process-list { display:flex; flex:1; min-height:0; flex-direction:column; }
+  .process-scroll { overflow:auto; overscroll-behavior:contain; min-height:0; }
+  .columns, .process-row {
+    display:grid; grid-template-columns:var(--columns); width:100%; align-items:center;
+    padding:0 var(--pad); gap:8px; text-align:right; border-bottom:1px solid var(--line); border-radius:0;
+  }
+  .columns { color:var(--muted); border-top:1px solid var(--line); font-size:.91em; font-weight:500; }
+  .columns button { height:32px; text-align:right; }
+  .columns .active { color:var(--ink); font-weight:600; }
+  .columns span:first-child, .identity { text-align:left; }
+  .process-row { min-height:52px; font-family:var(--mono); }
+  .identity { font-family:var(--font-sans,system-ui); display:flex; gap:7px; align-items:center; min-width:0; }
+  .arrow, .badge { display:grid; place-items:center; color:var(--muted); }
+  .turned { transform:rotate(90deg); }
+  .badge { width:27px; height:27px; flex:none; border-radius:7px; color:var(--ink); background:var(--soft); }
+  .name { min-width:0; }
+  .name b, .name small { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .name b { font-weight:550; }
+  .pid, .name small, .detail, footer, p { color:var(--muted); font-size:.88em; }
+  .name small { margin-top:2px; }
+  .detail { overflow-wrap:anywhere; padding:8px var(--pad); font-family:var(--mono); background:var(--soft); user-select:text; }
+  .mobile-pid { display:none; }
+  .recent svg { height:23px; width:88px; margin-left:auto; }
+  .memory-value[data-memory-level=warning] { color:light-dark(#a95a0d,#ffb15c); }
+  .memory-value[data-memory-level=critical] { color:light-dark(var(--danger),#ff727b); }
+  footer { margin-top:auto; display:flex; justify-content:space-between; gap:4px; flex-wrap:wrap; padding:11px var(--pad); border-top:1px solid var(--line); }
+  .error { color:var(--danger); padding:8px var(--pad); overflow:auto; max-height:15%; overflow-wrap:anywhere; }
+  p { text-align:center; margin:24px auto; }
+  @media (pointer:coarse), (max-width:600px) {
+    .pause, .switch button, label, .columns button { min-height:44px; min-width:44px; }
+    .switch { padding:0; }
+    input { font-size:16px; }
+  }
+  @container resource (max-width:625px) {
+    .resource-modal { --pad:12px; --columns:minmax(0,1fr) 62px 83px; }
+    .pid, .recent, .badge { display:none; }
+    .mobile-pid { display:inline; }
+    .charts { gap:8px; padding-top:10px; }
+    .charts section { padding-top:9px; }
+    .caption, .reading { margin:0 9px; gap:1px; }
+    .reading { flex-direction:column; margin-top:3px; }
+    .reading strong { font-size:1.55em; }
+    .caption span { font-size:.78em; }
+    svg { height:39px; }
+    .tools { padding-block:8px; }
+    .identity { gap:3px; }
+    .switch button { padding:0 9px; }
+    footer { padding-block:9px; font-size:.8em; }
+  }
+  @container resource (max-width:425px) {
+    .pause span { display:none; }
+    .pause { border:0; }
+    .caption span { display:none; }
+    .process-row { font-size:.92em; }
+    .resource-modal { --pad:9px; --columns:minmax(0,1fr) 49px 72px; }
+    label { gap:4px; padding-inline:6px; }
+    input::placeholder { font-size:13px; }
+  }
+  @container resource (max-width:275px) {
+    .status { display:none; }
+    .switch button { padding:0 6px; }
+    .resource-modal { --columns:minmax(0,1fr) 44px 65px; font-size:12px; }
+    .reading strong { font-size:1.35em; }
+    .columns,.process-row { gap:3px; }
+  }
+  @container resource (max-height:480px) {
+    .charts svg, .caption span { display:none; }
+    .charts section { padding:5px 0; }
+    .reading strong { font-size:1.25em; }
+    .charts { padding-top:6px; }
+    .tools, footer { padding-block:4px; }
+    .resource-modal { overflow:auto; overscroll-behavior:contain; }
+    .charts, .tools { flex:none; }
+    .process-list { min-height:114px; }
+  }
 </style>

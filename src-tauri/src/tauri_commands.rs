@@ -258,9 +258,12 @@ pub(crate) async fn get_task_events(
 pub(crate) async fn get_usage_overview(
     state: State<'_, AppState>,
     policy: Option<String>,
+    footer_task_id: Option<String>,
 ) -> Result<UsageOverview, String> {
     let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.usage_overview(policy.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || {
+        service.owner_usage_overview(policy.as_deref(), footer_task_id.as_deref())
+    })
         .await
         .map_err(|error| format!("Usage overview worker failed: {error}"))?
 }
