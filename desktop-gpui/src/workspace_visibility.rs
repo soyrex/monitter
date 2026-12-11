@@ -140,18 +140,24 @@ pub fn project_snapshot(mut snapshot: Value) -> Value {
     snapshot
 }
 
-/// Removes saved `chat:<task-id>` pane leaves for internal tasks while
+/// Removes the retired resource tab and internal task panes while
 /// preserving the rest of a versioned native dock layout.
 ///
 /// `saved_ids` is the same preflight used by DockWorkspace restore, so invalid
 /// versions, malformed pane identities, excessive depth, and duplicate IDs
-/// stay errors. If no internal chat pane is present, the input is returned
+/// stay errors. If no matching pane is present, the input is returned
 /// byte-for-byte as a JSON value (including unknown fields).
 pub fn prune_layout(layout: &Value, internal_task_ids: &HashSet<String>) -> Result<Value, String> {
-    let pane_ids=crate::docking::DockWorkspace::saved_ids(layout)?.into_iter()
-        .filter(|id| id.strip_prefix("chat:").or_else(|| crate::git_workspace::task_id(id))
-            .is_some_and(|task| internal_task_ids.contains(task))).collect();
-    prune_native_pane_ids(layout,&pane_ids)
+    let pane_ids = crate::docking::DockWorkspace::saved_ids(layout)?
+        .into_iter()
+        .filter(|id| {
+            id == "route:app-resource-usage"
+                || id.strip_prefix("chat:")
+                    .or_else(|| crate::git_workspace::task_id(id))
+                    .is_some_and(|task| internal_task_ids.contains(task))
+        })
+        .collect();
+    prune_native_pane_ids(layout, &pane_ids)
 }
 
 /// Remove exact native pane identities from saved layouts. This leaves backend
@@ -319,6 +325,21 @@ mod tests {
         for id in ["chat:current", "chat:elsewhere", "chat:missing"] {
             assert_eq!(sidebar_task_destination(id, &current, Some(&set), false), SidebarTaskDestination::Wait);
         }
+    }
+
+    #[test]
+    fn retired_resource_tab_is_pruned_without_losing_its_neighbors() {
+        let retired = "route:app-resource-usage";
+        let mut layout = serde_json::to_value(DockAreaState {
+            version: Some(1),
+            center: tabs(vec![pane("chat:a"), pane(retired), pane("browser:42")], 1),
+            left_dock: None, right_dock: None, bottom_dock: None,
+        }).unwrap();
+        remember_focus(&mut layout, Some(retired));
+        let cleaned = prune_layout(&layout, &HashSet::new()).unwrap();
+        assert_eq!(remembered_focus(&cleaned), None);
+        assert_eq!(crate::docking::DockWorkspace::saved_ids(&cleaned).unwrap(), ["browser:42", "chat:a"]);
+        assert_eq!(prune_layout(&cleaned, &HashSet::new()).unwrap(), cleaned);
     }
 
     #[test]

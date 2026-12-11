@@ -1249,8 +1249,6 @@ pub struct SidebarUsageWidget {
     quota_overview: Option<Value>,
     account_selection: HashMap<SidebarUsageProvider, String>,
     now_ms: i64,
-    metrics: Option<Value>,
-    previous_metrics: Option<Value>,
     metrics_history: VecDeque<Value>,
     cpu_percent: Option<f64>,
     cpu_history: VecDeque<f64>,
@@ -1290,8 +1288,6 @@ impl SidebarUsageWidget {
             quota_overview: None,
             account_selection: HashMap::new(),
             now_ms: now,
-            metrics: None,
-            previous_metrics: None,
             metrics_history: VecDeque::with_capacity(METRICS_HISTORY),
             cpu_percent: None,
             cpu_history: VecDeque::with_capacity(SPARK_HISTORY + 2),
@@ -1541,7 +1537,7 @@ impl SidebarUsageWidget {
             .get("residentMemoryBytes")
             .and_then(Value::as_f64)
             .unwrap_or_default();
-        if let Some(prev) = &self.previous_metrics {
+        if let Some(prev) = self.metrics_history.back() {
             let prev_at = prev
                 .get("sampledAt")
                 .and_then(Value::as_i64)
@@ -1557,8 +1553,6 @@ impl SidebarUsageWidget {
                 push_bounded(&mut self.cpu_history, percent, SPARK_HISTORY);
             }
         }
-        self.previous_metrics = Some(sample.clone());
-        self.metrics = Some(sample.clone());
         self.metrics_history.push_back(sample);
         while self.metrics_history.len() > METRICS_HISTORY {
             self.metrics_history.pop_front();
@@ -1962,8 +1956,8 @@ impl SidebarUsageWidget {
     ) -> AnyElement {
         let cpu = self.cpu_percent;
         let memory_mib = self
-            .metrics
-            .as_ref()
+            .metrics_history
+            .back()
             .and_then(|sample| sample.get("residentMemoryBytes"))
             .and_then(Value::as_f64)
             .map(|bytes| bytes / (1024.0 * 1024.0));
@@ -2065,43 +2059,10 @@ impl SidebarUsageWidget {
             .into_any_element()
     }
 
-    pub(crate) fn resource_revision(&self) -> (i64, Option<String>, Option<crate::design::Palette>) {
+    fn resource_revision(&self) -> (i64, Option<String>, Option<crate::design::Palette>) {
         (self.metrics_history.back().and_then(|sample| sample["sampledAt"].as_i64()).unwrap_or_default(), self.metrics_error.clone(), self.composed_palette)
     }
 
-    /// Default-open the backend root and its direct harness groups. The owner
-    /// records keys it has seen so manually collapsed groups stay collapsed.
-    pub(crate) fn resource_default_expanded_keys(&self) -> Vec<String> {
-        let Some(sample) = self.metrics_history.back() else { return Vec::new(); };
-        let Some(root_pid) = sample["rootPid"].as_i64() else { return Vec::new(); };
-        let Some(processes) = sample["processes"].as_array() else { return Vec::new(); };
-        if !processes.iter().any(|process| process_identity(process).0 == root_pid) {
-            return Vec::new();
-        }
-        let mut keys = vec![format!("root:{root_pid}")];
-        keys.extend(processes.iter().filter(|process| {
-            process["parentPid"].as_i64() == Some(root_pid) && harness_label(process).is_some()
-        }).map(|process| {
-            let (pid, started) = process_identity(process);
-            format!("harness:{pid}:{started}")
-        }));
-        keys
-    }
-
-    pub(crate) fn resource_content(
-        &self, palette: crate::design::Palette,
-        expanded: &std::collections::HashSet<String>, toggle: ResourceGroupToggle,
-    ) -> AnyElement {
-        let samples = self.metrics_history.iter().cloned().collect::<Vec<_>>();
-        metrics_dialog_content(&samples, self.metrics_error.as_deref(), palette, expanded, toggle)
-    }
-    pub(crate) fn resource_header_height(&self) -> f32 {
-        match self.snapshot["settings"]["interfaceDensity"].as_str().unwrap_or_default() {
-            "tight" => 26. + 2. * crate::design::space::TIGHT,
-            "spacious" => 34. + 2. * crate::design::space::GROUP,
-            _ => 30. + 2. * crate::design::space::INSET,
-        }
-    }
     pub(crate) fn resource_palette(&self, window: &Window) -> crate::design::Palette {
         self.composed_palette.unwrap_or_else(|| crate::settings::palette(&self.snapshot["settings"], window.appearance()))
     }
@@ -2235,7 +2196,7 @@ impl SidebarUsageWidget {
     /// Public access for tests and parent queries. Whether the metrics
     /// sample slot is filled.
     pub fn has_metrics(&self) -> bool {
-        self.metrics.is_some()
+        !self.metrics_history.is_empty()
     }
 }
 
@@ -2422,686 +2383,8 @@ fn memory_history_ceiling(history: &VecDeque<f64>) -> f64 {
     history.iter().copied().fold(512.0_f64, f64::max).max(512.0) * 1.08
 }
 
-fn metric_number(value: &Value, key: &str) -> f64 {
-    value.get(key).and_then(Value::as_f64).unwrap_or_default()
-}
-
-fn metric_text(value: &Value, key: &str, fallback: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback)
-        .to_owned()
-}
-
-fn metric_cpu_delta(current: &Value, previous: &Value) -> Option<f64> {
-    let elapsed = metric_number(current, "sampledAt") - metric_number(previous, "sampledAt");
-    let cpu = metric_number(current, "cpuTimeMs") - metric_number(previous, "cpuTimeMs");
-    crate::gui_process_metrics::cpu_percent(cpu, elapsed)
-}
-
-fn process_identity(process: &Value) -> (i64, i64) {
-    (
-        process
-            .get("pid")
-            .and_then(Value::as_i64)
-            .unwrap_or_default(),
-        process
-            .get("startedAt")
-            .and_then(Value::as_i64)
-            .unwrap_or_default(),
-    )
-}
-
-fn harness_label(process: &Value) -> Option<String> {
-    let name = metric_text(process, "name", "Process").to_lowercase();
-    if name.contains("mona") {
-        Some("Mona".into())
-    } else if name.contains("codex") {
-        Some("Codex".into())
-    } else if name.contains("claude") {
-        Some("Claude".into())
-    } else if name.contains("opencode") || name.contains("open-code") {
-        Some("OpenCode".into())
-    } else if name.contains("hermes") {
-        Some("Hermes".into())
-    } else if name.contains("minimax") || name.contains("mmx") {
-        Some("MiniMax".into())
-    } else {
-        None
-    }
-}
-
-fn process_cpu(
-    current_sample: &Value,
-    previous_sample: Option<&Value>,
-    process: &Value,
-) -> Option<f64> {
-    let before = previous_sample?;
-    let prior = before
-        .get("processes")?
-        .as_array()?
-        .iter()
-        .find(|p| process_identity(p) == process_identity(process))?;
-    let elapsed = metric_number(current_sample, "sampledAt") - metric_number(before, "sampledAt");
-    let cpu = metric_number(process, "cpuTimeMs") - metric_number(prior, "cpuTimeMs");
-    crate::gui_process_metrics::cpu_percent(cpu, elapsed)
-}
-
-// Immediate native vector paint avoids a fresh asynchronous SVG asset load
-// (and its blank frame) whenever a new metrics sample arrives.
-fn metric_chart(values: &[f64], ceiling: f64, color: u32, _width: u32, height: u32) -> AnyElement {
-    let normalized = values.iter().map(|value| value.max(0.).min(ceiling) / ceiling.max(1.)).collect::<Vec<_>>();
-    canvas(|_, _, _| (), move |bounds, _, window, _| {
-        let mut baseline = PathBuilder::stroke(px(1.));
-        let y = bounds.bottom() - px(1.);
-        baseline.move_to(point(bounds.left(), y));
-        baseline.line_to(point(bounds.right(), y));
-        if let Ok(path) = baseline.build() { window.paint_path(path, rgb(color)); }
-        if normalized.len() < 2 { return; }
-        let mut line = PathBuilder::stroke(px(2.));
-        let width = (bounds.size.width - px(4.)).max(px(0.));
-        let height = (bounds.size.height - px(6.)).max(px(0.));
-        for (index, value) in normalized.iter().enumerate() {
-            let p = point(bounds.left() + px(2.) + width * (index as f32 / (normalized.len() - 1) as f32),
-                bounds.top() + px(3.) + height * (1. - *value as f32));
-            if index == 0 { line.move_to(p); } else { line.line_to(p); }
-        }
-        if let Ok(path) = line.build() { window.paint_path(path, rgb(color)); }
-    }).w_full().h(px(height as f32)).into_any_element()
-}
-
-pub(crate) type ResourceGroupToggle = Rc<dyn Fn(String, &mut Window, &mut App)>;
-
-fn metrics_dialog_content(
-    samples: &[Value],
-    error: Option<&str>,
-    palette: crate::design::Palette,
-    expanded: &std::collections::HashSet<String>,
-    toggle: ResourceGroupToggle,
-) -> AnyElement {
-    let latest = samples.last();
-    let previous = samples.get(samples.len().saturating_sub(2));
-    let cpu = latest
-        .zip(previous)
-        .and_then(|(now, before)| metric_cpu_delta(now, before));
-    let memory = latest.map(|sample| metric_number(sample, "residentMemoryBytes"));
-    let live_count = latest
-        .and_then(|sample| sample.get("processes").and_then(Value::as_array))
-        .map_or(0, Vec::len);
-    let elapsed = latest
-        .zip(samples.first())
-        .map(|(last, first)| {
-            (metric_number(last, "sampledAt") - metric_number(first, "sampledAt")).max(0.0) / 1000.0
-        })
-        .unwrap_or_default();
-    let cpu_history = samples
-        .windows(2)
-        .filter_map(|pair| metric_cpu_delta(&pair[1], &pair[0]))
-        .collect::<Vec<_>>();
-    let ram_history = samples
-        .iter()
-        .map(|sample| metric_number(sample, "residentMemoryBytes") / 1_048_576.0)
-        .collect::<Vec<_>>();
-    let cpu_graph = metric_chart(
-        &cpu_history,
-        cpu_history.iter().copied().fold(100.0, f64::max) * 1.08,
-        palette.accent,
-        640,
-        112,
-    );
-    let ram_graph = metric_chart(
-        &ram_history,
-        ram_history.iter().copied().fold(128.0, f64::max) * 1.08,
-        crate::custom_theme_render::ui(palette.dark, "success").unwrap_or(0x6e9f82),
-        640,
-        112,
-    );
-    let mut content = div()
-        .id("resource-usage-content")
-        .w_full()
-        .min_w_0()
-        .font_family(crate::design::FONT_SANS)
-        .text_size(px(12.))
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_2();
-    if let Some(error) = error {
-        content = content.child(div().text_color(rgb(palette.err())).child(error.to_owned()));
-    }
-    if let Some(latest) = latest {
-        let cpu_text = cpu
-            .map(|n| format!("{n:.1}%"))
-            .unwrap_or_else(|| "···".into());
-        let ram_text = memory
-            .map(|n| format_memory(n / 1_048_576.0))
-            .unwrap_or_else(|| "···".into());
-        content = content.child(
-            div()
-                .w_full().min_w_0().flex().flex_col()
-                .gap_2()
-                .child(metric_summary_card(
-                    "CPU",
-                    &cpu_text,
-                    "GUI + backend + child processes",
-                    palette,
-                ))
-                .child(metric_summary_card(
-                    "RAM",
-                    &ram_text,
-                    &format!(
-                        "{live_count} live process{}",
-                        if live_count == 1 { "" } else { "es" }
-                    ),
-                    palette,
-                ))
-                .child(metric_summary_card(
-                    "WINDOW",
-                    &format!("{}s history", elapsed.round() as u64),
-                    "Sampled every 2 seconds · live",
-                    palette,
-                )),
-        );
-        content = content.child(
-            div()
-                .w_full().min_w_0().flex().flex_col()
-                .gap_3()
-                .child(metric_graph_card(
-                    "CPU usage",
-                    &cpu_text,
-                    cpu_graph,
-                    palette,
-                ))
-                .child(metric_graph_card(
-                    "RAM usage",
-                    &ram_text,
-                    ram_graph,
-                    palette,
-                )),
-        );
-        content = content.child(render_process_breakdown(
-            samples, latest, palette, error, expanded, toggle,
-        ));
-    } else if error.is_none() {
-        content = content.child(
-            div()
-                .p_6()
-                .text_color(rgb(palette.muted))
-                .child("Collecting the first process sample…"),
-        );
-    }
-    content.into_any_element()
-}
-
-fn metric_summary_card(
-    title: &str,
-    value: &str,
-    detail: &str,
-    palette: crate::design::Palette,
-) -> AnyElement {
-    div()
-        .w_full().min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(palette.line))
-        .bg(crate::design::surface_color(palette.soft))
-        .child(
-            div()
-                .text_size(px(10.))
-                .text_color(rgb(palette.muted))
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .font_family(crate::design::FONT_MONO)
-                .text_size(px(19.))
-                .child(value.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(10.))
-                .text_color(rgb(palette.muted))
-                .child(detail.to_owned()),
-        )
-        .into_any_element()
-}
-
-fn metric_graph_card(
-    title: &str,
-    value: &str,
-    graph: AnyElement,
-    palette: crate::design::Palette,
-) -> AnyElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(palette.line))
-        .bg(crate::design::surface_color(palette.panel))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_color(rgb(palette.muted)).child(title.to_owned()))
-                .child(
-                    div()
-                        .font_family(crate::design::FONT_MONO)
-                        .child(value.to_owned()),
-                ),
-        )
-        .child(graph)
-        .into_any_element()
-}
-
-fn metrics_memory_color(bytes: f64, palette: crate::design::Palette) -> u32 {
-    if bytes > 500.0 * 1_048_576.0 {
-        palette.err()
-    } else if bytes > 250.0 * 1_048_576.0 {
-        palette.warn()
-    } else {
-        palette.ink
-    }
-}
-
-fn render_process_breakdown(
-    samples: &[Value],
-    latest: &Value,
-    palette: crate::design::Palette,
-    error: Option<&str>,
-    expanded: &std::collections::HashSet<String>,
-    toggle: ResourceGroupToggle,
-) -> AnyElement {
-    let processes = latest
-        .get("processes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let root_pid = latest
-        .get("rootPid")
-        .and_then(Value::as_i64)
-        .unwrap_or_default();
-    let previous = samples.get(samples.len().saturating_sub(2));
-    let mut children: HashMap<i64, Vec<Value>> = HashMap::new();
-    for process in &processes {
-        children
-            .entry(
-                process
-                    .get("parentPid")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default(),
-            )
-            .or_default()
-            .push(process.clone());
-    }
-    for list in children.values_mut() {
-        list.sort_by(|a, b| {
-            process_cpu(latest, previous, b)
-                .unwrap_or(-1.0)
-                .total_cmp(&process_cpu(latest, previous, a).unwrap_or(-1.0))
-        });
-    }
-    let root = processes.iter().find(|p| process_identity(p).0 == root_pid);
-    let mut body = div()
-        .id("metrics-process-list")
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_0()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(palette.line));
-    body = body.child(
-        div().w_full().min_w_0().p_2()
-            .bg(crate::design::surface_color(palette.soft))
-            .text_size(px(10.)).text_color(rgb(palette.muted))
-            .child("PROCESSES · CPU / RAM / RECENT CPU"),
-    );
-    let mut visited = std::collections::HashSet::new();
-    if let Some(root) = root {
-        visited.insert(process_identity(root).0);
-        let root_key = format!("root:{root_pid}");
-        let root_open = expanded.contains(&root_key);
-        let root_row = process_metric_row(
-            "Backend server",
-            root,
-            latest,
-            previous,
-            samples,
-            palette,
-            true,
-            root_open,
-            children.get(&root_pid).map_or(false, |v| !v.is_empty()),
-        );
-        body = body.child(metric_group_toggle(
-            root_row, &root_key, root_open, toggle.clone(),
-        ));
-        let mut agent_roots = if root_open {
-            children
-                .get(&root_pid)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|process| harness_label(process).is_some())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        agent_roots.sort_by(|a, b| {
-            process_cpu(latest, previous, b)
-                .unwrap_or(-1.0)
-                .total_cmp(&process_cpu(latest, previous, a).unwrap_or(-1.0))
-        });
-        for agent in agent_roots {
-            let label = agent
-                .get("chatTitle")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| harness_label(&agent))
-                .unwrap_or_else(|| "Harness".into());
-            let pid = process_identity(&agent).0;
-            let group_key = format!("harness:{pid}:{}", process_identity(&agent).1);
-            let group_open = expanded.contains(&group_key);
-            visited.insert(pid);
-            let row = process_metric_row(
-                &label,
-                &agent,
-                latest,
-                previous,
-                samples,
-                palette,
-                true,
-                group_open,
-                children.get(&pid).map_or(false, |v| !v.is_empty()),
-            );
-            body = body.child(metric_group_toggle(
-                row, &group_key, group_open, toggle.clone(),
-            ));
-            let mut descendants = Vec::new();
-            let mut stack = children.get(&pid).cloned().unwrap_or_default();
-            let mut depth = 1usize;
-            while !stack.is_empty() && depth <= 64 {
-                let batch = std::mem::take(&mut stack);
-                for process in batch {
-                    let child_pid = process_identity(&process).0;
-                    if !visited.insert(child_pid) {
-                        continue;
-                    }
-                    descendants.push(process.clone());
-                    stack.extend(children.get(&child_pid).cloned().unwrap_or_default());
-                }
-                depth += 1;
-            }
-            if group_open {
-                for process in descendants {
-                    body = body.child(process_metric_row(
-                        &metric_text(&process, "name", "Process"),
-                        &process,
-                        latest,
-                        previous,
-                        samples,
-                        palette,
-                        false,
-                        false,
-                        false,
-                    ));
-                }
-            }
-        }
-    } else {
-        body = body.child(div().p_6().text_color(rgb(palette.muted)).child(
-            "Per-process details will appear after the native app is rebuilt and relaunched.",
-        ));
-    }
-    for gui in processes.iter().filter(|p| metric_text(p, "role", "") == "gui") {
-        visited.insert(process_identity(gui).0);
-        body = body.child(process_metric_row(
-            "GUI", gui, latest, previous, samples, palette, false, false, false,
-        ));
-    }
-    let root_open = expanded.contains(&format!("root:{root_pid}"));
-    let mut others = if root_open {
-        processes
-            .into_iter()
-            .filter(|p| !visited.contains(&process_identity(p).0))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    others.sort_by(|a, b| process_identity(a).0.cmp(&process_identity(b).0));
-    for process in others {
-        body = body.child(process_metric_row(
-            &metric_text(&process, "name", "Process"),
-            &process,
-            latest,
-            previous,
-            samples,
-            palette,
-            false,
-            false,
-            false,
-        ));
-    }
-    body.into_any_element()
-}
-
-fn metric_group_toggle(
-    row: AnyElement, key: &str, is_open: bool, toggle: ResourceGroupToggle,
-) -> AnyElement {
-    let key = key.to_owned();
-    let label = if is_open { format!("Collapse process group {key}") } else { format!("Expand process group {key}") };
-    Button::new(SharedString::from(format!("metrics-toggle-{key}")))
-        .text().compact().w_full().h_auto().min_w_0().p_0().justify_start()
-        .accessibility_label(label).child(row)
-        .on_click(move |_, window, cx| toggle(key.clone(), window, cx))
-        .into_any_element()
-}
-
-// The backend group owns every backend sample row, including live children
-// whose parent disappeared during collection. GUI is a separate scope.
-fn process_metric_totals(
-    latest: &Value,
-    previous: Option<&Value>,
-    process: &Value,
-    group: bool,
-) -> (Option<f64>, f64) {
-    let pid = process_identity(process).0;
-    let root_pid = latest.get("rootPid").and_then(Value::as_i64).unwrap_or_default();
-    let all = latest.get("processes").and_then(Value::as_array);
-    if group && pid == root_pid {
-        let gui = all.into_iter().flatten().filter(|p| metric_text(p, "role", "") == "gui");
-        let gui_memory = gui.clone().map(|p| metric_number(p, "residentMemoryBytes")).sum::<f64>();
-        let gui_cpu = gui.filter_map(|p| process_cpu(latest, previous, p)).sum::<f64>();
-        return (
-            previous.and_then(|before| metric_cpu_delta(latest, before)).map(|cpu| (cpu - gui_cpu).max(0.0)),
-            (metric_number(latest, "residentMemoryBytes") - gui_memory).max(0.0),
-        );
-    }
-    let mut cpu = process_cpu(latest, previous, process);
-    let mut memory = metric_number(process, "residentMemoryBytes");
-    if group {
-        let mut pending = vec![pid];
-        let mut seen = std::collections::HashSet::from([pid]);
-        while let Some(parent) = pending.pop() {
-            for child in all.into_iter().flatten().filter(|p| p.get("parentPid").and_then(Value::as_i64) == Some(parent)) {
-                let child_pid = process_identity(child).0;
-                if !seen.insert(child_pid) { continue; }
-                pending.push(child_pid);
-                memory += metric_number(child, "residentMemoryBytes");
-                if let Some(child_cpu) = process_cpu(latest, previous, child) {
-                    cpu = Some(cpu.unwrap_or_default() + child_cpu);
-                }
-            }
-        }
-    }
-    (cpu, memory)
-}
-
-fn process_metric_row(
-    label: &str,
-    process: &Value,
-    latest: &Value,
-    previous: Option<&Value>,
-    samples: &[Value],
-    palette: crate::design::Palette,
-    group: bool,
-    expanded: bool,
-    expandable: bool,
-) -> AnyElement {
-    let pid = process_identity(process).0;
-    let (cpu_total, memory) = process_metric_totals(latest, previous, process, group);
-    let cpu = cpu_total
-        .map(|n| format!("{n:.1}%"))
-        .unwrap_or_else(|| "···".into());
-    let command = metric_text(
-        process,
-        "commandLine",
-        &metric_text(process, "name", "Process"),
-    );
-    let history = samples
-        .windows(2)
-        .filter_map(|pair| {
-            let current = pair[1].get("processes")?.as_array()?.iter()
-                .find(|p| process_identity(p) == process_identity(process))?;
-            process_metric_totals(&pair[1], Some(&pair[0]), current, group).0
-        })
-        .collect::<Vec<_>>();
-    let graph = metric_chart(
-        &history,
-        history.iter().copied().fold(100.0, f64::max) * 1.08,
-        palette.accent,
-        92,
-        24,
-    );
-    let mut row = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .p_2()
-        .border_b_1()
-        .border_color(rgb(palette.line));
-    let icon = process_row_icon(
-        process,
-        process_identity(process).0
-            == latest
-                .get("rootPid")
-                .and_then(Value::as_i64)
-                .unwrap_or_default(),
-    );
-    let group_mark = if group {
-        if expanded {
-            "⌄"
-        } else if expandable {
-            "›"
-        } else {
-            ""
-        }
-    } else {
-        ""
-    };
-    row = row.child(
-        div()
-            .flex_1()
-            .flex_basis(px(180.))
-            .min_w_0()
-            .max_w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(18.))
-                    .text_color(rgb(palette.muted))
-                    .child(group_mark),
-            )
-            .child(icon)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0()
-                    .child(div().min_w_0().whitespace_normal().child(if group {
-                        format!("{label} + children  ·  PID {pid}")
-                    } else {
-                        format!("   {label}  ·  PID {pid}")
-                    }))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(10.))
-                            .text_color(rgb(palette.muted))
-                            .child(command),
-                    ),
-            ),
-    );
-    row = row.child(
-        div().flex_1().flex_basis(px(240.)).min_w_0().max_w_full().flex().flex_wrap().items_center().justify_end().gap_2()
-            .child(div().min_w(px(52.)).text_right()
-                .font_family(crate::design::FONT_MONO).text_size(px(10.))
-                .child(format!("CPU {cpu}")))
-            .child(div().min_w(px(68.)).text_right()
-                .text_color(rgb(metrics_memory_color(memory, palette)))
-                .font_family(crate::design::FONT_MONO).text_size(px(10.))
-                .child(format!("RAM {}", format_memory(memory / 1_048_576.0))))
-            .child(div().w(px(92.)).max_w_full().min_w_0().child(graph)),
-    );
-    row.into_any_element()
-}
-
-fn process_row_icon(process: &Value, is_root: bool) -> AnyElement {
-    let name = metric_text(process, "name", "Process").to_lowercase();
-    let asset = if is_root {
-        icons_assets::Monitor.1
-    } else if [
-        "codex", "claude", "opencode", "hermes", "acp", "agent", "minimax", "mmx",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
-    {
-        icons_assets::Bot.1
-    } else if [
-        "node", "npm", "npx", "bun", "deno", "python", "ruby", "perl", "java",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
-    {
-        icons_assets::Code.1
-    } else if ["ssh", "tunnel", "relay", "websocket"]
-        .iter()
-        .any(|part| name.contains(part))
-    {
-        icons_assets::Network.1
-    } else if ["zsh", "bash", "fish", "shell", "terminal"]
-        .iter()
-        .any(|part| name.contains(part))
-    {
-        icons_assets::Terminal.1
-    } else {
-        icons_assets::Wrench.1
-    };
-    Icon::default()
-        .data(asset)
-        .with_size(px(14.))
-        .into_any_element()
-}
+#[path = "resource_usage.rs"]
+pub(crate) mod resource_usage;
 
 /// A retained header view shares the sidebar's quota cache and click handlers.
 /// Observing the source keeps account switches and background refreshes visible.
@@ -3118,7 +2401,7 @@ pub struct WorkspaceUsageRings {
 struct GraphRevision(Option<i64>, bool, Option<crate::design::Palette>);
 impl GraphRevision {
     fn read(source: &SidebarUsageWidget) -> Self {
-        Self(source.metrics.as_ref().and_then(|m| m["sampledAt"].as_i64()),
+        Self(source.metrics_history.back().and_then(|m| m["sampledAt"].as_i64()),
             source.metrics_error.is_some(), source.composed_palette)
     }
 }
@@ -3171,7 +2454,7 @@ impl Render for WorkspaceResourceGraph {
             } else { format_memory(history[history.len() - 1]) };
             let scale = if label == "CPU" { "100% = all logical CPUs".to_owned() }
                 else { format!("chart ceiling {}", format_memory(ceiling)) };
-            let hint = format!("Monitter {label}: {current} · GUI, backend and agents · {scale} · {action}");
+            let hint = format!("Monitter {label}: {current} · GUI, backend and agents · {scale} · {action} · Right-click for resource usage");
             div().id(format!("topbar-{label}-plot")).aria_label(hint.clone())
                 .managed_tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 .flex().items_center().gap(px(3.)).h(px(12.))
@@ -3184,6 +2467,10 @@ impl Render for WorkspaceResourceGraph {
                 .child(row("CPU", &source.cpu_history, 100., palette.accent))
                 .child(row("RAM", &source.memory_history, memory_history_ceiling(&source.memory_history), palette.ok())))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, cx.listener(|graph, _, _, cx| {
+                cx.stop_propagation();
+                graph.source.update(cx, |_, cx| cx.emit(ResourceUsageEvent::Open));
+            }))
             .on_click(cx.listener(|graph, _, _, cx| { graph.lines = !graph.lines; cx.notify(); }))
     }
 }
@@ -3272,26 +2559,6 @@ const DEFAULT_MUTED_TOKEN: u32 = 0xa4a4a4;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[::core::prelude::v1::test]
-    fn backend_group_and_gui_rows_reconcile_with_total_even_when_parent_is_missing() {
-        let before = json!({"rootPid":2,"sampledAt":1000,"cpuTimeMs":100,"residentMemoryBytes":600,"processes":[
-            {"pid":2,"startedAt":10,"parentPid":1,"cpuTimeMs":20,"residentMemoryBytes":100},
-            {"pid":3,"startedAt":10,"parentPid":999,"cpuTimeMs":50,"residentMemoryBytes":200},
-            {"pid":7,"startedAt":10,"parentPid":1,"role":"gui","cpuTimeMs":30,"residentMemoryBytes":300}]});
-        let mut now = before.clone();
-        now["sampledAt"] = json!(2000);
-        now["cpuTimeMs"] = json!(160);
-        now["processes"][0]["cpuTimeMs"] = json!(30);
-        now["processes"][1]["cpuTimeMs"] = json!(70);
-        now["processes"][2]["cpuTimeMs"] = json!(60);
-        let backend = process_metric_totals(&now, Some(&before), &now["processes"][0], true);
-        let gui = process_metric_totals(&now, Some(&before), &now["processes"][2], false);
-        assert_eq!(backend, (Some(3.0 / crate::gui_process_metrics::cpu_capacity() as f64), 300.0));
-        assert_eq!(gui, (Some(3.0 / crate::gui_process_metrics::cpu_capacity() as f64), 300.0));
-        assert_eq!(backend.0.unwrap() + gui.0.unwrap(), metric_cpu_delta(&now, &before).unwrap());
-        assert_eq!(backend.1 + gui.1, metric_number(&now, "residentMemoryBytes"));
-    }
 
     #[::core::prelude::v1::test]
     fn ring_row_stays_single_line_at_narrow_and_standard_sidebar_widths() {

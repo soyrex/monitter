@@ -3141,13 +3141,13 @@ impl Desktop {
         entries.extend(self.toolbar_palette_entries(cx));
         entries
     }
-    /// Workspace bar toggles that a narrow bar hides remain available here.
+    /// Workspace bar actions that a narrow bar hides remain available here.
     fn toolbar_palette_entries(&self, cx: &App) -> Vec<command_palette::PaletteEntry> {
         let unavailable = self.startup_pending || self.preferences.is_none() || self.preferences_blocked
             || self.closing || self.close_pending;
         let auto_size = self.window.dock.read(cx).auto_size_panes();
         let overview = self.window.activity_overview_open;
-        let entry = |id: &str, label: String, subtitle: &str, keywords: &str, disabled: bool, checked: bool| {
+        let entry = |id: &str, label: String, subtitle: &str, keywords: &str, disabled: bool, checked: Option<bool>| {
             command_palette::PaletteEntry {
                 id: id.into(),
                 label,
@@ -3157,7 +3157,7 @@ impl Desktop {
                 search_text: String::new(),
                 open_priority: 2,
                 disabled,
-                checked: Some(checked),
+                checked,
                 keyboard_hint: None,
             }
         };
@@ -3168,7 +3168,7 @@ impl Desktop {
                 "Workspace bar · Equalize panes as they open and close",
                 "toolbar auto size panes equalize layout",
                 false,
-                auto_size,
+                Some(auto_size),
             ),
             entry(
                 "toolbar:activity-overview",
@@ -3176,7 +3176,15 @@ impl Desktop {
                 "Workspace bar · All agent tasks",
                 "toolbar activity overview agents tasks",
                 unavailable,
-                overview,
+                Some(overview),
+            ),
+            entry(
+                "toolbar:resource-usage",
+                "Resource Usage".into(),
+                "Inspect Monitter CPU, memory and processes",
+                "resources cpu cores ram performance monitor agents",
+                unavailable || self.window.sidebar_usage.is_none(),
+                None,
             ),
         ]
     }
@@ -3295,6 +3303,12 @@ impl Desktop {
             "toolbar:auto-size-panes" => {
                 let enabled = !self.window.dock.read(cx).auto_size_panes();
                 self.window.dock.update(cx, |dock, cx| dock.set_auto_size_panes(enabled, window, cx));
+                return;
+            }
+            "toolbar:resource-usage" => {
+                if let Some(widget) = &self.window.sidebar_usage {
+                    sidebar_usage::resource_usage::open(widget.clone(), window, cx);
+                }
                 return;
             }
             "toolbar:activity-overview" => {
@@ -4677,7 +4691,6 @@ impl Desktop {
                 "route:agents",
                 "route:schedules",
                 "route:usage",
-                "route:app-resource-usage",
                 "route:terminal",
                 "route:channels",
                 "route:mail",
@@ -4871,7 +4884,6 @@ impl Desktop {
                         self.window.schedules.as_ref().unwrap().clone().into(),
                     )
                 }
-                "route:app-resource-usage" => return self.resource_spec(window, cx),
                 "route:ideas" => return self.ideas_spec(window, cx),
                 "route:usage" => {
                     if self.window.usage.is_none() {
@@ -4978,25 +4990,8 @@ impl Desktop {
         let widget = cx.new(|cx| sidebar_usage::SidebarUsageWidget::new(
             service, snapshot.clone(), revision.as_deref(), window, cx,
         ));
-        cx.subscribe_workspace(&widget, window, |desktop, _, _: &sidebar_usage::ResourceUsageEvent, window, cx| {
-            match desktop.resource_spec(window, cx) {
-                Ok(spec) => {
-                    desktop.window.dock.update(cx, |dock, cx| {
-                        if !dock.focus("route:app-resource-usage", window, cx) {
-                            if let Err(error) = dock.add(spec, gpui_kit::component::dock::DockPlacement::Center, None, window, cx) {
-                                eprintln!("Could not open resource tab: {error}");
-                                return;
-                            }
-                            dock.focus("route:app-resource-usage", window, cx);
-                        }
-                        dock.set_shown(true, window, cx);
-                    });
-                    desktop.window.sidebar = Sidebar::Chats;
-                    desktop.window.dock_current = Some("route:app-resource-usage".into());
-                    cx.notify();
-                }
-                Err(error) => { desktop.window.error = Some(error); cx.notify(); }
-            }
+        cx.subscribe_workspace(&widget, window, |_, widget, _: &sidebar_usage::ResourceUsageEvent, window, cx| {
+            sidebar_usage::resource_usage::open(widget.clone(), window, cx);
         }).detach();
         self.window.workspace_usage_rings = Some(cx.new(|cx| sidebar_usage::WorkspaceUsageRings::new(widget.clone(), cx)));
         self.window.workspace_resource_graph = Some(cx.new(|cx| sidebar_usage::WorkspaceResourceGraph::new(widget.clone(), cx)));
@@ -5080,33 +5075,6 @@ impl Desktop {
                     });
                 }
             })), closable: true,
-        })
-    }
-
-    fn resource_spec(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<docking::PaneSpec, String> {
-        self.ensure_sidebar_usage(window, cx);
-        let widget = self.window.sidebar_usage.clone().ok_or("Native service has not loaded.")?;
-        if self.window.app_resources.is_none() {
-            self.window.app_resources = Some(cx.new(|cx| usage::AppResourcePane::new(widget, cx)));
-        }
-        let focus = cx.focus_handle();
-        let content = self.window.app_resources.as_ref().unwrap().clone().into();
-        let frame = cx.new(|_| PaneFocusFrame { content, focus: focus.clone() });
-        let owner = cx.weak_entity();
-        Ok(docking::PaneSpec {
-            id: "route:app-resource-usage".into(),
-            title: "App resource usage".into(),
-            content: frame.into(), focus,
-            lifecycle: Some(Rc::new(move |event, _, cx| {
-                if matches!(event, docking::PaneLifecycle::Active(true)) {
-                    let _ = owner.update(cx, |desktop, cx| {
-                        desktop.window.sidebar = Sidebar::Chats;
-                        desktop.window.dock_current = Some("route:app-resource-usage".into());
-                        cx.notify();
-                    });
-                }
-            })),
-            closable: true,
         })
     }
 

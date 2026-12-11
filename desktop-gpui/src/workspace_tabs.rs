@@ -943,9 +943,12 @@ impl Desktop {
         let Some(saved) = editor.saved_layouts.iter().find(|saved| saved.id == layout_id).cloned() else { return; };
         let workspace_id = editor.id.clone();
         let editor_instance_id = editor.instance_id.clone();
-        let mut layout = saved.layout;
-        let saved_ids = match crate::docking::DockWorkspace::saved_ids(&layout) {
-            Ok(ids) => ids,
+        // Saved layouts can outlive a retired pane, just like startup layouts.
+        let (mut layout, saved_ids) = match crate::workspace_visibility::prune_layout(
+            &saved.layout,
+            &self.hidden_task_ids,
+        ).and_then(|layout| crate::docking::DockWorkspace::saved_ids(&layout).map(|ids| (layout, ids))) {
+            Ok(result) => result,
             Err(error) => {
                 if let Some(editor) = &mut self.window.workspace_editor {
                     editor.error = Some(format!("Layout could not be restored: {error}"));

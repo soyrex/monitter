@@ -350,7 +350,6 @@ impl BasePanel for NativePanel {
 }
 /// Pane identity is stable across title edits and restored layouts.
 fn pane_type_icon(id: &str) -> IconName {
-    if id == "route:app-resource-usage" { return IconName::Activity; }
     match id.split(':').next().unwrap_or(id) {
         "chat" | "draft" => IconName::MessageSquare,
         "terminal" => IconName::Terminal,
