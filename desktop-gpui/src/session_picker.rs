@@ -24,6 +24,38 @@ pub struct PickerGroups {
     pub recent: Vec<SessionEntry>,
 }
 
+impl PickerGroups {
+    /// Classify each matching chat once. These windows count local calendar
+    /// dates (including today), not fixed 24-hour periods across DST changes.
+    pub fn sections(&self, today: chrono::NaiveDate, query: &str) -> Vec<(&'static str, Vec<&SessionEntry>)> {
+        let searching = !query.trim().is_empty();
+        let mut sections = ["Running", "Active Today", "Last 3 Days", "Last Week", "Older Matches"]
+            .map(|heading| (heading, Vec::new()));
+        for entry in self.running.iter().chain(&self.recent).filter(|e| matches_query(e, query)) {
+            let index = if entry.status == "running" {
+                0
+            } else {
+                let age = (entry.updated_at > 0).then(|| chrono::DateTime::from_timestamp_millis(entry.updated_at))
+                    .flatten().map(|dt| (today - dt.with_timezone(&chrono::Local).date_naive()).num_days());
+                match age {
+                    Some(..=0) => 1,
+                    Some(1..=2) => 2,
+                    Some(3..=6) => 3,
+                    _ if searching => 4,
+                    _ => continue,
+                }
+            };
+            sections[index].1.push(entry);
+        }
+        sections.into_iter().filter(|(_, entries)| !entries.is_empty()).collect()
+    }
+}
+
+fn activity_time(task: &Value) -> i64 {
+    ["updatedAt", "createdAt"].into_iter()
+        .find_map(|key| task[key].as_i64().filter(|&t| t > 0)).unwrap_or_default()
+}
+
 /// Build running and recent picker groups from the current task, agent, and
 /// project snapshots. Search is applied before returning either group, so an
 /// old session remains discoverable regardless of any UI display limit.
@@ -50,14 +82,16 @@ pub fn build_entries(
         })
         .collect();
     let mut groups = PickerGroups::default();
+    // Snapshots normally contain one row per ID. Resolve repeated rows before
+    // filtering (including archives), so stale copies cannot reappear in search.
+    let mut latest = HashMap::new();
     for task in tasks {
-        if task.get("archived").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let Some(id) = task.get("id").and_then(Value::as_str).and_then(nonempty) else {
-            continue;
-        };
-
+        let Some(id) = task["id"].as_str().and_then(nonempty) else { continue };
+        let slot = latest.entry(id).or_insert(task);
+        if activity_time(task) >= activity_time(slot) { *slot = task; }
+    }
+    for (id, task) in latest {
+        if task["archived"].as_bool() == Some(true) { continue; }
         let title = task
             .get("title")
             .and_then(Value::as_str)
@@ -100,10 +134,7 @@ pub fn build_entries(
             agent_name,
             project_name,
             search_text,
-            updated_at: task
-                .get("updatedAt")
-                .and_then(Value::as_i64)
-                .unwrap_or_default(),
+            updated_at: activity_time(task),
             status,
         };
         if entry.status == "running" {
@@ -273,6 +304,26 @@ mod tests {
         assert_eq!(groups.running.len(), 1);
         assert!(groups.recent.is_empty());
         assert_eq!(groups.running[0].id, "same");
+    }
+
+    #[test]
+    fn local_calendar_windows_do_not_overlap_and_old_chats_remain_searchable() {
+        use chrono::{Local, TimeZone};
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let time = |days| Local.from_local_datetime(&(today - chrono::Duration::days(days))
+            .and_hms_opt(23, 59, 59).unwrap()).single().unwrap().timestamp_millis();
+        let tasks = [task("today", "idle", time(0)), task("yesterday", "idle", time(1)),
+            task("two", "idle", time(2)), task("three", "idle", time(3)), task("six", "idle", time(6)),
+            task("old", "idle", time(7)), task("running", "running", time(20)),
+            task("today", "idle", time(5)), json!({"id":"created","title":"Chat created","createdAt":time(1)}),
+            json!({"id":"unknown","title":"Chat unknown"})];
+        let groups = build_entries(&tasks, &[], &[], "");
+        let buckets = |q| groups.sections(today, q).into_iter().map(|(h, items)|
+            (h, items.into_iter().map(|e| e.id.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        assert_eq!(buckets(" "), vec![("Running", vec!["running"]), ("Active Today", vec!["today"]),
+            ("Last 3 Days", vec!["created", "yesterday", "two"]), ("Last Week", vec!["three", "six"])]);
+        assert_eq!(buckets("CHAT").last().unwrap(), &("Older Matches", vec!["old", "unknown"]));
+        assert_eq!(groups.sections(today.succ_opt().unwrap(), "today")[0].0, "Last 3 Days");
     }
 
     fn ids(entries: &[SessionEntry]) -> Vec<&str> {

@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use monitter_gpui_desktop::session_picker::{PickerGroups, SessionEntry, matches_query};
+use monitter_gpui_desktop::session_picker::{PickerGroups, SessionEntry};
 use serde_json::Value;
 
 const DEFAULT_FONT_RATIO: f32 = 1.0;
@@ -77,6 +77,7 @@ pub struct EmptyPane {
     _query_change: Subscription,
     sessions: PickerGroups,
     rows: Vec<PickerRow>,
+    rows_date: Option<chrono::NaiveDate>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
     /// Last measured pane width in design pixels; `None` until first paint.
@@ -119,6 +120,7 @@ impl EmptyPane {
             _query_change: query_change,
             sessions: PickerGroups::default(),
             rows: vec![],
+            rows_date: None,
             selected: None,
             scroll: UniformListScrollHandle::default(),
             width_design: None,
@@ -133,20 +135,11 @@ impl EmptyPane {
     fn refilter(&mut self, reveal: bool, cx: &mut Context<Self>) {
         let query = self.query.read(cx).value().to_string();
         self.rows.clear();
-        for (label, entries) in [
-            ("Running", &self.sessions.running),
-            ("Recent", &self.sessions.recent),
-        ] {
-            let matches: Vec<_> = entries
-                .iter()
-                .filter(|entry| matches_query(entry, &query))
-                .cloned()
-                .collect();
-            if !matches.is_empty() {
-                self.rows.push(PickerRow::Heading(label));
-                self.rows
-                    .extend(matches.into_iter().map(PickerRow::Session));
-            }
+        let today = chrono::Local::now().date_naive();
+        self.rows_date = Some(today);
+        for (label, entries) in self.sessions.sections(today, &query) {
+            self.rows.push(PickerRow::Heading(label));
+            self.rows.extend(entries.into_iter().cloned().map(PickerRow::Session));
         }
         if reveal || !self.rows.iter().any(|row| matches!(row, PickerRow::Session(entry) if Some(&entry.id) == self.selected.as_ref())) {
             self.selected = self.rows.iter().find_map(|row| match row { PickerRow::Session(entry) => Some(entry.id.clone()), _ => None });
@@ -227,6 +220,9 @@ impl Focusable for EmptyPane {
 
 impl Render for EmptyPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rows_date != Some(chrono::Local::now().date_naive()) {
+            self.refilter(false, cx);
+        }
         let palette = self
             .palette
             .unwrap_or_else(|| design::palette(&Value::Null, window.appearance()));
@@ -241,7 +237,8 @@ impl Render for EmptyPane {
         let rows = if self.rows.is_empty() {
             vec![PickerRow::Heading(
                 if self.query.read(cx).value().trim().is_empty() {
-                    "No unarchived chats yet."
+                    if self.sessions.recent.is_empty() { "No unarchived chats yet." }
+                    else { "No activity in the last week. Search to find older chats." }
                 } else {
                     "No matching chats."
                 },
