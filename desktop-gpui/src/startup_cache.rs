@@ -45,7 +45,7 @@ fn preview_messages<'a>(messages: impl DoubleEndedIterator<Item = &'a Value>) ->
         // body that is too large to cache.
         if text.len() > remaining_bytes || (lines > remaining_lines && !saved.is_empty()) { break; }
         let mut row = json!({});
-        for key in ["id", "taskId", "role", "text", "createdAt", "phase", "senderAgentId", "collaborationId", "streamStatus"] {
+        for key in ["id", "taskId", "role", "text", "createdAt", "phase", "externalMcpSenderName", "senderAgentId", "collaborationId", "streamStatus"] {
             if let Some(value) = message.get(key) { row[key] = value.clone(); }
         }
         remaining_lines = remaining_lines.saturating_sub(lines);
@@ -96,7 +96,7 @@ impl Presentation {
             remaining -= message.text.len();
             rows.push(json!({"id":message.id,"taskId":message.task_id,
                 "role":message.role,"text":message.text,"createdAt":message.created_at,
-                "phase":message.phase,"senderAgentId":message.sender_agent_id,
+                "phase":message.phase,"externalMcpSenderName":message.external_mcp_sender_name,"senderAgentId":message.sender_agent_id,
                 "collaborationId":message.collaboration_id,"streamStatus":message.stream_status}));
         }
         rows.reverse();

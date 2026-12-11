@@ -851,6 +851,7 @@ fn native_delta_message(message: &Message, message_task_ids: &BTreeSet<&str>) ->
         role: message.role.clone(),
         text: message.text.clone(),
         created_at: message.created_at,
+        external_mcp_sender_name: message.external_mcp_sender_name.clone(),
         sender_agent_id: message.sender_agent_id.clone(),
         collaboration_id: message.collaboration_id.clone(),
         attachments: message.attachments.iter().map(|attachment| crate::attachments::Attachment {
@@ -1159,6 +1160,7 @@ mod tests {
             role: "assistant".into(),
             text: text.into(),
             created_at: 1,
+            external_mcp_sender_name: None,
             sender_agent_id: None,
             collaboration_id: None,
             attachments: vec![],

@@ -2019,6 +2019,7 @@ mod tests {
             role: "user".into(),
             text: text.into(),
             created_at: 1,
+            external_mcp_sender_name: None,
             sender_agent_id: None,
             collaboration_id: None,
             stream_status: None,

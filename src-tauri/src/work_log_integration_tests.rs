@@ -21,6 +21,7 @@ fn message(task: &str, role: &str, text: &str) -> Message {
         role: role.into(),
         text: text.into(),
         created_at: now(),
+        external_mcp_sender_name: None,
         sender_agent_id: None,
         collaboration_id: None,
         stream_status: None,

@@ -53,6 +53,7 @@ impl Service {
             data.snapshot.messages.push(Message {
                 id: id(), task_id: task_id.into(), role: "system".into(),
                 text: format!("{SWITCH_PREFIX}{} → {}\n\n{context}", source.provider, next.provider), created_at: now(),
+                external_mcp_sender_name: None,
                 sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![],
             });
             // The logical agent ID is intentionally stable: collaboration,
@@ -87,7 +88,7 @@ mod tests {
         service.mutate(None, |snapshot| {
             snapshot.agents.push(target.clone());
             snapshot.tasks.iter_mut().find(|t| t.id == task.id).unwrap().native_session_id = Some("old-session".into());
-            snapshot.messages.push(Message { id: id(), task_id: task.id.clone(), role: "user".into(), text: "Retain this context".into(), created_at: now(), sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![] });
+            snapshot.messages.push(Message { id: id(), task_id: task.id.clone(), role: "user".into(), text: "Retain this context".into(), created_at: now(), external_mcp_sender_name: None, sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![] });
             Ok(())
         }).unwrap();
         let before = service.snapshot().unwrap();

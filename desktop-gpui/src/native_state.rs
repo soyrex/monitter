@@ -412,6 +412,7 @@ mod tests {
             stream_status: None,
             phase: None,
             response_metadata: None,
+            external_mcp_sender_name: None,
             sender_agent_id: None,
             collaboration_id: None,
             attachments: vec![],

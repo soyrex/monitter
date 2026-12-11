@@ -169,7 +169,7 @@ fn archive_refuses_active_and_unresolved_then_is_idempotent_and_reversible() {
     f.service.mutate(None, |s| {
         s.queued_messages.push(QueuedMessage {
             id: id(), task_id: queued.clone(), text: "q".into(), attachment_ids: vec![], status: "queued".into(),
-            error: None, created_at: 1, channel_id: None, sender_agent_id: None, origin: None,
+            error: None, created_at: 1, channel_id: None, external_mcp_sender_name: None, sender_agent_id: None, origin: None,
             external_mcp_client_id: None,
         });
         Ok(())

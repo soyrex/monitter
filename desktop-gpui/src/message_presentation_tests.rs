@@ -139,6 +139,7 @@ fn assert_message_presentation(cx: &mut TestAppContext, theme: &str) {
             {"id":"peer","taskId":"presentation-task","role":"user","text":text,"senderAgentId":"codex-agent","collaborationId":"fixture-collaboration","createdAt":2},
             {"id":"context","taskId":"presentation-task","role":"user","text":"Copied **context** with a [reference](https://example.invalid/fixture).","senderAgentId":"codex-agent","createdAt":3,
              "attachments":[{"id":"fixture-file","name":"Notes.txt","mimeType":"text/plain","size":42}]},
+            {"id":"mcp","taskId":"presentation-task","role":"user","text":"@(Not the sender): hello","externalMcpSenderName":"Build Helper","createdAt":3},
             {"id":"unknown","taskId":"presentation-task","role":"user","text":"Unknown peer context.","collaborationId":"fixture-collaboration","createdAt":4},
             {"id":"unlinked","taskId":"presentation-task","role":"user","text":"Unresolved recorded exchange.","collaborationId":"missing-record","createdAt":4},
             {"id":"assistant","taskId":"presentation-task","role":"assistant","text":text,"createdAt":5},
@@ -172,6 +173,7 @@ fn assert_message_presentation(cx: &mut TestAppContext, theme: &str) {
     for width in [600., 360.] {
         visual.simulate_resize(size(px(width), px(2400.)));
         draw(visual);
+        assert!(visual.debug_bounds("message-origin-mcp-Agent: Build Helper").is_some());
         for selector in [
             "peer-message-peer",
             "peer-message-context",

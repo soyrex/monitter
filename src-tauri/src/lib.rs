@@ -1859,6 +1859,7 @@ impl Service {
                 role: "system".into(),
                 text: "The owning agent was removed while this chat was running.".into(),
                 created_at: cancelled_at,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 collaboration_id: None,
                 attachments: vec![],
@@ -3630,6 +3631,7 @@ impl Service {
                         role: "system".into(),
                         text: format!("{MODEL_SETTINGS_CHANGE_PREFIX}{}{timing}", changes.join(" · ")),
                         created_at: changed_at,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         collaboration_id: None,
                         attachments: vec![],
@@ -4771,6 +4773,7 @@ impl Service {
                 role: "system".into(),
                 text: CONTEXT_CLEARED_MESSAGE.into(),
                 created_at: cleared_at,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 collaboration_id: None,
                 attachments: vec![],
@@ -5230,6 +5233,7 @@ impl Service {
                     stream_status: None,
                     phase: None,
                     response_metadata: None,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     id: id(),
@@ -6338,6 +6342,7 @@ impl Service {
             data.snapshot.messages.push(Message {
                 id: id(), task_id: source.id.clone(), role: "system".into(),
                 text: format!("Handed off to a new {} chat.", target.provider), created_at: now(),
+                external_mcp_sender_name: None,
                 sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![],
             });
             Ok(())
@@ -6404,6 +6409,7 @@ impl Service {
                 data.snapshot.messages.push(Message {
                     id: id(), task_id: target.id.clone(), role: message.role.clone(),
                     text: message.text.clone(), created_at: message.created_at,
+                    external_mcp_sender_name: message.external_mcp_sender_name.clone(),
                     sender_agent_id: message.sender_agent_id.clone().or_else(|| (message.role == "assistant").then_some(source.agent_id.clone())),
                     collaboration_id: None, stream_status: None, phase: message.phase.clone(), response_metadata: None, attachments: vec![],
                 });
@@ -6411,6 +6417,7 @@ impl Service {
             data.snapshot.messages.push(Message {
                 id: id(), task_id: target.id.clone(), role: "system".into(),
                 text: format!("{FORK_BOUNDARY_PREFIX}{}", source.title), created_at: now(),
+                external_mcp_sender_name: None,
                 sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![],
             });
             Ok(())
@@ -6565,10 +6572,12 @@ impl Service {
                 let local = data.task_hosts.get(&task_id).is_some_and(|host| host.kind == "local");
                 if task.archived || task.provider != "codex" || task.channel_id.is_some() || !local { return Err("Voice task is no longer eligible.".into()); }
             }
+            let mut external_mcp_sender_name = client.map(external_mcp_tasks::sender_name);
             if let Some((queued_id, _)) = queued_dispatch {
                 let queued = data.snapshot.queued_messages.iter().find(|row| row.id == queued_id && row.task_id == task_id && row.status == "sending" && row.channel_id.is_none()).ok_or("Queued message is no longer available.")?;
                 if queued.external_mcp_client_id.as_deref() != source.as_ref().map(|source| source.client_id.as_str())
                     || queued.text != user_text || queued.attachment_ids != attachment_ids { return Err("Queued message changed before dispatch.".into()); }
+                if queued.external_mcp_sender_name.is_some() { external_mcp_sender_name = queued.external_mcp_sender_name.clone(); }
             }
             let ix = data.snapshot.tasks.iter().position(|task| task.id == task_id)
                 .ok_or("Task was not found.")?;
@@ -6645,6 +6654,7 @@ impl Service {
                     // turns it into a transcript message.
                     status: if steer.is_some() { "sending" } else { "queued" }.into(),
                     error: None,
+                    external_mcp_sender_name,
                     sender_agent_id: None,
                     // Keep a live-steer follow-up in the transcript while its
                     // native acknowledgement is pending. The marker survives
@@ -6679,6 +6689,7 @@ impl Service {
                 .unwrap_or_else(id);
             if let Some((utterance, _, client, digest)) = voice_identity { data.voice_admission = Some(voice_admission_record(&task_id, utterance, &message_id, "accepted", client, digest)); }
             state.messages.push(Message { stream_status: None, phase: (delivery_mode == Some("orchestrator_idle")).then(|| "orchestrator_cycle".into()), response_metadata: None,
+                external_mcp_sender_name,
                 sender_agent_id: None,
                 collaboration_id: None,
                 id: message_id.clone(),
@@ -7513,6 +7524,7 @@ impl Service {
                 stream_status: None,
                 phase: None,
                 response_metadata: None,
+                external_mcp_sender_name: queued.external_mcp_sender_name.clone(),
                 sender_agent_id: queued.sender_agent_id.clone(),
                 collaboration_id: None,
                 id: id(),
@@ -7692,6 +7704,7 @@ impl Service {
                     role: "system".into(),
                     text: cancellation.clone(),
                     created_at: cancelled_at,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -8503,6 +8516,7 @@ fn prepare_channel_mention_routes(
             created_at: now(),
             status: "queued".into(),
             error: None,
+            external_mcp_sender_name: None,
             sender_agent_id: Some(origin.id.clone()),
             origin: Some("channel-agent-mention".into()),
             external_mcp_client_id: None,
@@ -8699,6 +8713,7 @@ fn create_task_in_data(data: &mut ServiceData, input: CreateTaskInput) -> Result
             stream_status: None,
             phase: None,
             response_metadata: None,
+            external_mcp_sender_name: None,
             sender_agent_id: None,
             collaboration_id: None,
             id: id(),
@@ -9631,6 +9646,7 @@ fn send_channel_message_accepted(
                         id: id(), task_id: task.id.clone(), channel_id: Some(channel_id.clone()),
                         text: user_text.clone(), attachment_ids: attachment_ids.clone(), created_at: now(),
                         status: "queued".into(), error: None,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None, origin: None,
                         external_mcp_client_id: None,
                     });
@@ -9690,6 +9706,7 @@ fn send_channel_message_accepted(
                 }
                 if !instructions.trim().is_empty() {
                     state.messages.push(Message { stream_status: None, phase: None, response_metadata: None,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         collaboration_id: None,
                         id: id(),
@@ -9715,6 +9732,7 @@ fn send_channel_message_accepted(
             matched_attachment_ids.extend(matched);
             let instructions = initial_task_instructions(state, &task_id);
             state.messages.push(Message { stream_status: None, phase: None, response_metadata: None,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 collaboration_id: None,
                 id: id(),
@@ -10516,6 +10534,7 @@ mod tests {
             snapshot.messages.push(Message {
                 id: id(), task_id: task.id.clone(), role: "system".into(),
                 text: format!("{MODEL_SETTINGS_CHANGE_PREFIX}old"), created_at: now(),
+                external_mcp_sender_name: None,
                 sender_agent_id: None, collaboration_id: None, stream_status: None,
                 phase: None, response_metadata: None, attachments: vec![],
             });
@@ -10593,6 +10612,7 @@ mod tests {
             for (index, (message_id, role, text)) in messages.iter().enumerate() {
                 snapshot.messages.push(Message {
                     id: (*message_id).into(), task_id: source.id.clone(), role: (*role).into(), text: (*text).into(), created_at: index as i64 + 10,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None,
                     attachments: if *message_id == "first-agent" { vec![attachments::Attachment {
                         id: "source-only".into(), name: "private.txt".into(), mime_type: "text/plain".into(),
@@ -10618,6 +10638,7 @@ mod tests {
         service.mutate(None, |snapshot| {
             snapshot.messages.push(Message {
                 id: id(), task_id: fork.id.clone(), role: "user".into(), text: "New request".into(), created_at: now(),
+                external_mcp_sender_name: None,
                 sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![],
             });
             Ok(())
@@ -10643,6 +10664,7 @@ mod tests {
                 snapshot.messages.push(Message {
                     id: format!("cold-fork-{index}"), task_id: source.id.clone(),
                     role: "user".into(), text: format!("Original request {index}"), created_at: index,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None, collaboration_id: None, stream_status: None,
                     phase: None, response_metadata: None, attachments: vec![],
                 });
@@ -10769,6 +10791,7 @@ mod tests {
                     role: "user".into(),
                     text: "start".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -10782,6 +10805,7 @@ mod tests {
                     role: "assistant".into(),
                     text: "@beta-agent please check".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -10816,6 +10840,7 @@ mod tests {
                     role: "user".into(),
                     text: "peer".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: Some(alpha.id.clone()),
                     collaboration_id: None,
                     attachments: vec![],
@@ -10829,6 +10854,7 @@ mod tests {
                     role: "assistant".into(),
                     text: "@alpha-agent answer".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -11272,6 +11298,7 @@ name@rafa.test",
                     role: "user".into(),
                     text: "old request".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -11285,6 +11312,7 @@ name@rafa.test",
                     role: "assistant".into(),
                     text: "old answer".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -11320,6 +11348,7 @@ name@rafa.test",
                     role: "user".into(),
                     text: "fresh request".into(),
                     created_at: now(),
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],
@@ -13296,6 +13325,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     stream_status: None,
                     phase: None,
                     response_metadata: None,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     id: id(),
@@ -13464,7 +13494,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         // SQLite must roll back both and the store must require reopening.
         let rejected_message_id = id();
         let result = service.mutate_data(None, |data| {
-            data.snapshot.messages.push(Message { id: rejected_message_id.clone(), task_id: task.id.clone(), role: "user".into(), text: "must roll back".into(), created_at: now(), sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![] });
+            data.snapshot.messages.push(Message { id: rejected_message_id.clone(), task_id: task.id.clone(), role: "user".into(), text: "must roll back".into(), created_at: now(), external_mcp_sender_name: None, sender_agent_id: None, collaboration_id: None, stream_status: None, phase: None, response_metadata: None, attachments: vec![] });
             data.voice_admission = Some(voice_admission_record(&task.id, &receipt.utterance_id, &rejected_message_id, "accepted", &client, "duplicate"));
             Ok(())
         });
@@ -13681,6 +13711,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         created_at,
                         status: "queued".into(),
                         error: None,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         origin: None,
                         external_mcp_client_id: None,
@@ -13694,6 +13725,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         created_at: created_at + 1,
                         status: "error".into(),
                         error: Some("Previous send failed.".into()),
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         origin: None,
                         external_mcp_client_id: None,
@@ -13707,6 +13739,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         created_at: created_at + 2,
                         status: "sending".into(),
                         error: None,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         origin: None,
                         external_mcp_client_id: None,
@@ -13784,6 +13817,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     created_at: now(),
                     status: "queued".into(),
                     error: None,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     origin: None,
                     external_mcp_client_id: None,
@@ -14544,6 +14578,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         created_at,
                         status: "sending".into(),
                         error: None,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         origin: None,
                         external_mcp_client_id: None,
@@ -14557,6 +14592,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                         created_at: created_at + 1,
                         status: "queued".into(),
                         error: None,
+                        external_mcp_sender_name: None,
                         sender_agent_id: None,
                         origin: None,
                         external_mcp_client_id: None,
@@ -14734,6 +14770,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     stream_status: None,
                     phase: None,
                     response_metadata: None,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                 });
@@ -14747,6 +14784,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     stream_status: None,
                     phase: None,
                     response_metadata: None,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                 });

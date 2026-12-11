@@ -423,6 +423,8 @@ pub struct Message {
     pub role: String,
     pub text: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_mcp_sender_name: Option<String>,
     #[serde(default)]
     pub sender_agent_id: Option<String>,
     #[serde(default)]
@@ -1229,7 +1231,8 @@ pub struct QueuedMessage {
     pub status: String,
     #[serde(default)]
     pub error: Option<String>,
-    /// A channel peer delivery is never represented as user-authored input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_mcp_sender_name: Option<String>,
     #[serde(default)]
     pub sender_agent_id: Option<String>,
     #[serde(default)]

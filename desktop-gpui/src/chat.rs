@@ -4622,7 +4622,7 @@ impl ChatPane {
                                     let mut bubble = div().debug_selector(move || format!("orchestrator-cycle-{selector_id}"))
                                         .flex().flex_col().gap_1().px_3().py_2().rounded_md()
                                         .bg(rgb(palette.panel)).text_color(rgb(palette.muted)).text_size(px(12.))
-                                        .child(div().flex().items_center().gap_2().child("Orchestrator cycle ran")
+                                        .child(div().flex().items_center().gap_2().when_some(message["externalMcpSenderName"].as_str(), |row, name| row.child(format!("🤖 Agent: {name}"))).child("Orchestrator cycle ran")
                                             .child(div().debug_selector(move || format!("orchestrator-cycle-info-{info_selector_id}"))
                                               .child(Button::new(SharedString::from(format!("cycle-info-{message_id}")))
                                                 .icon(IconName::Info).ghost().compact()
@@ -4668,7 +4668,8 @@ impl ChatPane {
                                 } else {
                                     None
                                 };
-                                let (operator_name, visible_text) = if user {
+                                let mcp_sender = message["externalMcpSenderName"].as_str().filter(|_| user);
+                                let (operator_name, visible_text) = if user && mcp_sender.is_none() {
                                     split_operator_message(&field(message, "text"))
                                 } else {
                                     (None, field(message, "text"))
@@ -4680,11 +4681,13 @@ impl ChatPane {
                                     .filter(|_| !preview)
                                     .cloned();
                                 let participant_name = operator_name.as_deref().or_else(|| {
-                                    (user && !sharing_primary.is_empty())
+                                    (user && mcp_sender.is_none() && !sharing_primary.is_empty())
                                         .then_some(sharing_primary.as_str())
                                 });
                                 let participant_colour = participant_name.map(operator_colour);
-                                let label = if peer_comm {
+                                let label = if let Some(name) = mcp_sender {
+                                    format!("Agent: {name}")
+                                } else if peer_comm {
                                     message_presentation::peer_label(
                                         message,
                                         message_agent.map(|agent| field(agent, "name")).as_deref(),
@@ -4730,7 +4733,9 @@ impl ChatPane {
                                     .text_size(px(11. * interface_font_ratio))
                                     .line_height(px(14.3 * interface_font_ratio))
                                     .font_weight(FontWeight::SEMIBOLD);
-                                if !joins_previous && user {
+                                if mcp_sender.is_some() {
+                                    metadata = metadata.child(Icon::new(IconName::Bot).size(px(17.)).text_color(rgb(palette.ink)));
+                                } else if !joins_previous && user {
                                     if participant_name.is_some() {
                                         let fill = mix_rgb(
                                             palette.panel,
@@ -5112,8 +5117,8 @@ impl ChatPane {
                                 } else if user {
                                     let tinted = message_settings["tintUserMessages"].as_bool()
                                         == Some(true)
-                                        || participant_name.is_some();
-                                    let tint_colour = participant_colour.unwrap_or(palette.accent);
+                                        || participant_name.is_some() || mcp_sender.is_some();
+                                    let tint_colour = if mcp_sender.is_some() { design::MCP_SENDER_TINT } else { participant_colour.unwrap_or(palette.accent) };
                                     let user_border = if tinted {
                                         mix_rgb(palette.soft, tint_colour, 0.32)
                                     } else {

@@ -218,6 +218,7 @@ impl crate::Service {
                     role: "system".into(),
                     text: "Live mail inbox".into(),
                     created_at,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],

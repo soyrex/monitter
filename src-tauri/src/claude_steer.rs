@@ -121,6 +121,7 @@ impl Service {
                 text: queued.text,
                 created_at: queued.created_at,
                 attachments,
+                external_mcp_sender_name: queued.external_mcp_sender_name,
                 sender_agent_id: None,
                 collaboration_id: None,
                 stream_status: None,

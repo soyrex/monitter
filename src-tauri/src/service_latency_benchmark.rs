@@ -103,6 +103,7 @@ fn large_history_mutation_and_ui_snapshot_latency() {
                     role: "assistant".into(),
                     text: message_text.clone(),
                     created_at: index as i64,
+                    external_mcp_sender_name: None,
                     sender_agent_id: None,
                     collaboration_id: None,
                     attachments: vec![],

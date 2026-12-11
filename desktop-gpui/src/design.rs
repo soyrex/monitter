@@ -499,6 +499,8 @@ impl Palette {
     }
 }
 
+pub const MCP_SENDER_TINT: u32 = 0x9972db;
+
 /// Linear blend of two 0xRRGGBB colours; `t` is the weight of `over`.
 pub fn mix_rgb(under: u32, over: u32, t: f32) -> u32 {
     let t = t.clamp(0., 1.);

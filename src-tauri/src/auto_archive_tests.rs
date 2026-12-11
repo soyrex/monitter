@@ -107,6 +107,7 @@ fn selection_is_strict_at_cutoff_and_uses_latest_message_activity() {
                 stream_status: None,
                 phase: None,
                 response_metadata: None,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 collaboration_id: None,
                 attachments: vec![],
@@ -198,8 +199,8 @@ fn selection_protects_all_active_categories_and_ancestors() {
         internal_agent.internal = true;
         s.agents.push(internal_agent);
         s.tasks.iter_mut().find(|t| t.id == "internal").unwrap().agent_id = "internal-agent".into();
-        s.messages.push(Message { id: "m".into(), task_id: "stream".into(), role: "assistant".into(), text: String::new(), created_at: NOW - 9 * DAY, stream_status: Some("streaming".into()), phase: None, response_metadata: None, sender_agent_id: None, collaboration_id: None, attachments: vec![] });
-        s.queued_messages.push(QueuedMessage { id: "q".into(), task_id: "queue".into(), channel_id: None, text: String::new(), attachment_ids: vec![], created_at: 0, status: "sending".into(), error: None, sender_agent_id: None, origin: None, external_mcp_client_id: None });
+        s.messages.push(Message { id: "m".into(), task_id: "stream".into(), role: "assistant".into(), text: String::new(), created_at: NOW - 9 * DAY, stream_status: Some("streaming".into()), phase: None, response_metadata: None, external_mcp_sender_name: None, sender_agent_id: None, collaboration_id: None, attachments: vec![] });
+        s.queued_messages.push(QueuedMessage { id: "q".into(), task_id: "queue".into(), channel_id: None, text: String::new(), attachment_ids: vec![], created_at: 0, status: "sending".into(), error: None, external_mcp_sender_name: None, sender_agent_id: None, origin: None, external_mcp_client_id: None });
         s.approval_requests.push(serde_json::from_value(json!({"id":"a","taskId":"approval","provider":"codex","runId":"r","tool":"x","summary":"x","detail":"x","risk":"x","status":"pending","createdAt":0})).unwrap());
         s.collaborations.push(Collaboration { model_selection: None, id: "c".into(), kind: "delegation".into(), from_agent_id: "a".into(), from_task_id: "collab".into(), to_agent_id: "b".into(), to_task_id: "child".into(), text: String::new(), request_id: "r".into(), status: "running".into(), result: None, error: None, created_at: 0, updated_at: 0 });
         s.subagent_sessions.push(serde_json::from_value(json!({"id":"sub","source":"codex","parentTaskId":"subagent","status":"running","createdAt":0,"updatedAt":0})).unwrap());
@@ -233,6 +234,7 @@ fn protocol_preview_does_not_mutate_apply_preserves_history_and_unarchive_works(
                 stream_status: None,
                 phase: None,
                 response_metadata: None,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 collaboration_id: None,
                 attachments: vec![],
@@ -313,6 +315,7 @@ fn protocol_apply_rechecks_preview_candidates_after_new_activity() {
                 created_at: NOW,
                 status: "queued".into(),
                 error: None,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 origin: None,
                 external_mcp_client_id: None,

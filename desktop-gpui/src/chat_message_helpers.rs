@@ -48,7 +48,7 @@ pub(crate) fn ordinary_message_run_pair(
     };
     let sender = |m: &Value| -> Option<(String, String)> {
         let role = field(m, "role");
-        if !field(m, "collaborationId").is_empty() || field(m, "phase") == "orchestrator_cycle" {
+        if m["externalMcpSenderName"].is_string() || !field(m, "collaborationId").is_empty() || field(m, "phase") == "orchestrator_cycle" {
             return None;
         }
         match role.as_str() {

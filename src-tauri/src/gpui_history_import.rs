@@ -1131,6 +1131,7 @@ mod tests {
             role: "assistant".into(),
             text: "Saved answer".into(),
             created_at: 2,
+            external_mcp_sender_name: None,
             sender_agent_id: Some(imported_agent.id.clone()),
             collaboration_id: None,
             attachments: vec![],

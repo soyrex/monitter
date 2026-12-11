@@ -945,6 +945,8 @@ impl chat::ChatPane {
             } else {
                 format!("Queue · {}", field(&message, "status"))
             };
+            let sender = message["externalMcpSenderName"].as_str();
+            let status = sender.map(|name| format!("🤖 Agent: {name} · {status}")).unwrap_or(status);
             let preview = text.split_whitespace().collect::<Vec<_>>().join(" ");
             panel = panel.child(
                 div()
@@ -960,7 +962,7 @@ impl chat::ChatPane {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(palette.line))
-                    .bg(crate::design::surface_color(palette.card))
+                    .bg(crate::design::surface_color(if sender.is_some() { crate::design::mix_rgb(palette.card, crate::design::MCP_SENDER_TINT, 0.16) } else { palette.card }))
                     .flex()
                     .flex_col()
                     .gap(px(3.))

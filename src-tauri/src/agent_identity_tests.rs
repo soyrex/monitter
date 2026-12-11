@@ -443,6 +443,7 @@ fn queued_channel_first_turn_passes_complete_profile_to_real_harness_prompt() {
                 created_at: crate::now(),
                 status: "queued".into(),
                 error: None,
+                external_mcp_sender_name: None,
                 sender_agent_id: None,
                 origin: None,
                 external_mcp_client_id: None,

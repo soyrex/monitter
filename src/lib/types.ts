@@ -176,6 +176,7 @@ export interface Message {
   phase?: 'commentary' | 'final_answer' | 'orchestrator_cycle';
   id: string; taskId: string; role: 'user' | 'assistant' | 'system';
   text: string; createdAt: number;
+  externalMcpSenderName?: string | null;
   senderAgentId?: string | null; collaborationId?: string | null;
   attachments?: Attachment[];
   responseMetadata?: AssistantResponseMetadata | null;
@@ -356,6 +357,7 @@ export interface Channel {
 export interface QueuedMessage {
   id: string; taskId: string; channelId: string | null; text: string;
   attachmentIds: string[]; createdAt: number; status: 'queued' | 'sending' | 'error'; error?: string | null;
+  externalMcpSenderName?: string | null;
   senderAgentId?: string | null; origin?: string | null;
   externalMcpClientId?: string;
 }

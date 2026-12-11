@@ -24,8 +24,8 @@
     <div class="edit-actions"><button disabled={saving} onclick={()=>editingId=null}>Cancel</button><button disabled={busy||saving||!editable||(!draft.trim()&&!edited?.attachmentIds.length)} onclick={save}>{saving?'Saving…':'Save'}</button></div>
   </div>{/if}
   {#each messages as message (message.id)}{@const agent=agents.find(agent=>agent.id===tasks.find(task=>task.id===message.taskId)?.agentId)}{@const sender=agents.find(agent=>agent.id===message.senderAgentId)}
-    <article class:error={message.status==='error'}>
-      <div class="queue-heading">{#if message.status==='sending'}<LoaderCircle size={13}/>{:else}<Clock3 size={13}/>{/if}<strong>{message.status==='error'?'Needs attention':message.status==='sending'?'Sending':'Queued'}{sender?` · ${sender.name} → ${agent?.name??'agent'}`:agent?` · ${agent.name}`:''}</strong><button aria-label={`Edit queued message for ${agent?.name??'agent'}`} title={message.origin==='channel-agent-mention'?'Agent requests can be removed, but not rewritten':'Edit queued message'} disabled={busy||message.status==='sending'||editingId!==null||message.origin==='channel-agent-mention'} onclick={()=>{editingId=message.id;draft=message.text}}><Pencil size={13}/></button><button aria-label={`Remove queued message for ${agent?.name??'agent'}`} title="Remove queued message" disabled={busy||message.status==='sending'} onclick={()=>onremove(message.id)}><X size={13}/></button></div>
+    <article class:mcp-agent={!!message.externalMcpSenderName} class:error={message.status==='error'}>
+      <div class="queue-heading">{#if message.status==='sending'}<LoaderCircle size={13}/>{:else}<Clock3 size={13}/>{/if}<strong>{message.externalMcpSenderName ? `🤖 Agent: ${message.externalMcpSenderName} · ` : ''}{message.status==='error'?'Needs attention':message.status==='sending'?'Sending':'Queued'}{sender?` · ${sender.name} → ${agent?.name??'agent'}`:agent?` · ${agent.name}`:''}</strong><button aria-label={`Edit queued message for ${agent?.name??'agent'}`} title={message.origin==='channel-agent-mention'?'Agent requests can be removed, but not rewritten':'Edit queued message'} disabled={busy||message.status==='sending'||editingId!==null||message.origin==='channel-agent-mention'} onclick={()=>{editingId=message.id;draft=message.text}}><Pencil size={13}/></button><button aria-label={`Remove queued message for ${agent?.name??'agent'}`} title="Remove queued message" disabled={busy||message.status==='sending'} onclick={()=>onremove(message.id)}><X size={13}/></button></div>
       <p>{message.text || 'Attachments only'}</p>
       {#if message.attachmentIds.length}<small><Paperclip size={11}/>{message.attachmentIds.length} attachment{message.attachmentIds.length===1?'':'s'}</small>{/if}
       {#if message.error}<p class="queue-error">{message.error}</p>{/if}
@@ -41,6 +41,7 @@
   .edit-actions button { width:auto; padding:0 10px; }
   .edit-warning { display:block; color:var(--muted); }
   article { padding:6px 0;color:var(--muted);font-size:calc(11px * var(--interface-font-ratio,1)); }
+  article.mcp-agent { padding-inline:6px; border-radius:5px; background:color-mix(in srgb,#9972db 16%,var(--panel)); }
   .queue-heading { display:flex;align-items:center;gap:6px; } strong { flex:1;font-weight:500; } button { display:grid;place-items:center;width:24px;height:24px;border-radius:4px; } button:hover { background:var(--soft); }
   p { margin:2px 0;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden; }
   small { display:flex;align-items:center;gap:4px; } .error,.queue-error { color:#bd655b; } .queue-error { display:block; }

@@ -75,6 +75,7 @@ pub(crate) fn render(
     details: AnyElement,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let incoming = exchange.direction == Direction::Incoming;
     let hide_status = status_selector.starts_with("exchange-group-status-");
     let blue = rgb(crate::custom_theme_render::ui(palette.dark, "info").unwrap_or(0x6594db));
     let failed = matches!(
@@ -154,7 +155,9 @@ pub(crate) fn render(
         .timestamp
         .and_then(crate::timestamps::local_datetime)
         .map(|v| v.format("%H:%M:%S").to_string());
-    let mut root = div().w_full().min_w_0().flex().flex_col().child(
+    let mut root = div().w_full().min_w_0().flex().flex_col()
+        .when(incoming, |row| row.rounded_md().bg(rgb(design::mix_rgb(palette.panel, design::MCP_SENDER_TINT, 0.16))))
+        .child(
         div()
             .w_full()
             .min_w_0()
@@ -190,7 +193,8 @@ pub(crate) fn render(
                                     .min_w_0()
                                     .truncate()
                                     .debug_selector(move || peer_selector.clone())
-                                    .child(exchange.peer),
+                                    .when(incoming, |row| row.flex().items_center().gap(px(4.)).child(Icon::new(IconName::Bot).size(px(14.))))
+                                    .child(if incoming { format!("Agent: {}", exchange.peer) } else { exchange.peer }),
                             )
                             .when(!hide_status, |row| {
                                 row.child(
@@ -510,7 +514,7 @@ pub(crate) fn render_step(
                                 .line_height(px(18.))
                                 .text_color(rgb(palette.muted))
                                 .debug_selector(move || heading_selector.clone())
-                                .child(format!("{arrow} {} · {}", exchange.peer, exchange.status)),
+                                .child(if exchange.direction == Direction::Incoming { format!("{arrow} 🤖 Agent: {} · {}", exchange.peer, exchange.status) } else { format!("{arrow} {} · {}", exchange.peer, exchange.status) }),
                         )
                         .when_some(time, |row, time| {
                             row.child(

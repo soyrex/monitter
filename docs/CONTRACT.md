@@ -1059,6 +1059,8 @@ adapters safely queue. The next queued item starts only after its owned native r
 restart changes an uncertain `sending` item to `error` and never replays it automatically. Cancelling, kicking,
 archiving or deleting prevents queued follow-ups from launching; task deletion removes their records.
 
+External MCP chat inputs and queued sends carry optional `externalMcpSenderName`: the display name captured from the authenticated grant at admission. It is presentation metadata, not a harness role or authorization credential. Old messages without it are not retrospectively attributed.
+
 External MCP queued sends carry an optional `externalMcpClientId` for durable attribution.
 The backend rechecks the current grant, project, agent and sandbox before dequeuing and again
 when claiming the runtime. The task limit counts running tasks in the client's visible projects.

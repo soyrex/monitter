@@ -165,15 +165,17 @@ pub(crate) fn authorize_quota(
     Ok(())
 }
 
+/// Display identity from the admitted grant, never from tool arguments or prompt text.
+pub(crate) fn sender_name(client: &ExternalMcpClient) -> String {
+    let name: String = client.name.chars().filter(|c| !c.is_control()).take(120).collect();
+    let name = name.trim();
+    if name.is_empty() { "MCP client".into() } else { name.into() }
+}
+
 pub(crate) fn actor_name(client: &ExternalMcpClient) -> String {
     format!(
         "External MCP ({})",
-        client
-            .name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(120)
-            .collect::<String>()
+        sender_name(client)
     )
 }
 
@@ -717,6 +719,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(status, "accepted");
+        let page = f.service().snapshot().unwrap();
+        let msg = page.messages.iter().find(|row| row.task_id == task && row.role == "user").unwrap();
+        assert_eq!(msg.external_mcp_sender_name.as_deref(), Some("fixture"));
+        assert_eq!(msg.text, "blocked before launch");
         // Freeze delivery before its run claim, revoke, and then let it proceed.
         let selection = f.service().model_settings_save_lock.lock().unwrap();
         let worker = f.service().clone();
@@ -814,6 +820,7 @@ mod tests {
                 .as_deref(),
             Some(client_id.as_str())
         );
+        assert_eq!(reopened.snapshot().unwrap().queued_messages[0].external_mcp_sender_name.as_deref(), Some("fixture"));
         reopened.dispatch_queued(&task);
         let snapshot = reopened.snapshot().unwrap();
         assert_eq!(snapshot.queued_messages[0].status, "error");

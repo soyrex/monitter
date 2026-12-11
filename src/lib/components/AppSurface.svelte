@@ -1211,7 +1211,7 @@
       createdAt: message.createdAt, attachments: message.attachments,
     })), ...taskSteeringMessages.map(message => ({
       id: message.id, taskId: message.taskId, role: 'user' as const, text: message.text,
-      createdAt: message.createdAt,
+      externalMcpSenderName: message.externalMcpSenderName, createdAt: message.createdAt,
     }))],
     visibleEvents.filter(event => event.kind === "tool" || event.kind === "reasoning" || event.kind === "collaboration" || event.kind === "subagent"),
     snapshot?.settings.compressToolCalls === true,
@@ -2373,6 +2373,7 @@
   const profileList = (value: string[] | undefined) => (value ?? []).join("\n");
   const parseProfileList = (value: string) => value.split(/\n/);
   const senderName = (message: (typeof messages)[number]) => {
+    if (message.role === 'user' && message.externalMcpSenderName) return `Agent: ${message.externalMcpSenderName}`;
     if (message.role === 'user') return splitOperatorMessage(message.text).name ?? operatorShareFor(message.taskId)?.primary.name ?? null;
     const sender = (message as typeof message & { senderAgentId?: string | null }).senderAgentId;
     return sender ? visibleAgents.find(agent => agent.id === sender)?.name ?? "Agent" : null;
@@ -3787,7 +3788,7 @@
     } finally { busy = false; }
   }
   function visibleMessageText(message: Message) {
-    return message.role === 'user' ? operatorMessageText(message.text) : message.text;
+    return message.role === 'user' && !message.externalMcpSenderName ? operatorMessageText(message.text) : message.text;
   }
   async function copyMessage(message: Message) {
     try {
