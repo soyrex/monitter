@@ -20,7 +20,17 @@ class ModelServer(acp.Server):
         current = config.get("model")
         choices = dict.fromkeys(m for m in [current, *available]
                                 if isinstance(m, str) and m and len(m.encode()) <= 512)
-        conversation.model_choices = list(choices)[:4096]
+        conversation.model_choices = list(choices)[:4090]
+        conversation.variants = {}
+        # A model variant travels through older Monitter backends as one selection.
+        # Reserve room for the separate ACP thought-level control.
+        for model in conversation.model_choices:
+            change = session.model_changes(config, model) if model != current else {}
+            target = {**config, **change, "model": model}
+            for effort in session.model_efforts(target):
+                value = f"freehand-acp/effort/{effort}/{model}"
+                if len(value.encode()) <= 512 and value not in choices and len(conversation.variants) + len(conversation.model_choices) < 4090:
+                    conversation.variants[value] = (model, effort, effort == target.get("reasoning_effort"))
         result["configOptions"] = self.options(conversation)
         return result
 
@@ -29,9 +39,23 @@ class ModelServer(acp.Server):
         current = conversation.ctl.agent.cfg.get("model")
         if current not in conversation.model_choices:
             return []
-        return [{"id": "model", "category": "model", "type": "select", "name": "Model",
-                 "currentValue": current,
-                 "options": [{"value": m, "name": m} for m in conversation.model_choices]}]
+        cfg = conversation.ctl.agent.cfg
+        effort = cfg.get("reasoning_effort")
+        choices = [{"value": m, "name": m} for m in conversation.model_choices]
+        selected = current
+        for value, (model, level, default) in conversation.variants.items():
+            choices.append({"value": value, "name": f"{model} · {level}",
+                            "description": "Freehand default effort" if default else "Freehand effort"})
+            if (model, level) == (current, effort):
+                selected = value
+        result = [{"id": "model", "category": "model", "type": "select", "name": "Model",
+                   "currentValue": selected, "options": choices}]
+        levels = session.model_efforts(cfg)
+        if effort in levels:
+            result.append({"id": "effort", "category": "thought_level", "type": "select",
+                           "name": "Reasoning effort", "currentValue": effort,
+                           "options": [{"value": level, "name": level.title()} for level in levels]})
+        return result
 
     def dispatch(self, method, params, rid):
         if method != "session/set_config_option" or not self.initialized:
@@ -39,17 +63,26 @@ class ModelServer(acp.Server):
         conversation = self.sessions.get(acp.string(params, "sessionId"))
         if conversation is None:
             raise acp.RpcError(-32602, "Unknown session.")
-        model = acp.string(params, "value")
-        if params.get("configId") != "model" or model not in conversation.model_choices:
-            raise acp.RpcError(-32602, "Select an advertised model.")
+        value = acp.string(params, "value")
         ctl = conversation.ctl
         with conversation.lock, ctl.lock:
             if conversation.active or ctl.busy:
-                raise acp.RpcError(-32000, "Change models between turns.")
+                raise acp.RpcError(-32000, "Change model settings between turns.")
+            model, effort = ctl.agent.cfg.get("model"), None
+            if params.get("configId") == "effort" and value in session.model_efforts(ctl.agent.cfg):
+                effort = value
+            elif params.get("configId") == "model" and value in conversation.variants:
+                model, effort, _ = conversation.variants[value]
+            elif params.get("configId") == "model" and value in conversation.model_choices:
+                model = value
+            else:
+                raise acp.RpcError(-32602, "Select an advertised model or effort.")
             try:
                 with ctl.agent._session_lock():
                     if model != ctl.agent.cfg.get("model"):
                         ctl.configure("model", model)
+                    if effort is not None and effort != ctl.agent.cfg.get("reasoning_effort"):
+                        ctl.configure("reasoning_effort", effort)
             except SessionBusy:
                 raise acp.RpcError(-32000, "Session is busy in another process.") from None
         return {"configOptions": self.options(conversation)}

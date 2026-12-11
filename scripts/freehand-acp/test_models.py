@@ -52,9 +52,9 @@ class ModelTest(unittest.TestCase):
         params = {"cwd": str(self.root), "mcpServers": []}
         new = self.rpc("session/new", params)["result"]
         sid = new["sessionId"]
-        option, = new["configOptions"]
-        self.assertEqual(option["currentValue"], "first")
-        self.assertEqual([o["value"] for o in option["options"]], ["first", "second"])
+        option, effort = new["configOptions"]
+        self.assertEqual(option["currentValue"], f"freehand-acp/effort/{effort['currentValue']}/first")
+        self.assertEqual([o["value"] for o in option["options"][:2]], ["first", "second"])
         def select(model):
             return self.rpc("session/set_config_option",
                             {"sessionId": sid, "configId": "model", "value": model})
@@ -66,14 +66,17 @@ class ModelTest(unittest.TestCase):
         with lock.open("a+") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             self.assertEqual(select("second")["error"]["code"], -32000)
-        self.assertEqual(select("second")["result"]["configOptions"][0]["currentValue"], "second")
+        chosen = "freehand-acp/effort/max/second"
+        self.assertIn(chosen, [o["value"] for o in option["options"]])
+        self.assertEqual(select(chosen)["result"]["configOptions"][1]["currentValue"], "max")
+        self.assertEqual(json.loads((folder / "config.json").read_text())["reasoning_effort"], "max")
         self.assertEqual(json.loads((folder / "config.json").read_text())["model"], "second")
         self.assertEqual(self.settings.read_bytes(), before)
         self.stop(self.server)
         self.start()
         loaded = self.rpc("session/load", {**params, "sessionId": sid})["result"]
-        self.assertEqual(loaded["configOptions"][0]["currentValue"], "second")
-        self.assertEqual(self.rpc("session/new", params)["result"]["configOptions"][0]["currentValue"], "first")
+        self.assertEqual(loaded["configOptions"][0]["currentValue"], chosen)
+        self.assertEqual(self.rpc("session/new", params)["result"]["configOptions"][0]["currentValue"], option["currentValue"])
 
 
 if __name__ == "__main__":

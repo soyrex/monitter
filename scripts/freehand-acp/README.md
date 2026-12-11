@@ -1,6 +1,6 @@
 # Freehand model selection in Monitter
 
-This launch profile extends the Python Freehand 0.1.5 ACP server. Monitter discovers the active Freehand connection’s models through its existing ACP picker. Selecting a model between turns updates the Freehand session and persists through reload. Each new chat starts with the connection default. If discovery is offline the adapter offers the saved current model when available.
+This launch profile extends the Python Freehand 0.1.5 ACP server. Monitter discovers the active Freehand connection’s models through its existing ACP picker. The Linux picker groups the reasoning levels offered by Freehand under each model. Selecting a model and effort between turns updates the Freehand session and persists through reload. Each new chat starts with the connection default. If discovery is offline the adapter offers the saved current model when available.
 
 In the Linux GPUI build, open **Agents**, choose a local host, select **Freehand**, and save. The packaged launcher uses the installed Freehand uv or pipx environment. Copy the complete `freehand-acp/` directory alongside the desktop executable when relocating a Linux build.
 

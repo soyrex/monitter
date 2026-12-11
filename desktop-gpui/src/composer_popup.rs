@@ -942,11 +942,13 @@ impl ModelPopupState {
         self.models()
             .into_iter()
             .find(|model| model.get("id").and_then(Value::as_str) == Some(selected)
-                || model.get("_thinkingModel").and_then(Value::as_str) == Some(selected))
+                || model.get("_thinkingModel").and_then(Value::as_str) == Some(selected)
+                || variant_effort(model, &self.settings()["model"]).is_some())
     }
 
     fn selected_effort_id(&self, levels: &[Value]) -> String {
         let selected_model = self.selected_model();
+        if let Some(effort) = selected_model.as_ref().and_then(|m| variant_effort(m, &self.settings()["model"])) { return effort.to_owned(); }
         if let Some(model) = selected_model.as_ref().filter(|model| model["_thinkingModel"].is_string()) {
             return if model["_thinkingModel"] == self.settings()["model"] { "thinking" } else { "normal" }.to_owned();
         }
@@ -979,7 +981,10 @@ impl ModelPopupState {
         if !model["reasoningEfforts"].as_array().is_some_and(|levels|
             levels.iter().any(|level| level["id"].as_str() == Some(&effort_id))) { return; }
         let fast = if model["supportsFast"].as_bool() == Some(true) { self.settings()["fastMode"].clone() } else { Value::Null };
-        self.draft = Some(if model["_thinkingModel"].is_string() {
+        let variant = model["reasoningEfforts"].as_array().and_then(|levels| levels.iter().find(|level| level["id"] == effort_id)).and_then(|level| level["variantId"].as_str());
+        self.draft = Some(if let Some(variant) = variant {
+            json!({"model":variant,"reasoningEffort":null,"fastMode":null})
+        } else if model["_thinkingModel"].is_string() {
             json!({"model":if effort_id == "thinking" { model["_thinkingModel"].as_str().unwrap_or(&model_id) } else { &model_id },"reasoningEffort":null,"fastMode":fast})
         } else { json!({"model":model_id,"reasoningEffort":effort_id,"fastMode":fast}) });
         self.hovered_choice = None;
@@ -1088,14 +1093,48 @@ impl ModelPopupState {
     }
 }
 
+pub(super) fn variant_effort<'a>(model: &'a Value, selected: &Value) -> Option<&'a str> {
+    model["reasoningEfforts"].as_array()?.iter().find(|level|
+        level["variantId"].is_string() && level["variantId"] == *selected
+    )?["id"].as_str()
+}
+
+fn freehand_variant(model: &Value) -> Option<(&str, &str, bool)> {
+    let default = match model["description"].as_str()? {
+        "Freehand effort" => false,
+        "Freehand default effort" => true,
+        _ => return None,
+    };
+    let (effort, base) = model["id"].as_str()?.strip_prefix("freehand-acp/effort/")?.split_once('/')?;
+    Some((base, effort, default))
+}
+
 pub(super) fn model_choices(catalog: Option<&Value>) -> Vec<Value> {
         let models = catalog
             .and_then(|catalog| catalog.get("models"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let mut variants = std::collections::HashMap::<&str, Vec<(&Value, &str, bool)>>::new();
+        let base_ids: std::collections::HashSet<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        for variant in &models {
+            if let Some((base, effort, default)) = freehand_variant(variant) {
+                variants.entry(base).or_default().push((variant, effort, default));
+            }
+        }
         let mut result = Vec::new();
         for model in &models {
+            if freehand_variant(model).is_some_and(|(base, _, _)| base_ids.contains(base)) { continue; }
+            if let Some(levels) = model["id"].as_str().and_then(|id| variants.get(id)) {
+                let mut row = model.clone();
+                row["reasoningEfforts"] = json!(levels.iter().map(|(variant, effort, _)|
+                    json!({"id":effort,"name":effort,"variantId":variant["id"]})).collect::<Vec<_>>());
+                if let Some((_, effort, _)) = levels.iter().find(|(_, _, default)| *default) {
+                    row["defaultEffort"] = json!(effort);
+                }
+                result.push(row);
+                continue;
+            }
             let Some(id) = model["id"].as_str() else { result.push(model.clone()); continue; };
             let lower = id.to_ascii_lowercase();
             if lower.contains("minimax") && lower.contains("m3") && (lower.ends_with(":v:thinking") || lower.ends_with("-thinking")) {
@@ -2216,6 +2255,19 @@ mod native_model_popup_tests {
 mod curation_note_tests {
     use super::model_choices;
     use serde_json::json;
+
+    #[test]
+    fn freehand_groups_advertised_levels_by_model_and_restores_selection() {
+        let catalog = json!({"models":[{"id":"a/b","name":"A"},{"id":"other"},
+            {"id":"freehand-acp/effort/low/a/b","description":"Freehand effort"},
+            {"id":"freehand-acp/effort/max/a/b","description":"Freehand default effort"}]});
+        let rows = model_choices(Some(&catalog));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["defaultEffort"], "max");
+        assert_eq!(rows[0]["reasoningEfforts"][0]["id"], "low");
+        assert_eq!(super::variant_effort(&rows[0], &catalog["models"][3]["id"]), Some("max"));
+        assert!(rows[1]["reasoningEfforts"].is_null());
+    }
 
     #[::core::prelude::v1::test]
     fn notes_attach_to_matching_models_without_changing_descriptions() {
