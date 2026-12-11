@@ -910,7 +910,7 @@ impl ComposerFooterPane {
         let settings = self.selected_settings(&task);
         let choices = composer_popup::model_choices(self.catalog.as_ref());
         let model = choices.iter().find(|model| model["id"] == settings["model"]
-            || model["_thinkingModel"].as_str().is_some_and(|id| Some(id) == settings["model"].as_str()));
+            || composer_popup::variant_effort(model, &settings["model"]).is_some() || model["_thinkingModel"].as_str().is_some_and(|id| Some(id) == settings["model"].as_str()));
         let label = self.catalog.as_ref().and_then(|catalog| catalog["models"].as_array())
             .and_then(|models| models.iter().find(|model| model["id"] == settings["model"]))
             .and_then(|model| model["name"].as_str())
@@ -1319,10 +1319,11 @@ pub(crate) fn model_trigger_state(catalog: Option<&Value>, settings: &Value) -> 
         .to_owned();
     let model_choices = composer_popup::model_choices(catalog);
     let selected_model = model_choices.iter().find(|model| {
-        model["id"] == settings["model"] || model["_thinkingModel"].as_str().is_some_and(|id| Some(id) == settings["model"].as_str())
+        model["id"] == settings["model"] || composer_popup::variant_effort(model, &settings["model"]).is_some() || model["_thinkingModel"].as_str().is_some_and(|id| Some(id) == settings["model"].as_str())
     });
     let levels = selected_model.and_then(|model| model["reasoningEfforts"].as_array());
-    let effort = if let Some(model) = selected_model.filter(|model| model["_thinkingModel"].is_string()) {
+    let variant = selected_model.and_then(|m| composer_popup::variant_effort(m, &settings["model"]));
+    let effort = if variant.is_some() { variant } else if let Some(model) = selected_model.filter(|model| model["_thinkingModel"].is_string()) {
         Some(if model["_thinkingModel"] == settings["model"] { "thinking" } else { "normal" })
     } else {
         settings["reasoningEffort"].as_str()
