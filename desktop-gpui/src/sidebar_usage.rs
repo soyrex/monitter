@@ -1710,19 +1710,6 @@ impl SidebarUsageWidget {
             .child(self.render_rings_row(&map, layout, palette, true, cx))
             .into_any_element()
     }
-    fn build_workspace_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let palette = self.composed_palette.unwrap_or_else(|| {
-            crate::design::palette(&self.snapshot["settings"], window.appearance())
-        });
-        // This retained header view observes the sidebar's existing one-second
-        // tick, so moving the clock does not introduce another timer.
-        div().id("workspace-analog-clock")
-            .debug_selector(|| "workspace-analog-clock".into())
-            .flex_shrink_0()
-            .child(crate::native_clock::clock_face(self.now_ms.max(0) as u64, palette, 28.))
-            .into_any_element()
-    }
-
     fn render_rings_row(
         &mut self,
         map: &SidebarUsageMap,
@@ -3179,6 +3166,7 @@ impl Render for WorkspaceResourceGraph {
 }
 
 pub struct WorkspaceClock {
+    digital: bool,
     source: Entity<SidebarUsageWidget>,
     last_clock_revision: u64,
     _subscription: Subscription,
@@ -3193,12 +3181,31 @@ impl WorkspaceClock {
                 cx.notify();
             }
         });
-        Self { source, last_clock_revision, _subscription: subscription }
+        Self { source, digital: false, last_clock_revision, _subscription: subscription }
     }
 }
 impl Render for WorkspaceClock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.source.update(cx, |source, cx| source.build_workspace_clock(window, cx))
+        let source = self.source.read(cx);
+        let palette = source.resource_palette(window);
+        let now_ms = source.now_ms;
+        let (face, hint, label) = if self.digital {
+            let local = chrono::DateTime::from_timestamp_millis(now_ms)
+                .map(|utc| utc.with_timezone(&chrono::Local)).unwrap_or_else(chrono::Local::now);
+            let time = local.format("%H:%M:%S").to_string();
+            let date = local.format("%Y-%m-%d").to_string();
+            let label = format!("{time}, {date}. Switch to analog clock");
+            (crate::native_clock::digital_face(time, date, palette), "Switch to analog clock", label)
+        } else {
+            (crate::native_clock::clock_face(now_ms.max(0) as u64, palette, 28.),
+                "Show digital time and date", "Analog clock. Show digital time and date".to_owned())
+        };
+        Button::new("workspace-clock-toggle").ghost().compact().p_0().flex_shrink_0()
+            .w(px(if self.digital { 64. } else { 28. })).h(px(28.))
+            .debug_selector({ let digital = self.digital; move || if digital { "workspace-digital-clock" } else { "workspace-analog-clock" }.into() })
+            .accessibility_label(label).tooltip(hint).child(face)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|clock, _, _, cx| { clock.digital = !clock.digital; cx.notify(); }))
     }
 }
 impl WorkspaceUsageRings {

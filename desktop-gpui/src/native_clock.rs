@@ -116,6 +116,48 @@ pub fn clock_face(now_ms: u64, palette: Palette, size: f32) -> AnyElement {
     .into_any_element()
 }
 
+// A built-in 3×5 display keeps the two rows in the same pixel alphabet on
+// every platform, without installing a font or rasterizing an image per tick.
+fn dot_rows(glyph: u8) -> [u8; 5] {
+    match glyph {
+        b'0' => [7, 5, 5, 5, 7], b'1' => [2, 6, 2, 2, 7],
+        b'2' => [7, 1, 7, 4, 7], b'3' => [7, 1, 7, 1, 7],
+        b'4' => [5, 5, 7, 1, 1], b'5' => [7, 4, 7, 1, 7],
+        b'6' => [7, 4, 7, 5, 7], b'7' => [7, 1, 2, 2, 2],
+        b'8' => [7, 5, 7, 5, 7], b'9' => [7, 5, 7, 1, 7],
+        b':' => [0, 2, 0, 2, 0], b'-' => [0, 0, 7, 0, 0],
+        _ => [0; 5],
+    }
+}
+
+pub(crate) fn digital_face(time: String, date: String, palette: Palette) -> AnyElement {
+    const WIDTH: f32 = 64.;
+    canvas(|bounds, _, _| bounds, move |bounds, _, window, _| {
+        let scale = f32::from(bounds.size.width) / WIDTH;
+        let point_at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+        for (text, pitch, top, color) in [(&time, 2.0, 3.0, palette.accent), (&date, 1.5, 17.0, palette.ink)] {
+            let left = (WIDTH - (4 * text.len() - 1) as f32 * pitch) / 2.;
+            let mut dots = PathBuilder::fill();
+            for (i, glyph) in text.bytes().enumerate() {
+                for (j, bits) in dot_rows(glyph).into_iter().enumerate() {
+                    for k in 0..3 {
+                        if bits & (4 >> k) == 0 { continue; }
+                        let x = left + (4 * i + k) as f32 * pitch;
+                        let y = top + j as f32 * pitch;
+                        let side = pitch * 0.88;
+                        dots.move_to(point_at(x, y));
+                        dots.line_to(point_at(x + side, y));
+                        dots.line_to(point_at(x + side, y + side));
+                        dots.line_to(point_at(x, y + side));
+                        dots.close();
+                    }
+                }
+            }
+            if let Ok(path) = dots.build() { window.paint_path(path, rgb(color)); }
+        }
+    }).w(design::ui_scaled_px(WIDTH)).h(design::ui_scaled_px(28.)).into_any_element()
+}
+
 fn radial_point(radius: f32, degrees: f32) -> (f32, f32) {
     let radians = degrees.to_radians();
     (30.0 + radians.sin() * radius, 30.0 - radians.cos() * radius)
