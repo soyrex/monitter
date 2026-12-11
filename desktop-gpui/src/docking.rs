@@ -409,12 +409,15 @@ impl Panel for NativePanel {
                 return;
             }
             let (mut color, border_width) = appearance.active_border_stroke();
-            if let Some(handle) = handle {
-                let line = Bounds::new(
+            if let Some(handle) = handle.filter(|handle| bounds.contains(&handle.center())) {
+                // Use a single border so fractional UI scales snap its width
+                // exactly like the pane outline, even as the handle moves.
+                let sidebar = Bounds::from_corners(
                     point(handle.center().x - border_width / 2., bounds.top()),
-                    size(border_width, bounds.size.height),
+                    bounds.bottom_right(),
                 );
-                window.paint_quad(fill(line.intersect(&bounds), color));
+                window.paint_quad(gpui::outline(sidebar, color, gpui::BorderStyle::Solid)
+                    .border_widths(gpui::Edges { left: border_width, ..Default::default() }));
             }
             let focused = pane_focus_outline_visible(pane_focused, window);
             if !candidate || (!focused && !working) { return; }
