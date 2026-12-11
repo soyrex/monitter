@@ -300,6 +300,8 @@ struct ServiceData {
     // prevents a delayed retirement wait from attaching an old prompt to a
     // later owner after cancellation or another state transition.
     accepted_turns: HashMap<String, AcceptedTurn>,
+    // Runtime-only participants in the currently admitted turn; never reconstructed from history.
+    mcp_turn_senders: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     // Each entry tracks the current Monitter run, not the resident process.
     // Runtime-only: backend recovery interrupts active turns before reuse.
     collaboration_turn_budgets: HashMap<String, collaboration::TurnBudget>,
@@ -1063,6 +1065,7 @@ impl Service {
                 attachments,
                 blocked_channel_deliveries: HashSet::new(),
                 accepted_turns: HashMap::new(),
+                mcp_turn_senders: Default::default(),
                 collaboration_turn_budgets: HashMap::new(),
                 revision: 0,
             })),
@@ -3744,6 +3747,9 @@ impl Service {
         let previous = self.committed_data()?;
         let mut candidate = previous.as_ref().clone();
         let output = f(&mut candidate)?;
+        // Applies equally to completion, Stop, launch failure and task removal, before
+        // queued work can start a different turn under the same task ID.
+        candidate.mcp_turn_senders.retain(|id, _| candidate.snapshot.tasks.iter().any(|t| t.id == *id && t.status == "running"));
         // Persist derived-chat lineage with the task itself, even when logging
         // is paused. Descendants keep their immutable root after ancestor deletion.
         let derived:Vec<_>=candidate.snapshot.tasks.iter().filter(|t|t.parent_task_id.is_some() && !previous.snapshot.tasks.iter().any(|p|p.id==t.id)).cloned().collect();
@@ -6699,6 +6705,9 @@ impl Service {
                 })
                 .unwrap_or_else(id);
             if let Some((utterance, _, client, digest)) = voice_identity { data.voice_admission = Some(voice_admission_record(&task_id, utterance, &message_id, "accepted", client, digest)); }
+            if let Some(name) = &external_mcp_sender_name {
+                data.mcp_turn_senders.insert(task_id.clone(), [name.clone()].into());
+            }
             state.messages.push(Message { stream_status: None, phase: (delivery_mode == Some("orchestrator_idle")).then(|| "orchestrator_cycle".into()), response_metadata: None,
                 external_mcp_sender_name,
                 sender_agent_id: None,

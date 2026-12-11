@@ -787,6 +787,24 @@ mod tests {
     }
 
     #[test]
+    fn mcp_turn_badge_outlives_pulse_and_stops_with_its_turn() {
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let s = f.service();
+        let task = f.create("owner");
+        let other = f.create("other");
+        let start = || s.accept_send_with_source(task.clone(), "start".into(), vec![], None, None, None, None,
+            Some(ExternalTaskSource::persisted(f.client_id().into(),false))).unwrap();
+        let (_,status,_) = start(); assert_eq!(status,"accepted");
+        std::thread::sleep(std::time::Duration::from_secs(7));
+        let labels = s.mcp_pane_labels().unwrap();
+        assert_eq!(labels[&task],"Agent: fixture — turn running"); assert!(!labels.contains_key(&other));
+        s.cancel_single_task(&task).unwrap(); assert!(!s.mcp_pane_labels().unwrap().contains_key(&task));
+        let _ = start(); s.finish(&task,"completed",None); assert!(!s.mcp_pane_labels().unwrap().contains_key(&task));
+        s.accept_send_with_source(task.clone(),"human".into(),vec![],None,None,None,None,None).unwrap();
+        assert!(!s.mcp_pane_labels().unwrap().contains_key(&task));
+    }
+
+    #[test]
     fn mcp_presence_reads_sends_and_parallel_watches_are_task_scoped() {
         let f = Fixture::new(ExternalMcpPreset::TaskRunner);
         let task = f.create("create");

@@ -244,7 +244,6 @@ pub(crate) fn dispatch_task_mutation(
                     Some(source),
                 ) {
                     Ok((accepted, _, message_id)) => {
-                        service.mcp_pulse(&task.id, &client.name, true);
                         result["task"]["status"] = json!("running");
                         result["follow_up"] = follow_up(&task.id, &message_id);
                         service.launch_accepted(task.id, accepted);
@@ -271,7 +270,7 @@ pub(crate) fn dispatch_task_mutation(
                 Some(source),
             )?;
             let data = service.committed_data()?;
-            service.mcp_pulse(task_id, &client.name, true);
+            if status == "queued" { service.mcp_pulse(task_id, &client.name, true); }
             let task_status = data
                 .snapshot
                 .tasks

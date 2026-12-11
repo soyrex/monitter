@@ -114,6 +114,9 @@ impl Service {
                 &queued.attachment_ids,
             )?;
             let queued = data.snapshot.queued_messages.remove(ix);
+            if let Some(name) = &queued.external_mcp_sender_name {
+                data.mcp_turn_senders.entry(task_id.to_owned()).or_default().insert(name.clone());
+            }
             data.snapshot.messages.push(Message {
                 id: queued.id,
                 task_id: task_id.into(),

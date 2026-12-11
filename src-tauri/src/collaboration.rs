@@ -913,6 +913,9 @@ impl Service {
                     attachments: vec![],
                 });
             }
+            if let Some(sender) = snapshot.agents.iter().find(|a| a.id == item.from_agent_id) {
+                data.mcp_turn_senders.insert(item.to_task_id.clone(), [sender.name.clone()].into());
+            }
             snapshot.tasks[task_index].status = "running".into();
             snapshot.tasks[task_index].updated_at = now();
             snapshot.collaborations[index].status = "running".into();

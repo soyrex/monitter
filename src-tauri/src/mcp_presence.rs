@@ -34,10 +34,18 @@ impl State {
     }
 }
 impl Presence {
-    pub(crate) fn labels(&self) -> BTreeMap<String,String> {
+    #[cfg(test)]
+    pub(crate) fn labels(&self) -> BTreeMap<String,String> { self.labels_with_turns(&BTreeMap::new()) }
+    fn labels_with_turns(&self, turns: &BTreeMap<String, std::collections::BTreeSet<String>>) -> BTreeMap<String,String> {
         let Ok(state) = self.0.lock() else { return BTreeMap::new() };
         let mut tasks: BTreeMap<String,Vec<String>> = BTreeMap::new();
+        for (task, senders) in turns {
+            for name in senders {
+                tasks.entry(task.clone()).or_default().push(format!("Agent: {} — turn running",key(task,name).1));
+            }
+        }
         for ((task,name), entry) in &state.entries {
+            if turns.get(task).is_some_and(|senders| senders.contains(name)) { continue; }
             let pulse = entry.pulse.filter(|(deadline,_)| *deadline > Instant::now()).map(|(_,label)| label);
             let activity = match (entry.watches > 0, pulse) {
                 (true,Some("sent a message")) => "watching · sent a message",
@@ -65,6 +73,10 @@ impl Drop for Watch<'_> {
     }
 }
 impl Service {
+    pub(crate) fn mcp_pane_labels(&self) -> Result<BTreeMap<String,String>,String> {
+        let data = self.committed_data()?;
+        Ok(self.mcp_presence.labels_with_turns(&data.mcp_turn_senders))
+    }
     pub(crate) fn mcp_watch(&self, task: &str, name: &str) -> Option<Watch<'_>> {
         let key = key(task,name);
         let mut state = self.mcp_presence.0.lock().ok()?;

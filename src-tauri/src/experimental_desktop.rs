@@ -1277,14 +1277,14 @@ impl BackendService {
     ) -> Result<UiDeltaResponse, String> {
         self.ensure_running()?;
         let mut response = self.0.service.native_ui_delta(revision, message_task_ids)?;
-        response.mcp_presence = self.0.service.mcp_presence.labels();
+        response.mcp_presence = self.0.service.mcp_pane_labels()?;
         Ok(response)
     }
 
     pub fn read_native_ui_changes_v2(&self, revision: Option<&str>, message_task_ids: &[String]) -> Result<UiDeltaResponse, String> {
         self.ensure_running()?;
         let mut response = self.0.service.native_ui_delta_patched(revision, message_task_ids)?;
-        response.mcp_presence = self.0.service.mcp_presence.labels();
+        response.mcp_presence = self.0.service.mcp_pane_labels()?;
         Ok(response)
     }
 
