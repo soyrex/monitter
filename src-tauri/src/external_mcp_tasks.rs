@@ -104,6 +104,18 @@ pub(crate) fn authorize_task<'a>(
         .ok_or_else(|| "Task not found or not permitted.".into())
 }
 
+#[cfg(feature = "experimental-gpui")]
+pub(crate) fn authorize_supervised_task<'a>(
+    snapshot: &'a Snapshot,
+    client: &ExternalMcpClient,
+    task_id: &str,
+) -> Result<&'a Task, String> {
+    let task = authorize_task(snapshot, client, task_id)?;
+    authorize_agent(snapshot, client, &task.agent_id, Some(&task.sandbox))
+        .map_err(|_| "Task not found or not permitted.")?;
+    Ok(task)
+}
+
 pub(crate) fn authorize_agent(
     snapshot: &Snapshot,
     client: &ExternalMcpClient,
@@ -396,6 +408,243 @@ mod tests {
         }
     }
 
+    const RENAME: &str = "monitter_rename_task";
+
+    fn rename_args(task: &str, request: &str) -> Value {
+        json!({"task_id":task,"title":"  Review Δ  ","request_id":request})
+    }
+
+    #[test]
+    fn rename_running_task_preserves_turn_and_replays_only_the_receipt() {
+        let mut f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let id = f.create("create");
+        let mut expected = f
+            .service()
+            .mutate(None, |snapshot| {
+                let task = snapshot.tasks.iter_mut().find(|t| t.id == id).unwrap();
+                task.status = "running".into();
+                task.native_session_id = Some("fixture-session".into());
+                task.updated_at = 1;
+                Ok(task.clone())
+            })
+            .unwrap();
+        let before = f.service().snapshot().unwrap();
+        let args = rename_args(&id, "rename");
+        assert_eq!(
+            f.ok(RENAME, args.clone()),
+            json!({
+                "task_id":id, "title":"Review Δ", "idempotent_replay":false
+            })
+        );
+        let read = f.ok("monitter_get_task", json!({"task_id":id}));
+        assert_eq!(read["task"]["title"], "Review Δ");
+        assert_eq!(read["task"]["status"], "running");
+        let after = f.service().snapshot().unwrap();
+        let task = after.tasks.iter().find(|t| t.id == id).unwrap();
+        assert!(task.updated_at > expected.updated_at);
+        expected.updated_at = task.updated_at;
+        expected.title = "Review Δ".into();
+        assert_eq!(task, &expected);
+        assert_eq!(after.messages, before.messages);
+        assert_eq!(after.queued_messages, before.queued_messages);
+        assert_eq!(after.events.len(), before.events.len() + 1);
+        assert_eq!(
+            after.events.last().unwrap().title,
+            "Renamed task via External MCP (fixture)"
+        );
+
+        let mut conflict = args.clone();
+        conflict["title"] = json!("Another title");
+        assert_eq!(f.call(RENAME, conflict)["error"]["code"], -32602);
+        f.service().rename_task(&id, "Newer owner title").unwrap();
+        f.reopen();
+        let revision = f.service().committed_data().unwrap().revision;
+        assert_eq!(
+            f.ok(RENAME, args),
+            json!({
+                "task_id":id, "title":"Review Δ", "idempotent_replay":true
+            })
+        );
+        assert_eq!(f.service().committed_data().unwrap().revision, revision);
+        assert_eq!(
+            f.ok("monitter_get_task", json!({"task_id":id}))["task"]["title"],
+            "Newer owner title"
+        );
+    }
+
+    #[test]
+    fn rename_requires_current_write_scope_on_admission_and_replay() {
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let id = f.create("selected");
+        let hidden = f.create("hidden");
+        let other = f.create("other");
+        f.service()
+            .mutate(None, |s| {
+                let task = s.tasks.iter_mut().find(|t| t.id == other).unwrap();
+                task.project_id = Some("other".into());
+                task.title = "Private title".into();
+                Ok(())
+            })
+            .unwrap();
+        let store = &f.service().external_mcp_store;
+        let update = |edit: &dyn Fn(&mut ExternalMcpClientInput)| {
+            let config = store.projection().unwrap();
+            let mut grant = config.clients[0].grant.clone();
+            edit(&mut grant);
+            store
+                .update_client(&config.settings.revision, f.client_id(), grant, model::now())
+                .unwrap();
+        };
+        let denied = |args| {
+            let reply = f.call(RENAME, args);
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(
+                reply["result"]["structuredContent"],
+                json!({"error":"Task not found or not permitted."})
+            );
+            assert!(!reply.to_string().contains("Private title"));
+            assert!(!reply.to_string().contains("Review Δ"));
+        };
+        denied(rename_args(&other, "other-project"));
+        denied(rename_args("unknown", "unknown"));
+        update(&|g| {
+            g.project_scope = ProjectScope::SelectedTasks {
+                project_id: "p".into(),
+                task_ids: vec![id.clone()],
+            }
+        });
+        denied(rename_args(&hidden, "unselected"));
+        let args = rename_args(&id, "selected-rename");
+        f.ok(RENAME, args.clone());
+        assert_eq!(
+            f.ok("monitter_get_task", json!({"task_id":id}))["task"]["title"],
+            "Review Δ"
+        );
+        let revision = f.service().committed_data().unwrap().revision;
+        update(&|g| g.allowed_sandboxes = Some(vec!["workspace-write".into()]));
+        denied(args.clone());
+        denied(rename_args(&id, "sandbox"));
+        update(&|g| {
+            g.allowed_sandboxes = None;
+            g.allowed_agent_ids = Some(vec!["other-agent".into()]);
+        });
+        denied(args.clone());
+        denied(rename_args(&id, "agent"));
+        update(&|g| {
+            g.allowed_agent_ids = None;
+            g.project_scope = ProjectScope::SelectedTasks {
+                project_id: "p".into(),
+                task_ids: vec![hidden.clone()],
+            };
+        });
+        denied(args);
+        update(&|g| g.preset = ExternalMcpPreset::ReadOnly);
+        let tools = crate::external_mcp::handle_authenticated(
+            f.service(),
+            &f.grant.token,
+            "2025-06-18",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == RENAME));
+        let reply = f.call(RENAME, rename_args(&hidden, "read-only"));
+        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(f.service().committed_data().unwrap().revision, revision);
+        assert_eq!(
+            f.ok("monitter_get_task", json!({"task_id":hidden}))["task"]["title"],
+            "Fixture task"
+        );
+    }
+
+    #[test]
+    fn rename_validates_arguments_before_writing() {
+        let f = Fixture::new(ExternalMcpPreset::Orchestrator);
+        let id = f.create("create");
+        let revision = f.service().committed_data().unwrap().revision;
+        let valid = rename_args(&id, "rename");
+        for title in [
+            json!(""),
+            json!("   "),
+            json!("a\nb"),
+            json!("\tname"),
+            json!("a\u{2028}b"),
+            json!("x".repeat(241)),
+            json!(null),
+            json!(7),
+        ] {
+            let mut args = valid.clone();
+            args["title"] = title;
+            assert_eq!(f.call(RENAME, args)["error"]["code"], -32602);
+        }
+        for field in ["title", "request_id", "task_id"] {
+            let mut args = valid.clone();
+            args.as_object_mut().unwrap().remove(field);
+            assert_eq!(f.call(RENAME, args)["error"]["code"], -32602);
+        }
+        for (field, value) in [
+            ("request_id", json!("")),
+            ("request_id", json!("x".repeat(129))),
+            ("task_id", json!(" ")),
+            ("prompt", json!("unexpected")),
+        ] {
+            let mut args = valid.clone();
+            args[field] = value;
+            assert_eq!(f.call(RENAME, args)["error"]["code"], -32602);
+        }
+        assert_eq!(f.service().committed_data().unwrap().revision, revision);
+        let mut args = valid;
+        args["title"] = json!("Δ".repeat(240));
+        assert_eq!(f.ok(RENAME, args)["title"], "Δ".repeat(240));
+    }
+
+    #[test]
+    #[ignore = "requires a separately built monitter-mcp fixture binary"]
+    fn rename_via_stdio_bridge() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let f = Fixture::new(ExternalMcpPreset::TaskRunner);
+        let id = f.create("create");
+        let server = crate::external_mcp_loopback::LoopbackServer::start(f.service(), 0).unwrap();
+        let mut child = Command::new(std::env::var_os("MONITTER_MCP_FIXTURE_BIN").unwrap())
+            .env(
+                "MONITTER_MCP_URL",
+                format!("http://127.0.0.1:{}/mcp", server.port),
+            )
+            .env("MONITTER_MCP_TOKEN", &f.grant.token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        // The bridge dispatches calls concurrently. Wait for each receipt before retry/readback.
+        let mut rpc = |request: Value| {
+            writeln!(input, "{request}").unwrap();
+            let reply: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], request["id"]);
+            reply["result"].clone()
+        };
+        let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+        assert_eq!(init["protocolVersion"], "2025-06-18");
+        let mut call = |n: u32, tool: &str, args: Value| {
+            let result = rpc(json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":tool,"arguments":args}}));
+            assert_eq!(result["isError"], false, "{result}");
+            result["structuredContent"].clone()
+        };
+        let args = rename_args(&id, "rename");
+        assert_eq!(call(2, RENAME, args.clone())["idempotent_replay"], false);
+        assert_eq!(call(3, RENAME, args)["idempotent_replay"], true);
+        let read = call(4, "monitter_get_task", json!({"task_id":id}));
+        assert_eq!(read["task"]["title"], "Review Δ");
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn authenticated_active_task_discovery_respects_scope_and_is_read_only() {
         let f = Fixture::new(ExternalMcpPreset::TaskRunner);
@@ -489,7 +738,8 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
+        assert!(names.contains(&"monitter_rename_task"));
         assert!(names.contains(&"monitter_get_uptime"));
         assert!(names.contains(&"monitter_mark_build_ready"));
         assert!(!names.contains(&"monitter_create_task"));

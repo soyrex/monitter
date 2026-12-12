@@ -3855,13 +3855,23 @@ Worker. A direct WebSocket port of zero selects relay-only operation and
 suppresses direct listeners, direct candidates and SSH hints. New profiles
 default to zero. Existing profiles retain their saved port.
 
+Task runner and Orchestrator clients can use
+`monitter_rename_task({task_id, title, request_id})` within their current task,
+project, agent and sandbox permissions. The title must be a nonblank single line
+of at most 240 Unicode characters without control characters. Leading and trailing
+spaces are trimmed. The operation updates the title and timestamp and records
+the client action without sending a message or changing the running turn.
+The receipt contains `task_id`, `title` and `idempotent_replay`. Retry with the
+same arguments and request ID. Replay rechecks current access and returns the
+original receipt without overwriting a newer title.
+
 For one project and explicit task IDs the owner can set
 `projectScope: { "mode": "selected_tasks", "project_id": "...", "task_ids": ["..."] }`.
 The Read only preset permits `monitter_list_projects`, `monitter_list_tasks`
 and `monitter_get_task`. Project discovery returns the project ID and name.
 Task summaries contain ID, title, status and archive state.
 
-Task runner adds `monitter_cancel_task`, `monitter_archive_task` and
+Task runner adds `monitter_rename_task`, `monitter_cancel_task`, `monitter_archive_task` and
 `monitter_mark_build_ready({task_id, build_request_id, request_id})`.
 For eligible running tasks, `monitter_get_task` includes `buildRequests`
 with the IDs and statuses of unclaimed planned or ready requests.

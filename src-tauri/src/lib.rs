@@ -2454,20 +2454,7 @@ impl Service {
             "rename_task" => {
                 let id: String = arg(&args, "id")?;
                 let title: String = arg(&args, "title")?;
-                self.mutate(Some(id.clone()), |s| {
-                    if title.trim().is_empty() {
-                        return Err("Task title is required.".into());
-                    }
-                    let task = s
-                        .tasks
-                        .iter_mut()
-                        .find(|t| t.id == id)
-                        .ok_or("Task was not found.")?;
-                    task.title = title.trim().into();
-                    task.updated_at = now();
-                    Ok(s.clone())
-                })
-                .and_then(snapshot_value)
+                self.rename_task(&id, &title).and_then(snapshot_value)
             }
             "delete_task" => {
                 let id: String = arg(&args, "id")?;
@@ -4483,6 +4470,28 @@ impl Service {
         if changed {
             self.changed(Some(task_id.into()));
         }
+    }
+
+    fn rename_task(&self, task_id: &str, title: &str) -> Result<Snapshot, String> {
+        self.mutate(Some(task_id.into()), |snapshot| {
+            Self::update_task_title(snapshot, task_id, title)?;
+            Ok(snapshot.clone())
+        })
+    }
+
+    fn update_task_title(snapshot: &mut Snapshot, task_id: &str, title: &str) -> Result<(), String> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("Task title is required.".into());
+        }
+        let task = snapshot
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or("Task was not found.")?;
+        task.title = title.into();
+        task.updated_at = now();
+        Ok(())
     }
 
     fn set_task_pinned(&self, task_id: &str, pinned: bool) -> Result<Snapshot, String> {

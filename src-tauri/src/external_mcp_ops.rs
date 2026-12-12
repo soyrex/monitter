@@ -139,6 +139,7 @@ pub(crate) const TASK_MUTATIONS: &[&str] = &[
     "monitter_send_task_message",
     "monitter_cancel_task",
     "monitter_archive_task",
+    "monitter_rename_task",
     "monitter_mark_build_ready",
     "monitter_orchestrator_configure",
     "monitter_orchestrator_control",
@@ -160,10 +161,7 @@ pub(crate) fn validate_task_mutation_scope(
     }
     if matches!(&client.project_scope, ProjectScope::SelectedTasks { .. })
         && (client.preset != ExternalMcpPreset::TaskRunner
-            || !matches!(
-                tool,
-                "monitter_cancel_task" | "monitter_archive_task" | "monitter_mark_build_ready"
-            ))
+            || !crate::external_mcp::selected_task_mutation(tool))
     {
         return Err("Selected tasks grant does not permit this operation.".into());
     }
@@ -181,6 +179,9 @@ pub(crate) fn validate_task_mutation_scope(
             client,
             required(args, "project_id")?,
         ),
+        "monitter_rename_task" => external_mcp_tasks::authorize_supervised_task(
+            &data.snapshot, client, required(args, "task_id")?,
+        ).map(|_| ()),
         _ => external_mcp_tasks::authorize_task(&data.snapshot, client, required(args, "task_id")?)
             .map(|_| ()),
     }
@@ -197,10 +198,7 @@ pub(crate) fn dispatch_task_mutation(
     let source = ExternalTaskSource::authenticated(
         client,
         tool.starts_with("monitter_orchestrator_"),
-        matches!(
-            tool,
-            "monitter_cancel_task" | "monitter_archive_task" | "monitter_mark_build_ready"
-        ),
+        crate::external_mcp::selected_task_mutation(tool),
     );
     match tool {
         "monitter_create_task" => {
@@ -282,6 +280,19 @@ pub(crate) fn dispatch_task_mutation(
                 json!({"idempotent_replay":false,"status":status,"task_status":task_status,"follow_up":follow_up(task_id, &message_id)});
             service.launch_accepted(task_id.into(), accepted);
             Ok(result)
+        }
+        "monitter_rename_task" => {
+            let task_id = required(args, "task_id")?;
+            let title = required(args, "title")?.trim();
+            service.with_external_task_source(Some(&source), |current| {
+                let current = current.ok_or("External client required.")?;
+                service.mutate(Some(task_id.into()), |snapshot| {
+                    external_mcp_tasks::authorize_supervised_task(snapshot, current, task_id)?;
+                    Service::update_task_title(snapshot, task_id, title)?;
+                    external_mcp_tasks::record_action(snapshot, task_id, current, "Renamed task");
+                    Ok(json!({"task_id":task_id,"title":title,"idempotent_replay":false}))
+                })
+            })
         }
         "monitter_mark_build_ready" => {
             let task_id = required(args, "task_id")?;

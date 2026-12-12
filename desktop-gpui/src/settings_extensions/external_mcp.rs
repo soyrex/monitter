@@ -1068,7 +1068,7 @@ impl ExtensionsPane {
                     palette,
                 )).child(ui::field(
                     "Allowed task IDs",
-                    "Manual fallback: one existing task ID per line. Task runner can list, read, cancel or archive these tasks, and release an already planned build request from an allowed task to the local build queue. It cannot create tasks or run commands.",
+                    "Manual fallback: one existing task ID per line. Task runner can list, read, rename, cancel or archive these tasks, and release an already planned build request from an allowed task to the local build queue. It cannot create tasks or run commands.",
                     ui::textarea(&self.external.selected_tasks, palette).aria_label("Allowed task IDs").h(px(72.)),
                     palette,
                 ));

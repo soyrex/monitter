@@ -613,6 +613,7 @@ fn scoped_bridge_through_local_worker() {
             "monitter_list_tasks",
             "monitter_get_task",
             "monitter_archive_task",
+            "monitter_rename_task",
             "monitter_cancel_task",
             "monitter_mark_build_ready"
         ]

@@ -57,6 +57,15 @@ macro_rules! tool {
     };
 }
 
+const MAX_RENAME_TITLE_CHARS: usize = 240;
+
+pub(crate) fn selected_task_mutation(name: &str) -> bool {
+    matches!(
+        name,
+        "monitter_cancel_task" | "monitter_archive_task" | "monitter_rename_task" | "monitter_mark_build_ready"
+    )
+}
+
 /// This explicit catalog is the authority for both listing and invoking tools.
 pub(crate) const TOOLS: &[Tool] = &[
     tool!("monitter_get_uptime", ReadOnly, false, "Read whole seconds elapsed since backend process initialization. Resets on backend restart and persists across MCP sessions."),
@@ -71,6 +80,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     tool!("monitter_send_task_message", TaskRunner, true, "Start a turn in an idle task, or queue or steer input in a running task. Acceptance precedes completion."),
     tool!("monitter_wait_for_task", TaskRunner, false, "Wait for task state or pending interaction. Pass the previous revision as since_revision to wait for a change."),
     tool!("monitter_cancel_task", TaskRunner, true, "Interrupt a task. For project-wide grants cancellation can also stop collaboration children."),
+    tool!("monitter_rename_task", TaskRunner, true, "Rename a task by ID without sending input or interrupting its current turn. Supply a single-line title and reuse request_id on retry."),
     tool!("monitter_archive_task", TaskRunner, true, "Set archived to true to archive a task or false to restore it."),
     tool!("monitter_mark_build_ready", TaskRunner, true, "Mark the selected task’s planned build request ready for a claimant."),
     tool!("monitter_project_board_read", TaskRunner, false, "Read project coordination notes."),
@@ -99,10 +109,8 @@ pub(crate) fn authorized_tool<'a>(grants: &Grants, name: &'a str) -> Option<&'st
                     | "monitter_list_active_tasks"
                     | "monitter_list_tasks"
                     | "monitter_get_task"
-                    | "monitter_cancel_task"
-                    | "monitter_archive_task"
-                    | "monitter_mark_build_ready"
-            ))
+            )
+            || selected_task_mutation(name))
             && (!grants.selected_tasks || !tool.mutating || grants.preset == Preset::TaskRunner)
             && (name != "monitter_mark_build_ready" || grants.selected_tasks)
             && tool.name == name
@@ -177,7 +185,13 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_group_boundaries_are_explicit() {
         let names: std::collections::HashSet<_> = TOOLS.iter().map(|t| t.name).collect();
-        assert_eq!(TOOLS.len(), 28);
+        assert_eq!(TOOLS.len(), 29);
+        for tool in TOOLS.iter() {
+            let schema = input_schema(tool.name).expect(tool.name);
+            if tool.mutating {
+                assert!(schema["required"].as_array().unwrap().contains(&serde_json::json!("request_id")), "{}", tool.name);
+            }
+        }
         assert_eq!(names.len(), TOOLS.len());
         let read = grants(Preset::ReadOnly);
         assert!(authorized_tool(&read, "monitter_list_projects").is_some());
@@ -515,6 +529,10 @@ fn input_schema(name: &str) -> Option<serde_json::Value> {
             json!({"task_id":{"type":"string"},"build_request_id":{"type":"string","minLength":1,"maxLength":128},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
             vec!["task_id", "build_request_id", "request_id"],
         ),
+        "monitter_rename_task" => (
+            json!({"task_id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1,"maxLength":MAX_RENAME_TITLE_CHARS},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["task_id", "title", "request_id"],
+        ),
         "monitter_archive_task" => (
             json!({"task_id":{"type":"string"},"archived":{"type":"boolean"},"request_id":{"type":"string","minLength":1,"maxLength":128}}),
             vec!["task_id", "archived", "request_id"],
@@ -787,6 +805,20 @@ fn dispatch_journaled(
     if task_mutation {
         let schema = input_schema(name)
             .ok_or_else(|| DispatchError::Invalid("Unknown task operation".into()))?;
+        if name == "monitter_rename_task" {
+            if !args["task_id"].as_str().is_some_and(|id| !id.trim().is_empty()) {
+                return Err(DispatchError::Invalid("A task_id is required".into()));
+            }
+            let title = args["title"].as_str().unwrap_or_default();
+            if title.trim().is_empty()
+                || title.chars().count() > MAX_RENAME_TITLE_CHARS
+                || title.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(DispatchError::Invalid(format!(
+                    "A single-line title of 1–{MAX_RENAME_TITLE_CHARS} characters without controls is required"
+                )));
+            }
+        }
         let allowed = schema["properties"]
             .as_object()
             .expect("properties are declared");
@@ -843,25 +875,7 @@ fn dispatch_journaled(
                 .external_mcp_store
                 .with_active_client(&client.id, crate::model::now(), |current| {
                     require_current_tool(client, current, name)?;
-                    if !task_mutation && !is_interaction {
-                        let data = service.committed_data()?;
-                        let project = args["project_id"].as_str().ok_or("Project is required.")?;
-                        crate::external_mcp_tasks::authorize_project(
-                            &data.snapshot,
-                            current,
-                            project,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .map_err(DispatchError::Domain)?;
-            if task_mutation {
-                service
-                    .external_mcp_store
-                    .with_active_client(&client.id, crate::model::now(), |current| {
-                        if !current.matches_token_hash(&client.token_hash) {
-                            return Err("External MCP credential changed before admission.".into());
-                        }
+                    if task_mutation {
                         validate_task_mutation_scope(service, current, name, &args)?;
                         if name == "monitter_create_task" {
                             if let Some(task_id) = value
@@ -876,10 +890,18 @@ fn dispatch_journaled(
                                 )?;
                             }
                         }
-                        Ok(())
-                    })
-                    .map_err(DispatchError::Domain)?;
-            }
+                    } else if !is_interaction {
+                        let data = service.committed_data()?;
+                        let project = args["project_id"].as_str().ok_or("Project is required.")?;
+                        crate::external_mcp_tasks::authorize_project(
+                            &data.snapshot,
+                            current,
+                            project,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .map_err(DispatchError::Domain)?;
             if is_interaction {
                 check_interaction_scope().map_err(DispatchError::Domain)?;
             }

@@ -737,21 +737,9 @@ pub(crate) async fn set_task_project(
 #[tauri::command]
 pub(crate) async fn rename_task(state: State<'_, AppState>, id: String, title: String) -> Result<Snapshot, String> {
     let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.mutate(Some(id.clone()), |snapshot| {
-        if title.trim().is_empty() {
-            return Err("Task title is required.".into());
-        }
-        let task = snapshot
-            .tasks
-            .iter_mut()
-            .find(|task| task.id == id)
-            .ok_or_else(|| "Task was not found.".to_string())?;
-        task.title = title.trim().into();
-        task.updated_at = now();
-        Ok(snapshot.clone())
-    }))
-    .await
-    .map_err(|error| format!("Task rename worker failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || service.rename_task(&id, &title))
+        .await
+        .map_err(|error| format!("Task rename worker failed: {error}"))?
 }
 
 #[tauri::command]
