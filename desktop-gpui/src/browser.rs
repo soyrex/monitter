@@ -125,7 +125,6 @@ pub(crate) enum BrowserPaneEvent {
 pub(crate) enum BrowserWorkspaceAction {
     NewTab,
     CloseTab,
-    ToggleZoom,
     NextTab,
     PreviousTab,
 }
@@ -473,10 +472,6 @@ pub(crate) struct BrowserTab {
     _loading_watch: Option<Task<()>>,
     docked_mode: bool,
     dock_group: Option<WeakEntity<gpui_kit::component::dock::TabGroup>>,
-    pane_toolbar_hovered: bool,
-    page_edge_colour: Option<u32>,
-    page_edge_generation: u64,
-    _page_edge_watch: Option<Task<()>>,
     _omnibar_snapshot_task: Option<Task<()>>,
     palette: Option<crate::design::Palette>,
     interface_font_ratio: f32,
@@ -498,7 +493,6 @@ pub(crate) struct BrowserTab {
     context_snapshot: Option<std::sync::Arc<RenderImage>>,
     context_capture_cancel: Option<snapshot::Cancellation>,
     _address_shortcuts: Task<()>,
-    _control_actions: Task<()>,
 }
 
 impl EventEmitter<BrowserTabEvent> for BrowserTab {}
@@ -533,9 +527,6 @@ impl BrowserTab {
         self.loading = loading;
         self._loading_watch.take();
         if loading {
-            self._page_edge_watch.take();
-            self.page_edge_colour = None;
-            self.page_edge_generation = self.page_edge_generation.wrapping_add(1);
             self.ensure_loading_watch(cx);
         }
         cx.notify();
@@ -544,7 +535,7 @@ impl BrowserTab {
     // Pinned Wry emits didCommit/didFinish, but exposes no failure
     // callback. Observe WKWebView's real loading state only while a
     // navigation is pending, so failed/cancelled loads also settle.
-    // Render calls this directly: it must not notify or reset edge state.
+    // Render calls this directly, so it must not notify.
     fn ensure_loading_watch(&mut self, cx: &mut Context<Self>) {
         if !self.visible || !self.loading || self._loading_watch.is_some() {
             return;
@@ -611,14 +602,90 @@ impl BrowserTab {
         }
     }
 
+    fn pane_header(
+        &self,
+        group: &Entity<gpui_kit::component::dock::TabGroup>,
+        palette: crate::design::Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        use gpui_kit::component::dock::{pane_close_control, pane_drag_region, pane_zoom_control};
+
+        let context = group.read(cx).context(cx);
+        let button_style = ButtonCustomVariant::new(cx)
+            .foreground(rgb(palette.ink).into())
+            .hover(rgb(palette.ink).opacity(0.08).into())
+            .active(rgb(palette.ink).opacity(0.14).into());
+        let title = if self.title.is_empty() { "Browser" } else { &self.title };
+        let drag = pane_drag_region(
+            div()
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .pl(px(6.))
+                .gap(px(8.))
+                .text_color(rgb(palette.muted))
+                .child(Icon::new(IconName::Move).with_size(px(15.)))
+                .child(div().min_w_0().truncate().text_size(px(12. * self.interface_font_ratio))
+                    .child(title.to_owned())),
+            &context,
+            cx,
+        );
+        let toolbar = div()
+            .id("browser-pane-topbar")
+            .debug_selector(|| "browser-pane-topbar".into())
+            .h(px(32.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .px(px(4.))
+            .gap(px(2.))
+            .child(drag);
+        #[cfg(target_os = "linux")]
+        let toolbar = toolbar.when(!self.unloaded && self.webview.is_some() && !self.omnibar_open && self.context_menu.is_none(), |toolbar| {
+            toolbar.child(
+                Button::new("browser-bitwarden")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .p_0()
+                    .custom(button_style)
+                    .icon(IconName::KeyRound)
+                    .tooltip("Bitwarden (Ctrl+Shift+Y)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.visible || this.unloaded || crate::session_lock::locked(cx) {
+                            return;
+                        }
+                        if let Some(view) = &this.webview {
+                            view.read(cx).focus_handle(cx).focus(window, cx);
+                            if let Err(error) = view.read(cx).raw().toggle_bitwarden() {
+                                this.error = Some(error.to_string());
+                                cx.notify();
+                            }
+                        }
+                    })),
+            )
+        });
+        toolbar
+            .children(pane_zoom_control(&context, cx).map(|button| {
+                button.w(px(28.)).h(px(28.)).p_0()
+                    .custom(button_style)
+                    .debug_selector(|| "browser-pane-maximize".into())
+            }))
+            .child(
+                pane_close_control(&context, cx)
+                    .w(px(28.)).h(px(28.)).p_0()
+                    .custom(button_style)
+                    .debug_selector(|| "browser-pane-close".into()),
+            )
+    }
+
     pub(crate) fn set_dock_group(
         &mut self,
         group: Option<WeakEntity<gpui_kit::component::dock::TabGroup>>,
         cx: &mut Context<Self>,
     ) {
-        if group.is_none() {
-            self.pane_toolbar_hovered = false;
-        }
         self.dock_group = group;
         cx.notify();
     }
@@ -651,7 +718,7 @@ impl BrowserTab {
                 // Do not cache a failed application; retry once a layer exists.
                 return;
             }
-            // The chromeless WebView owns all four pane corners.
+            // Round all four corners of the inset document.
             let all_corners: usize = 1 | 2 | 4 | 8;
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction), setDisableActions: true];
@@ -709,7 +776,6 @@ impl BrowserTab {
     fn finish_open_omnibar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(controls) = &self.browser_controls { controls.hide(); }
         self.omnibar_open = true;
-        self._page_edge_watch.take();
         self.restoring_metadata = true;
         let address = if self.location == "about:blank" { String::new() } else { self.location.clone() };
         self.address.update(cx, |input, cx| input.set_value(address, window, cx));
@@ -802,7 +868,6 @@ impl BrowserTab {
                 tab.context_click = ready.context_click;
                 tab._context_clicks = ready._context_clicks;
                 tab._address_shortcuts = ready._address_shortcuts;
-                tab._control_actions = ready._control_actions;
                 tab._events = ready._events;
                 if tab.webview.is_some() {
                     if let Some((url, title)) = tab.pending_navigation.take() {
@@ -913,40 +978,8 @@ impl BrowserTab {
                 Err(message) => { error = Some(message); None }
             }
         });
-        let (browser_controls, control_receiver) = if let Some(view) = &webview {
-            let (controls, receiver) = controls::BrowserControls::install(view.read(cx).raw());
-            (Some(controls), Some(receiver))
-        } else { (None, None) };
-        let control_actions = cx.spawn(async move |tab, cx| {
-            let Some(mut receiver) = control_receiver else { return; };
-            while let Some(action) = receiver.next().await {
-                if tab.update(cx, |tab, cx| {
-                    if !tab.visible {
-                        return;
-                    }
-                    let action = match action {
-                        controls::BrowserControlAction::TopHovered(hovered) => {
-                            if tab.docked_mode && !tab.omnibar_open && tab.context_menu.is_none()
-                                && tab.pane_toolbar_hovered != hovered {
-                                tab.pane_toolbar_hovered = hovered;
-                                cx.notify();
-                            }
-                            return;
-                        }
-                        controls::BrowserControlAction::Close if tab.has_native_close_control() => {
-                            BrowserWorkspaceAction::CloseTab
-                        }
-                        controls::BrowserControlAction::ToggleZoom
-                            if tab.docked_mode && tab.browser_controls.is_some() =>
-                        {
-                            BrowserWorkspaceAction::ToggleZoom
-                        }
-                        _ => return,
-                    };
-                    cx.emit(BrowserTabEvent::WorkspaceAction(action));
-                }).is_err() { return; }
-            }
-        });
+        let browser_controls = webview.as_ref()
+            .map(|view| controls::BrowserControls::install(view.read(cx).raw()));
         let (address_shortcut, shortcut_receiver) = if let Some(view) = &webview {
             let cancel_pending_hold = browser_controls
                 .as_ref()
@@ -1101,10 +1134,6 @@ impl BrowserTab {
             _loading_watch: None,
             docked_mode: false,
             dock_group: None,
-            pane_toolbar_hovered: false,
-            page_edge_colour: None,
-            page_edge_generation: 0,
-            _page_edge_watch: None,
             _omnibar_snapshot_task: None,
             palette: None,
             interface_font_ratio: 1.,
@@ -1126,57 +1155,7 @@ impl BrowserTab {
             context_snapshot: None,
             context_capture_cancel: None,
             _address_shortcuts: address_shortcuts,
-            _control_actions: control_actions,
         }
-    }
-
-    fn page_edge_eligible(&self, cx: &App) -> bool {
-        self.visible && !self.unloaded && !self.loading && !self.omnibar_open
-            && self.context_menu.is_none() && !crate::session_lock::locked(cx)
-            && self.webview.is_some()
-            && (self.page_edge_colour.is_none() || self.pane_toolbar_hovered)
-    }
-
-    fn reconcile_page_edge_watch(&mut self, cx: &mut Context<Self>) {
-        if !self.page_edge_eligible(cx) {
-            self._page_edge_watch.take();
-            return;
-        }
-        if self._page_edge_watch.is_some() { return; }
-        self._page_edge_watch = Some(cx.spawn(async move |tab, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(600)).await;
-                let sample = tab.update(cx, |tab, cx| {
-                    if !tab.page_edge_eligible(cx) { return None; }
-                    tab.webview.as_ref().map(|view| (
-                        tab.page_edge_generation,
-                        snapshot::request_top_edge(view.read(cx).raw()),
-                    ))
-                }).ok().flatten();
-                let Some((generation, request)) = sample else { break; };
-                let capture = match futures::future::select(
-                    Box::pin(request.receive()),
-                    Box::pin(cx.background_executor().timer(Duration::from_millis(250))),
-                ).await {
-                    futures::future::Either::Left((capture, _)) => capture,
-                    futures::future::Either::Right(_) => None,
-                };
-                let colour = cx.background_executor().spawn(async move {
-                    capture.and_then(snapshot::decode).and_then(|image| snapshot::dominant_colour(&image))
-                }).await;
-                let keep_sampling = tab.update(cx, |tab, cx| {
-                    if tab.page_edge_generation != generation || !tab.page_edge_eligible(cx) { return false; }
-                    if let Some(colour) = colour {
-                        if tab.page_edge_colour != Some(colour) {
-                            tab.page_edge_colour = Some(colour);
-                            cx.notify();
-                        }
-                    }
-                    tab.page_edge_eligible(cx)
-                }).unwrap_or(false);
-                if !keep_sampling { break; }
-            }
-        }));
     }
 
     fn navigate(&mut self, cx: &mut Context<Self>) {
@@ -1338,14 +1317,11 @@ impl BrowserTab {
         self.omnibar_generation = self.omnibar_generation.wrapping_add(1);
         self.omnibar_snapshot = None;
         self.omnibar_open = false;
-        self.pane_toolbar_hovered = false;
         #[cfg(feature = "performance-profiling")]
         HIDE_REQUESTS.fetch_add(1, Ordering::Relaxed);
         self.visible = false;
-        self._page_edge_watch.take();
         self._loading_watch.take();
         self._omnibar_snapshot_task.take();
-        self.page_edge_generation = self.page_edge_generation.wrapping_add(1);
         if let Some(view) = self.webview.clone() {
             let visibility_error = view.update(cx, |view, _| view.set_visible(false)).err();
             #[cfg(feature = "performance-profiling")]
@@ -1494,7 +1470,6 @@ impl Render for BrowserTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.visible && self.native_deferred { self.start_native(window, cx); }
         self.ensure_loading_watch(cx);
-        self.reconcile_page_edge_watch(cx);
         #[cfg(target_os = "macos")]
         self.apply_native_tile_corners(cx);
         // Wait for the owning dock to show a newly created pane, then open the
@@ -1516,12 +1491,6 @@ impl Render for BrowserTab {
         let palette = self.palette.unwrap_or_else(|| {
             crate::design::palette(&serde_json::Value::Null, window.appearance())
         });
-        if let Some(controls) = &self.browser_controls {
-            let zoomed = self.dock_group.as_ref()
-                .and_then(|group| group.upgrade())
-                .is_some_and(|group| group.read(cx).is_zoomed());
-            controls.set_zoomed(zoomed);
-        }
         let font_ratio = self.interface_font_ratio;
         let address = Input::new(&self.address).appearance(false).bordered(false)
             .aria_label("Address or search").text_size(px(14. * font_ratio))
@@ -1533,8 +1502,6 @@ impl Render for BrowserTab {
                     this.dismiss_context(window,cx); cx.stop_propagation();
                 }
             }));
-        let measured_context_size = self.context_pane_size.clone();
-        content = content.child(canvas(|_,_,_| (),move |bounds,_,_,_| measured_context_size.set(bounds.size)).absolute().size_full());
         if self.docked_mode {
             content =
                 content
@@ -1575,7 +1542,22 @@ impl Render for BrowserTab {
                         ));
                     }));
         }
-        let mut page_content = div().flex_1().min_h_0().min_w_0().flex().flex_col();
+        // Keep the header in normal flow. Neither GPUI nor the native view
+        // should move a page target as the pointer approaches it.
+        if self.docked_mode && self.visible
+            && let Some(group) = self.dock_group.as_ref().and_then(WeakEntity::upgrade)
+        {
+            content = content.child(self.pane_header(&group, palette, cx));
+        }
+        // Snapshots and context-click coordinates are relative to the page,
+        // including while the native document is hidden behind a menu.
+        let measured_context_size = self.context_pane_size.clone();
+        let mut page_content = div()
+            .debug_selector(|| "browser-page-content".into())
+            .relative().flex_1().min_h_0().min_w_0().flex().flex_col()
+            .child(canvas(|_, _, _| (), move |bounds, _, _, _| {
+                measured_context_size.set(bounds.size);
+            }).absolute().size_full());
         if let Some(error) = self.error.as_ref().filter(|_| !self.omnibar_open) {
             page_content = page_content.child(
                 div()
@@ -1634,185 +1616,9 @@ impl Render for BrowserTab {
                 div().flex_1().min_h(px(0.)).p(gpui::px(4.)).child(view.clone()),
             );
         }
-        let mut pane_toolbar = None;
-        if self.docked_mode && self.visible && !self.omnibar_open && self.context_menu.is_none() {
-            if let Some(group) = self.dock_group.as_ref().and_then(WeakEntity::upgrade) {
-                let context = group.read(cx).context(cx);
-                let revealed = self.pane_toolbar_hovered;
-                // Match the bottom native navigation HUD: vibrant dark,
-                // 70% charcoal tint, rounded corners, and opaque light icons.
-                let toolbar_ink = crate::custom_theme_render::ui(palette.dark, "ink").unwrap_or(0xf1f3f4);
-                let toolbar_background = crate::custom_theme_render::ui(palette.dark, "panel").unwrap_or(0x1a1a1a);
-                let button_style = ButtonCustomVariant::new(cx)
-                    .foreground(rgb(toolbar_ink).into())
-                    .hover(rgb(toolbar_ink).opacity(0.08).into())
-                    .active(rgb(toolbar_ink).opacity(0.14).into());
-                let grip = div()
-                    .size(px(28.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(3.))
-                    .children((0..3).map(|_| {
-                        div().flex().gap(px(3.)).children((0..3).map(|_| {
-                            div()
-                                .size(px(2.))
-                                .rounded_full()
-                                .bg(rgb(toolbar_ink).opacity(0.5))
-                        }))
-                    }));
-                let drag = gpui_kit::component::dock::pane_drag_region(
-                    div()
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .size(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(rgb(toolbar_ink).opacity(0.75))
-                                .child(Icon::new(IconName::Move).with_size(px(16.))),
-                        )
-                        .child(grip),
-                    &context,
-                    cx,
-                );
-                let toolbar = div()
-                    .id("browser-pane-topbar")
-                    .debug_selector(|| "browser-pane-topbar".into())
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .px(px(4.))
-                    .gap(px(2.))
-                    .bg(Background::from(rgb(toolbar_background).opacity(0.7)).backdrop_blur(20.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(rgb(toolbar_ink).opacity(0.10))
-                    .child(drag);
-                #[cfg(target_os = "linux")]
-                let toolbar = toolbar.when(!self.unloaded && self.webview.is_some(), |toolbar| {
-                    toolbar.child(
-                        Button::new("browser-bitwarden")
-                            .w(px(28.))
-                            .h(px(28.))
-                            .p_0()
-                            .custom(button_style)
-                            .icon(IconName::KeyRound)
-                            .tooltip("Bitwarden (Ctrl+Shift+Y)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.visible || this.unloaded || crate::session_lock::locked(cx) {
-                                    return;
-                                }
-                                if let Some(view) = &this.webview {
-                                    view.read(cx).focus_handle(cx).focus(window, cx);
-                                    if let Err(error) = view.read(cx).raw().toggle_bitwarden() {
-                                        this.error = Some(error.to_string());
-                                        cx.notify();
-                                    }
-                                }
-                            })),
-                    )
-                });
-                let toolbar = toolbar
-                    .children(
-                        gpui_kit::component::dock::pane_zoom_control(&context, cx).map(|button| {
-                            button
-                                .w(px(28.))
-                                .h(px(28.))
-                                .p_0()
-                                .custom(button_style)
-                                .debug_selector(|| "browser-pane-maximize".into())
-                        }),
-                    )
-                    .child(
-                        gpui_kit::component::dock::pane_close_control(&context, cx)
-                            .w(px(28.))
-                            .h(px(28.))
-                            .p_0()
-                            .custom(button_style)
-                            .debug_selector(|| "browser-pane-close".into()),
-                    );
-                let sensor = div()
-                    .id("browser-pane-topbar-sensor")
-                    .debug_selector(|| "browser-pane-topbar-sensor".into())
-                    .relative()
-                    .w_full()
-                    .h(px(48.))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .items_start()
-                    .overflow_hidden();
-                let hover = cx.listener(|this, hovered: &bool, _, cx| {
-                    if this.pane_toolbar_hovered != *hovered {
-                        this.pane_toolbar_hovered = *hovered;
-                        cx.notify();
-                    }
-                });
-                let leave = cx.listener(|this, _: &MouseExitEvent, _, cx| {
-                    if this.pane_toolbar_hovered {
-                        this.pane_toolbar_hovered = false;
-                        cx.notify();
-                    }
-                });
-                // Observe a fixed pane-relative band in capture. An occluding
-                // toolbar (or the native page) must not make its own sensor lose
-                // hover as soon as it appears. This listener never consumes input.
-                content = content.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
-                    let visible = bounds.intersect(&window.content_mask().bounds);
-                    let band = Bounds::new(visible.origin, size(visible.size.width, px(48.).min(visible.size.height)));
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture {
-                            hover(&band.contains(&event.position), window, cx);
-                        }
-                    });
-                    window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture { leave(event, window, cx); }
-                    });
-                }).absolute().size_full());
-                pane_toolbar = Some((revealed, sensor, toolbar));
-            }
-        }
-        let update_top_inset = self.browser_controls.as_ref().map(|controls| controls.top_inset_updater());
-        if let Some((revealed, sensor, toolbar)) = pane_toolbar {
-            // One spring drives both the visible bar and its reserved space.
-            // The native document's actual frame moves and shrinks, keeping
-            // fixed website navigation below the controls throughout the slide.
-            content = content.child(div().relative().flex_1().min_h_0().min_w_0()
-                .bg(rgb(self.page_edge_colour.unwrap_or(palette.card)))
-                .flex().flex_col().overflow_hidden().with_spring(
-                    "browser-pane-topbar-slide",
-                    SpringAnimation::new(SpringConfig::new(310., 30., 1.))
-                        .to(if revealed { px(36.) } else { px(0.) })
-                        .from(px(0.)).with_epsilon(0.05),
-                    move |layout, height| {
-                        let height = height.max(px(0.)).min(px(36.));
-                        if let Some(update) = update_top_inset { update(height.as_f32()); }
-                        layout.child(div().h(height).flex_shrink_0())
-                            .child(page_content)
-                            // Preserve the pane clip before deferring above the
-                            // native page, and keep the bar in normal flow.
-                            .child(div().absolute().inset_0().overflow_hidden().flex().flex_col()
-                                .child(deferred(sensor.child(toolbar.mt(height - px(36.))))
-                                    .with_priority(3)))
-                    },
-                ));
-        } else {
-            if let Some(update) = update_top_inset { update(0.); }
-            content = content.child(page_content);
-        }
         if let Some(link) = self.context_menu.clone() {
             if let Some(image) = &self.context_snapshot {
-                content = content.child(div().absolute().inset_0().p(gpui::px(4.)).child(img(image.clone()).size_full()));
+                page_content = page_content.child(div().absolute().inset_0().p(gpui::px(4.)).child(img(image.clone()).size_full()));
             }
             // Keep foreground tied to this pane's palette in every button state;
             // Ghost otherwise takes its foreground from the global GPUI theme.
@@ -1858,7 +1664,7 @@ impl Render for BrowserTab {
             menu = menu.flex_shrink_0().w(gpui::px(width)).h(gpui::px(height)).overflow_hidden();
             // Keep the card in normal flow, like the omnibar. Absolute children
             // in deferred cached panes can lose their pane-relative paint offset.
-            content = content.child(div().id("browser-context-overlay").absolute().inset_0().occlude()
+            page_content = page_content.child(div().id("browser-context-overlay").absolute().inset_0().occlude()
                 .flex().flex_col().pl(gpui::px(left)).pt(gpui::px(top))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| { this.dismiss_context(window,cx); cx.stop_propagation(); }))
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1867,7 +1673,7 @@ impl Render for BrowserTab {
         }
         if self.omnibar_open {
             if let Some(image) = &self.omnibar_snapshot {
-                content = content.child(div().absolute().inset_0().p(gpui::px(4.)).child(img(image.clone()).size_full()));
+                page_content = page_content.child(div().absolute().inset_0().p(gpui::px(4.)).child(img(image.clone()).size_full()));
             }
             let mut card = div().id("browser-omnibar-card")
                 .debug_selector(|| "browser-omnibar-card".into())
@@ -1896,7 +1702,7 @@ impl Render for BrowserTab {
             }
             // Paint after pane contents/chrome so the empty-state text and
             // native-pane adornments cannot cross the address composer.
-            content = content.child(deferred(div().id("browser-omnibar-overlay").absolute().inset_0().occlude()
+            page_content = page_content.child(deferred(div().id("browser-omnibar-overlay").absolute().inset_0().occlude()
                 .flex().items_center().justify_center().p(px(20.))
                 .bg(Background::from(black().opacity(0.10)).backdrop_blur(6.))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
@@ -1911,7 +1717,7 @@ impl Render for BrowserTab {
                     cx.stop_propagation(); cx.notify();
                 })).child(card)).with_priority(4));
         }
-        content
+        content.child(page_content)
     }
 }
 
@@ -2770,7 +2576,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn browser_pane_uses_a_slide_down_dock_drag_topbar(cx: &mut gpui_kit::TestAppContext) {
+    fn browser_pane_keeps_site_navigation_clear_of_dock_controls(cx: &mut gpui_kit::TestAppContext) {
         use crate::docking::{DockWorkspace, PaneFactory, PaneSpec};
         use gpui_kit::{
             AppContext as _, Focusable as _, Modifiers, MouseButton, component::Root, px,
@@ -2802,7 +2608,7 @@ mod tests {
                 tab.visible = true;
                 tab.unloaded = false;
                 tab.initial_address_pending = false;
-                tab.title = "Browser topbar".into();
+                tab.title = "A page with a long title ".repeat(12);
                 tab
             });
             let focus = tab.read(cx).focus_handle(cx);
@@ -2826,46 +2632,49 @@ mod tests {
             *output.borrow_mut() = Some((dock.clone(), tab));
             Root::new(dock, window, cx)
         });
-        let (_dock, tab) = slot.borrow_mut().take().unwrap();
+        let (dock, tab) = slot.borrow_mut().take().unwrap();
         visual.simulate_resize(size(px(1200.), px(720.)));
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
 
-        let sensor = visual
-            .debug_bounds("browser-pane-topbar-sensor")
-            .expect("browser pane mounts its top-edge reveal sensor");
-        let hidden = visual
-            .debug_bounds("browser-pane-topbar")
-            .expect("browser pane mounts its own topbar instead of dock corner chrome");
-        assert!(
-            hidden.size.height >= px(36.) && hidden.size.height <= px(52.),
-            "browser pane topbar stays compact"
-        );
-        assert!(visual.debug_bounds("browser-pane-close").is_some());
-        assert!(visual.debug_bounds("browser-pane-maximize").is_some());
-        let drag = visual
-            .debug_bounds("dock-pane-header-drag-region")
-            .expect("topbar body uses the dock's native DragPanel lifecycle");
-        assert!(drag.size.width >= px(56.) && drag.size.width <= px(64.));
+        let header = visual.debug_bounds("browser-pane-topbar").unwrap();
+        let page = visual.debug_bounds("browser-page-content").unwrap();
+        let drag = visual.debug_bounds("dock-pane-header-drag-region").unwrap();
+        let zoom = visual.debug_bounds("browser-pane-maximize").unwrap();
+        let close = visual.debug_bounds("browser-pane-close").unwrap();
+        assert!(header.size.height > px(0.) && header.bottom() <= page.top());
+        assert!(page.size.height > px(0.) && drag.size.width > px(0.));
+        assert!(drag.right() <= zoom.left() && zoom.right() <= close.left());
+        assert!(close.right() <= header.right());
 
-        visual.simulate_mouse_move(sensor.center(), None, Modifiers::none());
-        visual.run_until_parked();
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-        visual.update(|_, cx| assert!(tab.read(cx).pane_toolbar_hovered));
-        for _ in 0..14 {
-            visual
-                .executor()
-                .advance_clock(std::time::Duration::from_millis(16));
-            visual.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
+        // Cross the old reveal band and dwell at the first row of the page.
+        // The target must stay put from pointer entry through mouse-up.
+        let target = gpui_kit::point(page.center().x, page.top() + px(5.));
+        for position in [page.center(), target, drag.center(), target] {
+            visual.simulate_mouse_move(position, None, Modifiers::none());
+            visual.run_until_parked();
+            for _ in 0..3 {
+                visual.executor().advance_clock(std::time::Duration::from_millis(80));
+                visual.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                assert_eq!(visual.debug_bounds("browser-page-content"), Some(page));
+                assert_eq!(visual.debug_bounds("browser-pane-topbar"), Some(header));
+            }
         }
-        let revealed = visual.debug_bounds("browser-pane-topbar").unwrap();
-        assert!(
-            revealed.top() > hidden.top() + px(5.),
-            "topbar slides down on top-edge hover: hidden={hidden:?}, revealed={revealed:?}"
-        );
+        visual.simulate_click(target, Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(visual.debug_bounds("browser-page-content"), Some(page));
+
+        visual.update(|window, cx| tab.update(cx, |tab, cx| tab.open_omnibar(window, cx)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("browser-omnibar-card").is_some());
+        assert_eq!(visual.debug_bounds("browser-page-content"), Some(page));
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("browser-omnibar-card").is_none());
+        assert_eq!(visual.debug_bounds("browser-page-content"), Some(page));
 
         // The controls remain outside the drag region; beginning a pane drag
         // from its body must not trigger close or maximize.
@@ -2873,7 +2682,28 @@ mod tests {
         visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
         visual.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(visual.debug_bounds("browser-pane-topbar").is_some());
+        assert_eq!(visual.debug_bounds("browser-page-content"), Some(page));
+
+        for zoomed in [true, false] {
+            let button = visual.debug_bounds("browser-pane-maximize").unwrap();
+            visual.simulate_click(button.center(), Modifiers::none());
+            visual.run_until_parked();
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.read(|cx| {
+                let group = tab.read(cx).dock_group.as_ref().unwrap().upgrade().unwrap();
+                assert_eq!(group.read(cx).is_zoomed(), zoomed);
+            });
+            let body = visual.debug_bounds("browser-page-content").unwrap();
+            assert!(visual.debug_bounds("browser-pane-topbar").unwrap().bottom() <= body.top());
+        }
+        let close = visual.debug_bounds("browser-pane-close").unwrap();
+        visual.simulate_click(close.center(), Modifiers::none());
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.read(|cx| {
+            assert!(dock.read(cx).group_for_pane("browser:topbar-test", cx).is_none());
+            assert!(dock.read(cx).group_for_pane("empty:preset-1", cx).is_some());
+        });
     }
 
     #[gpui_kit::test]

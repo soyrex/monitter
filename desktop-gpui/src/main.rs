@@ -1825,18 +1825,6 @@ impl Desktop {
                     dock.remove(&key, window, cx);
                 });
             }
-            browser::BrowserWorkspaceAction::ToggleZoom => {
-                let key = browser_workspace::browser_pane_id(source_id);
-                let Some(group) = self.window.dock.read(cx).group_for_pane(&key, cx) else {
-                    return Ok(());
-                };
-                let area = self.window.dock.read(cx).area();
-                if area.read(cx).zoomed_group() == Some(group) {
-                    area.update(cx, |area, cx| area.set_zoomed_out(window, cx));
-                } else {
-                    area.update(cx, |area, cx| area.set_zoomed_in(group, window, cx));
-                }
-            }
             browser::BrowserWorkspaceAction::NextTab
             | browser::BrowserWorkspaceAction::PreviousTab => {
                 let forward = matches!(action, browser::BrowserWorkspaceAction::NextTab);

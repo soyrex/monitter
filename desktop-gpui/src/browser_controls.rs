@@ -1,13 +1,6 @@
 //! AppKit controls above the native browser, never injected into page content.
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BrowserControlAction {
-    Close,
-    ToggleZoom,
-    TopHovered(bool),
-}
-
 const COMMAND: usize = 1 << 20;
 const CONTROL: usize = 1 << 18;
 const PRIMARY_MODIFIERS: usize = COMMAND | CONTROL;
@@ -55,7 +48,7 @@ impl ModifierHold {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::{BrowserControlAction, ModifierHold, HOLD_DELAY};
+    use super::{ModifierHold, HOLD_DELAY};
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel,
     };
@@ -68,7 +61,6 @@ mod native {
         time::{Duration, Instant},
     };
     use wry::WebViewExtMacOS;
-    use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
     // Match CoreGraphics' pointer encoding for objc2's checked message sends.
     #[repr(C)]
@@ -86,14 +78,6 @@ mod native {
     const WIDTH: f64 = 184.;
     const HEIGHT: f64 = 44.;
     const BOTTOM: f64 = 20.;
-    const CLOSE_SIZE: f64 = 44.;
-    const PANE_WIDTH: f64 = 88.;
-    const CLOSE_TOP: f64 = 8.;
-    const CLOSE_RIGHT: f64 = 12.;
-    fn top_hover_height() -> f64 {
-        // The native document is inset four logical pixels from the pane.
-        f64::from(crate::design::ui_scaled_px(48.).as_f32()) - 4.
-    }
 
     // NSView's default mouse handlers forward through the responder chain to
     // WKWebView. Keep clicks in the toolbar, including its empty padding and
@@ -132,14 +116,6 @@ mod native {
     struct State {
         browser: Retained<AnyObject>,
         panel: RefCell<Option<Retained<NSView>>>,
-        close_panel: RefCell<Option<Retained<NSView>>>,
-        close_shown: Cell<bool>,
-        action_sender: UnboundedSender<BrowserControlAction>,
-        zoom_button: RefCell<Option<Retained<AnyObject>>>,
-        zoomed: Cell<bool>,
-        top_hovered: Cell<bool>,
-        pane_top_inset: Cell<f64>,
-        keyboard_shown: Cell<bool>,
         buttons: RefCell<Vec<Retained<AnyObject>>>,
         shown: Cell<bool>,
         modifier_hold: RefCell<ModifierHold>,
@@ -161,22 +137,10 @@ mod native {
             fn accepts_first_responder(&self) -> bool { false }
             #[unsafe(method(hitTest:))]
             fn hit_test(&self, point: NSPoint) -> *mut NSView {
-                if !self.ivars().shown.get() && !self.ivars().close_shown.get() { return ptr::null_mut(); }
+                if !self.ivars().shown.get() { return ptr::null_mut(); }
                 unsafe {
                     let hit: *mut NSView = msg_send![super(self), hitTest: point];
                     if hit == self as *const Self as *mut NSView { ptr::null_mut() } else { hit }
-                }
-            }
-            #[unsafe(method(browserClose:))]
-            fn close(&self, _: *mut AnyObject) {
-                if self.ivars().close_shown.get() {
-                    let _ = self.ivars().action_sender.unbounded_send(BrowserControlAction::Close);
-                }
-            }
-            #[unsafe(method(browserZoom:))]
-            fn zoom(&self, _: *mut AnyObject) {
-                if self.ivars().close_shown.get() {
-                    let _ = self.ivars().action_sender.unbounded_send(BrowserControlAction::ToggleZoom);
                 }
             }
             #[unsafe(method(browserModifierHeld:))]
@@ -185,9 +149,7 @@ mod native {
                 let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
                 let now = Instant::now();
                 if self.ivars().modifier_hold.borrow_mut().ready(flags, self.focused(), now) {
-                    self.ivars().keyboard_shown.set(true);
                     self.set_shown(true, true);
-                    self.set_close_shown(true, true);
                 } else {
                     let remaining = self.ivars().modifier_hold.borrow().remaining(now);
                     if let Some(delay) = remaining { self.schedule_reveal(delay); }
@@ -247,61 +209,9 @@ mod native {
             }
         }
 
-        fn set_top_hovered(&self, hovered: bool) {
-            if self.ivars().top_hovered.replace(hovered) != hovered {
-                let _ = self.ivars().action_sender.unbounded_send(BrowserControlAction::TopHovered(hovered));
-            }
-            self.set_close_shown(hovered || self.ivars().keyboard_shown.get(), true);
-        }
-
         fn dismiss(&self, animated: bool) {
             self.cancel_hold();
-            self.ivars().keyboard_shown.set(false);
-            self.set_top_hovered(false);
             self.set_shown(false, animated);
-            self.set_close_shown(false, animated);
-        }
-
-        fn set_zoomed(&self, zoomed: bool) {
-            if self.ivars().zoomed.replace(zoomed) == zoomed { return; }
-            let button = self.ivars().zoom_button.borrow();
-            let Some(button) = button.as_ref() else { return; };
-            let (symbol, label) = if zoomed {
-                ("arrow.down.right.and.arrow.up.left", "Restore browser pane")
-            } else {
-                ("arrow.up.left.and.arrow.down.right", "Expand browser pane")
-            };
-            unsafe {
-                let label = NSString::from_str(label);
-                let image: *mut AnyObject = msg_send![class!(NSImage), imageWithSystemSymbolName: &*NSString::from_str(symbol), accessibilityDescription: &*label];
-                let _: () = msg_send![&**button, setImage: image];
-                let _: () = msg_send![&**button, setToolTip: &*label];
-                let _: () = msg_send![&**button, setAccessibilityLabel: &*label];
-            }
-        }
-
-        fn set_close_shown(&self, shown: bool, animated: bool) {
-            if self.ivars().close_shown.replace(shown) == shown { return; }
-            let panel = self.ivars().close_panel.borrow();
-            let Some(panel) = panel.as_ref() else { return; };
-            let origin = NSPoint::new(
-                (self.bounds().size.width - CLOSE_RIGHT - PANE_WIDTH).max(0.),
-                if shown { CLOSE_TOP } else { -CLOSE_SIZE - 4. },
-            );
-            unsafe {
-                if animated {
-                    let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
-                    let context: *mut AnyObject = msg_send![class!(NSAnimationContext), currentContext];
-                    let _: () = msg_send![context, setDuration: 0.18f64];
-                    let animator: *mut AnyObject = msg_send![&**panel, animator];
-                    let _: () = msg_send![animator, setFrameOrigin: origin];
-                    let _: () = msg_send![animator, setAlphaValue: if shown { 1.0f64 } else { 0.0f64 }];
-                    let _: () = msg_send![class!(NSAnimationContext), endGrouping];
-                } else {
-                    panel.setFrameOrigin(origin);
-                    panel.setAlphaValue(if shown { 1. } else { 0. });
-                }
-            }
         }
 
         fn update_buttons(&self) {
@@ -392,23 +302,14 @@ mod native {
     }
 
     impl Controls {
-        pub(super) fn install(view: &gpui_wry::NativeWebView) -> (Self, UnboundedReceiver<BrowserControlAction>) {
+        pub(super) fn install(view: &gpui_wry::NativeWebView) -> Self {
             let mtm = MainThreadMarker::new().expect("Browser controls use the AppKit main thread");
             let browser = view.webview();
-            let (action_sender, action_receiver) = mpsc::unbounded();
             unsafe {
                 let bounds: NSRect = msg_send![&*browser, bounds];
                 let state = State {
                     browser: Retained::cast_unchecked(browser.clone()),
                     panel: RefCell::new(None),
-                    close_panel: RefCell::new(None),
-                    close_shown: Cell::new(false),
-                    action_sender,
-                    zoom_button: RefCell::new(None),
-                    zoomed: Cell::new(false),
-                    top_hovered: Cell::new(false),
-                    pane_top_inset: Cell::new(0.),
-                    keyboard_shown: Cell::new(false),
                     buttons: RefCell::new(Vec::new()),
                     shown: Cell::new(false),
                     modifier_hold: RefCell::new(ModifierHold::default()),
@@ -460,9 +361,8 @@ mod native {
                 }
                 overlay.addSubview(&panel);
                 *overlay.ivars().panel.borrow_mut() = Some(panel);
-                // Pane movement, zoom and close now share one GPUI Fast
-                // slide-down top bar. Keep this AppKit layer only for the
-                // modifier-revealed page navigation controls.
+                // Only modifier-triggered page navigation lives over WebKit.
+                // The dock header is a sibling of the web view in GPUI.
                 let _: () = msg_send![&*browser, addSubview: &*overlay];
 
                 let target = overlay.clone();
@@ -487,22 +387,7 @@ mod native {
                             if arm { target.schedule_reveal(HOLD_DELAY); }
                             return event;
                         }
-                        if !eligible {
-                            target.set_top_hovered(false);
-                            return event;
-                        }
-                        if matches!(kind, 1 | 3 | 5 | 6 | 7 | 9 | 25 | 27) {
-                            let location: NSPoint = msg_send![event, locationInWindow];
-                            let point: NSPoint = msg_send![&*target, convertPoint: location, fromView: ptr::null::<NSView>()];
-                            let bounds = target.bounds();
-                            let pane_y = point.y + target.ivars().pane_top_inset.get();
-                            // Observe native page motion as well as GPUI chrome.
-                            // Expand by its inset so both paths use the same fixed
-                            // pane band, independent of the sliding bar's hitbox.
-                            target.set_top_hovered(point.x >= -4. && point.x <= bounds.size.width + 4.
-                                && pane_y >= -4. && pane_y <= top_hover_height());
-                            return event;
-                        }
+                        if !eligible { return event; }
                         let responder: *mut AnyObject = msg_send![window, firstResponder];
                         let is_view: bool = !responder.is_null()
                             && msg_send![responder, isKindOfClass: class!(NSView)];
@@ -511,7 +396,7 @@ mod native {
                         if kind == 10 {
                             // keyDown
                             let key: u16 = msg_send![event, keyCode];
-                            if key == 53 && focused && (target.ivars().shown.get() || target.ivars().close_shown.get()) {
+                            if key == 53 && focused && target.ivars().shown.get() {
                                 target.dismiss(true);
                                 return ptr::null_mut();
                             }
@@ -531,11 +416,15 @@ mod native {
                         event
                     },
                 );
-                let raw: *mut AnyObject = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: ((1usize << 12) | (1usize << 10) | (1usize << 22) | (1usize << 1) | (1usize << 3) | (1usize << 5) | (1usize << 6) | (1usize << 7) | (1usize << 9) | (1usize << 25) | (1usize << 27)), handler: &*callback];
-                (Self {
+                // Observe modifier changes, key presses, scrolls and mouse
+                // presses (to cancel a pending hold). Page motion stays native.
+                let mask = (1usize << 12) | (1usize << 10) | (1usize << 22)
+                    | (1usize << 1) | (1usize << 3) | (1usize << 25);
+                let raw: *mut AnyObject = msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask, handler: &*callback];
+                Self {
                     overlay,
                     monitor: Retained::retain(raw),
-                }, action_receiver)
+                }
             }
         }
 
@@ -547,13 +436,6 @@ mod native {
 
         pub(super) fn hide(&self) {
             self.overlay.dismiss(false);
-        }
-
-        pub(super) fn set_zoomed(&self, zoomed: bool) { self.overlay.set_zoomed(zoomed); }
-
-        pub(super) fn top_inset_updater(&self) -> Box<dyn Fn(f32)> {
-            let overlay = self.overlay.clone();
-            Box::new(move |inset| overlay.ivars().pane_top_inset.set(f64::from(inset)))
         }
 
         pub(super) fn shortcut_canceller(&self) -> Box<dyn Fn()> {
@@ -581,17 +463,15 @@ pub(super) struct BrowserControls {
 }
 
 impl BrowserControls {
-    pub(super) fn install(view: &gpui_wry::NativeWebView) -> (Self, futures::channel::mpsc::UnboundedReceiver<BrowserControlAction>) {
+    pub(super) fn install(view: &gpui_wry::NativeWebView) -> Self {
         #[cfg(target_os = "macos")]
         {
-            let (native, receiver) = native::Controls::install(view);
-            (Self { native }, receiver)
+            Self { native: native::Controls::install(view) }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = view;
-            let (_, receiver) = futures::channel::mpsc::unbounded();
-            (Self {}, receiver)
+            Self {}
         }
     }
 
@@ -605,25 +485,11 @@ impl BrowserControls {
         self.native.hide();
     }
 
-    pub(super) fn set_zoomed(&self, zoomed: bool) {
-        #[cfg(target_os = "macos")]
-        self.native.set_zoomed(zoomed);
-        #[cfg(not(target_os = "macos"))]
-        let _ = zoomed;
-    }
-
     pub(super) fn shortcut_canceller(&self) -> Box<dyn Fn()> {
         #[cfg(target_os = "macos")]
         { self.native.shortcut_canceller() }
         #[cfg(not(target_os = "macos"))]
         { Box::new(|| {}) }
-    }
-
-    pub(super) fn top_inset_updater(&self) -> Box<dyn Fn(f32)> {
-        #[cfg(target_os = "macos")]
-        { self.native.top_inset_updater() }
-        #[cfg(not(target_os = "macos"))]
-        { Box::new(|_| {}) }
     }
 }
 
