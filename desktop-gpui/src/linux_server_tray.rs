@@ -104,7 +104,15 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
     let mut next_activity = Instant::now();
     let mut polling = true;
     let mut last_state = String::new();
+    #[cfg(target_env = "gnu")]
+    let mut last_trim = Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
+        #[cfg(target_env = "gnu")]
+        if last_trim.elapsed() >= Duration::from_secs(60) {
+            // SAFETY: malloc_trim is thread-safe and preserves live allocations.
+            unsafe { libc::malloc_trim(0) };
+            last_trim = Instant::now();
+        }
         while let Ok(event) = events.try_recv() {
             match event.action.as_str() {
                 "open" if !state.busy => {
