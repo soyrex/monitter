@@ -37,6 +37,7 @@ pub(super) struct DesktopWindowView {
     pub(super) activity_overview: Option<Entity<activity_overview::ActivityOverview>>,
     pub(super) activity_overview_subscription: Option<Subscription>,
     pub(super) activity_overview_open: bool,
+    pub(super) activity_grid: Option<activity_grid::ActivityGrid>,
     pub(super) activity_overview_previous_focus: Option<FocusHandle>,
     pub(super) preferences_open: bool,
     pub(super) preferences_focus: FocusHandle,
@@ -278,6 +279,7 @@ impl Desktop {
     fn carry_activity_overview_to(&mut self, next: &mut DesktopWindowView) {
         std::mem::swap(&mut next.activity_overview, &mut self.window.activity_overview);
         std::mem::swap(&mut next.activity_overview_subscription, &mut self.window.activity_overview_subscription);
+        std::mem::swap(&mut next.activity_grid, &mut self.window.activity_grid);
         std::mem::swap(&mut next.activity_overview_open, &mut self.window.activity_overview_open);
         std::mem::swap(&mut next.activity_overview_previous_focus, &mut self.window.activity_overview_previous_focus);
     }
@@ -801,6 +803,7 @@ impl Desktop {
         if let Some(mut previous) = self.parked_window_views.remove(target) {
             incoming.activity_overview = previous.activity_overview.take();
             incoming.activity_overview_subscription = previous.activity_overview_subscription.take();
+            incoming.activity_grid = previous.activity_grid.take();
             incoming.activity_overview_open = std::mem::take(&mut previous.activity_overview_open);
             incoming.activity_overview_previous_focus = previous.activity_overview_previous_focus.take();
             let _ = handle.update(cx, |_, window, cx| {
@@ -2584,6 +2587,7 @@ impl Desktop {
             activity_overview: None,
             activity_overview_subscription: None,
             activity_overview_open: false,
+            activity_grid: None,
             activity_overview_previous_focus: None,
             preferences_open: false,
             preferences_focus: cx.focus_handle(),

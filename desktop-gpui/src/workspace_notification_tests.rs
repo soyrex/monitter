@@ -69,7 +69,7 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
         Root::new(cx.new(|_| Tabs(view)), window, cx)
     });
     let desktop = desktop.unwrap();
-    for (width, font) in [(1000.,14.),(600.,20.)] {
+    for (width, font) in [(1000.,14.),(1800.,14.),(600.,20.)] {
         visual.simulate_resize(size(px(width),px(650.)));
         visual.update(|window,cx| {
             Theme::update(cx, |theme| theme.font_size=px(font));
@@ -105,14 +105,18 @@ fn mounted(cx: &mut TestAppContext, light: bool) {
         assert!(visual.debug_bounds("workspace-notifications-empty").is_none());
         let icon = visual.debug_bounds("workspace-edit-icon-other")
             .expect("workspace icon remains visible during activity");
+        let strip = visual.debug_bounds("named-workspace-tabs").unwrap();
+        assert!(pill.top() >= strip.top() && pill.bottom() > icon.top()
+            && pill.left() < icon.right() && pill.right() > icon.center().x,
+            "badge overlaps the icon without being clipped: {pill:?}, {icon:?}, {tab:?}, {strip:?}");
         assert_eq!(icon.size, size(crate::design::workspace_tab_metrics(px(font)).icon_size,
             crate::design::workspace_tab_metrics(px(font)).icon_size));
         assert!(visual.debug_bounds("workspace-active-spinner-other").is_none(),
             "activity uses the workspace icon instead of a spinner");
         if width == 1000. {
-            let tabs = visual.debug_bounds("named-workspace-tabs").expect("centered workspace tabs");
-            assert!((tabs.center().x - px(width / 2.)).abs() <= px(1.),
-                "workspace tabs are centered on the full bar: {tabs:?}");
+            let activity = visual.debug_bounds("workspace-activity").unwrap();
+            assert!(((activity.left() + strip.right()) / 2. - px(width / 2.)).abs() <= px(1.),
+                "the Activity and named tabs are centered together: {activity:?}, {strip:?}");
             assert!(visual.debug_bounds("workspace-resource-graph").is_some());
             assert!(visual.debug_bounds("split-workspace-vertical").is_none());
             assert!(visual.debug_bounds("split-workspace-horizontal").is_none());

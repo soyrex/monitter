@@ -80,6 +80,19 @@ fn watcher_pending_build<'a>(snapshot: &'a Value, task_id: &str) -> Option<&'a V
         })
 }
 
+// A task can be visible in a dock and an Activity view in different windows.
+// Presentation belongs to this render, while modal tokens control live publication.
+#[derive(Clone, Default)]
+pub(crate) struct WatchViewport {
+    width: Rc<std::cell::Cell<Pixels>>,
+    scroll: ScrollHandle,
+}
+
+pub(super) enum WatchSurface {
+    Dock,
+    Activity(WatchViewport, Option<crate::activity_grid::OpenChat>),
+}
+
 #[derive(Default)]
 pub(super) struct WatcherState {
     pub enabled: bool,
@@ -90,8 +103,7 @@ pub(super) struct WatcherState {
     pub(super) interject_open: bool,
     pub(super) composer_hidden: bool,
     interjection: Option<InterjectionExchange>,
-    scroll: ScrollHandle,
-    content_width: Pixels,
+    viewport: WatchViewport,
     finished_expanded: bool,
     activity_observer: Option<Subscription>,
     finished_plan_expanded: bool,
@@ -1191,6 +1203,8 @@ impl ChatPane {
                 .any(|plan| plan["taskId"] == task_id && plan["status"] == "active")
     }
     pub(crate) fn begin_activity_watch_modal(&mut self, cx: &mut Context<Self>) -> u64 {
+        // A retained chat may have accumulated updates while its dock was hidden.
+        self.apply_deferred_publication(cx);
         self.watcher.modal_generation = self.watcher.modal_generation.wrapping_add(1);
         self.watcher
             .modal_tokens
@@ -1217,6 +1231,8 @@ impl ChatPane {
     }
     pub(crate) fn render_activity_watch_modal(
         &mut self,
+        viewport: WatchViewport,
+        open_chat: Option<crate::activity_grid::OpenChat>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1236,7 +1252,8 @@ impl ChatPane {
             activity.set_watch_mode(true, cx);
         });
         let form = self.render_user_questions(window, cx);
-        self.render_watcher(palette, Some(form), window, cx)
+        let surface = WatchSurface::Activity(viewport, open_chat);
+        self.render_watcher(palette, Some(form), surface, window, cx)
     }
     /// Overview navigation always opens Watch, including during an outgoing animation.
     pub(crate) fn open_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1584,6 +1601,7 @@ impl ChatPane {
         palette: design::Palette,
         ratio: f32,
         width: Pixels,
+        modal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1612,7 +1630,7 @@ impl ChatPane {
                 .into_any_element();
         }
         let active =
-            self.watcher.modal_open || crate::docking::pane_visual_active(&self.focus, window, cx);
+            modal || crate::docking::pane_visual_active(&self.focus, window, cx);
         if active {
             self.focus_composer_on_activation(window, cx);
         }
@@ -2389,6 +2407,7 @@ impl ChatPane {
         &mut self,
         palette: design::Palette,
         user_question_form: Option<AnyElement>,
+        surface: WatchSurface,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2422,8 +2441,13 @@ impl ChatPane {
         // Use this pane's measured geometry, not the whole workspace window:
         // adjacent portrait panes must not inherit their window's landscape mode.
         // Keep at least ~300px per column after the outer insets and gutter.
-        let width = self.watcher.content_width / design::ui_scaled_px(1.);
-        let modal = self.watcher.modal_open;
+        let (viewport, modal, open_chat) = match surface {
+            WatchSurface::Dock => (self.watcher.viewport.clone(), false, None),
+            WatchSurface::Activity(viewport, open_chat) => (viewport, true, open_chat),
+        };
+        let overview = modal && open_chat.is_none();
+        let previous_width = viewport.width.get();
+        let width = previous_width / design::ui_scaled_px(1.);
         let working = modal && state.status == "running";
         let motion = !cx.reduce_motion() && crate::native_motion::motion_allowed();
         let animation = crate::native_motion::ActivityAnimation::from_snapshot(
@@ -2460,10 +2484,10 @@ impl ChatPane {
                     cx.notify();
                 }
             });
-        } else {
+        } else if modal {
             self.watcher.modal_sparkles = None;
         }
-        let modal_sparkles = self.watcher.modal_sparkles.clone();
+        let modal_sparkles = self.watcher.modal_sparkles.clone().filter(|_| working);
         let two_columns = if modal {
             width >= 680.
         } else {
@@ -2537,7 +2561,10 @@ impl ChatPane {
                     ))
                     .debug_selector(|| "watcher-attention".into())
                     .accessibility_label("Review pending requests in chat")
-                    .on_click(cx.listener(|pane, _, window, cx| pane.toggle_watcher(window, cx))),
+                    .map(|button| match open_chat {
+                        Some(open) => button.on_click(move |event, window, cx| open(event, window, cx)),
+                        None => button.on_click(cx.listener(|pane, _, window, cx| pane.toggle_watcher(window, cx))),
+                    }),
             );
         }
         if state.final_reply.is_none() {
@@ -3052,7 +3079,7 @@ impl ChatPane {
                     .child(secondary.flex_1()),
             );
         }
-        let interject_width = (self.watcher.content_width - px(24.))
+        let interject_width = (previous_width - px(24.))
             .max(px(0.))
             .min(px(design::CHAT_MAX_WIDTH));
         let chat_button = Button::new("chat-mode-chat")
@@ -3094,10 +3121,10 @@ impl ChatPane {
             .flex()
             .justify_center()
             .child(div().w_full().max_w(px(design::CHAT_MAX_WIDTH)).child(
-                self.render_watcher_interject_menu(palette, ratio, interject_width, window, cx),
+                self.render_watcher_interject_menu(palette, ratio, interject_width, modal, window, cx),
             ));
         let layout_owner = cx.weak_entity();
-        let previous_width = self.watcher.content_width;
+
         div()
             .id("chat-watcher")
             .debug_selector(|| "chat-watcher".into())
@@ -3112,7 +3139,7 @@ impl ChatPane {
             // The shared parent paints this surface once across header and body.
             .text_color(rgb(palette.ink))
             .font_family(cx.theme().font_family.clone())
-            .when(!self.watcher.modal_open, |view| {
+            .when(!modal, |view| {
                 view.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|pane, _, _, cx| cx.emit(ChatEvent::Focused(pane.task_id()))),
@@ -3132,10 +3159,11 @@ impl ChatPane {
                         let width = bounds.size.width;
                         if width > px(0.) && (width - previous_width).abs() >= px(1.) {
                             let owner = layout_owner.clone();
+                            let measured = viewport.width.clone();
                             window.defer(cx, move |_, cx| {
-                                let _ = owner.update(cx, |pane, cx| {
-                                    if (pane.watcher.content_width - width).abs() >= px(1.) {
-                                        pane.watcher.content_width = width;
+                                let _ = owner.update(cx, |_, cx| {
+                                    if (measured.get() - width).abs() >= px(1.) {
+                                        measured.set(width);
                                         cx.notify();
                                     }
                                 });
@@ -3155,7 +3183,7 @@ impl ChatPane {
                     .w_full()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.watcher.scroll)
+                    .track_scroll(&viewport.scroll)
                     .child(
                         div()
                             .id("watcher-content")
@@ -3174,13 +3202,11 @@ impl ChatPane {
                                     .child(body),
                             ),
                     ),
-                self.watcher.scroll.clone(),
+                viewport.scroll.clone(),
                 px(24.),
             ))
             .child(interject_dock)
-            .when(modal, |view| {
-                view.child(div().absolute().top(px(8.)).left(px(8.)).child(chat_button))
-            })
+            .when(overview, |view| view.child(div().absolute().top(px(8.)).left(px(8.)).child(chat_button)))
             .into_any_element()
     }
 }

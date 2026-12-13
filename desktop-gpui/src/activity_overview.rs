@@ -103,7 +103,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
-fn active(status: &str) -> bool {
+pub(super) fn active(status: &str) -> bool {
     matches!(
         status,
         "running" | "queued" | "pending" | "starting" | "in_progress"

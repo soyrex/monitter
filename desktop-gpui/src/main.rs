@@ -116,6 +116,7 @@ mod openui_runtime_tests;
 mod activity_sparkles;
 mod activity_patterns;
 mod activity_effects;
+mod activity_grid;
 mod activity_overview;
 #[cfg(test)]
 mod activity_overview_tests;
@@ -1265,6 +1266,9 @@ impl Desktop {
         if session_lock::locked(cx) {return;}
         if surface == Sidebar::Settings { self.show_preferences(window, cx); return; }
         if surface == Sidebar::Projects { self.palette_projects(window, cx); return; }
+        if self.window.activity_grid.is_some() {
+            self.close_activity_overview(window, cx);
+        }
         if surface == Sidebar::Subagents {
             let focused = self.window.dock.read(cx).focused_pane_id(window, cx);
             let pane = focused
@@ -5753,6 +5757,11 @@ impl Desktop {
             .h_full()
             .child(sidebar);
         let sidebar = sidebar.into_any_element();
+        if self.window.activity_grid.is_some() {
+            let content = self.render_activity_grid(palette, window, cx);
+            let workspace = self.sidebar_split(sidebar, content, palette, window, cx);
+            return div().size_full().flex().text_color(rgb(palette.ink)).child(workspace);
+        }
         if self.window.activity_overview_open {
             shell::set_task_markers_visible(false, self.window.sidebar_view, cx);
             let overview = self.ensure_activity_overview(window, cx);
@@ -6362,7 +6371,7 @@ impl Render for Desktop {
             && self.window.palette
                 .as_ref()
                 .is_some_and(|pane| pane.read(cx).is_open());
-        if self.window.preferences_open || self.window.activity_overview_open || open {
+        if self.window.preferences_open || self.activity_visible() || open {
             native_pane_highlight::clear(window);
         }
         // Hidden native children must not enter the frame arena behind a modal.
@@ -6505,7 +6514,7 @@ impl Render for Desktop {
         // Apply this after route construction, which may open a native pane.
         let native_surfaces_shown = !self.closing
             && !self.window.preferences_open
-            && !self.window.activity_overview_open
+            && !self.activity_visible()
             && !open
             && self.window.sidebar != Sidebar::Settings;
         self.window.dock.update(cx, |dock, cx| {

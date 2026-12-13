@@ -530,3 +530,228 @@ fn activity_overview_retains_unseen_messages_before_first_open(cx: &mut TestAppC
         assert_eq!(desktop.window.activity_overview.as_ref(), Some(&retained));
     });
 }
+
+#[gpui_kit::test]
+fn activity_grid_mounts_live_watch_panes_and_restores_workspace(cx: &mut TestAppContext) {
+    let (desktop, visual) = fixture(cx, "dark", NativeTileTheme::Monitter, 14);
+    visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        desktop.update(cx, |desktop, cx| {
+            let mut snapshot = (*desktop.snapshot).clone();
+            for id in ["second", "third", "fourth"] {
+                snapshot["tasks"].as_array_mut().unwrap().push(json!({
+                    "id":id, "title":id, "agentId":"overview-agent", "queue":[],
+                    "status":if id == "second" { "running" } else { "idle" }
+                }));
+            }
+            desktop.snapshot = Rc::new(snapshot);
+            for id in ["overview-task", "second", "third", "fourth"] {
+                let pane = cx.new(|cx| chat::ChatPane::performance_fixture(
+                    id.into(), desktop.snapshot.clone(), window, cx,
+                ));
+                pane.update(cx, |pane, cx| pane.set_dock_visible(false, cx));
+                desktop.chat_panes.borrow_mut().insert(id.into(), pane);
+            }
+        });
+    });
+    let dock = desktop.read_with(visual, |desktop, _| desktop.window.dock.entity_id());
+    visual.simulate_resize(size(px(1500.), px(960.)));
+    draw(visual);
+    let tab = visual.debug_bounds("workspace-activity").expect("Activity tab");
+    let divider = visual.debug_bounds("activity-grid-divider").unwrap();
+    let tabs = visual.debug_bounds("named-workspace-tabs").unwrap();
+    assert!(tab.right() < divider.left() && divider.right() < tabs.left());
+    visual.simulate_click(tab.center(), Default::default());
+    draw(visual);
+    draw(visual);
+    let first = visual.debug_bounds("activity-tile-overview-task").unwrap();
+    let second = visual.debug_bounds("activity-tile-second").unwrap();
+    assert!(first.right() < second.left() && first.top() == second.top(), "{first:?} {second:?}");
+    assert!(visual.debug_bounds("activity-tile-third").is_none());
+    assert!(visual.debug_bounds("chat-watcher").is_some());
+    assert!(visual.debug_bounds("chat-mode-chat").is_none());
+    // A dock-hidden pane still receives every publication while its Watch tile is mounted.
+    let live = desktop.read_with(visual, |desktop, _| desktop.chat_panes.borrow()["second"].clone());
+    for sequence in 1..=2 {
+        live.update(visual, |pane, cx| {
+            let history = vec![json!({
+                "id":"live", "taskId":"second", "role":"assistant", "status":"streaming",
+                "text":format!("Update {sequence}"), "createdAt":1
+            })];
+            pane.publish_prepared(pane.snapshot.clone(), Some(sequence.to_string()),
+                Default::default(), Default::default(), false, Some(history), false, None, cx);
+            assert_eq!(pane.transcripts["second"].messages[0]["text"], format!("Update {sequence}"));
+        });
+    }
+    desktop.read_with(visual, |desktop, cx| {
+        for id in ["overview-task", "second"] {
+            let panes = desktop.chat_panes.borrow();
+            let pane = panes[id].read(cx);
+            assert!(pane.user_questions_in_watch() && pane.wants_history_publication());
+            assert!(!pane.persisted_watch_mode());
+        }
+    });
+    let update = |visual: &mut VisualTestContext, running: &[&str]| {
+        visual.update(|_, cx| desktop.update(cx, |desktop, cx| {
+            let mut snapshot = (*desktop.snapshot).clone();
+            let tasks = snapshot["tasks"].as_array_mut().unwrap();
+            tasks.reverse();
+            for task in tasks {
+                task["status"] = if running.contains(&task["id"].as_str().unwrap()) {
+                    json!("running")
+                } else { json!("completed") };
+            }
+            desktop.snapshot = Rc::new(snapshot);
+            for pane in desktop.chat_panes.borrow().values() {
+                pane.update(cx, |pane, cx| pane.publish_prepared(
+                    desktop.snapshot.clone(), None, Default::default(), Default::default(),
+                    false, None, false, None, cx,
+                ));
+            }
+            cx.notify();
+        }));
+        draw(visual);
+        draw(visual);
+    };
+    update(visual, &["overview-task", "second", "third", "fourth"]);
+    let first = visual.debug_bounds("activity-tile-overview-task").unwrap();
+    let fourth = visual.debug_bounds("activity-tile-fourth").unwrap();
+    assert!(first.bottom() < fourth.top(), "{first:?} {fourth:?}");
+    assert!(fourth.bottom() <= visual.debug_bounds("activity-grid").unwrap().bottom() + px(1.));
+    visual.simulate_resize(size(px(680.), px(820.)));
+    draw(visual);
+    draw(visual);
+    let first = visual.debug_bounds("activity-tile-overview-task").unwrap();
+    let second = visual.debug_bounds("activity-tile-second").unwrap();
+    assert!(first.bottom() < second.top() && first.left() == second.left(), "{first:?} {second:?}");
+    assert!(first.size.height >= px(349.));
+    let compact_tab = visual.debug_bounds("workspace-activity").unwrap();
+    let controls = visual.debug_bounds("workspace-bar-right-controls").unwrap();
+    let metrics = visual.debug_bounds("workspace-resource-graph").unwrap();
+    assert!(compact_tab.top() >= controls.bottom() && compact_tab.top() >= metrics.bottom());
+    assert!(compact_tab.bottom() <= first.top());
+
+    let scroll = desktop.read_with(visual, |desktop, _| {
+        desktop.window.activity_grid.as_ref().unwrap().scroll.clone()
+    });
+    assert!(scroll.max_offset().y > px(0.), "overflowing rows must be reachable");
+    scroll.scroll_to_bottom();
+    visual.update(|window, _| window.refresh());
+    draw(visual);
+    let last = visual.debug_bounds("activity-tile-third").unwrap();
+    let bounds = visual.debug_bounds("activity-grid").unwrap();
+    assert!(last.bottom() <= bounds.bottom() + px(1.) && last.top() >= bounds.top(),
+        "final tile fits after scrolling: {last:?}, {bounds:?}");
+    update(visual, &[]);
+    assert!(visual.debug_bounds("activity-grid-empty").is_some());
+    assert!(visual.debug_bounds("chat-watcher").is_none());
+    update(visual, &["second"]);
+    assert!(visual.debug_bounds("activity-tile-second").is_some());
+    visual.simulate_keystrokes("escape");
+    draw(visual);
+    desktop.read_with(visual, |desktop, cx| {
+        assert!(!desktop.activity_visible());
+        assert_eq!(desktop.window.dock.entity_id(), dock);
+        for pane in desktop.chat_panes.borrow().values() {
+            assert!(!pane.read(cx).user_questions_in_watch());
+            assert!(!pane.read(cx).persisted_watch_mode());
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn activity_grid_exits_to_map_named_workspace_and_selected_chat(cx: &mut TestAppContext) {
+    let (desktop, visual) = fixture(cx, "light", NativeTileTheme::Tern, 14);
+    visual.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        desktop.update(cx, |desktop, cx| {
+            let mut set = crate::workspace_tabs::loaded_workspaces(&desktop.preferences.as_ref().unwrap().data);
+            set.items[0].id = "original".into();
+            set.active_id = "original".into();
+            desktop.workspace_window_assignments =
+                crate::workspace_window_state::WorkspaceWindowState::new(&[set.active_id.clone()]).unwrap();
+            desktop.window.active_workspace_id = Some(set.active_id.clone());
+            desktop.named_workspaces = Some(set);
+            let pane = cx.new(|cx| chat::ChatPane::performance_fixture(
+                "overview-task".into(), desktop.snapshot.clone(), window, cx,
+            ));
+            desktop.chat_panes.borrow_mut().insert("overview-task".into(), pane);
+        });
+    });
+    let active = desktop.read_with(visual, |desktop, _| desktop.window.active_workspace_id.clone().unwrap());
+    visual.simulate_resize(size(px(1680.), px(900.)));
+    draw(visual);
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        let control = visual.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(control.center(), Default::default());
+        draw(visual);
+        draw(visual);
+    };
+    click(visual, "workspace-activity");
+    assert!(visual.debug_bounds("activity-grid").is_some());
+    click(visual, "activity-overview-toggle");
+    assert!(visual.debug_bounds("activity-overview").is_some());
+    assert!(visual.debug_bounds("activity-grid").is_none());
+    click(visual, "workspace-activity");
+    assert!(visual.debug_bounds("activity-overview").is_none());
+    assert!(visual.debug_bounds("activity-grid").is_some());
+    click(visual, "workspace-tab-original");
+    desktop.read_with(visual, |desktop, _| {
+        assert!(!desktop.activity_visible());
+        assert_eq!(desktop.window.active_workspace_id.as_ref(), Some(&active));
+    });
+    click(visual, "workspace-activity");
+    click(visual, "activity-grid-open-overview-task");
+    desktop.read_with(visual, |desktop, _| {
+        assert!(!desktop.activity_visible());
+        assert_eq!(desktop.window.selected.as_deref(), Some("overview-task"));
+    });
+    visual.update(|window, _| window.remove_window());
+    design::set_tile_theme(NativeTileTheme::Monitter);
+}
+
+#[gpui_kit::test]
+fn sidebar_toggle_stays_fixed_while_toolbar_icons_follow_the_sidebar(cx: &mut TestAppContext) {
+    for font in [14, 32] {
+        let (desktop, visual) = fixture(cx, "dark", NativeTileTheme::Tern, font);
+        visual.simulate_resize(size(px(1800.), px(960.)));
+        visual.update(|_, cx| {
+            desktop.update(cx, |view, cx| {
+                view.window.sidebar_hidden = false;
+                view.window.sidebar_collapsed = false;
+                cx.notify();
+            });
+        });
+        draw(visual);
+        let toggle = visual.debug_bounds("cycle-main-sidebar").unwrap();
+        let activity = visual.debug_bounds("activity-overview-toggle").unwrap();
+        let inset = visual.update(|window, _| {
+            if cfg!(target_os = "macos") && !window.is_fullscreen() { gpui_kit::px(72.) } else { px(0.) }
+        });
+        assert_eq!(toggle.left(), px(10.) + inset);
+        assert!(toggle.top() >= px(0.) && toggle.top() <= px(10.));
+        for hidden in [true, false] {
+            visual.simulate_click(toggle.center(), Default::default());
+            draw(visual);
+            desktop.read_with(visual, |view, _| assert_eq!(view.window.sidebar_hidden, hidden));
+            assert_eq!(visual.debug_bounds("cycle-main-sidebar").unwrap(), toggle);
+            // Sidebar motion uses wall time, independent of the test executor's clock.
+            visual.update(|window, cx| desktop.update(cx, |view, cx| {
+                view.finish_sidebar_motion(window, cx);
+                cx.notify();
+            }));
+            draw(visual);
+            assert_eq!(visual.debug_bounds("cycle-main-sidebar").unwrap(), toggle);
+            let current = visual.debug_bounds("activity-overview-toggle").unwrap();
+            assert!(current.left() >= toggle.right(), "{current:?} overlaps {toggle:?}");
+            if hidden {
+                assert!(current.left() < activity.left(), "icons should move left when hidden: {activity:?} -> {current:?}");
+                assert!((current.left() - toggle.right() - px(5.)).abs() <= px(1.), "{current:?} beside {toggle:?}");
+            } else {
+                assert_eq!(current.left(), activity.left());
+            }
+        }
+        visual.update(|window, _| window.remove_window());
+    }
+    design::set_tile_theme(NativeTileTheme::Monitter);
+}

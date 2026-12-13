@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 
 pub(crate) struct ActivityWatchModal {
     pane: Entity<crate::chat::ChatPane>,
+    open_chat: Option<crate::activity_grid::OpenChat>,
+    viewport: crate::chat::WatchViewport,
     _subscription: Subscription,
 }
 impl ActivityWatchModal {
@@ -44,12 +46,14 @@ impl ActivityWatchModal {
                 let _ = release_pane.update(cx, |pane, cx| pane.release_activity_watch_modal(generation, cx));
             });
         }).detach();
-        Self { pane, _subscription: subscription }
+        Self { pane, open_chat: None, viewport: Default::default(), _subscription: subscription }
     }
 }
 impl Render for ActivityWatchModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.pane.update(cx, |pane, cx| pane.render_activity_watch_modal(window, cx))
+        self.pane.update(cx, |pane, cx| {
+            pane.render_activity_watch_modal(self.viewport.clone(), self.open_chat.clone(), window, cx)
+        })
     }
 }
 
@@ -339,7 +343,8 @@ fn dispatch_workspace_tab_move(
 
 impl Desktop {
     pub(super) fn close_activity_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.window.activity_overview_open { return; }
+        if !self.activity_visible() { return; }
+        self.window.activity_grid = None;
         self.window.activity_overview_open = false;
         if let Some(overview) = &self.window.activity_overview {
             overview.update(cx, |overview, cx| overview.clear_watch_panel(cx));
@@ -356,6 +361,7 @@ impl Desktop {
             self.close_activity_overview(window, cx);
             return;
         }
+        self.close_activity_overview(window, cx);
         let overview = self.ensure_activity_overview(window, cx);
         self.window.activity_overview_previous_focus = window.focused(cx);
         self.window.activity_overview_open = true;
@@ -395,14 +401,25 @@ impl Desktop {
     pub(super) fn open_activity_overview_task(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if session_lock::locked(cx) || !self.workspace_controls_available() || self.hidden_task_ids.contains(&task_id) { return; }
         if !self.snapshot["tasks"].as_array().into_iter().flatten().any(|task| task["id"].as_str() == Some(task_id.as_str()) && task["archived"] != true) { return; }
-        let retained = self.chat_panes.borrow().get(&task_id).cloned();
-        let pane = retained.or_else(|| self.service.clone().map(|service| self.ensure_chat_pane(&task_id, service, window, cx)));
-        let Some(pane) = pane else { return; };
-        let generation = pane.update(cx, |pane, cx| pane.begin_activity_watch_modal(cx));
-        let watch = cx.new(|cx| ActivityWatchModal::new(pane, generation, cx));
+        let Some(watch) = self.activity_watch(&task_id, None, window, cx) else { return; };
         let overview = self.ensure_activity_overview(window, cx);
         overview.update(cx, |overview, cx| overview.set_watch_panel(task_id, watch, cx));
         window.focus(&overview.focus_handle(cx), cx);
+    }
+
+    pub(super) fn activity_watch(
+        &mut self, task_id: &str, open_chat: Option<crate::activity_grid::OpenChat>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Option<Entity<ActivityWatchModal>> {
+        let retained = self.chat_panes.borrow().get(task_id).cloned();
+        let pane = retained.or_else(|| self.service.clone()
+            .map(|service| self.ensure_chat_pane(task_id, service, window, cx)))?;
+        let generation = pane.update(cx, |pane, cx| pane.begin_activity_watch_modal(cx));
+        Some(cx.new(|cx| {
+            let mut watch = ActivityWatchModal::new(pane, generation, cx);
+            watch.open_chat = open_chat;
+            watch
+        }))
     }
 
     fn window_named_workspaces(&self) -> Option<NativeWorkspaceSet> {
@@ -421,6 +438,7 @@ impl Desktop {
     pub(super) fn navigate_sidebar_task(&mut self, task_id: String, window: &mut Window, cx: &mut Context<Self>) {
         if crate::session_lock::locked(cx) || !self.workspace_controls_available() { return; }
         if self.window.pending_notification_read.as_ref().is_some_and(|pending| pending != &task_id) { self.window.pending_notification_read = None; }
+        if self.window.activity_grid.is_some() { self.close_activity_overview(window, cx); }
         self.window.pending_sidebar_task = Some(task_id);
         self.drain_sidebar_task_navigation(window, cx);
         if self.window.pending_sidebar_task.is_none() || self.window.sidebar_task_navigation_scheduled { return; }
@@ -584,7 +602,7 @@ impl Desktop {
     }
     // Restore/save guards serialize mutations, but must not dim every icon
     // during a normal workspace switch or a background preferences save.
-    fn workspace_controls_available(&self) -> bool {
+    pub(super) fn workspace_controls_available(&self) -> bool {
         !self.startup_pending && self.preferences.is_some()
             && !self.preferences_blocked
             && !self.closing
@@ -1445,12 +1463,15 @@ impl Desktop {
         let left_inset = if !cfg!(target_os = "macos") || window.is_fullscreen() || bar_at_bottom
             || (tern && !sidebar_hidden && !self.window.activity_overview_open)
         { 0. } else { 72. };
-        let strip = workspace_tab_strip_plan(bar_width, density, left_inset, workspace_count);
+        let activity_width = tab_metrics.editor_size + px(12.);
+        let stacked = bar_width < BAR_REDUCED_WIDTH;
+        let named_width = bar_width - (activity_width + px(16.)) / px(1.);
+        let strip = workspace_tab_strip_plan(named_width, density, left_inset, workspace_count);
         // Keep labels while the strip can comfortably fit a useful width per
         // workspace. Once it cannot, retain each workspace icon and its
         // notification pill instead of letting labels crowd the controls.
         let icon_only_tabs = workspace_count > 0 && strip.icon_only;
-        let active_only_tabs = strip.active_only;
+        let active_only_tabs = !stacked && strip.active_only;
         let mut tabs = div()
             .id("named-workspace-tabs")
             // Keep border badges inside the scroll viewport without widening tabs.
@@ -1476,7 +1497,7 @@ impl Desktop {
                 // A bar too narrow for every icon keeps only the current
                 // workspace; ⌘1–9 and the command menu reach the others.
                 if active_only_tabs && item.id != set.active_id { continue; }
-                let active = !self.window.activity_overview_open && item.id == set.active_id;
+                let active = !self.activity_visible() && item.id == set.active_id;
                 let switch_pending = self.pending_workspace_activation.get(&self.current_workspace_window) == Some(&item.id);
                 let active_agent = crate::workspace_notification_scope::task_ids_for_layout(
                     item.layout.as_ref(),
@@ -1650,7 +1671,7 @@ impl Desktop {
                         // Badges overlap the upper border, outside the flex flow:
                         // tabs never reserve space or change width for notifications.
                         .children(notification_pills.get(&id).cloned().map(|pill|
-                            div().absolute().top(px(-4.)).right_0()
+                            div().absolute().top(px(-4.)).left(tab_metrics.editor_size - px(8.))
                                 .size(px(16.)).child(pill)))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             click_focus.focus(window, cx);
@@ -1750,7 +1771,7 @@ impl Desktop {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(Button::new("toggle-activity-overview")
                 .ghost().compact().flex_shrink_0().toggled(self.window.activity_overview_open)
-                .icon(Icon::new(IconName::Activity).text_color(rgb(if self.window.activity_overview_open { palette.accent } else { palette.ink })))
+                .icon(Icon::new(IconName::Network).text_color(rgb(if self.window.activity_overview_open { palette.accent } else { palette.ink })))
                 .accessibility_label("Activity overview").tooltip("Activity overview · All agent tasks")
                 .disabled(!controls_available)
                 .on_click(cx.workspace_listener(|view, _, window, cx| view.toggle_activity_overview(window, cx))))))
@@ -1800,9 +1821,23 @@ impl Desktop {
                 })))
             .child(self.ensure_admin_activity(window, cx))
             .child(self.ensure_notification_bell(window, cx));
+        let tab_strip = div().id("workspace-bar-centered-tabs")
+            .debug_selector(|| "workspace-bar-centered-tabs".into())
+            .flex_initial().min_w_0().flex().items_center().justify_center()
+            .child(self.activity_tab(activity_width, tab_metrics.height, tab_metrics.icon_size, palette, window, cx))
+            .child(div().debug_selector(|| "activity-grid-divider".into())
+                .flex_shrink_0().w(px(1.)).h(px(18.)).mx(px(7.)).bg(rgb(palette.ink).opacity(0.24)))
+            .child(tabs);
+        let (inline_tabs, second_row) = if stacked {
+            (None, Some(tab_strip.w_full().h(tab_metrics.row_height).flex_shrink_0()))
+        } else {
+            (Some(tab_strip.h_full()), None)
+        };
         let bar = div()
+            .id("workspace-toolbar")
             .w_full()
             .relative()
+            .when(stacked, |bar| bar.overflow_x_scroll())
             .flex_shrink_0()
             .px(px(10.))
             // Share the sidebar controls' centre line and grow only when the
@@ -1827,11 +1862,7 @@ impl Desktop {
             // Only the groups and tabs occlude; empty slot space drags.
             .child(div().flex_1().h_full().flex().items_center().justify_start()
                 .child(left_controls))
-            .child(div().id("workspace-bar-centered-tabs")
-                .debug_selector(|| "workspace-bar-centered-tabs".into())
-                .flex_initial().min_w_0().h_full()
-                .flex().items_center().justify_center()
-                .child(tabs))
+            .children(inline_tabs)
             .child(div().flex_1().h_full().flex().items_center().justify_end()
                 .child(right_controls));
 
@@ -1848,6 +1879,7 @@ impl Desktop {
             .text_size(cx.theme().font_size)
             .text_color(rgb(palette.ink))
             .child(bar)
+            .children(second_row)
     }
     fn render_workspace_icon_picker(
         &mut self, palette: design::Palette, viewport_height: gpui_kit::Pixels, cx: &mut Context<Self>,
@@ -2539,28 +2571,36 @@ mod workspace_editor_click_tests {
         let mut visible_tab_gaps_checked = 0;
         for scale in [100, 125, 150] {
         design::set_interface_scale(scale);
-        for width in [900., 1600., 2400.] {
+        for width in [540., 680., 850., 900., 1600., 2400.] {
             visual.simulate_resize(size(px(width), px(500.)));
             visual.run_until_parked();
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let left = visual.debug_bounds("workspace-bar-left-controls").unwrap();
             let right = visual.debug_bounds("workspace-bar-right-controls").unwrap();
             let tabs = visual.debug_bounds("named-workspace-tabs").unwrap();
-            assert!(left.right() <= tabs.left() && tabs.right() <= right.left(),
-                "toolbar groups obscure workspace tabs at {width}, {scale}%: {left:?}, {tabs:?}, {right:?}");
+            let activity = visual.debug_bounds("workspace-activity").unwrap();
+            let divider = visual.debug_bounds("activity-grid-divider").unwrap();
+            assert!(activity.left() >= px(0.) && activity.right() < divider.left()
+                && divider.right() < tabs.left() && tabs.right() <= px(width));
+            let inline = left.right() <= activity.left() && tabs.right() <= right.left();
+            let stacked = left.bottom().max(right.bottom()) <= activity.top().min(tabs.top());
+            assert!(inline || stacked,
+                "toolbar groups obscure workspace tabs at {width}, {scale}%: {left:?}, {activity:?}, {tabs:?}, {right:?}");
             assert!(visual.debug_bounds("workspace-pane-controls-label").is_none());
             assert!(visual.debug_bounds("workspace-usage-controls-label").is_none());
             // These points are control-group padding/gaps, not button hitboxes.
             // TestWindow::start_window_move panics, so an accidental titlebar
             // move fails this test even if the button itself stops propagation.
             let sidebar = visual.debug_bounds("cycle-main-sidebar").unwrap();
-            let activity = visual.debug_bounds("activity-overview-toggle").unwrap();
             let first_tab = visual.debug_bounds("workspace-tab-one").unwrap();
             let second_tab = visual.debug_bounds("workspace-tab-two").unwrap();
             let mut positions = vec![
-                ("left controls", point((sidebar.right() + activity.left()) / 2., left.center().y)),
+
                 ("right controls", point(right.left() + px(1.), right.center().y)),
             ];
+            if let Some(map) = visual.debug_bounds("activity-overview-toggle") {
+                positions.push(("left controls", point((sidebar.right() + map.left()) / 2., left.center().y)));
+            }
             let tab_gap = point((first_tab.right() + second_tab.left()) / 2., tabs.center().y);
             // At narrow widths the second tab can be clipped out of this
             // scroll container. Its offscreen gap is not a control hit area.

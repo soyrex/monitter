@@ -53,6 +53,7 @@ pub(crate) mod minimap_preference;
 mod transcript_view;
 #[path = "chat_watcher.rs"]
 mod watcher;
+pub(crate) use watcher::WatchViewport;
 #[path = "chat_working_logo.rs"]
 mod working_logo;
 use transcript_view::{TranscriptGeometry, TranscriptPreparationKey, TranscriptViewport};
@@ -1959,7 +1960,7 @@ impl ChatPane {
             body_patches,
             history_dirty,
         };
-        if self.dock_visible {
+        if self.dock_visible || self.watcher.modal_open {
             self.install_publication(update, cx);
             return;
         }
@@ -6762,7 +6763,7 @@ impl Render for ChatPane {
         // A hidden, sliding or compact sidebar has no active resize indicator.
         self.decoration_bounds.sidebar_resize.set(None);
         let pane_content = if self.watcher.enabled {
-            self.render_watcher(palette, user_question_form.take(), window, cx)
+            self.render_watcher(palette, user_question_form.take(), watcher::WatchSurface::Dock, window, cx)
         } else if self.compact_detail {
             let mut container = div()
                 .relative()
