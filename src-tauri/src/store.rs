@@ -249,24 +249,36 @@ impl Store {
     pub(crate) fn work_log_report(&self,run:&crate::work_log::WorkRun,input:&crate::work_log::ReportInput)->Result<crate::work_log::ReportReceipt,String>{self.require_writable()?;self.database.work_log_report(run,input).inspect_err(|e|{if e.starts_with("Cannot commit work log report"){self.poisoned.store(true,Ordering::Release);}})}
 
     pub(crate) fn recorded_session_cost(&self, task: &str, clear: Option<i64>) -> Option<(f64,Option<u64>)> {
+        // Budget admission and MCP cost reports still require a complete dollar amount.
+        let meter = self.session_meter(task, clear)?;
+        Some((meter.usd?, meter.tokens))
+    }
+
+    pub(crate) fn session_meter(&self, task: &str, clear: Option<i64>) -> Option<crate::session_cost::SessionMeter> {
+        use crate::session_cost::SessionMeter;
         let usage = self.usage.lock().ok()?;
         let indices = usage.staged.scope_indices(task);
         let rows = || indices.iter().filter_map(|&i| usage.staged.get(i));
         if rows().any(|s| s.codex_request_cost.is_some()) {
             let current = || rows().filter(|s| clear.is_none_or(|t| s.started_at > t));
             if current().next().is_none() {
-                return rows().any(|s| s.codex_request_cost.as_ref().is_some_and(|m| m.usd.is_some())).then_some((0.0,Some(0)));
+                let priced = rows().any(|s| s.codex_request_cost.as_ref().is_some_and(|m| m.usd.is_some()));
+                return SessionMeter::new(priced.then_some(0.0), Some(0));
             }
             // A final marker without a measured request is not a free turn.
-            let priced: std::collections::HashSet<_> = current().filter(|s| s.codex_request_cost.is_some()).map(|s| &s.run_id).collect();
-            if current().any(|s| !priced.contains(&s.run_id)) { return None; }
-            return crate::session_cost::codex_total(current().filter_map(|s| s.codex_request_cost.as_ref())).map(|(usd,n)| (usd,Some(n)));
+            let measured: std::collections::HashSet<_> = current().filter(|s| s.codex_request_cost.is_some()).map(|s| &s.run_id).collect();
+            if current().any(|s| !measured.contains(&s.run_id)) { return None; }
+            return crate::session_cost::codex_total(current().filter_map(|s| s.codex_request_cost.as_ref()));
         }
         let usd = crate::session_cost::recorded(rows().map(|s| {
             let delta = s.classification == "delta";
             (s.run_id.as_str(), s.started_at, delta, s.cost_usd, delta && s.cost_usd.is_none())
-        }), clear)?;
-        let current = rows().filter(|s| clear.is_none_or(|t| s.started_at > t));
+        }), clear);
+        let mut current = rows().filter(|s| clear.is_none_or(|t| s.started_at > t)).peekable();
+        if current.peek().is_none() {
+            // An empty history has no measured zero.
+            return SessionMeter::new(usd, usd.map(|_| 0));
+        }
         let tokens = crate::session_cost::recorded_tokens(current.map(|s| {
             let t = &s.tokens;
             let count = t.total.or_else(|| {
@@ -282,7 +294,7 @@ impl Store {
             (s.run_id.as_str(), s.classification == "delta", count,
                 s.cost_usd.is_some() || t.input.is_some() || t.output.is_some() || s.classification == "delta")
         }));
-        Some((usd,tokens))
+        SessionMeter::new(usd, tokens)
     }
 
     pub fn usage_overview(&self) -> Result<UsageOverview, String> {
@@ -489,6 +501,31 @@ mod atomic_usage_tests {
             provider_turns: Some(1),
             context: None,
         }
+    }
+
+    #[test]
+    fn session_cost_keeps_tokens_when_prices_are_missing() {
+        let dir = std::env::temp_dir().join(format!("monitter-meter-{}", uuid::Uuid::new_v4()));
+        let (store, ..) = Store::open(dir.clone()).unwrap();
+        assert!(store.session_meter("empty", None).is_none());
+        let mut row = sample("s1", "r1", "a");
+        row.codex_request_cost = Some(crate::session_cost::CodexRequestCost {
+            through: 17_754_323, count: 17_754_323, usd: None,
+        });
+        store.stage_usage(row).unwrap();
+        let meter = store.session_meter("a", None).unwrap();
+        assert_eq!(meter.tokens, Some(17_754_323));
+        assert_eq!(meter.usd, None);
+        assert!(store.recorded_session_cost("a", None).is_none());
+        assert_eq!(store.session_meter("a", Some(1000)).unwrap().tokens, Some(0));
+        store.stage_usage(sample("s2", "r2", "a")).unwrap();
+        assert!(store.session_meter("a", None).is_none());
+        let mut other = sample("s3", "r3", "b");
+        other.provider = "claude".into();
+        store.stage_usage(other).unwrap();
+        assert_eq!(store.session_meter("b", None).unwrap().tokens, Some(15));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

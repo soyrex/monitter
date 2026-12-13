@@ -13,7 +13,20 @@ fn freehand_id(id: &str) -> bool {
         && b[9..15].iter().all(u8::is_ascii_digit) && b[16..].iter().all(u8::is_ascii_hexdigit)
 }
 
-pub(crate) fn freehand(root: &Path, id: &str) -> Option<(f64, Option<u64>)> {
+/// The owner footer can display either measurement independently.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SessionMeter {
+    pub usd: Option<f64>,
+    pub tokens: Option<u64>,
+}
+
+impl SessionMeter {
+    pub fn new(usd: Option<f64>, tokens: Option<u64>) -> Option<Self> {
+        (usd.is_some() || tokens.is_some()).then_some(Self { usd, tokens })
+    }
+}
+
+pub(crate) fn freehand(root: &Path, id: &str) -> Option<SessionMeter> {
     if !freehand_id(id) { return None; }
     let root = root.canonicalize().ok()?;
     let expected = root.join(id).join(".state/meta.json");
@@ -23,11 +36,13 @@ pub(crate) fn freehand(root: &Path, id: &str) -> Option<(f64, Option<u64>)> {
     File::open(path).ok()?.take(16385).read_to_end(&mut bytes).ok()?;
     if bytes.len() > 16384 { return None; }
     let meta: Value = serde_json::from_slice(&bytes).ok()?;
-    if meta["cost_known"] != true { return None; }
+    let cost = if meta["cost_known"] == true {
+        meta["cost_usd"].as_f64().and_then(usd)
+    } else { None };
     // Cached input and reasoning are already included in Freehand's input/output counts.
     let tokens = meta["input_tokens"].as_u64().zip(meta["output_tokens"].as_u64())
         .and_then(|(i,o)| i.checked_add(o));
-    Some((usd(meta["cost_usd"].as_f64()?)?, tokens))
+    SessionMeter::new(cost, tokens)
 }
 
 /// Input is canonical (sample IDs already deduplicated), in capture order, for ONE task.
@@ -114,8 +129,10 @@ mod tests {
         let id="20261210-174652-325f95";
         let dir=root.join(id).join(".state");std::fs::create_dir_all(&dir).unwrap();
         let meta=dir.join("meta.json");std::fs::write(&meta,r#"{"cost_known":true,"cost_usd":0.125,"input_tokens":150,"output_tokens":20,"cached_tokens":75,"reasoning_tokens":5}"#).unwrap();
-        assert_eq!(freehand(&root,id),Some((0.125,Some(170))));assert_eq!(freehand(&root,"../escape"),None);
+        assert_eq!(freehand(&root,id),SessionMeter::new(Some(0.125), Some(170)));assert_eq!(freehand(&root,"../escape"),None);
         std::fs::write(&meta,r#"{"cost_known":false,"cost_usd":0}"#).unwrap();assert_eq!(freehand(&root,id),None);
+        std::fs::write(&meta,r#"{"cost_known":false,"cost_usd":0,"input_tokens":150,"output_tokens":20}"#).unwrap();
+        assert_eq!(freehand(&root,id), SessionMeter::new(None, Some(170)));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -153,16 +170,17 @@ pub(crate) fn codex_request(model: &str, fast: bool, usage: &Value) -> Option<Co
     Some(CodexRequestCost { through, count, usd:amount })
 }
 
-/// Cumulative counter is a coverage check, not an amount to price at the current model.
-/// Missing prefixes, compacted/reset counters and unpriced calls cannot yield a full total.
-pub(crate) fn codex_total<'a>(meters: impl Iterator<Item=&'a CodexRequestCost>) -> Option<(f64,u64)> {
-    let mut through=0; let mut total=0.; let mut seen=false;
+/// Require continuous token coverage. A missing rate invalidates only the USD total.
+pub(crate) fn codex_total<'a>(meters: impl Iterator<Item=&'a CodexRequestCost>) -> Option<SessionMeter> {
+    let mut through = None;
+    let mut total = Some(0.0);
     for meter in meters {
-        if seen && meter.through == through { continue; }
-        if meter.through.checked_sub(through)? != meter.count { return None; }
-        total+=meter.usd?; through=meter.through; seen=true;
+        if through == Some(meter.through) { continue; }
+        if meter.through.checked_sub(through.unwrap_or(0))? != meter.count { return None; }
+        total = total.zip(meter.usd).and_then(|(sum, cost)| usd(sum + usd(cost)?));
+        through = Some(meter.through);
     }
-    seen.then_some(total).and_then(usd).map(|dollars| (dollars, through))
+    SessionMeter::new(total, Some(through?))
 }
 
 #[cfg(test)]
@@ -173,9 +191,14 @@ mod codex_tests {
         let a=codex_request("gpt-6.2-astra",false,&u).unwrap();
         assert_eq!(a.usd,Some((40.*8.+60.*0.4+10.*40.)/1e6));
         let b=CodexRequestCost {through:220,..a.clone()};
-        assert_eq!(codex_total([&a,&a,&b].into_iter()),a.usd.map(|v|(2.*v,220)));
+        assert_eq!(codex_total([&a,&a,&b].into_iter()),SessionMeter::new(a.usd.map(|v| 2.*v), Some(220)));
         assert_eq!(codex_total([&b].into_iter()),None);
-        assert!(codex_request("unknown",false,&u).unwrap().usd.is_none());
+        let unpriced = codex_request("unknown",false,&u).unwrap();
+        assert_eq!(codex_total([&unpriced,&unpriced,&b].into_iter()), SessionMeter::new(None, Some(220)));
+        let gap = CodexRequestCost {through:221,..b.clone()};
+        assert!(codex_total([&unpriced,&gap].into_iter()).is_none());
+        assert!(codex_total([&a,&b,&unpriced].into_iter()).is_none());
+        assert!(codex_total(std::iter::empty()).is_none());
         assert!(codex_request("gpt-6.2-astra",true,&u).unwrap().usd.is_none());
     }
 }

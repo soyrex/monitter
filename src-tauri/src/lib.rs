@@ -5420,24 +5420,24 @@ impl Service {
         };
         let freehand = task.provider == "acp" && task.acp.as_ref().and_then(|a|
             std::path::Path::new(&a.command).file_name()).is_some_and(|s| s == "freehand");
-        let ((amount, total_tokens), source) = if freehand && local {
+        let (meter, source) = if freehand && local {
             let amount = match task.native_session_id.as_deref() {
                 Some(id) => {
                     let home = std::env::var_os("FREEHAND_HOME").map(std::path::PathBuf::from)
                         .or_else(|| std::env::home_dir().map(|p| p.join(".freehand")))?;
                     session_cost::freehand(&home.join("sessions"), id)?
                 }
-                None if clear.is_some() && task.status != "running" => (0.0,Some(0)),
+                None if clear.is_some() && task.status != "running" => session_cost::SessionMeter::new(Some(0.0), Some(0))?,
                 None => return None,
             };
             (amount, "Freehand session cost at API prices")
         } else {
-            (self.store.recorded_session_cost(task_id, clear)?, if task.provider == "codex" {
+            (self.store.session_meter(task_id, clear)?, if task.provider == "codex" {
                 "Estimated at standard API prices for the configured model"
             } else { "Cost reported by the harness; not necessarily billed spend" })
         };
         Some(serde_json::json!({"taskId":task.id,"nativeSessionId":task.native_session_id,
-            "clearedAt":clear,"usd":amount,"totalTokens":total_tokens,"source":source}))
+            "clearedAt":clear,"usd":meter.usd,"totalTokens":meter.tokens,"source":source}))
     }
 
     fn usage_overview(&self, policy: Option<&str>) -> Result<UsageOverview, String> {
@@ -10538,6 +10538,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_cost_owner_footer_returns_unpriced_tokens_only_when_requested() {
+        let dir = temp_dir("unpriced-footer");
+        let service = Service::open(None, dir.clone()).unwrap();
+        let agent = service.snapshot().unwrap().agents[0].id.clone();
+        let task = service.create_task(task_input(agent, "meter", None)).unwrap();
+        let read = || service.lan_invoke("get_usage_overview", serde_json::json!({
+            "footerTaskId": task.id, "policy": "cache-only"
+        })).unwrap();
+        assert_eq!(read()["sessionCost"], serde_json::Value::Null);
+        let sample = serde_json::from_value(serde_json::json!({
+            "sampleId":"s", "runId":"r", "taskId":task.id, "provider":"codex",
+            "startedAt":1000, "observedAt":2000, "finalSample":true,
+            "classification":"cumulative", "tokens":{},
+            "codexRequestCost":{"through":17754323, "count":17754323, "usd":null}
+        })).unwrap();
+        service.store.stage_usage(sample).unwrap();
+        let response = read();
+        let meter = &response["sessionCost"];
+        assert_eq!(meter["taskId"], task.id);
+        assert_eq!(meter["totalTokens"], 17_754_323);
+        assert_eq!(meter.get("usd"), Some(&serde_json::Value::Null));
+        let ordinary = service.lan_invoke("get_usage_overview", serde_json::json!({"policy":"cache-only"})).unwrap();
+        assert!(ordinary.get("sessionCost").is_none());
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn quota_cache_only_and_event_reads_do_not_take_writer_gates() {
