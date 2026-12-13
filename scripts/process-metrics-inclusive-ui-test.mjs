@@ -19,6 +19,9 @@ writeFileSync(join(harness, 'App.svelte'), `<script>
   window.reads = 0;
   async function read(id) {
     window.reads++;
+    if (id === 'unpriced') {
+      return { sessionCost: { taskId:id, nativeSessionId:'live', clearedAt:null, usd:null, totalTokens:17754323, source:'API price' } };
+    }
     return { sessionCost: { taskId:'one', nativeSessionId:'live', clearedAt:null, usd:0.003, totalTokens:12345, source:'API price' } };
   }
   const mib = 1024 * 1024;
@@ -142,8 +145,14 @@ try {
   expect(await page.evaluate(() => window.reads)).toBe(1);
   await page.evaluate(() => window.changeTask('two'));
   await expect(indicator).toHaveCount(0);
+  await page.evaluate(() => window.changeTask('unpriced'));
+  await expect(indicator).toHaveText('~17.8m');
+  await expect(indicator).toHaveAttribute('title', /17,754,323 tokens.*Price unavailable/);
+  await expect(page.locator('button.session-cost')).toHaveCount(0);
   await page.evaluate(() => window.changeTask('one'));
-  await expect(indicator).toHaveCount(1);
+  await expect(indicator).toHaveText('~$0.003');
+  await page.evaluate(() => window.changeTask('unpriced'));
+  await expect(indicator).toHaveText('~17.8m');
   await page.evaluate(() => window.clearMeter());
   await expect(indicator).toHaveCount(0);
   expect(errors).toEqual([]);

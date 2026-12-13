@@ -443,7 +443,7 @@ reconnection and a new authoritative snapshot.
   regular files up to 24 MiB (and rejecting encoded payloads over 30 MiB on LAN/relay to stay under
   the 32 MiB relay ceiling).
 - `get_usage_overview { policy?: "cache-only" | "if-stale" | "refresh", footerTaskId?: string }` -> `UsageOverview`.
-  The native and owner web/mobile composers may request `footerTaskId`, which forces cache-only policy. Its private response adds `sessionCost` (task/native session ID, last clear timestamp, USD, source and nullable `totalTokens`), or null when unavailable. No shared-view permission or account probe is added. The figure is session-scoped, not an invoice; clearing does not erase historical usage.
+  The native and owner web/mobile composers may request `footerTaskId`, which forces cache-only policy. Its private response adds `sessionCost` (task/native session ID, last clear timestamp, source, nullable `usd` and nullable `totalTokens`), or null when neither measurement is available. Complete token totals remain visible when pricing is unavailable. The composer abbreviates millions to one decimal place and retains the exact count in the tooltip. No shared-view permission or account probe is added. The figure is session-scoped, not an invoice; clearing does not erase historical usage.
   Owner desktop/LAN only. It combines the durable, locally observed per-run usage ledger with
   cached subscription allowance sources. A refresh may perform bounded, read-only local CLI
   probes, never sends a model prompt, changes authentication, or exposes account identifiers.

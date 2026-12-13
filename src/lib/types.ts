@@ -41,7 +41,7 @@ export interface RunUsageAggregate {
 }
 export interface SessionMeter {
   taskId: string; nativeSessionId: string | null; clearedAt: number | null;
-  usd: number; source: string; totalTokens?: number | null;
+  usd: number | null; source: string; totalTokens?: number | null;
 }
 export interface UsageOverview {
   sessionCost?: SessionMeter | null;

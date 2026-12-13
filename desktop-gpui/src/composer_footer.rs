@@ -875,7 +875,7 @@ impl ComposerFooterPane {
         }
     }
 
-    fn cost_label(&self, task: &Value) -> Option<(String, String)> {
+    fn cost_label(&self, task: &Value) -> Option<session_cost_view::Label> {
         session_cost_view::label(self.session_cost.as_ref()?, task, self.context_cleared_at, self.session_unit)
     }
 
@@ -922,7 +922,7 @@ impl ComposerFooterPane {
         let loading = if self.catalog_loading || self.model_save.desired.is_some() { px(14. + design::space::TIGHT) } else { px(0.) };
         let bars = if steps > 0 { px(steps as f32 * 5. - 2. + design::space::TIGHT) } else { px(0.) };
         let model_width = (measure(label, 11.) + px(14.) + badge + loading + bars).min(px(220.));
-        let cost_width = self.cost_label(&task).map_or(px(0.), |(s,_)| measure(&s, 11.) + stat_chrome_width());
+        let cost_width = self.cost_label(&task).map_or(px(0.), |cost| measure(&cost.text, 11.) + stat_chrome_width());
         let permission_width = measure(permission_label(permission), 11.) + px(14. + design::space::TIGHT + 36.) + cost_width;
         let watch_width = measure("Watch", 11.) + px(11. + 20. + 24. + 2. + design::space::TIGHT);
         px(width) >= permission_width.max(model_width) * 2. + watch_width
@@ -1031,7 +1031,7 @@ impl ComposerFooterPane {
             px(220.)
         };
         let cost = self.cost_label(&task);
-        let cost_reserve = cost.as_ref().map_or(px(0.), |(label,_)| measure(label) + stat_chrome_width());
+        let cost_reserve = cost.as_ref().map_or(px(0.), |cost| measure(&cost.text) + stat_chrome_width());
         let error_reserve = cost_reserve + save_error.as_deref().map(&measure).unwrap_or(px(0.))
             + catalog_error.as_deref().map(&measure).unwrap_or(px(0.));
         let permission_compact = available_width_design.is_some_and(|width| {
@@ -1121,7 +1121,7 @@ impl ComposerFooterPane {
         if let Some(error) = catalog_error {
             right = right.child(div().text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "error").or_else(|| crate::design::monarchy_colors().map(|theme| theme.red)).unwrap_or(0xc44c79))).child(error));
         }
-        if let Some((label, tip)) = cost {
+        if let Some(session_cost_view::Label { text: label, tip, can_toggle }) = cost {
             right = right.child(footer_tag_style(Button::new("composer-session-cost")
                 .with_size(Size::Small).compact().h_auto().min_h(px(0.)).min_w_0()
                 .px(px(7.)).py(px(5.))
@@ -1132,7 +1132,10 @@ impl ComposerFooterPane {
                     .child(div().min_w_0().truncate().font_family(cx.theme().font_family.clone())
                         .text_size(design::ui_scaled_px(11.0 * interface_font_ratio)).text_color(rgb(palette.muted)).child(label.clone())))
                 .accessibility_label(format!("{label}. {tip}")).tooltip(tip)
-                .on_click(cx.listener(|pane, _, _, cx| { pane.session_unit.toggle(); cx.notify(); })));
+                .when(can_toggle, |button| button.on_click(cx.listener(|pane, _, _, cx| {
+                    pane.session_unit.toggle();
+                    cx.notify();
+                }))));
         }
         right = right.child(model_button);
         footer.child(left).child(right).into_any_element()
