@@ -4,10 +4,12 @@
   "type": "module",
   "scripts": {
     "check": "wrangler types && tsc --noEmit --skipLibCheck",
-    "test": "node test/integration.mjs"
+    "test": "node test/integration.mjs",
+    "test:sites": "node test/sites.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
+    "miniflare": "5.20260910.0-alpha",
     "wrangler": "^4.40.0",
     "ws": "^8.18.0"
   }

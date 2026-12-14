@@ -3884,3 +3884,24 @@ The Rust gateway filters tools and resource reads on this scope and excludes
 free-form execution, messaging, transcripts and approval decisions.
 
 See [Linux client enrollment and local verification](../desktop-gpui/LINUX.md#connect-a-remote-mcp-client-to-selected-tasks).
+
+## Sites (GPUI desktop)
+
+The local owner IPC method `sites` takes `{input: {action, ...}}`. It is separate from controller, LAN, shared-browser and general invoke commands. All identifiers are UUID strings except the verification ID, which is lowercase SHA-256 hex. Times are Unix milliseconds.
+
+| Action | Additional fields | Effect |
+| --- | --- | --- |
+| `list` | none | Load publications, reconcile credentials and return current status |
+| `stage` | `taskId`, relative `path`, `title`, optional `siteId` | Create or replace a local draft owned by this task |
+| `preview` | `siteId`, `revision` | Return an expiring loopback URL for this exact draft |
+| `publish` | `siteId`, `revision`, `slug`, `hostname`, `password`, `expiresAt` | Save the desired publication and connect asynchronously. Blank slug retains or generates an address, blank hostname selects the default, blank password preserves protection, zero means no expiry |
+| `rollback` | `siteId`, `revision` | Swap the live and specified previous revision, retaining access settings |
+| `unpublish` | `siteId` | Stop serving and retain the draft |
+| `remove` | `siteId` | Delete a draft after unpublishing |
+| `pause` | `paused` | Suspend or resume all publications persistently |
+
+The response contains `sites`, `paused`, `defaultHost`, `publisherId`, nullable `previewUrl`, `configured` and nullable `configurationError`. Each site has `id`, `taskId`, `title`, `path`, draft `revision`, `files` (path, bytes, mime, sha256), nullable `published` and `previous` revision IDs, nullable `url`, `slug`, `hostname`, `expiresAt`, `protected` and `status`. Only `Published` indicates an acknowledged relay connection. The library and credentials stay outside the workspace snapshot.
+
+Running local collaboration callers can use MCP `site_create(path, title)` and `site_update(site_id, path, title)` to stage a draft. The result includes `siteId`, `revision`, numeric `files`, `status: "draft"` and a review instruction. `site_preview(site_id, revision)` returns `{previewUrl, localOnly: true}`. The authenticated caller supplies the task identity implicitly. Only the original task can preview or replace its draft. No agent publication or domain-management tool exists.
+
+See [Sites](SITES.md) for the relay protocol and operator setup.

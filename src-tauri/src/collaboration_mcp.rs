@@ -31,6 +31,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "cancel_delegation",
     "get_report_styles",
     "ask_user",
+    "site_create",
+    "site_update",
+    "site_preview",
     "browser_open",
     "terminal_run",
     "openui_help",
@@ -109,6 +112,9 @@ fn tools() -> Vec<Value> {
         json!({"name":"project_roster_report","description":"Replace your whole active turn report with an intended-work summary and project-relative read/write resources. Supply run_id from the latest roster callerRunId; stale run IDs reject late callbacks. Returns the project roster and advisory collisions. Reports are process-local and scoped to this task/run; restart clears them. No lock or build approval.","inputSchema":schema(json!({"run_id":{"type":"string","format":"uuid"},"summary":{"type":"string","minLength":1,"maxLength":240},"resources":resources}),&["run_id","summary","resources"]),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"ask_user","description":QUESTION_INSTRUCTIONS,"inputSchema":schema(json!({"request_id":{"type":"string","minLength":1,"maxLength":128},"title":{"type":"string","maxLength":240},"questions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["id","question"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"header":{"type":"string","maxLength":240},"question":{"type":"string","minLength":1,"maxLength":8192},"isSecret":{"type":"boolean"},"selectionMode":{"type":"string","enum":["single","multiple"]},"options":{"type":"array","maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["label"],"properties":{"label":{"type":"string","minLength":1,"maxLength":1024},"description":{"type":"string","maxLength":2048}}}}}}}}),&["request_id","questions"]),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"get_report_styles","description":crate::report_styles::USAGE,"inputSchema":schema(json!({}),&[]),"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}),
+        json!({"name":"site_create","description":"Prepare a private Monitter Sites draft from a local task-relative HTML, Markdown, PDF, image or site directory containing index.html. Returns a siteId and revision for owner review. Never publishes.","inputSchema":schema(json!({"path": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"type": "string", "minLength": 1, "maxLength": 240}}),&["path", "title"])}),
+        json!({"name":"site_update","description":"Restage an existing draft from the same task. The published version remains unchanged until owner review.","inputSchema":schema(json!({"site_id": {"type": "string", "minLength": 1, "maxLength": 36}, "path": {"type": "string", "minLength": 1, "maxLength": 1024}, "title": {"type": "string", "minLength": 1, "maxLength": 240}}),&["site_id", "path", "title"])}),
+        json!({"name":"site_preview","description":"Create a temporary loopback-only browser preview of this task’s exact staged revision. Never publishes.","inputSchema":schema(json!({"site_id": {"type": "string", "minLength": 1, "maxLength": 36}, "revision": {"type": "string", "minLength": 1, "maxLength": 36}}),&["site_id", "revision"])}),
         json!({"name":"browser_open","description":"Queue a separate native Monitter browser pane beside its originating chat for an existing local .html/.htm file (absolute path or file URI) or credential-free HTTP(S) URL. Remote tasks may open HTTP(S) URLs only. Keep request_id stable on retries; the queued result does not prove opening or rendering. No screenshot or browser control access.","inputSchema":schema(json!({"request_id":{"type":"string","minLength":1,"maxLength":128},"url":{"type":"string","minLength":1,"maxLength":8192},"title":{"type":"string","minLength":1,"maxLength":240}}),&["request_id","url"]),"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}),
         json!({"name":"list_agents","description":"Discover permitted Monitter agents. Set active_only to true to return only agents with a currently active runtime turn; omit it to search every published profile. Entries include compact model choices and power metadata.","inputSchema":schema(json!({"query":{"type":"string"},"active_only":{"type":"boolean"}}),&[]),"annotations":{"readOnlyHint":true}}),
         json!({"name":"list_agent_models","description":"Read the full model and reasoning-effort catalog advertised for a collaboration recipient. Refresh requests a fresh host/provider catalog read.","inputSchema":schema(json!({"to_agent_id":{"type":"string"},"refresh":{"type":"boolean"}}),&["to_agent_id"]),"annotations":{"readOnlyHint":true}}),
@@ -203,6 +209,9 @@ fn valid(name: &str, args: &Value) -> bool {
         "project_ideas_read" => (&["idea_id"], &["idea_id"]),
         "project_ideas_add" => (&["title", "markdown"], &["title"]),
         "project_ideas_update" => (&["idea_id", "title", "markdown"], &["idea_id"]),
+        "site_create" => (&["path", "title"], &["path", "title"]),
+        "site_update" => (&["site_id", "path", "title"], &["site_id", "path", "title"]),
+        "site_preview" => (&["site_id", "revision"], &["site_id", "revision"]),
         "browser_open" => (&["request_id", "url", "title"], &["request_id", "url"]),
         "terminal_run" => (&["command", "cwd"], &["command"]),
         "install_shared_skill" => (&["url", "name"], &["url"]),
@@ -264,6 +273,16 @@ fn valid(name: &str, args: &Value) -> bool {
         return serde_json::from_value::<crate::work_log::ReportInput>(converted).is_ok_and(|v|crate::work_log::reports::validate(&v).is_ok());
     }
     if name=="work_log_read_context"{return o.get("context_ref").and_then(Value::as_str).is_some_and(|v|uuid::Uuid::parse_str(v).is_ok()) && o.get("cursor").is_none_or(|v|v.as_str().is_some_and(|v|v.len()<=128)) && o.get("limit").is_none_or(|v|v.as_u64().is_some_and(|n|(1..=64).contains(&n)));}
+    if matches!(name, "site_create" | "site_update" | "site_preview") {
+        return o.iter().all(|(k, v)| v.as_str().is_some_and(|s| {
+            !s.trim().is_empty() && !s.chars().any(char::is_control) &&
+                match k.as_str() {
+                    "path" => s.len() <= 1024,
+                    "title" => s.len() <= 240,
+                    _ => s.len() == 36 && uuid::Uuid::parse_str(s).is_ok(),
+                }
+        }));
+    }
     if name == "browser_open" {
         return o.get("request_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
             && o.get("url").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty() && s.len() <= 8192 && !s.chars().any(char::is_control))

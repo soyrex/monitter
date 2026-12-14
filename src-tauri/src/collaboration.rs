@@ -117,6 +117,8 @@ impl Service {
             "work_log_query"=>self.work_log_query_protocol(caller_task,serde_json::from_value(args.get("query").cloned().ok_or("Work log query is required.")?).map_err(|_|"Invalid work log query.")?),
             "work_log_read_context"=>self.work_log_read_context_protocol(caller_task,&required_string(args,"context_ref")?,string_arg(args,"cursor")?,args.get("limit").map(|v|v.as_u64().map(|n|n as u32).ok_or("Invalid context page size.")).transpose()?),
             "get_report_styles" => self.get_report_styles(),
+            #[cfg(feature = "experimental-gpui")]
+            "site_create" | "site_update" | "site_preview" => self.site_tool(caller_task, tool, args),
             "browser_open" => self.browser_open_protocol(caller_task, &required_string(args, "request_id")?, &required_string(args, "url")?, string_arg(args, "title")?),
             "terminal_run" => self.terminal_run_protocol(caller_task, args),
             "openui_help" => Ok(crate::shared_skills::openui_help()),
@@ -1466,6 +1468,9 @@ fn validate_tool_args(tool: &str, args: &serde_json::Map<String, Value>) -> Resu
         "work_plan_update" => &["plan_id", "item_id", "status", "note"],
         "work_plan_close" => &["plan_id", "summary"],
         "install_shared_skill" => &["url", "name"],
+        "site_create" => &["path", "title"],
+        "site_update" => &["site_id", "path", "title"],
+        "site_preview" => &["site_id", "revision"],
         "browser_open" => &["request_id", "url", "title"],
         "ask_user" => &["request_id", "title", "questions"],
         "terminal_run" => &["command", "cwd"],
@@ -1749,6 +1754,41 @@ mod tests {
     use std::thread;
     use crate::model::{Project, ProjectWorkspace};
     use std::{fs, path::PathBuf};
+
+    #[cfg(all(feature = "experimental-gpui", unix))]
+    #[test]
+    fn sites_draft_tools_are_local_task_scoped_and_never_publish() {
+        let (service, dir) = service("site-tools");
+        let agent = add_agent(&service, "Sites caller");
+        let caller = task(&service, &agent, "Publisher", None, None);
+        let other = task(&service, &agent, "Other", None, None);
+        let args = json!({"title":"Report","path":"report.html"});
+        fs::write(dir.join("report.html"), "Private draft").unwrap();
+        assert!(service.protocol(&caller.id, "site_create", args.clone()).is_err());
+        service.mutate(None, |s| {
+            s.agents.iter_mut().find(|a| a.id == agent.id).unwrap().collaboration_enabled = true;
+            s.tasks.iter_mut().find(|t| t.id == caller.id).unwrap().cwd = dir.to_string_lossy().to_string();
+            Ok(())
+        }).unwrap();
+        running(&service, &caller.id);
+        running(&service, &other.id);
+        let draft = service.protocol(&caller.id, "site_create", args).unwrap();
+        assert_eq!(draft["status"], "draft");
+        assert!(draft.get("url").is_none());
+        let preview = json!({"site_id":draft["siteId"],"revision":draft["revision"]});
+        assert!(service.protocol(&other.id, "site_preview", preview.clone()).is_err());
+        assert!(service.protocol(&caller.id, "site_publish", preview.clone()).is_err());
+        assert!(service.protocol(&caller.id, "site_preview", preview).unwrap()["localOnly"].as_bool().unwrap());
+        let mut update = json!({"site_id":draft["siteId"],"title":"Report","path":"report.html"});
+        assert!(service.protocol(&other.id, "site_update", update.clone()).is_err());
+        let changed = service.protocol(&caller.id, "site_update", update.clone()).unwrap();
+        assert_ne!(draft["revision"],changed["revision"]);
+        update["publish"] = json!(true);
+        assert!(service.protocol(&caller.id, "site_update", update).is_err());
+        service.cleanup();
+        drop(service);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[cfg(feature = "experimental-gpui")]
     #[test]

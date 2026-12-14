@@ -187,6 +187,7 @@ mod composer_enter_tests;
 mod shortcut_input_tests;
 mod response_metadata;
 mod schedules;
+mod sites;
 mod settings;
 mod shell;
 mod sidebar_usage;
@@ -410,6 +411,7 @@ enum Sidebar {
     Usage,
     Subagents,
     Schedules,
+    Sites,
     Git,
 }
 // Placeholder for saved layouts that contain the former Projects dock tab.
@@ -1219,6 +1221,9 @@ impl Desktop {
         startup_workspace::mark("workspace-actions-ready");
         self.startup_actions_frame_pending = true;
         for pane in self.chat_panes.borrow().values() {
+            pane.update(cx, |pane, cx| pane.startup_service_ready(cx));
+        }
+        if let Some(pane) = &self.window.sites {
             pane.update(cx, |pane, cx| pane.startup_service_ready(cx));
         }
         // Deferred summary requests were never consumed by the cached phase.
@@ -3125,6 +3130,7 @@ impl Desktop {
             ("terminal", "Terminal", Sidebar::Terminal),
             ("usage", "Usage", Sidebar::Usage),
             ("schedules", "Schedules", Sidebar::Schedules),
+            ("sites", "Sites", Sidebar::Sites),
             ("collaboration", "Subagents", Sidebar::Subagents),
             ("git", "Repository", Sidebar::Git),
         ]
@@ -4683,6 +4689,7 @@ impl Desktop {
                 "route:subagents",
                 "route:agents",
                 "route:schedules",
+                "route:sites",
                 "route:usage",
                 "route:terminal",
                 "route:channels",
@@ -4859,6 +4866,12 @@ impl Desktop {
                         "Agents",
                         self.window.agent_editor.as_ref().unwrap().clone().into(),
                     )
+                }
+                "route:sites" => {
+                    if self.window.sites.is_none() {
+                        self.window.sites = Some(cx.new(|cx| sites::SitesPane::new(service.clone(), &self.snapshot, self.window.selected.clone(), window, cx)));
+                    }
+                    (Sidebar::Sites, "Sites", self.window.sites.as_ref().unwrap().clone().into())
                 }
                 "route:schedules" => {
                     if self.window.schedules.is_none() {
@@ -5686,6 +5699,13 @@ impl Desktop {
                 self.window.agent_editor_revision = self.revision.clone();
             }
         }
+        if let Some(pane) = &self.window.sites {
+            let context = (self.revision.clone(), self.window.selected.clone());
+            if self.window.sites_context.as_ref() != Some(&context) {
+                pane.update(cx, |pane, cx| pane.set_snapshot(&self.snapshot, self.window.selected.clone(), cx));
+                self.window.sites_context = Some(context);
+            }
+        }
         if let Some(pane) = &self.window.schedules {
             if self.window.schedules_revision != self.revision {
                 pane.update(cx, |pane, cx| pane.set_snapshot(&self.snapshot, cx));
@@ -5978,6 +5998,23 @@ impl Desktop {
                         .unwrap_or(400)
                         .clamp(300, 700) as f32,
                 ))
+                .child(self.sidebar_split(sidebar, content.into_any_element(), palette, window, cx));
+        }
+        if self.window.sidebar == Sidebar::Sites {
+            if self.window.sites.is_none() {
+                if let Some(service) = self.service.clone() {
+                    self.window.sites = Some(cx.new(|cx| sites::SitesPane::new(service, &self.snapshot, self.window.selected.clone(), window, cx)));
+                }
+            }
+            let mut content = div().flex_1().h_full().min_w_0();
+            if let Some(pane) = &self.window.sites {
+                content = content.child(self.auxiliary_dock(Sidebar::Sites, "Sites", pane.clone().into(), window, cx));
+            } else {
+                content = content.child("Opening Sites…");
+            }
+            return div().size_full().flex()
+                .bg(self.workspace_route_background(palette, cx))
+                .text_color(rgb(palette.ink))
                 .child(self.sidebar_split(sidebar, content.into_any_element(), palette, window, cx));
         }
         if self.window.sidebar == Sidebar::Schedules {

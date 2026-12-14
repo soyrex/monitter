@@ -399,6 +399,7 @@ fn validate_native_data(data: &NativePreferenceData) -> Result<(), String> {
             "usage",
             "collaboration",
             "schedules",
+            "sites",
             "git",
             "archives",
         ]
@@ -1134,6 +1135,7 @@ impl BackendService {
             service.dispatch_startup_queues();
             service.start_idle_collector();
             service.start_scheduler();
+            service.sites.resume();
             let backend = Self(Arc::new(Session {
                 lan_control: std::sync::Mutex::new(()),
                 service,
@@ -1214,6 +1216,11 @@ impl BackendService {
     pub fn control_project_orchestrator(&self, project_id: String, action: ProjectOrchestratorAction) -> Result<ProjectOrchestrator, String> {
         self.0.service.project_orchestrator_control(&project_id, action)
     }
+    pub(crate) fn sites(&self, action: crate::sites::SitesAction) -> Result<crate::sites::SitesState, String> {
+        self.ensure_running()?;
+        self.0.service.sites_action(action, None)
+    }
+
     pub fn save_schedule(&self, input: ScheduleInput) -> Result<NativeScheduleMutation, String> {
         self.ensure_running()?;
         let saved_id = self.0.service.save_schedule_native(input)?;
@@ -1981,6 +1988,10 @@ impl DesktopService {
             serde_json::json!({"id":id,"action":action}),
         )
     }
+    pub fn sites(&self, action: crate::sites::SitesAction) -> Result<crate::sites::SitesState, String> {
+        self.0.call("sites", serde_json::json!({"input":action}))
+    }
+
     pub fn pairing_host_invoke(&self, command: &str, args: Value) -> Result<Value, String> {
         pairing_host_invoke_with(command, args, |method, args| self.0.call(method, args))
     }
@@ -2098,6 +2109,23 @@ fn open_external_url(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sites_route_survives_native_workspace_save_and_reload() {
+        use super::{NativePreferenceData, NativePreferenceStore};
+        let dir = std::env::temp_dir().join(format!("sites-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = NativePreferenceStore::new(dir.clone());
+        let mut data = NativePreferenceData::default();
+        data.appearance.last_route = Some("sites".into());
+        store.save("0", data).unwrap();
+        let saved = NativePreferenceStore::new(dir.clone()).load().unwrap();
+        assert_eq!(saved.data.appearance.last_route.as_deref(), Some("sites"));
+        let mut invalid = saved.data;
+        invalid.appearance.last_route = Some("sites/unknown".into());
+        assert!(store.save(&saved.revision, invalid).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn external_mcp_owner_settings_control_loopback_lifecycle() {
         use super::*;

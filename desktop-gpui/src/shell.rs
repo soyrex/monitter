@@ -1200,6 +1200,7 @@ fn surface_slug(surface: Sidebar) -> &'static str {
         Sidebar::Usage => "usage",
         Sidebar::Subagents => "companion",
         Sidebar::Schedules => "schedules",
+        Sidebar::Sites => "sites",
         Sidebar::Git => "git",
     }
 }
