@@ -29,7 +29,43 @@
   } = $props();
 
   const flippedPlans = new SvelteSet<string>();
+  const returns = new Map<string, number>();
+  function cancelReturn(key: string) {
+    window.clearTimeout(returns.get(key));
+    returns.delete(key);
+  }
+  function watchExit(node: HTMLElement, key: string) {
+    function enter() { cancelReturn(key); }
+    function leave() {
+      enter();
+      if (!flippedPlans.has(key)) return;
+      returns.set(key, window.setTimeout(() => {
+        flippedPlans.delete(key);
+        returns.delete(key);
+      }, 30000));
+    }
+    node.addEventListener('mouseenter', enter);
+    node.addEventListener('mouseleave', leave);
+    function reset() { enter(); flippedPlans.delete(key); }
+    return {
+      update(next: string) { if (next !== key) { reset(); key = next; } },
+      destroy() {
+        reset();
+        node.removeEventListener('mouseenter', enter);
+        node.removeEventListener('mouseleave', leave);
+      }
+    };
+  }
+  function centerStep(node: HTMLElement, position: number) {
+    function center(index: number) {
+      const row = node.children[index-1] as HTMLElement;
+      if (row) node.scrollTop = row.offsetTop - (node.clientHeight-row.offsetHeight)/2;
+    }
+    center(position);
+    return { update: center };
+  }
   function togglePlan(key: string) {
+    cancelReturn(key);
     if (!flippedPlans.delete(key)) flippedPlans.add(key);
   }
 
@@ -204,7 +240,7 @@
               {@const plan = card.preview}
               {@const key = JSON.stringify([card.task.id,plan?.id])}
               {@const flipped = !!plan && flippedPlans.has(key)}
-              <div class="flip" class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
+              <div class="flip" use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
                 <div class="tile card" inert={flipped} class:waiting={!!card.request}>
                   {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
                     <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
@@ -229,20 +265,18 @@
                     {#if flipped}<Activity size={17}/>{:else}<ListChecks size={18}/>{/if}
                   </button>
                   <div class="tile back" inert={!flipped} class:waiting={!!card.request}>
-                    <strong>{card.task.title || 'Untitled chat'}</strong>
-                    <div class="plan" class:before={!!plan.before} class:after={!!plan.after}>
-                      {#if plan.before}<div>{plan.before.title}</div>{/if}
-                      <div class="focus" class:blocked={plan.focus.status === 'blocked'}>
-                        {#if plan.focus.status === 'completed'}<Check size={15}/>
-                        {:else if plan.focus.status === 'blocked'}<CirclePause size={15}/>
-                        {:else if plan.focus.status === 'in_progress'}<CircleDot size={15}/>
-                        {:else}<CircleDashed size={15}/>{/if}
-                        <span>{plan.focus.title}</span>
-                        <small aria-label={`Plan step ${plan.position} of ${plan.total}, ${plan.closed ? 'closed' : plan.focus.status.replace('_',' ')}`}>{plan.position}/{plan.total}</small>
-                      </div>
-                      {#if plan.after}<div>{plan.after.title}</div>{/if}
-                    </div>
-                    <small>{plan.closed ? 'Closed' : 'Work plan'} · {plan.completed} of {plan.total} complete</small>
+                    <ol class="plan" aria-label="Work plan" tabindex="0" use:centerStep={flipped ? plan.position : 0}>
+                      {#each plan.items as item,i}
+                        <li class:focus={i+1===plan.position} class:blocked={item.status==='blocked'}>
+                          {#if item.status === 'completed'}<Check size={15}/>
+                          {:else if item.status === 'blocked'}<CirclePause size={15}/>
+                          {:else if item.status === 'in_progress'}<CircleDot size={15}/>
+                          {:else}<CircleDashed size={15}/>{/if}
+                          <span>{item.title}</span>
+                        </li>
+                      {/each}
+                    </ol>
+                    <small aria-label={`Step ${plan.position} of ${plan.total}, ${plan.completed} complete`}>{plan.position}/{plan.total}</small>
                     <div class="track"><div style:width={plan.completed/plan.total*100+'%'}></div></div>
                   </div>
                 {/if}
@@ -348,11 +382,11 @@
   .flip{display:grid;position:relative;perspective:1000px;grid-template-columns:minmax(0,1fr)}
   .flip>.tile{grid-area:1/1;backface-visibility:hidden}
   .flip:last-child:nth-child(odd){grid-column:1/-1}
-  .has-plan .title,.back>strong{padding-right:34px}
+  .has-plan .title{padding-right:34px}
   .has-plan .title b{margin-left:auto}
   .receiver .flip-toggle{position:absolute;top:5px;right:4px;width:44px;height:44px;display:grid;place-items:center;z-index:3;color:var(--fg)}
-  .back{display:flex;flex-direction:column;gap:6px;transform:rotateY(-180deg)}
-  .back .focus span{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .back{position:relative;display:flex;flex-direction:column;justify-content:flex-end;gap:6px;transform:rotateY(-180deg)}
+  .back>small{text-align:right}
   .track{height:4px;border-radius:4px;overflow:hidden;background:var(--edge)}
   .track>div{height:100%;background:var(--ok)}
   .flipped .card{transform:rotateY(180deg)}
@@ -366,15 +400,12 @@
   .receiver b.running{color:var(--ok)}
   .receiver small{font-size:14px;display:block}
   .detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;margin-bottom:5px}
-  .plan{position:relative;font-size:14px;line-height:20px;margin-block:auto;mask-image:linear-gradient(to bottom,var(--top,#000),#000 var(--start,0px),#000 calc(100% - var(--end,0px)),var(--bottom,#000))}
-  .plan.before{--top:transparent;--start:20px}
-  .plan.after{--bottom:transparent;--end:20px}
-  .plan>div:not(.focus),.focus span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .plan>div:not(.focus){padding-left:21px;opacity:.72}
-  .focus{display:grid;grid-template-columns:15px 1fr auto;align-items:center;gap:6px;font-weight:500}
+  .plan{position:absolute;inset:8px 48px 45px 14px;list-style:none;margin:0;padding:6px 0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:14px;line-height:20px;mask-image:linear-gradient(transparent,#000 6px,#000 calc(100% - 6px),transparent)}
+  .plan li{display:grid;grid-template-columns:15px 1fr;align-items:baseline;gap:6px;padding:2px 0;color:var(--dim)}
+  .plan li :global(svg){align-self:start;margin-top:2px}
+  .plan .focus{color:var(--fg);font-weight:600}
   .focus :global(svg){color:var(--highlight)}
-  .focus.blocked :global(svg){color:var(--warn)}
-  .receiver .focus small{font-size:12px;font-variant-numeric:tabular-nums}
+  .plan .blocked :global(svg){color:var(--warn)}
   .stats{display:grid;grid-template-columns:1fr 1fr auto;gap:4px;padding-top:8px;margin-top:auto;border-top:1px solid var(--edge);font-size:12px}
   .stats strong{display:block;color:var(--fg);font-size:14px;font-weight:500}
   .stats{align-items:center}

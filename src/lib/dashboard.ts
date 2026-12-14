@@ -21,7 +21,7 @@ function planPreview(plan: WorkPlan | undefined) {
   if (index < 0) index = items.findIndex(item => item.status === 'pending');
   if (index < 0) index = items.length - 1;
   return { id:plan.id, completed:items.filter(item => item.status === 'completed').length,
-    before:items[index-1], focus:items[index], after:items[index+1],
+    items,
     position:index+1, total:items.length, closed:plan.status === 'closed' };
 }
 
