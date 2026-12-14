@@ -87,9 +87,10 @@ impl Desktop {
 
 // Publish only resolved display tokens. Never serialize the preferences or snapshot.
 pub(super) fn publish(p: design::Palette, cx: &App) {
-    type Appearance = (design::Palette, u16, bool);
+    type Appearance = (design::Palette, u16, bool, f32);
     thread_local! { static LAST: std::cell::Cell<Option<Appearance>> = const { std::cell::Cell::new(None) }; }
-    let next = (p, design::interface_scale(), crate::native_motion::motion_allowed());
+    let next = (p, design::interface_scale(), crate::native_motion::motion_allowed(),
+        crate::custom_theme_render::control_radius(p.dark));
     if LAST.with(|last| last.replace(Some(next))) == Some(next) { return; }
     static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     use std::sync::atomic::Ordering;
@@ -100,7 +101,7 @@ pub(super) fn publish(p: design::Palette, cx: &App) {
         if root.is_symlink() || !root.join("index.html").is_file() { return; }
         let hex = |v:u32| format!("#{v:06x}");
         let data = serde_json::json!({
-            "dark":p.dark,"scale":next.1,"motion":next.2,
+            "dark":p.dark,"scale":next.1,"motion":next.2,"controlRadius":next.3,
             "palette":{"paper":hex(p.paper),"panel":hex(p.panel),"sidebar":hex(p.sidebar),
                 "line":hex(p.line),"ink":hex(p.ink),"muted":hex(p.muted),"soft":hex(p.soft),
                 "code":hex(p.code),"accent":hex(p.accent)}
