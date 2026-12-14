@@ -3,7 +3,12 @@
   import Activity from '@lucide/svelte/icons/activity';
   import ChartPie from '@lucide/svelte/icons/chart-pie';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
+  import Check from '@lucide/svelte/icons/check';
+  import CirclePause from '@lucide/svelte/icons/circle-pause';
+  import CircleDashed from '@lucide/svelte/icons/circle-dashed';
+  import CircleDot from '@lucide/svelte/icons/circle-dot';
   import Flag from '@lucide/svelte/icons/flag';
+  import ProviderIcon from './ProviderIcon.svelte';
   import DashboardMeter from './DashboardMeter.svelte';
   import { contextCleared } from '$lib/context-usage-data';
   import DashboardApproval from './DashboardApproval.svelte';
@@ -189,6 +194,7 @@
           <div class="cards">
             {#each view.cards as card (card.task.id)}
               {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
+              {@const plan = card.preview}
               <div class="tile card" class:waiting={!!card.request}>
                 {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
                   <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
@@ -196,8 +202,24 @@
                 <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
                   <b class:running={card.live && !card.request}>{card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}</b>
                 </span>
-                <small>{card.agent.name} · {card.task.provider}</small>
-                <span class="detail">{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
+                <small>{card.agent.name} · {card.harness.label}</small>
+                {#if !plan || (card.detail !== plan.focus.title && card.detail !== 'Working' && card.detail !== 'Last activity')}
+                  <span class="detail">{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
+                {/if}
+                {#if plan}
+                  <div class="plan" class:before={!!plan.before} class:after={!!plan.after}>
+                    {#if plan.before}<div>{plan.before.title}</div>{/if}
+                    <div class="focus" class:blocked={plan.focus.status === 'blocked'}>
+                      {#if plan.focus.status === 'completed'}<Check size={15}/>
+                      {:else if plan.focus.status === 'blocked'}<CirclePause size={15}/>
+                      {:else if plan.focus.status === 'in_progress'}<CircleDot size={15}/>
+                      {:else}<CircleDashed size={15}/>{/if}
+                      <span>{plan.focus.title}</span>
+                      <small aria-label={`Plan step ${plan.position} of ${plan.total}, ${plan.closed ? 'closed' : plan.focus.status.replace('_',' ')}`}>{plan.position}/{plan.total}</small>
+                    </div>
+                    {#if plan.after}<div>{plan.after.title}</div>{/if}
+                  </div>
+                {/if}
                 <span class="stats">
                   <span>Total<strong>{elapsed(card.prior == null ? null : card.prior+(card.live ? turn ?? 0 : 0))}</strong></span>
                   <span>{card.live?'This turn':'Last turn'}<strong>{elapsed(turn)}</strong></span>
@@ -216,19 +238,21 @@
               {#each view.rings as group}
                 {@const ring = group.ring}
                 <div class="quota">
-                  <svg viewBox="0 0 64 64" width="54" height="54" aria-hidden="true">
-                    {#each [ring?.active,ring?.weekly] as quota,i}
-                      {#if !i || quota}
-                        <circle cx="32" cy="32" r={27-i*7} fill="none" stroke="var(--edge)" stroke-width="4"/>
-                        {#if quota?.usedPercent != null}
-                          <circle cx="32" cy="32" r={27-i*7} transform="rotate(-90 32 32)" fill="none"
-                            stroke={quota.usedPercent>=85?'var(--warn)':i?'var(--highlight)':'var(--ok)'} stroke-width="4" pathLength="100"
-                            stroke-linecap="round" stroke-dasharray={Math.max(0,Math.min(100,quota.usedPercent))+' 100'}/>
+                  <div class="harness-ring" aria-hidden="true">
+                    <svg viewBox="0 0 64 64" width="54" height="54" aria-hidden="true">
+                      {#each [ring?.active,ring?.weekly] as quota,i}
+                        {#if !i || quota}
+                          <circle cx="32" cy="32" r={27-i*7} fill="none" stroke="var(--edge)" stroke-width="4"/>
+                          {#if quota?.usedPercent != null}
+                            <circle cx="32" cy="32" r={27-i*7} transform="rotate(-90 32 32)" fill="none"
+                              stroke={quota.usedPercent>=85?'var(--warn)':i?'var(--highlight)':'var(--ok)'} stroke-width="4" pathLength="100"
+                              stroke-linecap="round" stroke-dasharray={Math.max(0,Math.min(100,quota.usedPercent))+' 100'}/>
+                          {/if}
                         {/if}
-                      {/if}
-                    {/each}
-                    <text x="32" y="38" text-anchor="middle" fill="currentColor">{group.label[0].toUpperCase()}</text>
-                  </svg>
+                      {/each}
+                    </svg>
+                    <ProviderIcon provider={group.icon} size={21}/>
+                  </div>
                   <div><strong>{group.label} · {group.count}</strong>
                     <small>{ring?.active?.label ?? 'Quota'} {ring?.active?.unlimited?'Unlimited':percent(ring?.active?.usedPercent)}
                       {ring?.weekly?' · Week '+percent(ring.weekly.usedPercent):''}{ring?.status==='stale'?' · Stale':''}</small>
@@ -310,13 +334,23 @@
   .receiver b.running{color:var(--ok)}
   .receiver small{font-size:14px;display:block}
   .detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;margin-bottom:5px}
+  .plan{position:relative;font-size:14px;line-height:20px;margin-block:auto;mask-image:linear-gradient(to bottom,var(--top,#000),#000 var(--start,0px),#000 calc(100% - var(--end,0px)),var(--bottom,#000))}
+  .plan.before{--top:transparent;--start:20px}
+  .plan.after{--bottom:transparent;--end:20px}
+  .plan>div:not(.focus),.focus span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .plan>div:not(.focus){padding-left:21px;opacity:.72}
+  .focus{display:grid;grid-template-columns:15px 1fr auto;align-items:center;gap:6px;font-weight:500}
+  .focus :global(svg){color:var(--highlight)}
+  .focus.blocked :global(svg){color:var(--warn)}
+  .receiver .focus small{font-size:12px;font-variant-numeric:tabular-nums}
   .stats{display:grid;grid-template-columns:1fr 1fr auto;gap:4px;padding-top:8px;margin-top:auto;border-top:1px solid var(--edge);font-size:12px}
   .stats strong{display:block;color:var(--fg);font-size:14px;font-weight:500}
   .stats{align-items:center}
   .receiver .request,.receiver .event,.metric,.quota{margin-top:11px;padding-top:11px;border-top:1px solid var(--edge);border-radius:0;width:100%}
   .event{align-items:baseline;font-size:15px}
   .event time,.event b,.quota svg,.metric strong,.metric span{flex:none}
-  .quota strong{text-transform:capitalize}
+  .harness-ring{display:grid;place-items:center;flex:none}
+  .harness-ring > svg,.harness-ring :global(.provider-icon){grid-area:1/1}
   .quota>small{margin-left:auto}
   .metric svg{flex:1;width:100%;height:34px}
   .metric strong{text-align:right;width:82px}

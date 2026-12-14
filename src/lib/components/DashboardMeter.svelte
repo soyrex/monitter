@@ -47,17 +47,17 @@
     meter?.source ?? 'Recent runs', toggle ? showingCount ? 'Show cost' : 'Show tokens' : ''].filter(Boolean).join(' · '));
 </script>
 
-<button class="meter" disabled={!toggle} title={hint} aria-label={hint} onclick={()=>showTokens=!showTokens}>
+<label class="meter" class:interactive={toggle} title={hint}>
+  <input type="checkbox" aria-label="Show tokens instead of cost" disabled={!toggle} bind:checked={showTokens}/>
   {showingCount?'Tokens':'Cost'}
   <strong>{showingCount ? total == null ? '—' : compact.format(total) : price}</strong>
-</button>
+</label>
 
 <style>
-  .meter { position:relative; z-index:2; justify-self:end; text-align:right; min-width:64px;
-    background:none; color:inherit; border:0; border-radius:6px; padding:0 6px; font:inherit; cursor:pointer }
-  .meter:enabled { background:var(--bg); box-shadow:inset 0 0 0 1px var(--edge) }
-  .meter:disabled { cursor:default; opacity:1 }
-  .meter:enabled:hover,.meter:focus-visible { outline:1px solid var(--highlight) }
+  .meter { position:relative; z-index:2; justify-self:end; text-align:right; min-width:64px; align-content:center }
+  .interactive { cursor:pointer }
+  input { position:absolute; width:1px; height:1px; margin:0; opacity:0 }
+  .meter:has(input:focus-visible) { outline:2px solid var(--highlight); outline-offset:2px }
   strong { display:block; font-size:14px; font-weight:500; color:var(--fg) }
   @media(pointer:coarse){.meter{min-height:44px}}
 </style>

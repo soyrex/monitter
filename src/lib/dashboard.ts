@@ -1,5 +1,28 @@
-import type { Snapshot, Task, UsageOverview } from './types';
+import { deriveProviderKey, getProviderOption, knownProviderFromLaunch } from './agent-permissions';
+import type { Snapshot, Task, UsageOverview, WorkPlan } from './types';
 import { usageRingMap } from './usage-ring-data';
+
+function harnessFor(task: Task, agent: Snapshot['agents'][number]) {
+  const key = task.provider === 'acp'
+    ? knownProviderFromLaunch(task.acp ?? agent.acp)
+      ?? (/\bgemini\b/i.test(task.model) ? 'gemini' : null)
+    : deriveProviderKey(task);
+  if (!key) return { id:'acp', label:'ACP', icon:'acp' } as const;
+  const id = key === 'claude-code' ? 'claude' : key;
+  const icon = id === 'mona' || id === 'omp' ? 'acp' : id;
+  return { id, icon, label:getProviderOption(key).friendlyName } as const;
+}
+
+function planPreview(plan: WorkPlan | undefined) {
+  if (!plan?.items.length) return null;
+  const items = plan.items;
+  let index = items.findIndex(item => item.status === 'in_progress');
+  if (index < 0) index = items.findIndex(item => item.status === 'blocked');
+  if (index < 0) index = items.findIndex(item => item.status === 'pending');
+  if (index < 0) index = items.length - 1;
+  return { before:items[index-1], focus:items[index], after:items[index+1],
+    position:index+1, total:items.length, closed:plan.status === 'closed' };
+}
 
 export function elapsed(ms: number | null) {
   if (ms === null) return '—';
@@ -24,11 +47,14 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
   function step(id: string, title: string, at: number) {
     if (title && at > (steps.get(id)?.at ?? 0)) steps.set(id, {at, title});
   }
+  const plans = new Map<string, WorkPlan>();
   for (const plan of snapshot.workPlans ?? []) {
     const task = byId.get(plan.taskId);
     if (!task) continue;
+    const previous = plans.get(task.id);
+    if (plan.items.length && (!previous || (previous.status === plan.status
+      ? plan.updatedAt > previous.updatedAt : plan.status === 'active'))) plans.set(task.id,plan);
     for (const item of plan.items) {
-      if (plan.status === 'active' && item.status === 'in_progress') step(task.id, item.title, item.updatedAt);
       if (item.status === 'completed' || item.status === 'blocked')
         milestones.push({task, title:item.title, at:item.updatedAt, failed:item.status === 'blocked'});
     }
@@ -60,28 +86,32 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
     const detail = request ? (request.input ? 'Waiting for input' : 'Waiting for approval')
       : live ? current && current.at >= (start ?? 0) ? current.title : 'Working'
       : task.status === 'error' ? 'Turn failed' : task.status === 'interrupted' ? 'Turn interrupted' : 'Last activity';
-    return {task, agent:agents.get(task.agentId)!, live, request, detail, start,
+    const agent = agents.get(task.agentId)!;
+    const plan = plans.get(task.id);
+    const preview = planPreview(live && plan?.status === 'closed' ? undefined : plan);
+    return {task, agent, preview, harness:harnessFor(task,agent), live, request, detail, start,
       prior: finished.length || start != null ? prior : null,
       last:latest ? duration(latest) : null,
       tokens:history.length && history.every(r => r.tokens.total != null) ? history.reduce((n,r) => n + r.tokens.total!,0) : null,
       cost:history.length && history.every(r => r.costUsd != null) ? history.reduce((n,r) => n + r.costUsd!,0) : null};
   });
-  const groups = new Map<string, {label:string; count:number; key:string; home?:string|null}>();
+  const groups = new Map<string, ReturnType<typeof harnessFor> & {count:number; host:string; home?:string|null}>();
   for (const task of active) {
-    const home = task.provider === 'codex' ? task.codexHome ?? agents.get(task.agentId)?.codexHome : null;
-    const key = JSON.stringify([task.hostId,task.provider,home]);
+    const agent = agents.get(task.agentId)!;
+    const harness = harnessFor(task,agent);
+    const home = harness.id === 'codex' ? task.codexHome ?? agent.codexHome : null;
+    const key = JSON.stringify([task.hostId,harness.id,home]);
     const old = groups.get(key);
     if (old) old.count++;
-    else groups.set(key,{label:task.provider,count:1,key,home});
+    else groups.set(key,{...harness,count:1,host:task.hostId,home});
   }
   const rings = Array.from(groups.values(), g => {
-    const [host] = JSON.parse(g.key);
     const filtered = usage && {...usage, subscriptions:usage.subscriptions.filter(s =>
-      s.hostId === host && (!g.home || s.codexHome === g.home))};
+      s.hostId === g.host && (!g.home || s.codexHome === g.home))};
     const map = usageRingMap(filtered);
-    const id = g.label === 'opencode' ? 'opencode-go' : g.label;
+    const id = g.id === 'opencode' ? 'opencode-go' : g.id;
     const ring = Object.hasOwn(map,id) ? map[id as keyof typeof map] : undefined;
-    return {label:g.label,count:g.count,ring:ring?.accounts && ring.accounts.length > 1 ? undefined : ring};
+    return {label:id === 'opencode-go' ? 'OpenCode Go' : g.label,icon:g.icon,count:g.count,ring:ring?.accounts && ring.accounts.length > 1 ? undefined : ring};
   });
   return {cards, requests, byId, rings, active:active.length, waiting:waiting.size,
     milestones:milestones.sort((a,b) => b.at-a.at).slice(0,5)};

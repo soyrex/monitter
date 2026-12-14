@@ -169,8 +169,13 @@ export function deriveProviderKey(agent: Pick<Agent, 'provider' | 'acp'>): Provi
  * never shows an unknown state.
  */
 export function detectProviderFromLaunch(launch: AcpLaunch | null | undefined): ProviderKey {
+  return knownProviderFromLaunch(launch) ?? 'opencode';
+}
+
+/** Usage must not attribute an unknown ACP command to OpenCode. */
+export function knownProviderFromLaunch(launch: AcpLaunch | null | undefined): ProviderKey | null {
   const command = (launch?.command ?? '').toLowerCase();
-  if (!command) return 'opencode';
+  if (!command) return null;
   if (/(?:^|[/\\])omp(?:\.exe)?$/.test(command)) return 'omp';
   if (/(?:^|[\W_])mona-acp(?:$|[\W_])/.test(command)) return 'mona';
   if (/(?:^|[\W_])(?:mcode|minimax)(?:$|[\W_])/.test(command)) return 'minimax';
@@ -180,7 +185,7 @@ export function detectProviderFromLaunch(launch: AcpLaunch | null | undefined): 
   if (/(?:^|[\W_])codex(?:$|[\W_])/.test(command)) return 'codex';
   if (/(?:^|[\W_])opencode(?:$|[\W_])/.test(command)) return 'opencode';
   if (/(?:^|[\W_])hermes(?:$|[\W_])/.test(command)) return 'hermes';
-  return 'opencode';
+  return null;
 }
 
 export interface PermissionCapability {

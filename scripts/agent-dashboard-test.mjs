@@ -14,10 +14,15 @@ const snapshot = {
   events:[{id:'e',taskId:'t',kind:'agent_progress',title:'Checking zoom controls',createdAt:now}],
   messages:[],channels:[],projects:[],collaborations:[],queuedMessages:[],
   approvalRequests:[{id:'req',taskId:'t2',status:'pending',summary:'Secret instruction',createdAt:now-6000,provider:'codex',risk:'high',tool:'shell',detail:JSON.stringify({command:'x'.repeat(800)})}],
-  workPlans:[{taskId:'t',status:'active',items:[{title:'Verified fixed header',status:'completed',updatedAt:now}]}]
+  workPlans:[{taskId:'t',status:'active',updatedAt:now,items:[
+    {title:'Verified fixed header',status:'completed',updatedAt:now},
+    {title:'Check browser resizing',status:'in_progress',updatedAt:now-1},
+    {title:'Run layout tests',status:'pending',updatedAt:now},
+    {title:'Publish changes',status:'pending',updatedAt:now}]}]
 };
 const usage = {subscriptions:[{provider:'codex',hostId:'local',source:'test',state:'available',windows:[{key:'primary',label:'5h',usedPercent:42},{key:'weekly',label:'Week',usedPercent:22}]}],
   recentRuns:[{taskId:'t',startedAt:now-60000,final:false,tokens:{total:500},costUsd:1},{taskId:'t',startedAt:now-180000,finishedAt:now-120000,final:true,tokens:{total:1000},costUsd:0.25}]};
+usage.subscriptions.push({provider:'gemini',hostId:'local',source:'gemini-cli',state:'available',windows:[{key:'primary',label:'Daily',usedPercent:36}]});
 const out='artifacts/gpui/dashboard';
 await mkdir(out,{recursive:true});
 const browser = await chromium.launch();
@@ -83,9 +88,13 @@ try {
   const meter=view.locator('.card:not(.waiting) .meter');
   await expect(meter).toContainText('$2.75');
   await expect(view.locator('.waiting .meter')).toContainText('4.5K');
+  await expect(view.locator('button.meter')).toHaveCount(0);
+  await meter.hover();
+  await expect(meter).toHaveCSS('background-color','rgba(0, 0, 0, 0)');
+  await expect(meter).toHaveCSS('box-shadow','none');
   await meter.click();
   await expect(meter).toContainText('3.2K');
-  await meter.click();
+  await meter.getByRole('checkbox').press('Space');
   await expect(meter).toContainText('$2.75');
   await expect(view.locator('header')).not.toContainText('Workspace');
   await expect(view).toContainText('42%');
@@ -94,6 +103,13 @@ try {
   await expect(view.locator('.frame')).toHaveCSS('background-color','rgb(28, 28, 30)');
   await expect(view.locator('.card .sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
   await expect(view.locator('.waiting .sparkle-field')).toHaveCount(0);
+  const plan=view.locator('.card .plan');
+  await expect(plan).toHaveCount(1);
+  await expect(plan.locator('.focus')).toContainText('Check browser resizing');
+  await expect(plan.locator('small')).toHaveText('2/4');
+  await expect(plan).toContainText('Run layout tests');
+  await expect(plan).not.toContainText('Publish changes');
+  await expect(plan).toHaveCSS('mask-image',/linear-gradient/);
   const stack = await view.locator('.cards').boundingBox();
   const tile = await view.locator('.card').first().boundingBox();
   assert(Math.abs(stack.y+stack.height-tile.y-tile.height)<2);
@@ -166,11 +182,24 @@ try {
   snapshot.settings.activityAnimation='grid';
   snapshot.approvalRequests=[];
   snapshot.events[0].title='Zoom checks passed';
+  snapshot.workPlans[0].items[1].status='completed';
+  snapshot.workPlans[0].items[2].status='in_progress';
+  snapshot.agents.push({...agent,id:'g',provider:'acp',acp:{command:'/usr/bin/agy',args:['acp']}});
+  snapshot.tasks.push({...task,id:'g1',agentId:'g',provider:'acp',title:'Gemini check'},
+    {...task,id:'m1',agentId:'g',provider:'acp',acp:{command:'mcode',args:[]},title:'MiniMax check'});
   revision='2';
   await expect(view.locator('.request')).toHaveCount(0);
   await expect(dialog).toHaveCount(0);
   await expect(view).toContainText('Zoom checks passed');
-  await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(2);
+  await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(4);
+  await expect(plan.locator('small')).toHaveText('3/4');
+  await expect(plan.locator('.focus')).toContainText('Run layout tests');
+  const gemini=view.locator('.quota').filter({hasText:'Gemini · 1'});
+  await expect(gemini).toContainText('36%');
+  await expect(gemini.locator('.provider-icon svg title')).toHaveText('Gemini');
+  await expect(view.locator('.quota strong')).toHaveText(['Codex · 2','Gemini · 1','MiniMax · 1']);
+  await expect(view.locator('.quota .provider-icon')).toHaveCount(3);
+  await expect(view.locator('.card').filter({hasText:'Gemini check'})).toContainText('Atlas · Gemini');
   fail=true;
   await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
   await expect(view.locator('.open-card').first()).toBeDisabled();
