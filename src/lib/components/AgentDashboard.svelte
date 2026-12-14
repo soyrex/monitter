@@ -3,6 +3,8 @@
   import Activity from '@lucide/svelte/icons/activity';
   import ChartPie from '@lucide/svelte/icons/chart-pie';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
+  import { SvelteSet } from 'svelte/reactivity';
+  import ListChecks from '@lucide/svelte/icons/list-checks';
   import Check from '@lucide/svelte/icons/check';
   import CirclePause from '@lucide/svelte/icons/circle-pause';
   import CircleDashed from '@lucide/svelte/icons/circle-dashed';
@@ -25,6 +27,11 @@
     workspace?: { snapshot: Snapshot; usage: UsageOverview | null; connected: boolean; resolve: (request: ApprovalRequest, action: () => Promise<Snapshot>) => Promise<void> };
     onopen: (task: Task) => void; onclose: () => void;
   } = $props();
+
+  const flippedPlans = new SvelteSet<string>();
+  function togglePlan(key: string) {
+    if (!flippedPlans.delete(key)) flippedPlans.add(key);
+  }
 
   const bridge = getBridge();
   let windowWidth = $state(0);
@@ -195,42 +202,53 @@
             {#each view.cards as card (card.task.id)}
               {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
               {@const plan = card.preview}
-              <div class="tile card" class:waiting={!!card.request}>
-                {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
-                  <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
-                {/if}
-                <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
-                  <b class:running={card.live && !card.request}>{card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}</b>
-                </span>
-                <small>{card.agent.name} · {card.harness.label}</small>
-                {#if !plan || (card.detail !== plan.focus.title && card.detail !== 'Working' && card.detail !== 'Last activity')}
-                  <span class="detail">{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
-                {/if}
+              {@const key = JSON.stringify([card.task.id,plan?.id])}
+              {@const flipped = !!plan && flippedPlans.has(key)}
+              <div class="flip" class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
+                <div class="tile card" inert={flipped} class:waiting={!!card.request}>
+                  {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
+                    <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
+                  {/if}
+                  <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
+                    <b class:running={card.live && !card.request}>{card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}</b>
+                  </span>
+                  <small>{card.agent.name} · {card.harness.label}</small>
+                  <span class="detail" title={card.detail}>{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
+                  <span class="stats">
+                    <span>Total<strong>{elapsed(card.prior == null ? null : card.prior+(card.live ? turn ?? 0 : 0))}</strong></span>
+                    <span>{card.live?'This turn':'Last turn'}<strong>{elapsed(turn)}</strong></span>
+                    {#key JSON.stringify([card.task.nativeSessionId,clears.get(card.task.id)])}
+                      <DashboardMeter task={card.task} {online} tokens={card.tokens} cost={card.cost} clearedAt={clears.get(card.task.id) ?? null}/>
+                    {/key}
+                  </span>
+                </div>
                 {#if plan}
-                  <div class="plan" class:before={!!plan.before} class:after={!!plan.after}>
-                    {#if plan.before}<div>{plan.before.title}</div>{/if}
-                    <div class="focus" class:blocked={plan.focus.status === 'blocked'}>
-                      {#if plan.focus.status === 'completed'}<Check size={15}/>
-                      {:else if plan.focus.status === 'blocked'}<CirclePause size={15}/>
-                      {:else if plan.focus.status === 'in_progress'}<CircleDot size={15}/>
-                      {:else}<CircleDashed size={15}/>{/if}
-                      <span>{plan.focus.title}</span>
-                      <small aria-label={`Plan step ${plan.position} of ${plan.total}, ${plan.closed ? 'closed' : plan.focus.status.replace('_',' ')}`}>{plan.position}/{plan.total}</small>
+                  {@const action = flipped ? 'Show status' : 'Show work plan'}
+                  <button class="flip-toggle" title={action} aria-label={action+' for '+(card.task.title || 'Untitled chat')}
+                    onclick={()=>togglePlan(key)}>
+                    {#if flipped}<Activity size={17}/>{:else}<ListChecks size={18}/>{/if}
+                  </button>
+                  <div class="tile back" inert={!flipped} class:waiting={!!card.request}>
+                    <strong>{card.task.title || 'Untitled chat'}</strong>
+                    <div class="plan" class:before={!!plan.before} class:after={!!plan.after}>
+                      {#if plan.before}<div>{plan.before.title}</div>{/if}
+                      <div class="focus" class:blocked={plan.focus.status === 'blocked'}>
+                        {#if plan.focus.status === 'completed'}<Check size={15}/>
+                        {:else if plan.focus.status === 'blocked'}<CirclePause size={15}/>
+                        {:else if plan.focus.status === 'in_progress'}<CircleDot size={15}/>
+                        {:else}<CircleDashed size={15}/>{/if}
+                        <span>{plan.focus.title}</span>
+                        <small aria-label={`Plan step ${plan.position} of ${plan.total}, ${plan.closed ? 'closed' : plan.focus.status.replace('_',' ')}`}>{plan.position}/{plan.total}</small>
+                      </div>
+                      {#if plan.after}<div>{plan.after.title}</div>{/if}
                     </div>
-                    {#if plan.after}<div>{plan.after.title}</div>{/if}
+                    <small>{plan.closed ? 'Closed' : 'Work plan'} · {plan.completed} of {plan.total} complete</small>
+                    <div class="track"><div style:width={plan.completed/plan.total*100+'%'}></div></div>
                   </div>
                 {/if}
-                <span class="stats">
-                  <span>Total<strong>{elapsed(card.prior == null ? null : card.prior+(card.live ? turn ?? 0 : 0))}</strong></span>
-                  <span>{card.live?'This turn':'Last turn'}<strong>{elapsed(turn)}</strong></span>
-                  {#key JSON.stringify([card.task.nativeSessionId,clears.get(card.task.id)])}
-                    <DashboardMeter task={card.task} {online} tokens={card.tokens} cost={card.cost} clearedAt={clears.get(card.task.id) ?? null}/>
-                  {/key}
-                </span>
               </div>
             {:else}<small>No recent agents</small>{/each}
           </div>
-          <small>Times use the latest 50 runs. Usage is per session when available. Tap cost to see tokens. Turn time includes waiting. A dash means unavailable.</small>
         </div>
         <div class="stack">
           {#if view.rings.length}
@@ -327,7 +345,21 @@
     .detail{margin-block:auto}
     .card .stats{margin-top:0}
   }
-  .card:last-child:nth-child(odd){grid-column:1/-1}
+  .flip{display:grid;position:relative;perspective:1000px;grid-template-columns:minmax(0,1fr)}
+  .flip>.tile{grid-area:1/1;backface-visibility:hidden}
+  .flip:last-child:nth-child(odd){grid-column:1/-1}
+  .has-plan .title,.back>strong{padding-right:34px}
+  .has-plan .title b{margin-left:auto}
+  .receiver .flip-toggle{position:absolute;top:5px;right:4px;width:44px;height:44px;display:grid;place-items:center;z-index:3;color:var(--fg)}
+  .back{display:flex;flex-direction:column;gap:6px;transform:rotateY(-180deg)}
+  .back .focus span{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .track{height:4px;border-radius:4px;overflow:hidden;background:var(--edge)}
+  .track>div{height:100%;background:var(--ok)}
+  .flipped .card{transform:rotateY(180deg)}
+  .flipped .back{transform:rotateY(0deg)}
+  @media(prefers-reduced-motion:no-preference){
+    .has-plan.animated>.tile{transition:transform 360ms ease-in-out}
+  }
   .heading,.title,.request{justify-content:space-between}
   .title b,.request b{font-size:13px;flex:none;text-transform:capitalize}
   .title b{color:var(--dim)}.waiting .title b{color:var(--warn)}

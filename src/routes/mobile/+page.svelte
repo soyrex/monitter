@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pairingRoute, rememberPairing } from '$lib/pairing-cookie';
   import { onMount, tick } from 'svelte';
   import WorkspaceLoadingScreen from '$lib/components/WorkspaceLoadingScreen.svelte';
   import Menu from "@lucide/svelte/icons/menu";
@@ -172,9 +173,9 @@
       if(!active())return;
       const saved=await queuePairingWrite(persistenceEpoch,async()=>{if(active())await saveMobilePairing({...record,savedAt:Date.now()});});
       if(!saved||!active())return;
-      try { localStorage.setItem('monitter-owner-pairing', '1'); } catch { /* URL still selects the approved relay gate. */ }
+      rememberPairing('owner');
       handingOff=true;
-      window.location.replace('/?monitter-owner-relay=1');
+      window.location.replace(pairingRoute('/?monitter-owner-relay=1'));
     }catch(reason){if(ownerAttempt===ownerRequestEpoch&&current===session&&generation===connectionGeneration&&persistenceEpoch===pairingEpoch)error=`Full workspace access was not approved: ${String(reason)}`;}
     finally{clearTimeout(approvalTimer);if(ownerAttempt===ownerRequestEpoch&&current===session&&generation===connectionGeneration&&persistenceEpoch===pairingEpoch){ownerRequestPending=false;ownerApprovalWaiting=false;}}
   }
@@ -190,7 +191,7 @@
     try{const invitation=scannedInvitation??await redeemPairingCode(deviceKey);const record:MobilePairingRecord={version:1,invitation,identity:await getOrCreateMobileIdentity(),savedAt:Date.now()};if(current!==connectionGeneration)return;await openPairing(record,true);}catch(e){if(current===connectionGeneration){error=String(e);status='error';}}finally{preparingPairing=false;}
   }
   async function retryPairing(){error='';if(session){await session.reconnectNow();}else{const saved=await loadMobilePairing();if(saved)await openPairing(saved,false);}}
-  function disconnect(){const persistenceEpoch=++pairingEpoch;connectionGeneration++;connecting=false;everConnected=false;unsubscribe?.();session?.close();session=null;resetConnectionState();status='disconnected';connectionError='';remembered=false;deviceKey='';verificationCode='';menu='workspace';queuePairingWrite(persistenceEpoch,clearMobilePairing);}
+  function disconnect(){rememberPairing(null);const persistenceEpoch=++pairingEpoch;connectionGeneration++;connecting=false;everConnected=false;unsubscribe?.();session?.close();session=null;resetConnectionState();status='disconnected';connectionError='';remembered=false;deviceKey='';verificationCode='';menu='workspace';queuePairingWrite(persistenceEpoch,clearMobilePairing);}
   async function send(){
     if(!session||!selected||!text.trim()||sendOps[selected]||task?.archived)return;
     if(status!=='connected'){error=reconnectMessage;return;}

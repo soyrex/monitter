@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pairingRoute, rememberPairing } from '$lib/pairing-cookie';
   import WorkspaceLoadingScreen from './WorkspaceLoadingScreen.svelte';
   import { onMount, type Snippet } from 'svelte';
   import { loadMobilePairing } from '$lib/controller/pairing-store';
@@ -111,6 +112,7 @@
         status = 'Opening your workspace…';
         setOwnerRelayInvoker((command, args) => current.invokeOwner(command, args));
         awaitingApproval = false;
+        rememberPairing('owner');
         ready = true;
         everReady = true;
         reconnecting = false;
@@ -127,7 +129,7 @@
       try {
         const saved = await loadMobilePairing();
         if (closed) return;
-        if (!saved) { window.location.replace('/mobile?owner=1'); return; }
+        if (!saved) { rememberPairing(null); window.location.replace(pairingRoute('/mobile?owner=1')); return; }
         const current = await createResumableMobileSession({ invitation: saved.invitation, identity: saved.identity });
         if (closed) { current.close(); return; }
         session = current;
@@ -196,7 +198,7 @@
     </div>
   {/if}
 {:else}
-  <WorkspaceLoadingScreen {error} message={awaitingApproval ? status : ''} onretry={error ? () => window.location.assign('/mobile?owner=1') : undefined} />
+  <WorkspaceLoadingScreen {error} message={awaitingApproval ? status : ''} onretry={error ? () => window.location.assign(pairingRoute('/mobile?owner=1')) : undefined} />
 {/if}
 
 <style>

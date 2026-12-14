@@ -11,8 +11,9 @@ const snapshot = {
   hosts:[{id:'local',kind:'local',name:'Desktop'}], agents:[agent,{...agent,id:'hidden',internal:true}],
   tasks:[task,{...task,id:'t2',title:'Mobile layout'}, {...task,id:'t3',archived:true,title:'Archived'}, {...task,id:'secret',title:'Private',agentId:'hidden'}],
   settings:{theme:'dark',interfaceScale:100,accent:'#ff9f0a',sidebarView:'standard',busyMessageMode:'queue'},
-  events:[{id:'e',taskId:'t',kind:'agent_progress',title:'Checking zoom controls',createdAt:now}],
-  messages:[],channels:[],projects:[],collaborations:[],queuedMessages:[],
+  events:[{id:'e',taskId:'t',kind:'agent_progress',title:'Checking zoom controls',createdAt:now-61000},
+    {id:'old',taskId:'t2',kind:'agent_progress',title:'Previous turn',createdAt:now-90000}],
+  messages:['t','t2'].map(taskId=>({taskId,role:'user',createdAt:now-65000})),channels:[],projects:[],collaborations:[],queuedMessages:[],
   approvalRequests:[{id:'req',taskId:'t2',status:'pending',summary:'Secret instruction',createdAt:now-6000,provider:'codex',risk:'high',tool:'shell',detail:JSON.stringify({command:'x'.repeat(800)})}],
   workPlans:[{taskId:'t',status:'active',updatedAt:now,items:[
     {title:'Verified fixed header',status:'completed',updatedAt:now},
@@ -75,9 +76,15 @@ try {
   await expect(page.locator('.receiver')).toHaveCount(0);
   await page.getByLabel('LAN access code',{exact:true}).fill('123456');
   await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await expect(page.locator('.receiver')).toBeVisible();
+  const cookie=(await page.context().cookies()).find(c=>c.name==='monitter-pairing-19436');
+  assert(cookie?.value==='lan' && cookie.sameSite==='Strict' && cookie.expires>now/1000);
+  await page.evaluate(()=>sessionStorage.clear());
+  await page.reload();
   const view=page.locator('.receiver');
   await expect(view.locator('.card')).toHaveCount(2);
   await expect(view.locator('h1')).toHaveText('Agents');
+  await expect(view).not.toContainText('Times use the latest 50 runs');
   await expect(view.locator('h1 img')).toHaveCSS('width','20px');
   const dot=view.locator('header .sync');
   await expect(dot).toHaveText('');
@@ -103,13 +110,26 @@ try {
   await expect(view.locator('.frame')).toHaveCSS('background-color','rgb(28, 28, 30)');
   await expect(view.locator('.card .sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
   await expect(view.locator('.waiting .sparkle-field')).toHaveCount(0);
-  const plan=view.locator('.card .plan');
+  const plan=view.locator('.back .plan');
+  const flip=view.locator('.flip-toggle');
+  await expect(flip).toHaveCount(1);
+  await expect(flip).toHaveAccessibleName('Show work plan for Browser toolbar');
+  await expect(view.locator('.back')).toHaveAttribute('inert','');
+  await flip.click();
+  await expect(flip).toHaveAccessibleName('Show status for Browser toolbar');
+  await expect(view.locator('.back')).toHaveCSS('transform','matrix(1, 0, 0, 1, 0, 0)');
+  await expect(view.locator('.back')).toContainText('1 of 4 complete');
+  await expect(view.locator('.card:not(.waiting)')).toHaveAttribute('inert','');
   await expect(plan).toHaveCount(1);
   await expect(plan.locator('.focus')).toContainText('Check browser resizing');
   await expect(plan.locator('small')).toHaveText('2/4');
   await expect(plan).toContainText('Run layout tests');
   await expect(plan).not.toContainText('Publish changes');
   await expect(plan).toHaveCSS('mask-image',/linear-gradient/);
+  await page.screenshot({path:out+'/plan.png'});
+  await flip.press('Enter');
+  await expect(view.locator('.card:not(.waiting)')).toHaveCSS('transform','none');
+  await expect(view.locator('.card .detail').last()).toContainText('Checking zoom controls');
   const stack = await view.locator('.cards').boundingBox();
   const tile = await view.locator('.card').first().boundingBox();
   assert(Math.abs(stack.y+stack.height-tile.y-tile.height)<2);
@@ -190,8 +210,13 @@ try {
   revision='2';
   await expect(view.locator('.request')).toHaveCount(0);
   await expect(dialog).toHaveCount(0);
-  await expect(view).toContainText('Zoom checks passed');
+  await expect(view.locator('.card .detail')).toContainText(['Zoom checks passed','Working…']);
+  await expect(view).not.toContainText('Previous turn');
   await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(4);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await flip.click();
+  await expect(view.locator('.back')).toHaveCSS('transition-duration','0s');
+  await expect(view.locator('.back')).toContainText('2 of 4 complete');
   await expect(plan.locator('small')).toHaveText('3/4');
   await expect(plan.locator('.focus')).toContainText('Run layout tests');
   const gemini=view.locator('.quota').filter({hasText:'Gemini · 1'});
@@ -210,6 +235,13 @@ try {
   expired=true;
   await expect(view).toHaveCount(0,{timeout:6000});
   await expect(page.getByLabel('LAN access code',{exact:true})).toBeVisible();
+  assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
+  // The marker alone grants no access. Missing device keys require pairing.
+  await page.context().addCookies([{url:page.url(),name:'monitter-pairing-19436',value:'owner'}]);
+  await page.route('**/mobile?**',route=>route.fulfill({contentType:'text/html',body:'Pair'}));
+  await page.reload({waitUntil:'commit'});
+  await page.waitForURL('**/mobile?owner=1&dashboard=1',{timeout:6000});
+  assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
   assert.deepEqual(failures,[]);
   console.log('Dashboard gate, modal approvals and input, revisions, metrics, usage, exclusions, phone widths, disconnect and revocation passed.');
 } finally { await browser.close(); }

@@ -1,3 +1,4 @@
+import { pairingMode, rememberPairing } from './pairing-cookie';
 import { createLanAccessStore } from './lan-access-storage';
 import { invokeCommand } from './command-invoke';
 import { createCommandGuard } from './command-protocol';
@@ -19,6 +20,7 @@ export const isOwnerRelayBrowser = () => {
   // HTTP LAN origins cannot use the Web Crypto handshake; retain their LAN gate.
   if (!window.isSecureContext || !window.crypto?.subtle) return false;
   if (new URLSearchParams(window.location.search).get('monitter-owner-relay') === '1') return true;
+  if (pairingMode() === 'owner') return true;
   try { return localStorage.getItem('monitter-owner-pairing') === '1'; }
   catch { return false; }
 };
@@ -80,7 +82,10 @@ async function lanRequest<T>(command: string, args: Record<string, unknown>): Pr
     body: JSON.stringify({ command, args }),
   });
   if (response.status === 401) {
-    if (accessStore.clearAccessKey(requestKey)) window.dispatchEvent(new Event('monitter-lan-unauthorized'));
+    if (accessStore.clearAccessKey(requestKey)) {
+      if (pairingMode() === 'lan') rememberPairing(null);
+      window.dispatchEvent(new Event('monitter-lan-unauthorized'));
+    }
     throw new Error('Incorrect or expired access code. Check Monitter Settings → LAN access.');
   }
   const data = await response.json();

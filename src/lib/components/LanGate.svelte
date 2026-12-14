@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { pairingRoute, rememberPairing, pairingMode } from '$lib/pairing-cookie';
   import { onMount, type Snippet } from 'svelte';
   import { accessKey, isLanBrowser, lanInvoke, setAccessKey, rememberAccessKey, lanAccessCodeRequired } from '$lib/lan';
   let { children }: { children: Snippet } = $props();
@@ -12,7 +13,7 @@
     // Keep the one-time PIN out of URLs, browser history and persistent storage.
     try {
       sessionStorage.setItem('monitter-pairing-pin', pairingPin.replace(/[\s-]/g, ''));
-      window.location.assign('/mobile?owner=1');
+      window.location.assign(pairingRoute('/mobile?owner=1'));
     } catch { error = 'Could not carry the PIN to pairing. Open /mobile?owner=1 and enter it there.'; }
   }
   async function useLegacyAccess() {
@@ -28,6 +29,7 @@
       setAccessKey(connectingKey);
       await lanInvoke('get_command_capabilities');
       rememberAccessKey(connectingKey);
+      rememberPairing('lan');
       ready = true;
     }
     catch (reason) { error = String(reason instanceof Error ? reason.message : reason); }
@@ -44,7 +46,7 @@
     // GPUI opens its own authenticated listener, which uses a LAN code.
     const localDashboard = location.origin === 'http://127.0.0.1:19436' &&
       new URLSearchParams(location.search).get('dashboard') === '1';
-    if (pairingAvailable && !localDashboard) {
+    if (pairingAvailable && !localDashboard && !(key && pairingMode() === 'lan')) {
       checking = false;
       return () => { mounted = false; window.removeEventListener('monitter-lan-unauthorized', expired); };
     }

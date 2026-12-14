@@ -20,7 +20,8 @@ function planPreview(plan: WorkPlan | undefined) {
   if (index < 0) index = items.findIndex(item => item.status === 'blocked');
   if (index < 0) index = items.findIndex(item => item.status === 'pending');
   if (index < 0) index = items.length - 1;
-  return { before:items[index-1], focus:items[index], after:items[index+1],
+  return { id:plan.id, completed:items.filter(item => item.status === 'completed').length,
+    before:items[index-1], focus:items[index], after:items[index+1],
     position:index+1, total:items.length, closed:plan.status === 'closed' };
 }
 
@@ -45,7 +46,7 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
   const milestones: {task: Task; title: string; at: number; failed: boolean}[] = [];
   const steps = new Map<string, {at: number; title: string}>();
   function step(id: string, title: string, at: number) {
-    if (title && at > (steps.get(id)?.at ?? 0)) steps.set(id, {at, title});
+    if (title && at >= (steps.get(id)?.at ?? 0)) steps.set(id, {at, title});
   }
   const plans = new Map<string, WorkPlan>();
   for (const plan of snapshot.workPlans ?? []) {
@@ -62,9 +63,13 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
   for (const e of snapshot.events) {
     if (e.kind === 'agent_progress') step(e.taskId, e.title, e.createdAt);
   }
+  const statusSince = new Map<string, number>();
   const lastUser = new Map<string, number>();
   for (const m of snapshot.messages) {
-    if (m.role === 'user' && !m.senderAgentId && m.createdAt > (lastUser.get(m.taskId) ?? 0))
+    // Match the desktop working bubble independently of usage reporting times.
+    if (m.role !== 'user') continue;
+    statusSince.set(m.taskId, Math.max(statusSince.get(m.taskId) ?? 0, m.createdAt));
+    if (!m.senderAgentId && m.createdAt > (lastUser.get(m.taskId) ?? 0))
       lastUser.set(m.taskId, m.createdAt);
   }
   for (const t of tasks) {
@@ -84,7 +89,7 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
     const prior = finished.reduce((sum,r) => sum + (duration(r) ?? 0),0);
     const current = steps.get(task.id);
     const detail = request ? (request.input ? 'Waiting for input' : 'Waiting for approval')
-      : live ? current && current.at >= (start ?? 0) ? current.title : 'Working'
+      : live ? current && current.at >= (statusSince.get(task.id) ?? 0) ? current.title : 'Working…'
       : task.status === 'error' ? 'Turn failed' : task.status === 'interrupted' ? 'Turn interrupted' : 'Last activity';
     const agent = agents.get(task.agentId)!;
     const plan = plans.get(task.id);
