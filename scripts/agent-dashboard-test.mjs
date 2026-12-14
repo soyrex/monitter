@@ -1,0 +1,150 @@
+// Run against the production web build. All requests are intercepted in-process.
+import { chromium, expect } from '@playwright/test';
+import { readFile, mkdir } from 'node:fs/promises';
+import { resolve, extname } from 'node:path';
+import assert from 'node:assert/strict';
+
+const now = Date.now();
+const agent = {id:'a',name:'Atlas',provider:'codex',hostId:'local',color:'#457fee',cwd:'/tmp',skills:[],expertise:[],responsibilities:[],instructions:'',description:''};
+const task = {id:'t',title:'Browser toolbar',provider:'codex',agentId:'a',hostId:'local',status:'running',createdAt:now-120000,updatedAt:now,archived:false,cwd:'/tmp',model:'',sandbox:'read-only',channelId:null,projectId:null,parentTaskId:null};
+const snapshot = {
+  hosts:[{id:'local',kind:'local',name:'Desktop'}], agents:[agent,{...agent,id:'hidden',internal:true}],
+  tasks:[task,{...task,id:'t2',title:'Mobile layout'}, {...task,id:'t3',archived:true,title:'Archived'}, {...task,id:'secret',title:'Private',agentId:'hidden'}],
+  settings:{theme:'dark',interfaceScale:100,accent:'#ff9f0a',sidebarView:'standard',busyMessageMode:'queue'},
+  events:[{id:'e',taskId:'t',kind:'agent_progress',title:'Checking zoom controls',createdAt:now}],
+  messages:[],channels:[],projects:[],collaborations:[],queuedMessages:[],
+  approvalRequests:[{id:'req',taskId:'t2',status:'pending',summary:'Secret instruction',createdAt:now-6000,provider:'codex',risk:'high',tool:'shell',detail:JSON.stringify({command:'x'.repeat(800)})}],
+  workPlans:[{taskId:'t',status:'active',items:[{title:'Verified fixed header',status:'completed',updatedAt:now}]}]
+};
+const usage = {subscriptions:[{provider:'codex',hostId:'local',source:'test',state:'available',windows:[{key:'primary',label:'5h',usedPercent:42},{key:'weekly',label:'Week',usedPercent:22}]}],
+  recentRuns:[{taskId:'t',startedAt:now-60000,final:false,tokens:{total:500},costUsd:1},{taskId:'t',startedAt:now-180000,finishedAt:now-120000,final:true,tokens:{total:1000},costUsd:0.25}]};
+const out='artifacts/gpui/dashboard';
+await mkdir(out,{recursive:true});
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({viewport:{width:1440,height:1000}});
+  const failures = [];
+  page.on('pageerror', e => {console.error(e.message); failures.push(e.message)});
+  let revision='1', sample=0, unchanged=0, fail=false, expired=false;
+  const calls=[], decisions=[];
+  const request=snapshot.approvalRequests[0];
+  await page.route('**/*',async route=>{
+    const url=new URL(route.request().url());
+    if(url.origin!=='http://127.0.0.1:19436') return route.abort();
+    if(url.pathname==='/desktop-appearance.json') return route.fulfill({json:{dark:true,scale:100,motion:true,palette:{
+      paper:'#1c1c1e',sidebar:'#161618',panel:'#2c2c2e',soft:'#3a3a3c',line:'#565658',code:'#0e0e10',ink:'#f5f5f7',muted:'#98989d',accent:'#ff9f0a'
+    }}});
+    if(url.pathname==='/api/access') return route.fulfill({json:{required:true}});
+    if(url.pathname==='/api/invoke'){
+      if(expired || route.request().headers().authorization!=='Bearer 123456') return route.fulfill({status:401,json:{}});
+      const {command,args}=route.request().postDataJSON();
+      calls.push(command);
+      let result;
+      if(command==='get_command_capabilities') result={protocolVersion:1,commands:['invoke_ui_mutation','get_ui_delta','get_process_metrics','get_usage_overview']};
+      else if(command==='invoke_ui_mutation'){
+        decisions.push(args);
+        snapshot.approvalRequests=[];
+        revision+='a';
+        result=null;
+      }else if(command==='get_ui_delta'){
+        if(fail)return route.fulfill({status:503,json:{ok:false}});
+        if(args.revision===revision)unchanged++;
+        result={revision,snapshot:args.revision===revision?null:snapshot};
+      }else if(command==='get_usage_overview')result=usage;
+      else if(command==='get_process_metrics'){
+        sample++;
+        result={sampledAt:now+sample*2000,rootPid:12,processes:[],logicalCpuCount:4,cpuTimeMs:sample*1600,residentMemoryBytes:(500+sample)*1048576};
+      }else return route.fulfill({status:400,json:{ok:false}});
+      return route.fulfill({json:{ok:true,result}});
+    }
+    const file=resolve('build','.'+(url.pathname==='/'?'/index.html':url.pathname));
+    if(!file.startsWith(resolve('build')+'/'))return route.abort();
+    let body;
+    try{body=await readFile(file)}catch{return route.fulfill({status:404})}
+    if(url.pathname==='/')body=body.toString().replace('<head>','<head><meta name="monitter-lan" content="1">');
+    return route.fulfill({body,contentType:({'.html':'text/html','.js':'application/javascript','.css':'text/css','.woff2':'font/woff2','.png':'image/png'})[extname(file)]??'application/octet-stream'});
+  });
+  await page.goto('http://127.0.0.1:19436/?dashboard=1');
+  await expect(page.locator('.receiver')).toHaveCount(0);
+  await page.getByLabel('LAN access code',{exact:true}).fill('123456');
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  const view=page.locator('.receiver');
+  await expect(view.locator('.card')).toHaveCount(2);
+  await expect(view).toContainText('Checking zoom controls');
+  await expect(view).toContainText('Verified fixed header');
+  await expect(view).not.toContainText('Secret instruction');
+  await expect(view).toContainText('$1.25');
+  await expect(view).toContainText('1.5K');
+  await expect(view).toContainText('42%');
+  await expect(view).toContainText('20%',{timeout:8000});
+  assert(unchanged>0);
+  await expect(view.locator('.frame')).toHaveCSS('background-color','rgb(28, 28, 30)');
+  await expect(view.locator('.card .sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
+  await expect(view.locator('.waiting .sparkle-field')).toHaveCount(0);
+  const stack = await view.locator('.cards').boundingBox();
+  const tile = await view.locator('.card').first().boundingBox();
+  assert(Math.abs(stack.y+stack.height-tile.y-tile.height)<2);
+  await page.screenshot({path:out+'/desktop.png'});
+  const dialog=view.getByRole('dialog');
+  await view.locator('.request').click();
+  await expect(dialog).toContainText('Secret instruction');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  assert(calls.every(c=>c.startsWith('get_')));
+  await view.locator('.waiting').click();
+  await dialog.locator('.approve').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(view.locator('.request')).toHaveCount(0);
+  snapshot.approvalRequests=[{...request,id:'second'}];
+  revision='second';
+  await expect(view.locator('.request')).toHaveCount(1);
+  for(const width of [320,390,430,768,1024]){
+    await page.setViewportSize({width,height:844});
+    assert(await view.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await view.locator('.request').click();
+    await expect(dialog).toBeVisible();
+    assert(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth && el.getBoundingClientRect().bottom<=innerHeight));
+    await dialog.getByText('Close',{exact:true}).click();
+    if(width===390)await page.screenshot({path:out+'/iphone.png'});
+  }
+  await page.setViewportSize({width:320,height:480});
+  await view.locator('.request').click();
+  await dialog.locator('.deny').click();
+  await expect(view.locator('.request')).toHaveCount(0);
+  snapshot.approvalRequests=[{...request,id:'form',input:{kind:'form',schema:{properties:{name:{type:'string'}}}}}];
+  revision='form';
+  await view.locator('.waiting').click({timeout:6000});
+  await dialog.getByRole('textbox').fill('Test');
+  await dialog.getByText('Submit response').click();
+  await expect(view.locator('.request')).toHaveCount(0);
+  assert.deepEqual(decisions,[
+    {command:'resolve_approval',args:{approvalId:'req',decision:'approve_once'}},
+    {command:'resolve_approval',args:{approvalId:'second',decision:'deny'}},
+    {command:'resolve_input',args:{approvalId:'form',response:{name:'Test'}}}
+  ]);
+  assert.equal(page.url(),'http://127.0.0.1:19436/?dashboard=1');
+  snapshot.approvalRequests=[{...request,id:'external'}];
+  revision='external';
+  await view.locator('.request').click({timeout:6000});
+  await expect(dialog).toBeVisible();
+  snapshot.settings.activityAnimation='grid';
+  snapshot.approvalRequests=[];
+  snapshot.events[0].title='Zoom checks passed';
+  revision='2';
+  await expect(view.locator('.request')).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+  await expect(view).toContainText('Zoom checks passed');
+  await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(2);
+  fail=true;
+  await expect(view).toContainText('Offline',{timeout:6000});
+  await expect(view.locator('.card').first()).toBeDisabled();
+  await expect(view.locator('.card .sparkle-field')).toHaveCount(0);
+  fail=false;
+  await expect(view).toContainText('Connected',{timeout:8000});
+  assert.deepEqual(calls.filter(c=>!c.startsWith('get_')),Array(3).fill('invoke_ui_mutation'));
+  expired=true;
+  await expect(view).toHaveCount(0,{timeout:6000});
+  await expect(page.getByLabel('LAN access code',{exact:true})).toBeVisible();
+  assert.deepEqual(failures,[]);
+  console.log('Dashboard gate, modal approvals and input, revisions, metrics, usage, exclusions, phone widths, disconnect and revocation passed.');
+} finally { await browser.close(); }

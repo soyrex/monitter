@@ -41,7 +41,10 @@
     const expired = () => { ready = false; key = ''; error = 'Reconnect with the current six-digit code from the desktop app.'; };
     window.addEventListener('monitter-lan-unauthorized', expired);
     let mounted = true;
-    if (pairingAvailable) {
+    // GPUI opens its own authenticated listener, which uses a LAN code.
+    const localDashboard = location.origin === 'http://127.0.0.1:19436' &&
+      new URLSearchParams(location.search).get('dashboard') === '1';
+    if (pairingAvailable && !localDashboard) {
       checking = false;
       return () => { mounted = false; window.removeEventListener('monitter-lan-unauthorized', expired); };
     }
@@ -61,7 +64,7 @@
   <main class="lan-login">
     <form onsubmit={event => { event.preventDefault(); if (legacyAccess) void connect(); else pair(); }}>
       <h1>Monitter</h1>
-      <p>Connect to the Monitter app on this Mac.</p>
+      <p>Connect to the Monitter app on your desktop.</p>
       {#if legacyAccess}
       <label>LAN access code<input type="text" inputmode="numeric" pattern={'[0-9]{6}'} maxlength="6" bind:value={key} autocomplete="one-time-code" placeholder="000000" required /></label>
       <p class="hint">Enter the six-digit code from Settings → LAN access.</p>
@@ -82,6 +85,6 @@
   </main>
 {/if}
 <style>
-  .lan-login{min-height:100dvh;display:grid;place-items:center;background:#191a17;color:#e7e8e1;font:16px 'IBM Plex Sans',sans-serif;padding:24px;box-sizing:border-box}
-  form{width:min(100%,400px)} h1{font-size:32px} p{line-height:1.5}label{display:grid;gap:8px}input{background:#262822;border:1px solid #555b50;color:inherit;padding:12px;border-radius:8px;font:inherit}button{padding:12px 24px;border:0;border-radius:8px;background:#3f9d6a;color:white;font:inherit;cursor:pointer}button:disabled{opacity:.5}.hint{font-size:14px;color:#a8afa2}[role=alert]{color:#f5a19a}
+  .lan-login{min-height:100dvh;display:grid;place-items:center;background:var(--desktop-paper,#191a17);color:var(--desktop-ink,#e7e8e1);font:16px 'IBM Plex Sans',sans-serif;padding:24px;box-sizing:border-box}
+  form{width:min(100%,400px)} h1{font-size:32px} p{line-height:1.5}label{display:grid;gap:8px}input{background:var(--desktop-panel,#262822);border:1px solid var(--desktop-line,#555b50);color:inherit;padding:12px;border-radius:8px;font:inherit}button{padding:12px 24px;border:0;border-radius:8px;background:var(--desktop-accent,#3f9d6a);color:var(--desktop-on-accent,white);font:inherit;cursor:pointer}button:disabled{opacity:.5}.hint{font-size:14px;color:var(--desktop-muted,#a8afa2)}[role=alert]{color:#f5a19a}
 </style>

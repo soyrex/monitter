@@ -102,6 +102,9 @@ impl Desktop {
     }
 
     fn show_activity_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window.activity_grid.is_some() && self.window.dashboard.is_none() && !session_lock::locked(cx) {
+            self.close_activity_overview(window, cx);
+        }
         if self.window.activity_grid.is_some()
             || session_lock::locked(cx)
             || !self.workspace_controls_available()
@@ -119,6 +122,7 @@ impl Desktop {
             order: Vec::new(),
             panels: HashMap::new(),
         });
+        self.start_dashboard(window, cx);
         cx.notify();
     }
 

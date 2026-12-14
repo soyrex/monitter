@@ -117,6 +117,7 @@ mod activity_sparkles;
 mod activity_patterns;
 mod activity_effects;
 mod activity_grid;
+mod agent_dashboard;
 mod activity_overview;
 #[cfg(test)]
 mod activity_overview_tests;
@@ -5757,6 +5758,12 @@ impl Desktop {
             .h_full()
             .child(sidebar);
         let sidebar = sidebar.into_any_element();
+        if let Some(view) = self.window.dashboard.clone() {
+            shell::set_task_markers_visible(false, self.window.sidebar_view, cx);
+            let content = self.dashboard_surface(view, palette, cx);
+            let workspace = self.sidebar_split(sidebar, content, palette, window, cx);
+            return div().size_full().flex().text_color(rgb(palette.ink)).child(workspace);
+        }
         if self.window.activity_grid.is_some() {
             let content = self.render_activity_grid(palette, window, cx);
             let workspace = self.sidebar_split(sidebar, content, palette, window, cx);
@@ -6281,6 +6288,7 @@ impl Render for Desktop {
         native_pane_highlight::begin_frame(window);
         pane_blur_regions::begin_frame(window);
         if self.session_lock.read(cx).is_locked() {
+            self.dismiss_dashboard(cx);
             native_pane_highlight::clear(window);
             pane_blur_regions::clear(window);
             native_popup_occlusion::clear(window);
@@ -6304,6 +6312,7 @@ impl Render for Desktop {
                 .child(div().absolute().inset_0().child(self.session_lock.clone()));
         }
         let palette = self.apply_native_theme(window, cx);
+        agent_dashboard::publish(palette, cx);
         markdown_pane::sync_typography(&self.snapshot["settings"], cx);
         for session in self.window.neovim_sessions.values() {
             session.update(cx, |session, cx| session.set_theme(palette, &self.snapshot["settings"], cx));

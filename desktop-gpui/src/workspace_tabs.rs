@@ -344,6 +344,7 @@ fn dispatch_workspace_tab_move(
 impl Desktop {
     pub(super) fn close_activity_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.activity_visible() { return; }
+        self.dismiss_dashboard(cx);
         self.window.activity_grid = None;
         self.window.activity_overview_open = false;
         if let Some(overview) = &self.window.activity_overview {
@@ -365,6 +366,7 @@ impl Desktop {
         let overview = self.ensure_activity_overview(window, cx);
         self.window.activity_overview_previous_focus = window.focused(cx);
         self.window.activity_overview_open = true;
+        self.start_dashboard(window, cx);
         window.focus(&overview.focus_handle(cx), cx);
         cx.notify();
     }

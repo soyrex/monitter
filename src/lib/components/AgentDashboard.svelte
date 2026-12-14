@@ -1,0 +1,317 @@
+<script lang="ts">
+  import { desktopAppearance } from '$lib/desktop-appearance';
+  import DashboardApproval from './DashboardApproval.svelte';
+  import SparkleField from './SparkleField.svelte';
+  import { onMount } from 'svelte';
+  import { getBridge } from '$lib/bridge';
+  import { appTheme, appThemePreset, applyThemeContrast } from '$lib/app-theme';
+  import { isOwnerRelayBrowser, subscribeOwnerRelayConnection } from '$lib/lan';
+  import { elapsed, projectDashboard } from '$lib/dashboard';
+  import { cpuPercentBetween, sameHost } from '$lib/process-metrics';
+  import type { ApprovalRequest, JsonValue, Snapshot, Task, UsageOverview, ProcessMetricsSample } from '$lib/types';
+
+  let { workspace, onopen, onclose }: {
+    workspace?: { snapshot: Snapshot; usage: UsageOverview | null; connected: boolean; resolve: (request: ApprovalRequest, action: () => Promise<Snapshot>) => Promise<void> };
+    onopen: (task: Task) => void; onclose: () => void;
+  } = $props();
+
+  const bridge = getBridge();
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  let dark = $state(system.matches);
+  let snapshot = $state.raw<Snapshot | null>(null);
+  let usage = $state.raw<UsageOverview | null>(null);
+  let connected = $state(false);
+  let relay = $state(!isOwnerRelayBrowser());
+  let checked = $state(0);
+  let now = $state(Date.now());
+  let synced = $state(0);
+  let cpu = $state.raw<number[]>([]);
+  let ram = $state.raw<number[]>([]);
+  let metricsError = $state(false);
+  let previous: ProcessMetricsSample | undefined;
+  const source = $derived(workspace?.snapshot ?? snapshot);
+  const online = $derived(relay && (workspace ? workspace.connected : connected && now - synced < 12000));
+  const view = $derived(source && projectDashboard(source, workspace ? workspace.usage : usage));
+  let reviewId = $state<string | null>(null);
+  let resolving = $state(false);
+  let reviewError = $state('');
+  const review = $derived(view?.requests.find(item => item.id === reviewId));
+  $effect(() => {
+    if (!review) {
+      reviewId = null;
+      reviewError = '';
+    }
+  });
+
+  async function respond(request: ApprovalRequest, action: () => Promise<Snapshot>) {
+    if (!online || resolving || review?.id !== request.id || review.taskId !== request.taskId) return;
+    resolving = true;
+    reviewError = '';
+    try {
+      if (workspace) await workspace.resolve(request, action);
+      else snapshot = await action();
+      reviewId = null;
+    } catch (error) {
+      if (reviewId === request.id) reviewError = error instanceof Error ? error.message : 'Could not confirm your response. Check the request and try again.';
+    } finally {
+      resolving = false;
+    }
+  }
+
+  const theme = $derived($desktopAppearance ? ($desktopAppearance.dark ? 'dark' : 'light') : source?.settings.theme);
+  const mode = $derived(theme === 'light' || theme === 'dark' ? theme : dark ? 'dark' : 'light');
+  const palette = $derived($desktopAppearance?.palette ?? applyThemeContrast(appThemePreset($appTheme[mode])[mode],mode,$appTheme.contrast));
+  const count = new Intl.NumberFormat(undefined,{notation:'compact',maximumFractionDigits:1});
+  const time = (at: number) => new Date(at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+  const percent = (n: number | null | undefined) => n == null ? '—' : Math.round(n)+'%';
+  const points = (v:number[],max:number) => v.map((n,i) => [1+i*198/(v.length-1), 33-32*n/max].join(',')).join(' ');
+
+  onMount(() => {
+    let disposed = false, reading = false, sampling = false, loadingUsage = false;
+    let lastSample = 0, lastUsage = 0;
+    const visible = () => !disposed && !document.hidden && relay;
+    async function refresh() {
+      if (!visible() || workspace || resolving || reading) return;
+      reading = true;
+      try {
+        const next = await bridge.getSnapshot();
+        if (disposed || resolving || !relay) return;
+        snapshot = next;
+        connected = true;
+        synced = Date.now();
+      } catch { connected = false; }
+      finally { reading = false; checked = Date.now(); }
+    }
+    async function sample() {
+      if (!visible() || sampling || !(workspace?.connected ?? connected)) return;
+      sampling = true;
+      lastSample = Date.now();
+      try {
+        const next = await bridge.getProcessMetrics();
+        if (disposed) return;
+        if (previous && (!sameHost(next,previous) || next.sampledAt-previous.sampledAt > 15000)) {
+          previous = undefined; cpu = []; ram = [];
+        }
+        const load = previous ? cpuPercentBetween(next,previous) : null;
+        if (load != null) cpu = [...cpu,load].slice(-30);
+        ram = [...ram,next.residentMemoryBytes / 1048576].slice(-30);
+        previous = next;
+        metricsError = false;
+      } catch { metricsError = true; }
+      finally { sampling = false; }
+    }
+    async function quotas() {
+      if (!visible() || workspace || loadingUsage || !connected) return;
+      loadingUsage = true;
+      lastUsage = Date.now();
+      try { usage = await bridge.getUsageOverview('cache-only'); }
+      catch { usage = null; }
+      finally { loadingUsage = false; }
+    }
+    function tick() {
+      if (!visible()) return;
+      now = Date.now();
+      if (workspace?.connected) synced = now;
+      if (!workspace && now-checked >= (connected ? 1800 : 4500)) void refresh();
+      if (now-lastSample >= (isOwnerRelayBrowser() ? 5000 : 2000)) void sample();
+      if (now-lastUsage >= 15000) void quotas();
+    }
+    const resume = () => { checked = lastSample = lastUsage = 0; tick(); };
+    const stop = isOwnerRelayBrowser() ? subscribeOwnerRelayConnection(ok => {
+      relay = ok;
+      if (ok) resume(); else connected = false;
+    }) : undefined;
+    const appearance = () => dark = system.matches;
+    system.addEventListener('change',appearance);
+    document.addEventListener('visibilitychange',resume);
+    const timer = setInterval(tick,1000);
+    tick();
+    return () => {
+      disposed = true; clearInterval(timer); stop?.();
+      document.removeEventListener('visibilitychange',resume);
+      system.removeEventListener('change',appearance);
+    };
+  });
+</script>
+
+<svelte:head><title>Agent dashboard · Monitter</title></svelte:head>
+<div class="receiver" data-monitter-startup-ready={source ? true : undefined}
+  style:--bg={palette.paper} style:--tile={palette.panel} style:--edge={palette.line}
+  style:--fg={palette.ink} style:--dim={palette.muted} style:--base={palette.sidebar}
+  style:--highlight={$desktopAppearance?.palette.accent ?? $appTheme.accent ?? palette.accent}
+  style:--ok={mode==='dark'?'#75d9a6':'#167044'} style:--warn={mode==='dark'?'#ffb341':'#945400'}>
+  <section style:--desktop-scale={($desktopAppearance?.scale ?? 100)/100} style:font-weight={source?.settings.interfaceFontWeight ?? 400} style:font-family={source?.settings.interfaceFont ? JSON.stringify(source.settings.interfaceFont)+',system-ui,sans-serif' : undefined} class="frame" aria-label="Agent dashboard">
+    <header>
+      <img src="/monitter-mark.png" width="28" height="28" alt=""/>
+      <h1>Activity <span>/</span> Overview</h1>
+      <span class="sync" class:offline={!online} role="status">{online?'● Connected':source?'Offline · last known':checked?'Reconnecting…':'Connecting…'}</span>
+      <button onclick={onclose}>Workspace</button>
+    </header>
+    {#if view}
+      {#if review}
+        {#key review.id}
+          <DashboardApproval request={review} title={view.byId.get(review.taskId)!.title}
+            {online} {resolving} error={reviewError} dismiss={()=>reviewId=null}
+            onresolve={(request,decision)=>respond(request,()=>bridge.resolveApproval(request.id,decision))}
+            oninput={(request,response)=>respond(request,()=>bridge.resolveInput(request.id,response as JsonValue))}/>
+        {/key}
+      {/if}
+      <div class="columns">
+        <div class="stack">
+          {#if view.requests.length}
+            <section class="tile attention">
+              <h2>Needs you · {view.requests.length}</h2>
+              {#each view.requests as request (request.id)}
+                {@const task = view.byId.get(request.taskId)!}
+                <button class="request" disabled={!online || resolving} onclick={()=>reviewId=request.id}>
+                  <span><strong>{task.title}</strong><small>{request.input?'Input':'Approval'} · {elapsed((online?now:synced || checked)-request.createdAt)} waiting</small></span>
+                  <b>Review ›</b>
+                </button>
+              {/each}
+            </section>
+          {/if}
+          <div class="heading"><h2>Agents</h2><small>{view.active-view.waiting} running · {view.waiting} waiting</small></div>
+          <div class="cards">
+            {#each view.cards as card (card.task.id)}
+              {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
+              <button class="tile card" class:waiting={!!card.request} disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>
+                {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
+                  <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
+                {/if}
+                <span class="title"><strong>{card.task.title || 'Untitled chat'}</strong>
+                  <b class:running={card.live && !card.request}>{card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}</b>
+                </span>
+                <small>{card.agent.name} · {card.task.provider}</small>
+                <span class="detail">{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
+                <span class="stats">
+                  <span>Total<strong>{elapsed(card.prior == null ? null : card.prior+(card.live ? turn ?? 0 : 0))}</strong></span>
+                  <span>{card.live?'This turn':'Last turn'}<strong>{elapsed(turn)}</strong></span>
+                  <span>Tokens<strong>{card.tokens == null?'—':count.format(card.tokens)}</strong></span>
+                  <span>Cost<strong>{card.cost == null?'—':'$'+card.cost.toFixed(2)}</strong></span>
+                </span>
+              </button>
+            {:else}<small>No recent agents</small>{/each}
+          </div>
+          <small>Totals cover captured runs in the latest 50. Turn time includes waiting. A dash means unavailable.</small>
+        </div>
+        <div class="stack">
+          {#if view.rings.length}
+            <section class="tile"><h2>Harness usage</h2>
+              {#each view.rings as group}
+                {@const ring = group.ring}
+                <div class="quota">
+                  <svg viewBox="0 0 64 64" width="54" height="54" aria-hidden="true">
+                    {#each [ring?.active,ring?.weekly] as quota,i}
+                      {#if !i || quota}
+                        <circle cx="32" cy="32" r={27-i*7} fill="none" stroke="var(--edge)" stroke-width="4"/>
+                        {#if quota?.usedPercent != null}
+                          <circle cx="32" cy="32" r={27-i*7} transform="rotate(-90 32 32)" fill="none"
+                            stroke={quota.usedPercent>=85?'var(--warn)':i?'var(--highlight)':'var(--ok)'} stroke-width="4" pathLength="100"
+                            stroke-linecap="round" stroke-dasharray={Math.max(0,Math.min(100,quota.usedPercent))+' 100'}/>
+                        {/if}
+                      {/if}
+                    {/each}
+                    <text x="32" y="38" text-anchor="middle" fill="currentColor">{group.label[0].toUpperCase()}</text>
+                  </svg>
+                  <div><strong>{group.label} · {group.count}</strong>
+                    <small>{ring?.active?.label ?? 'Quota'} {ring?.active?.unlimited?'Unlimited':percent(ring?.active?.usedPercent)}
+                      {ring?.weekly?' · Week '+percent(ring.weekly.usedPercent):''}{ring?.status==='stale'?' · Stale':''}</small>
+                  </div>
+                  {#if ring?.active?.resetsAt}<small>Resets {time(ring.active.resetsAt)}</small>{/if}
+                </div>
+              {/each}
+            </section>
+          {/if}
+          <section class="tile">
+            <div class="heading"><h2>Machine</h2><small>Monitter processes</small></div>
+            {#each [cpu,ram] as values,i}
+              <div class="metric">
+                <span>{i?'RAM':'CPU'}</span>
+                <svg viewBox="0 0 200 34" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M1 33H199" stroke="var(--edge)"/>
+                  {#if values.length>1 && !metricsError}
+                    <polyline fill="none" stroke="var(--highlight)" stroke-width="2" vector-effect="non-scaling-stroke"
+                      points={points(values,i ? Math.max(512,...values)*1.08 : Math.max(100,...values))}/>
+                  {/if}
+                </svg>
+                <strong>{metricsError || !values.length?'—':i?(values.at(-1)!/1024).toFixed(2)+' GB':percent(values.at(-1))}</strong>
+              </div>
+            {/each}
+          </section>
+          <section class="tile"><h2>Milestones</h2>
+            {#each view.milestones as item}
+              <button class="event" disabled={!online} onclick={()=>onopen(item.task)}>
+                <time>{time(item.at)}</time><b class:running={!item.failed}>{item.failed?'!':'✓'}</b>
+                <span>{item.title}<small>{item.task.title}</small></span>
+              </button>
+            {:else}<small>No recent milestones</small>{/each}
+          </section>
+        </div>
+      </div>
+    {/if}
+  </section>
+</div>
+<style>
+  .receiver{position:fixed;inset:0;z-index:9000;overflow:auto;overscroll-behavior:contain;display:flex;background:var(--base);color:var(--fg);font:16px/1.35 "IBM Plex Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:max(16px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+  .receiver *{box-sizing:border-box;min-width:0}
+  .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:20px;padding:20px 24px;box-shadow:0 12px 42px #0002}
+  header,.heading,.title,.request,.quota,.metric,.event{display:flex;align-items:center;gap:12px}
+  header{margin-bottom:20px;flex-wrap:wrap}
+  h1,h2{padding:0;margin:0;line-height:1.2;font-family:inherit;font-weight:600;letter-spacing:-.02em;color:inherit}
+  h1{font-size:26px} h2{font-size:18px}
+  h1 span,small,time,.stats{color:var(--dim)}
+  .sync{margin-left:auto;color:var(--ok);font-size:14px}
+  .sync.offline,.attention h2,.waiting b,.request b,.event b{color:var(--warn)}
+  .receiver button{font:inherit;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:inherit;border-radius:8px;white-space:normal;height:auto}
+  .receiver button:disabled{cursor:default}
+  .receiver button:focus-visible{outline:2px solid var(--highlight)}
+  header button{background:var(--tile);padding:10px 14px;border:1px solid var(--edge);font-size:14px}
+  .columns{display:grid;grid-template-columns:1.55fr 1fr;gap:18px}
+  .stack{display:flex;flex-direction:column;gap:14px}
+  .tile,.receiver .card{padding:16px;background:var(--tile);border:1px solid var(--edge);border-radius:13px;overflow-wrap:anywhere}
+  .receiver .waiting,.attention{border-color:var(--warn);border-color:color-mix(in srgb,var(--warn) 52%,var(--edge))}
+  .attention{background:color-mix(in srgb,var(--warn) 7%,var(--bg))}
+  .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .receiver .card{position:relative;isolation:isolate;overflow:hidden;--accent:var(--highlight);--accent-ink:var(--highlight);display:flex;flex-direction:column;align-items:stretch;gap:6px}
+  .card > span{position:relative;z-index:1}
+  @media(min-width:981px){
+    .frame{zoom:var(--desktop-scale)}
+    .cards{flex:1 0 auto;grid-auto-rows:minmax(min-content,1fr)}
+    .detail{margin-block:auto}
+    .card .stats{margin-top:0}
+  }
+  .card:last-child:nth-child(odd){grid-column:1/-1}
+  .heading,.title,.request{justify-content:space-between}
+  .title b,.request b{font-size:13px;flex:none;text-transform:capitalize}
+  .title b{color:var(--dim)}.waiting .title b{color:var(--warn)}
+  .receiver b.running{color:var(--ok)}
+  .receiver small{font-size:14px;display:block}
+  .detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;margin-bottom:5px}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding-top:8px;margin-top:auto;border-top:1px solid var(--edge);font-size:12px}
+  .stats strong{display:block;color:var(--fg);font-size:14px;font-weight:500}
+  .stats span:last-child{text-align:right}
+  .receiver .request,.receiver .event,.metric,.quota{margin-top:11px;padding-top:11px;border-top:1px solid var(--edge);border-radius:0;width:100%}
+  .event{align-items:baseline;font-size:15px}
+  .event time,.event b,.quota svg,.metric strong,.metric span{flex:none}
+  .quota strong{text-transform:capitalize}
+  .quota>small{margin-left:auto}
+  .metric svg{flex:1;width:100%;height:34px}
+  .metric strong{text-align:right;width:82px}
+  @media(hover:hover){.receiver button:enabled:hover{background:var(--base)}}
+  @media(max-width:980px){
+    .columns{display:flex;flex-direction:column;gap:12px}
+    .stack{display:contents}
+    .frame{padding:14px}
+  }
+  @media(max-width:620px){
+    .receiver{background:var(--bg)}
+    .frame{padding:0;border:0;box-shadow:none}
+    .cards{grid-template-columns:1fr}
+    header{gap:8px;margin-bottom:12px}
+    h1{font-size:20px}
+    .sync{order:3;flex-basis:100%}
+    header button{margin-left:auto;font-size:13px;padding:10px}
+    .tile,.receiver .card{padding:12px}
+    .request{gap:8px}
+  }
+</style>

@@ -1,15 +1,27 @@
 <script lang="ts">
+  import { followDesktop } from '$lib/desktop-appearance';
   import { isTauri } from '@tauri-apps/api/core';
   import { invokeCommand } from '$lib/command-invoke';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
   import RemoteControl from "$lib/components/RemoteControl.svelte";
   import ShareControl from "$lib/components/ShareControl.svelte";
+  import AgentDashboard from '$lib/components/AgentDashboard.svelte';
   import AppSurface from "$lib/components/AppSurface.svelte";
   import LanGate from '$lib/components/LanGate.svelte';
   import OwnerRelayGate from '$lib/components/OwnerRelayGate.svelte';
   import { isLanBrowser, isOwnerRelayBrowser } from '$lib/lan';
   import { remoteControlOpen, workspaceShareOpen, workspaceShareTaskId } from '$lib/workspace-panels';
+
+  let dashboard = $state(isLanBrowser() && new URLSearchParams(location.search).get('dashboard') === '1');
+  let initialTaskId = $state<string | undefined>();
+  function openWorkspace(taskId?: string) {
+    initialTaskId = taskId;
+    dashboard = false;
+    const url = new URL(location.href);
+    url.searchParams.delete('dashboard');
+    history.replaceState(history.state, '', url);
+  }
 
   let hotUi = $state(false);
   let devUiError = $state('');
@@ -31,7 +43,7 @@
       && new URLSearchParams(window.location.search).get('monitter-dev-ui') === '1';
     // The packaged UI can surface native menu failures. The remote developer
     // renderer deliberately receives no event capability.
-    if (isLanBrowser()) return;
+    if (isLanBrowser()) return isOwnerRelayBrowser() ? undefined : followDesktop();
     let stopped = false;
     let stopErrorListener: UnlistenFn | undefined;
     void listen<string>('monitter-dev-ui-error', event => { devUiError = event.payload; })
@@ -51,11 +63,18 @@
 {#if devUiError}
   <div class="dev-ui-error" role="alert"><span>{devUiError}</span><button type="button" aria-label="Dismiss developer interface error" onclick={()=>devUiError=''}>×</button></div>
 {/if}
+{#snippet ownerView()}
+  {#if dashboard}
+    <AgentDashboard onclose={()=>openWorkspace()} onopen={task=>openWorkspace(task.id)}/>
+  {:else}
+    <AppSurface {initialTaskId}/>
+  {/if}
+{/snippet}
 {#if isOwnerRelayBrowser()}
-<OwnerRelayGate><AppSurface /></OwnerRelayGate>
+<OwnerRelayGate>{@render ownerView()}</OwnerRelayGate>
 {:else}
 <LanGate>
-<AppSurface />
+{@render ownerView()}
 
 {#if !isLanBrowser()}
 <RemoteControl bind:open={$remoteControlOpen} />

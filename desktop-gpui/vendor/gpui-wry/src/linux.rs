@@ -311,15 +311,29 @@ impl NativeWebView {
                 let Some(state) = weak.upgrade() else {
                     break;
                 };
-                cx.update(|cx| {
-                    let view = NativeWebView(state);
-                    if view.poll(cx, true) {
-                        let observer = view.0.observer.borrow().clone();
-                        if let Some(observer) = observer {
-                            let _ = observer.update(cx, |_, cx| cx.notify());
-                        }
+                let frame = cx.update(|cx| NativeWebView(state).poll(cx));
+                let Some(frame) = frame else { continue };
+                // One conversion in flight per view. While it runs, read_output
+                // replaces the queued frame and GPUI remains free to handle input.
+                let (snapshot, pixels) = cx.background_executor().spawn(async move {
+                    let mut pixels = frame.rgba;
+                    let snapshot = (!frame.private).then(|| {
+                        image::RgbaImage::from_raw(frame.width, frame.height, pixels.clone())
+                    }).flatten();
+                    for pixel in pixels.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
                     }
+                    (snapshot, image::RgbaImage::from_raw(frame.width, frame.height, pixels))
+                }).await;
+                let Some(state) = weak.upgrade() else { break };
+                *state.frame.borrow_mut() = snapshot;
+                *state.render_image.borrow_mut() = pixels.map(|bgra| {
+                    Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]))
                 });
+                let observer = state.observer.borrow().clone();
+                if let Some(observer) = observer {
+                    let _ = observer.update(cx, |_, cx| cx.notify());
+                }
             }
         })
         .detach();
@@ -387,15 +401,11 @@ impl NativeWebView {
     pub fn current_frame(&self) -> Option<image::RgbaImage> {
         self.snapshot_rgba()
     }
-    fn poll(&self, cx: &mut App, take_frame: bool) -> bool {
+    fn poll(&self, cx: &mut App) -> Option<Frame> {
         let (frame, events, failure) = {
             let p = self.0.process.borrow();
             let mut q = p.incoming.lock().unwrap();
-            let frame = if take_frame {
-                q.frames.remove(&self.0.id)
-            } else {
-                None
-            };
+            let frame = q.frames.remove(&self.0.id);
             let mut events = Vec::new();
             let mut keep = VecDeque::new();
             while let Some(e) = q.events.pop_front() {
@@ -408,19 +418,6 @@ impl NativeWebView {
             q.events = keep;
             (frame, events, q.failure.clone())
         };
-        let changed = frame.is_some();
-        if let Some(frame) = frame {
-            let rgba = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba);
-            *self.0.render_image.borrow_mut() = rgba.as_ref().map(|rgba| {
-                let mut bgra = rgba.clone();
-                for p in bgra.pixels_mut() {
-                    p.0.swap(0, 2);
-                }
-                Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]))
-            });
-            // Only the live view may display password-manager and auth frames.
-            *self.0.frame.borrow_mut() = if frame.private { None } else { rgba };
-        }
         for e in events {
             let s = |key: &str| e[key].as_str().unwrap_or_default().to_owned();
             let event = match e["event"].as_str().unwrap_or_default() {
@@ -462,7 +459,7 @@ impl NativeWebView {
                 (self.0.callback)(NativeEvent::Error(failure), cx);
             }
         }
-        changed
+        frame
     }
 }
 #[derive(Clone)]

@@ -497,6 +497,39 @@ pub(crate) struct BrowserTab {
 
 impl EventEmitter<BrowserTabEvent> for BrowserTab {}
 
+const DASHBOARD_URL: &str = "http://127.0.0.1:19436/?dashboard=1";
+
+pub(crate) fn pop_out_dashboard(cx: &mut App) {
+    use std::process::{Command, Stdio};
+    for browser in ["chromium", "google-chrome-stable", "google-chrome", "brave-browser", "firefox"] {
+        let mut command = Command::new(browser);
+        if browser == "firefox" {
+            command.args(["--new-window", DASHBOARD_URL]);
+        } else {
+            command.arg(format!("--app={DASHBOARD_URL}"));
+        }
+        if let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null())
+            .stderr(Stdio::null()).spawn()
+        {
+            std::thread::spawn(move || { let _ = child.wait(); });
+            return;
+        }
+    }
+    cx.open_url(DASHBOARD_URL);
+}
+
+impl BrowserTab {
+    pub(crate) fn dashboard(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut tab = Self::new(window, cx);
+        tab.docked_mode = true;
+        if let Err(error) = tab.open_url(DASHBOARD_URL, Some("Agent dashboard"), cx) {
+            tab.error = Some(error);
+        }
+        tab.show(cx);
+        tab
+    }
+}
+
 impl Focusable for BrowserTab {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()

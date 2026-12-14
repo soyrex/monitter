@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { desktopAppearance } from '$lib/desktop-appearance';
   import { localUuid, isLanBrowser, isOwnerRelayBrowser, isOwnerRelayReconnecting, isOwnerRelayDisconnectedError, isOwnerRelayReconnectPersistent, OwnerRelayDisconnectedError, subscribeOwnerRelayConnection } from '$lib/lan';
   import { OWNER_RELAY_DISCONNECTED_MESSAGE } from '$lib/owner-relay-error.js';
   import { workspaceShareOpen, workspaceShareTaskId } from '$lib/workspace-panels';
@@ -23,6 +24,8 @@
   import NativeSpeechRecorder from './NativeSpeechRecorder.svelte';
   import IdeaListPane from './IdeaListPane.svelte';
   import { captureWatchInterjection, projectWatchInterjection, type WatchInterjectionState } from '$lib/watch-interjection';
+  import AgentDashboard from './AgentDashboard.svelte';
+  import LayoutDashboard from '@lucide/svelte/icons/layout-dashboard';
   import WatchPane from './WatchPane.svelte';
   import { reconcileQuestionDrafts } from '$lib/question-drafts';
   import CompanionMode from './CompanionMode.svelte';
@@ -233,8 +236,8 @@
   // renderer as bundled content when choosing native-only APIs.
   const nativeRuntime = !isLanBrowser() && isTauri();
 
-  let { embedded = false, paneId = 'main', active = true, parentSnapshot = null, snapshotIndexes = null, parentMobileSidebar = false, workspaceKey = 'all', parentGeometryRevision = '', parentBrowserVisible = true, parentBrowserResizing = false, onSnapshot, onTabDrop, onLayout, onSelection, onTerminalSelect, onWorkspaceChange, onSettingsSelect, onTabPointerStart, onClosePane, onAgentSettingsSelect, onExpandPane, onVimSplit, onVimWorkspace, onExistingChat, parentExpandedPaneId=null }:
-    { embedded?: boolean; paneId?: string; active?: boolean; parentSnapshot?: Snapshot | null; snapshotIndexes?: SnapshotIndexes | null; parentMobileSidebar?: boolean; workspaceKey?: WorkspaceKey;
+  let { initialTaskId, embedded = false, paneId = 'main', active = true, parentSnapshot = null, snapshotIndexes = null, parentMobileSidebar = false, workspaceKey = 'all', parentGeometryRevision = '', parentBrowserVisible = true, parentBrowserResizing = false, onSnapshot, onTabDrop, onLayout, onSelection, onTerminalSelect, onWorkspaceChange, onSettingsSelect, onTabPointerStart, onClosePane, onAgentSettingsSelect, onExpandPane, onVimSplit, onVimWorkspace, onExistingChat, parentExpandedPaneId=null }:
+    { initialTaskId?: string; embedded?: boolean; paneId?: string; active?: boolean; parentSnapshot?: Snapshot | null; snapshotIndexes?: SnapshotIndexes | null; parentMobileSidebar?: boolean; workspaceKey?: WorkspaceKey;
       onSnapshot?: (value: Snapshot) => void; onTabDrop?: (id: string, edge: DropEdge, data: PaneTabTransfer, before?: TabKey) => void | Promise<void>;
       parentExpandedPaneId?:string|null; parentGeometryRevision?:string; parentBrowserVisible?:boolean; parentBrowserResizing?:boolean; onExpandPane?:(id:string|null)=>void; onAgentSettingsSelect?:(draft:Agent)=>void; onClosePane?:(id:string)=>void; onLayout?: (mode: PaneLayoutPreset) => void; onSelection?: (taskId: string | null) => void; onTerminalSelect?: (id:string)=>void; onWorkspaceChange?:()=>void; onSettingsSelect?:(category?:string)=>void; onTabPointerStart?:(event:PointerEvent,tab:PaneTabTransfer)=>void; onVimSplit?:(id:string,axis:'horizontal'|'vertical')=>void; onVimWorkspace?:(id:string,command:VimCommand)=>Promise<void>; onExistingChat?:(kind:'task'|'channel',id:string,requester:string)=>boolean } = $props();
   type DropEdge = 'center' | 'left' | 'right' | 'top' | 'bottom';
@@ -491,6 +494,7 @@
   let mobileNativeSpeechBridge = $state(false);
   onMount(() => { mobileNativeSpeechBridge = nativeSpeechPlatform() !== null; });
   let companionAvailable = $state(false);
+  let dashboardOpen = $state(false);
   let companionOpen = $state(false);
   let companionConnected = $state(false);
   let companionInitialTaskId = $state<string | null>(null);
@@ -799,7 +803,7 @@
   const desktopInterfaceScale = interfaceScaleStore('desktop');
   const mobileInterfaceScale = interfaceScaleStore('mobile');
   const interfaceScaleViewer = $derived<ViewerType>(mobileSidebar ? 'mobile' : 'desktop');
-  const activeInterfaceScale = $derived(mobileSidebar ? $mobileInterfaceScale : $desktopInterfaceScale);
+  const activeInterfaceScale = $derived($desktopAppearance?.scale ?? (mobileSidebar ? $mobileInterfaceScale : $desktopInterfaceScale));
   const backToChats = getContext<() => void>('monitter-back-to-chats')
     ?? (() => { mobileMain = false; railAgentId = null; railProjectId = null; });
   setContext('monitter-back-to-chats', backToChats);
@@ -2581,11 +2585,11 @@
   let lastBrowserChromeKey: string | undefined;
   function syncBrowserChrome(settings: Snapshot['settings'], selectedTheme: AppThemeSelection, tint: number) {
     const systemDark = settings.theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    const key = browserChromeKey(settings, selectedTheme, tint, systemDark);
+    const key = browserChromeKey(settings, selectedTheme, tint, systemDark) + JSON.stringify($desktopAppearance);
     if (key === lastBrowserChromeKey) return;
     const colours = browserThemeColours(selectedTheme, tint),
       dark = settings.theme === 'dark' || systemDark,
-      colour = dark ? colours.dark : colours.light,
+      colour = $desktopAppearance?.palette.sidebar ?? (dark ? colours.dark : colours.light),
       root = document.documentElement,
       meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     // Glass needs a native desktop backdrop. A phone/browser's transparent
@@ -2602,18 +2606,18 @@
   }
   function applyAppearance(settings: Snapshot["settings"], selectedTheme: AppThemeSelection = $appTheme, scale = activeInterfaceScale) {
     const tint = $surfaceTint;
-    const key = appearanceKey(settings, selectedTheme, scale, tint, nativeRuntime);
+    const key = appearanceKey(settings, selectedTheme, scale, tint, nativeRuntime) + JSON.stringify($desktopAppearance);
     if (key === lastAppearanceKey) return;
     const root = document.documentElement,
-      light = applyThemeContrast(appThemePreset(selectedTheme.light).light, 'light', selectedTheme.contrast),
-      dark = applyThemeContrast(appThemePreset(selectedTheme.dark).dark, 'dark', selectedTheme.contrast),
-      lightAccent = selectedTheme.accent ?? light.accent,
-      darkAccent = selectedTheme.accent ?? dark.accent,
+      light = $desktopAppearance?.palette ?? applyThemeContrast(appThemePreset(selectedTheme.light).light, 'light', selectedTheme.contrast),
+      dark = $desktopAppearance?.palette ?? applyThemeContrast(appThemePreset(selectedTheme.dark).dark, 'dark', selectedTheme.contrast),
+      lightAccent = $desktopAppearance?.palette.accent ?? selectedTheme.accent ?? light.accent,
+      darkAccent = $desktopAppearance?.palette.accent ?? selectedTheme.accent ?? dark.accent,
       lightColour = rgb(lightAccent),
       darkColour = rgb(darkAccent);
     root.dataset.appThemeLight = selectedTheme.light;
     root.dataset.appThemeDark = selectedTheme.dark;
-    root.dataset.theme = settings.theme;
+    root.dataset.theme = $desktopAppearance ? ($desktopAppearance.dark ? 'dark' : 'light') : settings.theme;
     root.dataset.windowSurface = nativeRuntime && ['opaque', 'translucent', 'glass'].includes(settings.windowSurface ?? '')
       ? settings.windowSurface!
       : 'opaque';
@@ -2855,6 +2859,10 @@
         }
         unlisten = stopListening;
         await reload();
+        if (mounted && initialTaskId) {
+          const task = snapshot?.tasks.find(t => t.id === initialTaskId && !t.archived);
+          if (task) routeTask(task);
+        }
         if(nativeRuntime) {
           const stopCloseTab = await listen('monitter-close-tab', () => {
             if (mounted) {
@@ -4853,6 +4861,7 @@
     persistWorkspace();
   }
   function handleShortcuts(event: KeyboardEvent) {
+    if (dashboardOpen || (event.target instanceof Element && event.target.closest('.receiver'))) return;
     if (companionOpen || (event.target instanceof Element && event.target.closest('.companion'))) return;
     tabIndexModifier = macPlatform ? event.metaKey : event.ctrlKey;
     if (event.key === 'Escape' && tabPickerOpen) { event.preventDefault(); tabPickerOpen = false; return; }
@@ -6037,7 +6046,7 @@
 {#if !embedded}<RootSurfaceLifecycle start={startRootLifecycle}/>{/if}
 {#if !embedded && !snapshot}<WorkspaceLoadingScreen {error} onretry={reload}/>{/if}
 
-  <main use:rootMotion use:rootMobileViewport class:preview={!bridge.available} class:native-mac={nativeMac} class:native-fullscreen={nativeFullscreen} class:web-runtime={!embedded && !nativeRuntime} class:sidebar-collapsed={sidebarCompressed} class:mobile-navigation={mobileSidebar} class:mobile-main={mobileMain} class:mobile-task-chat={mobileSidebar && pane === 'task' && !currentDraftId} class:embedded class="app-shell" data-monitter-startup-ready={!embedded && snapshot ? true : undefined} inert={companionOpen || (!embedded && !snapshot)} ontouchstart={handleMobileEdgeSwipeStart} ontouchend={handleMobileEdgeSwipeEnd} ontouchcancel={handleMobileEdgeSwipeCancel}>
+  <main use:rootMotion use:rootMobileViewport class:preview={!bridge.available} class:native-mac={nativeMac} class:native-fullscreen={nativeFullscreen} class:web-runtime={!embedded && !nativeRuntime} class:sidebar-collapsed={sidebarCompressed} class:mobile-navigation={mobileSidebar} class:mobile-main={mobileMain} class:mobile-task-chat={mobileSidebar && pane === 'task' && !currentDraftId} class:embedded class="app-shell" data-monitter-startup-ready={!embedded && snapshot ? true : undefined} inert={dashboardOpen || companionOpen || (!embedded && !snapshot)} ontouchstart={handleMobileEdgeSwipeStart} ontouchend={handleMobileEdgeSwipeEnd} ontouchcancel={handleMobileEdgeSwipeCancel}>
   {#if !embedded}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions (the sidebar delegates arrow navigation among its focusable controls) -->
   <aside bind:this={motionSidebar} class="sidebar" class:modern-tabs={snapshot?.settings.tabStyle === 'modern'} class:sidebar-compressed={sidebarCompressed} class:sidebar-selected={sidebarSelected} class:keyboard-active={sidebarSelected && (snapshot?.settings.showActivePaneBorder ?? true)} aria-label="Agents and tasks" tabindex="-1" inert={mobileSidebar && mobileMain} onfocusin={()=>{if(!mobileSidebar)sidebarSelected=true}} onpointerdowncapture={()=>{if(!mobileSidebar)sidebarSelected=true}} onkeydown={handleSidebarKeydown}>
@@ -6203,10 +6212,13 @@
     {:else}
       <!-- svelte-ignore a11y_click_events_have_key_events (the footer opens Statistics from its non-control surface) -->
       <section class="sidebar-statistics" aria-label="Statistics" onclick={openStatistics}>
+      {#if isLanBrowser()}
+        <button class="dashboard-launch" onclick={event=>{event.stopPropagation();dashboardOpen=true}}><LayoutDashboard size={16}/> Agent dashboard</button>
+      {/if}
         <div class="statistics-body" id="sidebar-statistics-body">
           <div class="statistics-content">
             <UsageRings usage={sidebarUsage} expanded={true} showHeader={false} iconOnly={true}/>
-            <SidebarClock expanded={true} panel={true} bind:metricsModalOpen={statisticsModalOpen}/>
+            {#if !dashboardOpen}<SidebarClock expanded={true} panel={true} bind:metricsModalOpen={statisticsModalOpen}/>{/if}
           </div>
         </div>
       </section>
@@ -6231,6 +6243,10 @@
   </div>{/if}
 </main>
 
+{#if !embedded && dashboardOpen && snapshot}
+  <AgentDashboard workspace={{snapshot,usage:usageState.overview,connected:workspaceConnected===true,resolve:resolveCompanionRequest}}
+    onclose={()=>dashboardOpen=false} onopen={task=>{dashboardOpen=false;routeTask(task)}}/>
+{/if}
 {#if !embedded && companionOpen && snapshot}
   <CompanionMode tasks={visibleTasks} agents={visibleAgents} approvals={snapshot.approvalRequests} messages={snapshot.messages}
     initialTaskId={companionInitialTaskId} connected={companionConnected}
@@ -7013,6 +7029,8 @@
 >
 
 <style>
+  .sidebar:has(.dashboard-launch){--sidebar-statistics-height:195px}
+  .dashboard-launch{width:calc(100% - 20px);display:flex;align-items:center;justify-content:center;gap:8px;min-height:40px;margin:4px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);font:500 14px var(--interface-font);cursor:pointer;flex:none}
   .live-channel-status { flex:none; min-height:0; max-height:120px; overflow:auto; padding:0 var(--chat-side-padding, clamp(25px,4vw,50px)); color:var(--danger,#bd655b); }
   .live-transcript-notice { margin:7px 0; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; }
   .side-scroll, .brand, .agent-group, .project-group { position:relative; }

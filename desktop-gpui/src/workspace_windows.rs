@@ -38,6 +38,7 @@ pub(super) struct DesktopWindowView {
     pub(super) activity_overview_subscription: Option<Subscription>,
     pub(super) activity_overview_open: bool,
     pub(super) activity_grid: Option<activity_grid::ActivityGrid>,
+    pub(super) dashboard: Option<Entity<agent_dashboard::Dashboard>>,
     pub(super) activity_overview_previous_focus: Option<FocusHandle>,
     pub(super) preferences_open: bool,
     pub(super) preferences_focus: FocusHandle,
@@ -280,6 +281,7 @@ impl Desktop {
         std::mem::swap(&mut next.activity_overview, &mut self.window.activity_overview);
         std::mem::swap(&mut next.activity_overview_subscription, &mut self.window.activity_overview_subscription);
         std::mem::swap(&mut next.activity_grid, &mut self.window.activity_grid);
+        std::mem::swap(&mut next.dashboard, &mut self.window.dashboard);
         std::mem::swap(&mut next.activity_overview_open, &mut self.window.activity_overview_open);
         std::mem::swap(&mut next.activity_overview_previous_focus, &mut self.window.activity_overview_previous_focus);
     }
@@ -804,6 +806,7 @@ impl Desktop {
             incoming.activity_overview = previous.activity_overview.take();
             incoming.activity_overview_subscription = previous.activity_overview_subscription.take();
             incoming.activity_grid = previous.activity_grid.take();
+            incoming.dashboard = previous.dashboard.take();
             incoming.activity_overview_open = std::mem::take(&mut previous.activity_overview_open);
             incoming.activity_overview_previous_focus = previous.activity_overview_previous_focus.take();
             let _ = handle.update(cx, |_, window, cx| {
@@ -2588,6 +2591,7 @@ impl Desktop {
             activity_overview_subscription: None,
             activity_overview_open: false,
             activity_grid: None,
+            dashboard: None,
             activity_overview_previous_focus: None,
             preferences_open: false,
             preferences_focus: cx.focus_handle(),
@@ -2769,6 +2773,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(view) = view.dashboard.take() {
+            view.update(cx, |page, cx| page.close(cx));
+        }
         if let Some(mail) = &view.mail {
             mail.update(cx, |mail, cx| mail.deactivate(window, cx));
         }
