@@ -16,6 +16,10 @@
   } = $props();
 
   const bridge = getBridge();
+  let windowWidth = $state(0);
+  const scale = $derived(($desktopAppearance?.scale ?? 100) / 100);
+  // Only draw the outer frame when its scaled width and both gutters fit.
+  const flush = $derived(!workspace && (windowWidth <= 980 || windowWidth <= 1292 * scale + 24));
   const system = matchMedia('(prefers-color-scheme: dark)');
   let dark = $state(system.matches);
   let snapshot = $state.raw<Snapshot | null>(null);
@@ -135,12 +139,13 @@
 </script>
 
 <svelte:head><title>Agent dashboard · Monitter</title></svelte:head>
-<div class="receiver" data-monitter-startup-ready={source ? true : undefined}
+<svelte:window bind:innerWidth={windowWidth}/>
+<div class="receiver" class:flush data-monitter-startup-ready={source ? true : undefined}
   style:--bg={palette.paper} style:--tile={palette.panel} style:--edge={palette.line}
   style:--fg={palette.ink} style:--dim={palette.muted} style:--base={palette.sidebar}
   style:--highlight={$desktopAppearance?.palette.accent ?? $appTheme.accent ?? palette.accent}
   style:--ok={mode==='dark'?'#75d9a6':'#167044'} style:--warn={mode==='dark'?'#ffb341':'#945400'}>
-  <section style:--desktop-scale={($desktopAppearance?.scale ?? 100)/100} style:font-weight={source?.settings.interfaceFontWeight ?? 400} style:font-family={source?.settings.interfaceFont ? JSON.stringify(source.settings.interfaceFont)+',system-ui,sans-serif' : undefined} class="frame" aria-label="Agent dashboard">
+  <section style:--desktop-scale={scale} style:font-weight={source?.settings.interfaceFontWeight ?? 400} style:font-family={source?.settings.interfaceFont ? JSON.stringify(source.settings.interfaceFont)+',system-ui,sans-serif' : undefined} class="frame" aria-label="Agent dashboard">
     <header>
       <img src="/monitter-mark.png" width="28" height="28" alt=""/>
       <h1>Activity <span>/</span> Overview</h1>
@@ -314,4 +319,9 @@
     .tile,.receiver .card{padding:12px}
     .request{gap:8px}
   }
+  .receiver.flush {
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    background:var(--bg);
+  }
+  .flush .frame {width:100%;margin:0;padding:0;border:0;border-radius:0;box-shadow:none}
 </style>

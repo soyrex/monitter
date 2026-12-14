@@ -98,6 +98,16 @@ try {
   snapshot.approvalRequests=[{...request,id:'second'}];
   revision='second';
   await expect(view.locator('.request')).toHaveCount(1);
+  for(const width of [1440,1317,1316,1280,1024,768,430,390,320]){
+    await page.setViewportSize({width,height:844});
+    const frame=view.locator('.frame');
+    const boxed=width>1316;
+    await expect(frame).toHaveCSS('border-top-width',boxed?'1px':'0px');
+    await expect(frame).toHaveCSS('padding-left',boxed?'24px':'0px');
+    const box=await frame.boundingBox();
+    assert.equal(box.width,boxed?1292:width);
+    assert.equal(box.x,(width-box.width)/2);
+  }
   for(const width of [320,390,430,768,1024]){
     await page.setViewportSize({width,height:844});
     assert(await view.evaluate(el=>el.scrollWidth<=el.clientWidth));
