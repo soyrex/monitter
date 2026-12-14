@@ -1,7 +1,7 @@
 <script lang="ts">
   import { desktopAppearance } from '$lib/desktop-appearance';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
-  import SquareCheckBig from '@lucide/svelte/icons/square-check-big';
+  import CircleCheck from '@lucide/svelte/icons/circle-check';
   import Activity from '@lucide/svelte/icons/activity';
   import ChartPie from '@lucide/svelte/icons/chart-pie';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
@@ -247,7 +247,7 @@
               <div class="flip" use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
                 <div class="tile card" inert={flipped} class:waiting={!!card.request}>
                   {#if !card.live && card.task.status === 'completed'}
-                    <div class="completion-mark" aria-hidden="true"><SquareCheckBig size={56} /></div>
+                    <div class="completion-mark" aria-hidden="true"><CircleCheck size={56} /></div>
                   {/if}
                   {#if active && !flipped}
                     <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
@@ -423,7 +423,10 @@
   .heading,.title,.request{justify-content:space-between}
   .title b,.request b{font-size:13px;flex:none;text-transform:capitalize}
   .title b{color:var(--dim)}.waiting .title b{color:var(--warn)}
-  .completion-mark{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;z-index:-1;color:var(--ok);opacity:.18}
+  .completion-mark{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;z-index:-1;color:var(--ok);opacity:.45}
+  .completion-mark ~ .title,.completion-mark ~ small,.completion-mark ~ .detail,.completion-mark ~ .stats > :global(*){opacity:.5}
+  .completion-mark ~ small,.completion-mark ~ .detail,.completion-mark ~ .stats{pointer-events:none}
+  .completion-mark ~ .stats :global(.meter){pointer-events:auto}
   .receiver b.running{color:var(--ok);display:inline-flex;align-items:center;gap:5px}
   .spinner{display:grid}
   @keyframes spin{to{transform:rotate(360deg)}}
@@ -449,7 +452,7 @@
   .quota>small{margin-left:auto}
   .metric svg{flex:1;width:100%;height:34px}
   .metric strong{text-align:right;width:82px}
-  @media(hover:hover){.receiver button:enabled:hover{background:var(--base)}}
+  @media(hover:hover){.receiver button:enabled:hover:not(.open-card){background:var(--base)}}
   @media(max-width:980px){
     .columns{display:flex;flex-direction:column;gap:12px}
     .stack{display:contents}

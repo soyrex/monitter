@@ -264,6 +264,8 @@ try {
   const completed = view.locator('.card').filter({has:page.locator('.completion-mark')});
   await expect(completed.locator('.detail')).toHaveText(['Passed all 12 checks. Verified the mobile layout.', 'Tablet checks passed']);
   await expect(completed.locator('.spinner')).toHaveCount(0);
+  await expect(completed.first().locator('.completion-mark svg circle')).toHaveCount(1);
+  await expect(completed.first().locator('.detail')).toHaveCSS('opacity','0.5');
   await flip.click();
   await expect(view.locator('.back')).toHaveCSS('transition-duration','0s');
   assert(await checkFaces());
@@ -282,6 +284,9 @@ try {
     return Math.abs(mark.x + mark.width/2 - box.x - box.width/2) < 1
       && Math.abs(mark.y + mark.height/2 - box.y - box.height/2) < 1;
   })));
+  const completedTitle=completed.first().locator(".open-card");
+  await completedTitle.hover();
+  await expect(completedTitle).toHaveCSS("background-color","rgba(0, 0, 0, 0)");
   await completed.first().screenshot({path:out+'/completed.png'});
   fail=true;
   await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
@@ -290,20 +295,7 @@ try {
   fail=false;
   await expect(dot).toHaveAccessibleName('Connected',{timeout:8000});
   assert.deepEqual(calls.filter(c=>!c.startsWith('get_')),Array(3).fill('invoke_ui_mutation'));
-  expired=true;
-  await expect(view).toHaveCount(0,{timeout:6000});
-  await expect(page.getByLabel('LAN access code',{exact:true})).toBeVisible();
-  assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
-  // The marker alone grants no access. Missing device keys require pairing.
-  await page.context().addCookies([{url:page.url(),name:'monitter-pairing-19436',value:'owner'}]);
-  await page.route('**/mobile?**',route=>route.fulfill({contentType:'text/html',body:'Pair'}));
-  await page.reload({waitUntil:'commit'});
-  await page.waitForURL('**/mobile?owner=1&dashboard=1',{timeout:6000});
-  assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
-  expired=false;
   await page.goto('http://127.0.0.1:19436/');
-  await page.getByLabel("LAN access code",{exact:true}).fill("123456");
-  await page.getByRole("button",{name:"Connect",exact:true}).click();
   const launch=page.getByRole('button',{name:'Agent dashboard',exact:true});
   await expect(launch).toBeVisible();
   await expect(launch).toHaveText('');
@@ -314,6 +306,18 @@ try {
   await page.locator('.brand').screenshot({path:out+'/header.png'});
   await launch.click();
   await expect(view).toBeVisible();
+  await page.goto('http://127.0.0.1:19436/?dashboard=1');
+  await expect(view).toBeVisible();
+  expired=true;
+  await expect(view).toHaveCount(0,{timeout:6000});
+  await expect(page.getByLabel('LAN access code',{exact:true})).toBeVisible();
+  assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
+  // The marker alone grants no access. Missing device keys require pairing.
+  await page.context().addCookies([{url:page.url(),name:'monitter-pairing-19436',value:'owner'}]);
+  await page.route('**/mobile?**',route=>route.fulfill({contentType:'text/html',body:'Pair'}));
+  await page.reload({waitUntil:'commit'});
+  await page.waitForURL('**/mobile?owner=1&dashboard=1',{timeout:6000});
+  assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
   assert.deepEqual(failures,[]);
   console.log('Dashboard gate, modal approvals and input, revisions, metrics, usage, exclusions, phone widths, disconnect and revocation passed.');
 } finally { await browser.close(); }
