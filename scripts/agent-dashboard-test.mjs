@@ -118,7 +118,22 @@ try {
   await flip.click();
   await expect(flip).toHaveAccessibleName('Show status for Browser toolbar');
   await expect(view.locator('.back')).toHaveCSS('transform','matrix(1, 0, 0, 1, 0, 0)');
-  await expect(view.locator('.back strong')).toHaveCount(0);
+  await expect(view.locator('.back strong')).toHaveText('Browser toolbar');
+  const back=view.locator('.back');
+  const checkFaces=async()=>back.evaluate(el=>{
+    const bar=el.querySelector('.track').getBoundingClientRect();
+    const count=el.querySelector('small').getBoundingClientRect();
+    const list=el.querySelector('.plan').getBoundingClientRect();
+    return getComputedStyle(el).backgroundColor!==getComputedStyle(el.parentElement.querySelector('.card')).backgroundColor
+      && bar.right<count.left && Math.abs(bar.y+bar.height/2-count.y-count.height/2)<1
+      && list.height>0 && list.bottom<=count.top && list.top>=el.querySelector('strong').getBoundingClientRect().bottom;
+  });
+  assert(await checkFaces());
+  const palette=await view.getAttribute('style');
+  await view.evaluate(el=>el.style.cssText+=';--tile:white;--fg:#191919;--highlight:#2460df;--edge:#aaa;--ok:#167044;--base:#eee;');
+  assert(await checkFaces());
+  await page.screenshot({path:out+'/plan-light.png'});
+  await view.evaluate((el,palette)=>el.setAttribute('style',palette),palette);
   await expect(plan.locator('li')).toHaveCount(4);
   await expect(view.locator('.card:not(.waiting)')).toHaveAttribute('inert','');
   await expect(plan).toHaveCount(1);
@@ -228,7 +243,7 @@ try {
   await page.emulateMedia({reducedMotion:'reduce'});
   await flip.click();
   await expect(view.locator('.back')).toHaveCSS('transition-duration','0s');
-  await expect(view.locator('.back .track div')).toHaveCSS('width',/px/);
+  assert(await checkFaces());
   await expect(view.locator('.back small')).toHaveText('3/4');
   await expect(plan.locator('.focus')).toContainText('Run layout tests');
   const gemini=view.locator('.quota').filter({hasText:'Gemini · 1'});

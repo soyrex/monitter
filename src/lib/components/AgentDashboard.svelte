@@ -265,6 +265,7 @@
                     {#if flipped}<Activity size={17}/>{:else}<ListChecks size={18}/>{/if}
                   </button>
                   <div class="tile back" inert={!flipped} class:waiting={!!card.request}>
+                    <strong title={card.task.title}>{card.task.title || 'Untitled chat'}</strong>
                     <ol class="plan" aria-label="Work plan" tabindex="0" use:centerStep={flipped ? plan.position : 0}>
                       {#each plan.items as item,i}
                         <li class:focus={i+1===plan.position} class:blocked={item.status==='blocked'}>
@@ -276,8 +277,10 @@
                         </li>
                       {/each}
                     </ol>
-                    <small aria-label={`Step ${plan.position} of ${plan.total}, ${plan.completed} complete`}>{plan.position}/{plan.total}</small>
-                    <div class="track"><div style:width={plan.completed/plan.total*100+'%'}></div></div>
+                    <div class="plan-progress">
+                      <div class="track"><div style:width={plan.completed/plan.total*100+'%'}></div></div>
+                      <small aria-label={`Step ${plan.position} of ${plan.total}, ${plan.completed} complete`}>{plan.position}/{plan.total}</small>
+                    </div>
                   </div>
                 {/if}
               </div>
@@ -385,8 +388,14 @@
   .has-plan .title{padding-right:34px}
   .has-plan .title b{margin-left:auto}
   .receiver .flip-toggle{position:absolute;top:5px;right:4px;width:44px;height:44px;display:grid;place-items:center;z-index:3;color:var(--fg)}
-  .back{position:relative;display:flex;flex-direction:column;justify-content:flex-end;gap:6px;transform:rotateY(-180deg)}
-  .back>small{text-align:right}
+  .back{
+    display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:6px;transform:rotateY(-180deg);
+    background:var(--base);
+    background:color-mix(in srgb,var(--highlight) 16%,var(--tile));
+    --dim:color-mix(in srgb,var(--fg) 78%,var(--tile));
+  }
+  .back>strong{padding-right:34px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+  .plan-progress{display:grid;grid-template-columns:1fr auto;align-items:center;gap:10px}
   .track{height:4px;border-radius:4px;overflow:hidden;background:var(--edge)}
   .track>div{height:100%;background:var(--ok)}
   .flipped .card{transform:rotateY(180deg)}
@@ -400,7 +409,7 @@
   .receiver b.running{color:var(--ok)}
   .receiver small{font-size:14px;display:block}
   .detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;margin-bottom:5px}
-  .plan{position:absolute;inset:8px 48px 45px 14px;list-style:none;margin:0;padding:6px 0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:14px;line-height:20px;mask-image:linear-gradient(transparent,#000 6px,#000 calc(100% - 6px),transparent)}
+  .plan{position:relative;contain:size;list-style:none;margin:0;padding:6px 0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:14px;line-height:20px;mask-image:linear-gradient(transparent,#000 6px,#000 calc(100% - 6px),transparent)}
   .plan li{display:grid;grid-template-columns:15px 1fr;align-items:baseline;gap:6px;padding:2px 0;color:var(--dim)}
   .plan li :global(svg){align-self:start;margin-top:2px}
   .plan .focus{color:var(--fg);font-weight:600}
