@@ -25,6 +25,13 @@ function planPreview(plan: WorkPlan | undefined) {
     position:index+1, total:items.length, closed:plan.status === 'closed' };
 }
 
+function completionSummary(text: string) {
+  const summary = text.replace(/^\s*(?:#{1,6}|[-*+])\s+/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*|`/g, '')
+    .replace(/\s+/g, ' ').trim();
+  return summary.length > 180 ? summary.slice(0, 179).trimEnd() + '…' : summary || 'Turn completed';
+}
+
 export function elapsed(ms: number | null) {
   if (ms === null) return '—';
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -65,7 +72,12 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
   }
   const statusSince = new Map<string, number>();
   const lastUser = new Map<string, number>();
+  const replies = new Map<string, Snapshot['messages'][number]>();
   for (const m of snapshot.messages) {
+    if (m.role === 'assistant' && m.phase !== 'commentary' && !m.collaborationId
+      && (!m.streamStatus || m.streamStatus === 'complete')
+      && m.createdAt >= (replies.get(m.taskId)?.createdAt ?? 0) && m.text?.trim())
+      replies.set(m.taskId, m);
     // Match the desktop working bubble independently of usage reporting times.
     if (m.role !== 'user') continue;
     statusSince.set(m.taskId, Math.max(statusSince.get(m.taskId) ?? 0, m.createdAt));
@@ -88,11 +100,17 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
     const duration = (r: typeof latest) => r.durationMs ?? (r.finishedAt == null ? null : Math.max(0,r.finishedAt-r.startedAt));
     const prior = finished.reduce((sum,r) => sum + (duration(r) ?? 0),0);
     const current = steps.get(task.id);
+    const plan = plans.get(task.id);
+    const reply = replies.get(task.id);
+    const since = statusSince.get(task.id) ?? 0;
     const detail = request ? (request.input ? 'Waiting for input' : 'Waiting for approval')
-      : live ? current && current.at >= (statusSince.get(task.id) ?? 0) ? current.title : 'Working…'
+      : live ? current && current.at >= since ? current.title : 'Working…'
+      : task.status === 'completed' ? completionSummary(
+          reply && reply.createdAt >= since ? reply.text
+          : plan?.status === 'closed' && plan.updatedAt >= since && plan.summary?.trim() ? plan.summary
+          : current && current.at >= since ? current.title : 'Turn completed')
       : task.status === 'error' ? 'Turn failed' : task.status === 'interrupted' ? 'Turn interrupted' : 'Last activity';
     const agent = agents.get(task.agentId)!;
-    const plan = plans.get(task.id);
     const preview = planPreview(live && plan?.status === 'closed' ? undefined : plan);
     return {task, agent, preview, harness:harnessFor(task,agent), live, request, detail, start,
       prior: finished.length || start != null ? prior : null,

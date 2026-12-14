@@ -1,5 +1,7 @@
 <script lang="ts">
   import { desktopAppearance } from '$lib/desktop-appearance';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import SquareCheckBig from '@lucide/svelte/icons/square-check-big';
   import Activity from '@lucide/svelte/icons/activity';
   import ChartPie from '@lucide/svelte/icons/chart-pie';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
@@ -242,11 +244,19 @@
               {@const flipped = !!plan && flippedPlans.has(key)}
               <div class="flip" use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
                 <div class="tile card" inert={flipped} class:waiting={!!card.request}>
+                  {#if !card.live && card.task.status === 'completed'}
+                    <div class="completion-mark" aria-hidden="true"><SquareCheckBig size={56} /></div>
+                  {/if}
                   {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
                     <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
                   {/if}
                   <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
-                    <b class:running={card.live && !card.request}>{card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}</b>
+                    <b class:running={card.live && !card.request}>
+                      {#if card.live && !card.request}
+                        <span class="spinner" class:online={online} aria-hidden="true"><LoaderCircle size={14} /></span>
+                      {/if}
+                      {card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}
+                    </b>
                   </span>
                   <small>{card.agent.name} · {card.harness.label}</small>
                   <span class="detail" title={card.detail}>{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
@@ -406,7 +416,13 @@
   .heading,.title,.request{justify-content:space-between}
   .title b,.request b{font-size:13px;flex:none;text-transform:capitalize}
   .title b{color:var(--dim)}.waiting .title b{color:var(--warn)}
-  .receiver b.running{color:var(--ok)}
+  .completion-mark{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;z-index:-1;color:var(--ok);opacity:.18}
+  .receiver b.running{color:var(--ok);display:inline-flex;align-items:center;gap:5px}
+  .spinner{display:grid}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @media(prefers-reduced-motion:no-preference){
+    .animated .spinner.online{animation:spin 1s linear infinite}
+  }
   .receiver small{font-size:14px;display:block}
   .detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;margin-bottom:5px}
   .plan{position:relative;contain:size;list-style:none;margin:0;padding:6px 0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:14px;line-height:20px;mask-image:linear-gradient(transparent,#000 6px,#000 calc(100% - 6px),transparent)}

@@ -109,6 +109,10 @@ try {
   assert(unchanged>0);
   await expect(view.locator('.frame')).toHaveCSS('background-color','rgb(28, 28, 30)');
   await expect(view.locator('.card .sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
+  const spinner = view.locator('.running .spinner');
+  await expect(spinner).toHaveCount(1);
+  await expect(view.locator('.waiting .spinner')).toHaveCount(0);
+  assert.equal(await spinner.evaluate(el=>el.getAnimations().length),1);
   await expect(view.locator('.waiting .sparkle-field')).toHaveCount(0);
   const plan=view.locator('.back .plan');
   const flip=view.locator('.flip-toggle');
@@ -234,6 +238,14 @@ try {
   snapshot.agents.push({...agent,id:'g',provider:'acp',acp:{command:'/usr/bin/agy',args:['acp']}});
   snapshot.tasks.push({...task,id:'g1',agentId:'g',provider:'acp',title:'Gemini check'},
     {...task,id:'m1',agentId:'g',provider:'acp',acp:{command:'mcode',args:[]},title:'MiniMax check'});
+  snapshot.tasks.push({...task,id:'done',status:'completed',title:'Release checks'},
+    {...task,id:'fallback',status:'completed',title:'Tablet layout'});
+  snapshot.messages.push(
+    {taskId:'done',role:'assistant',phase:'final_answer',text:'**Passed** all 12 checks.\nVerified the mobile layout.',createdAt:now-100},
+    {taskId:'done',role:'assistant',phase:'commentary',text:'Still checking',createdAt:now},
+    {taskId:'fallback',role:'assistant',text:'Previous turn',createdAt:now-5000},
+    {taskId:'fallback',role:'user',text:'Check again',createdAt:now-4000});
+  snapshot.events.push({taskId:'fallback',kind:'agent_progress',title:'Tablet checks passed',createdAt:now});
   revision='2';
   await expect(view.locator('.request')).toHaveCount(0);
   await expect(dialog).toHaveCount(0);
@@ -241,6 +253,11 @@ try {
   await expect(view).not.toContainText('Previous turn');
   await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(4);
   await page.emulateMedia({reducedMotion:'reduce'});
+  await expect(spinner).toHaveCount(4);
+  assert.equal(await spinner.first().evaluate(el=>el.getAnimations().length),0);
+  const completed = view.locator('.card').filter({has:page.locator('.completion-mark')});
+  await expect(completed.locator('.detail')).toHaveText(['Passed all 12 checks. Verified the mobile layout.', 'Tablet checks passed']);
+  await expect(completed.locator('.spinner')).toHaveCount(0);
   await flip.click();
   await expect(view.locator('.back')).toHaveCSS('transition-duration','0s');
   assert(await checkFaces());
@@ -252,6 +269,14 @@ try {
   await expect(view.locator('.quota strong')).toHaveText(['Codex · 2','Gemini · 1','MiniMax · 1']);
   await expect(view.locator('.quota .provider-icon')).toHaveCount(3);
   await expect(view.locator('.card').filter({hasText:'Gemini check'})).toContainText('Atlas · Gemini');
+  await page.setViewportSize({width:1440,height:1000});
+  assert(await completed.evaluateAll(cards => cards.every(card => {
+    const box = card.getBoundingClientRect();
+    const mark = card.querySelector('.completion-mark svg').getBoundingClientRect();
+    return Math.abs(mark.x + mark.width/2 - box.x - box.width/2) < 1
+      && Math.abs(mark.y + mark.height/2 - box.y - box.height/2) < 1;
+  })));
+  await completed.first().screenshot({path:out+'/completed.png'});
   fail=true;
   await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
   await expect(view.locator('.open-card').first()).toBeDisabled();
