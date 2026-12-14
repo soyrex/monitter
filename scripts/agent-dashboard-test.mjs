@@ -70,6 +70,11 @@ try {
   await page.getByRole('button',{name:'Connect',exact:true}).click();
   const view=page.locator('.receiver');
   await expect(view.locator('.card')).toHaveCount(2);
+  await expect(view.locator('h1')).toHaveText('Agents');
+  await expect(view.locator('h1 img')).toHaveCSS('width','20px');
+  const dot=view.locator('h1 .sync');
+  await expect(dot).toHaveText('');
+  await expect(dot).toHaveAccessibleName('Connected');
   await expect(view).toContainText('Checking zoom controls');
   await expect(view).toContainText('Verified fixed header');
   await expect(view).not.toContainText('Secret instruction');
@@ -105,7 +110,7 @@ try {
     await expect(frame).toHaveCSS('border-top-width',boxed?'1px':'0px');
     await expect(frame).toHaveCSS('padding-left',boxed?'24px':'0px');
     const box=await frame.boundingBox();
-    assert.equal(box.width,boxed?1292:width);
+    assert.equal(box.width,boxed?1292:width-24);
     assert.equal(box.x,(width-box.width)/2);
   }
   for(const width of [320,390,430,768,1024]){
@@ -146,11 +151,11 @@ try {
   await expect(view).toContainText('Zoom checks passed');
   await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(2);
   fail=true;
-  await expect(view).toContainText('Offline',{timeout:6000});
+  await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
   await expect(view.locator('.card').first()).toBeDisabled();
   await expect(view.locator('.card .sparkle-field')).toHaveCount(0);
   fail=false;
-  await expect(view).toContainText('Connected',{timeout:8000});
+  await expect(dot).toHaveAccessibleName('Connected',{timeout:8000});
   assert.deepEqual(calls.filter(c=>!c.startsWith('get_')),Array(3).fill('invoke_ui_mutation'));
   expired=true;
   await expect(view).toHaveCount(0,{timeout:6000});

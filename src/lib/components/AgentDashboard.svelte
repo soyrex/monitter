@@ -146,12 +146,14 @@
   style:--highlight={$desktopAppearance?.palette.accent ?? $appTheme.accent ?? palette.accent}
   style:--ok={mode==='dark'?'#75d9a6':'#167044'} style:--warn={mode==='dark'?'#ffb341':'#945400'}>
   <section style:--desktop-scale={scale} style:font-weight={source?.settings.interfaceFontWeight ?? 400} style:font-family={source?.settings.interfaceFont ? JSON.stringify(source.settings.interfaceFont)+',system-ui,sans-serif' : undefined} class="frame" aria-label="Agent dashboard">
-    <header>
-      <img src="/monitter-mark.png" width="28" height="28" alt=""/>
-      <h1>Activity <span>/</span> Overview</h1>
-      <span class="sync" class:offline={!online} role="status">{online?'● Connected':source?'Offline · last known':checked?'Reconnecting…':'Connecting…'}</span>
-      <button onclick={onclose}>Workspace</button>
-    </header>
+    {#snippet agentsHeader()}
+      {@const status = online ? 'Connected' : source ? 'Offline · last known' : checked ? 'Reconnecting…' : 'Connecting…'}
+      <header>
+        <h1><img src="/monitter-mark.png" width="20" height="20" alt=""/>Agents<span class="sync" class:offline={!online} role="status" title={status} aria-label={status}></span></h1>
+        {#if view}<small>{view.active-view.waiting} running · {view.waiting} waiting</small>{/if}
+        <button onclick={onclose}>Workspace</button>
+      </header>
+    {/snippet}
     {#if view}
       {#if review}
         {#key review.id}
@@ -163,6 +165,7 @@
       {/if}
       <div class="columns">
         <div class="stack">
+          {@render agentsHeader()}
           {#if view.requests.length}
             <section class="tile attention">
               <h2>Needs you · {view.requests.length}</h2>
@@ -175,7 +178,6 @@
               {/each}
             </section>
           {/if}
-          <div class="heading"><h2>Agents</h2><small>{view.active-view.waiting} running · {view.waiting} waiting</small></div>
           <div class="cards">
             {#each view.cards as card (card.task.id)}
               {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
@@ -253,6 +255,8 @@
           </section>
         </div>
       </div>
+    {:else}
+      {@render agentsHeader()}
     {/if}
   </section>
 </div>
@@ -261,16 +265,16 @@
   .receiver *{box-sizing:border-box;min-width:0}
   .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:20px;padding:20px 24px;box-shadow:0 12px 42px #0002}
   header,.heading,.title,.request,.quota,.metric,.event{display:flex;align-items:center;gap:12px}
-  header{margin-bottom:20px;flex-wrap:wrap}
+  header{flex-wrap:wrap;row-gap:2px}
   h1,h2{padding:0;margin:0;line-height:1.2;font-family:inherit;font-weight:600;letter-spacing:-.02em;color:inherit}
-  h1{font-size:26px} h2{font-size:18px}
-  h1 span,small,time,.stats{color:var(--dim)}
-  .sync{margin-left:auto;color:var(--ok);font-size:14px}
+  h1{display:flex;align-items:center;gap:8px;font-size:20px} h2{font-size:18px}
+  small,time,.stats{color:var(--dim)}
+  .sync{width:9px;height:9px;border-radius:50%;background:currentColor;color:var(--ok)}
   .sync.offline,.attention h2,.waiting b,.request b,.event b{color:var(--warn)}
   .receiver button{font:inherit;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:inherit;border-radius:8px;white-space:normal;height:auto}
   .receiver button:disabled{cursor:default}
   .receiver button:focus-visible{outline:2px solid var(--highlight)}
-  header button{background:var(--tile);padding:10px 14px;border:1px solid var(--edge);font-size:14px}
+  .receiver header button{margin-left:auto;padding:6px 8px;font-size:14px;min-height:36px}
   .columns{display:grid;grid-template-columns:1.55fr 1fr;gap:18px}
   .stack{display:flex;flex-direction:column;gap:14px}
   .tile,.receiver .card{padding:16px;background:var(--tile);border:1px solid var(--edge);border-radius:13px;overflow-wrap:anywhere}
@@ -312,15 +316,13 @@
     .receiver{background:var(--bg)}
     .frame{padding:0;border:0;box-shadow:none}
     .cards{grid-template-columns:1fr}
-    header{gap:8px;margin-bottom:12px}
-    h1{font-size:20px}
-    .sync{order:3;flex-basis:100%}
-    header button{margin-left:auto;font-size:13px;padding:10px}
+    header small{order:3;flex-basis:100%}
+    .receiver header button{min-height:44px}
     .tile,.receiver .card{padding:12px}
     .request{gap:8px}
   }
   .receiver.flush {
-    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
     background:var(--bg);
   }
   .flush .frame {width:100%;margin:0;padding:0;border:0;border-radius:0;box-shadow:none}
