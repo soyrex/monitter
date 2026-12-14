@@ -392,6 +392,7 @@ pub(crate) struct WaylandClientState {
     output_globals: HashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
+    pending_keyboard: crate::fast::keyboard::Pending,
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
@@ -1099,6 +1100,7 @@ impl WaylandConnection {
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,
+            pending_keyboard: crate::fast::keyboard::Pending::default(),
             compose_state: None,
             drag: DragState {
                 data_offer: None,
@@ -2081,6 +2083,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        if state.keymap_state.is_none() && crate::fast::keyboard::defer(&mut state.pending_keyboard, &event) { return; }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat.characters_per_second = rate as u32;
@@ -2115,7 +2118,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     .flatten()
                     .expect("Failed to create keymap")
                 };
-                state.keymap_state = Some(xkb::State::new(&keymap));
+                (state.keymap_state, state.modifiers, state.capslock) =
+                    crate::fast::keyboard::initialize(&mut state.pending_keyboard, &keymap, modifiers_from_xkb, capslock_from_xkb);
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
 

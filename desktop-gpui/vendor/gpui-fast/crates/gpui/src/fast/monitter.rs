@@ -1,6 +1,30 @@
 //! Downstream Monitter clip compatibility for retained paint and scroll layers.
 use crate::{ContentMask, Pixels, Point, ScaledPixels};
 
+/// Inert content must not register focus stops, including on its first paint.
+/// Replay suppresses these operations too, so both paths must agree on their
+/// length for retained paint ranges to remain shiftable.
+pub(crate) fn insert_tab_stop(window: &mut crate::Window, handle: &crate::FocusHandle) {
+    if !window.content_inert {
+        window.next_frame.tab_stops.insert(handle);
+    }
+}
+
+pub(crate) fn with_tab_group<R>(
+    window: &mut crate::Window,
+    index: Option<isize>,
+    f: impl FnOnce(&mut crate::Window) -> R,
+) -> R {
+    if let Some(index) = index.filter(|_| !window.content_inert) {
+        window.next_frame.tab_stops.begin_group(index);
+        let result = f(window);
+        window.next_frame.tab_stops.end_group();
+        result
+    } else {
+        f(window)
+    }
+}
+
 /// Extended viewport effects stay on the direct scene path. Their anchors
 /// belong to the viewport, while scroll tiles belong to moving content.
 pub(crate) fn rectangular(mask: ContentMask<Pixels>) -> bool {

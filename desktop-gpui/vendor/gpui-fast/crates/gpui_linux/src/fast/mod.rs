@@ -16,3 +16,5 @@ pub(crate) mod scroll_hold;
 pub(crate) mod x11_scale;
 #[cfg(feature = "x11")]
 pub(crate) mod xim;
+#[cfg(feature = "wayland")]
+pub(crate) mod keyboard;

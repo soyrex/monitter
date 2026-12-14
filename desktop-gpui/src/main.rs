@@ -34,6 +34,7 @@ mod backend_launcher;
 mod startup_bootstrap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod restart_close;
+mod restart_preferences;
 mod branding;
 mod browser;
 mod browser_workspace;
@@ -2243,6 +2244,16 @@ impl Desktop {
         // captures a final cross-window snapshot.
         if !self.startup_pending {
             let (restoring, suppressed) = self.retained_workspace_restore_state();
+            #[cfg(target_os = "linux")]
+            if self.restart_close_request.is_some() && self.preferences_blocked
+                && self.preferences_error.as_deref().is_some_and(restart_preferences::stale)
+                && !suppressed && !self.preferences_busy
+            {
+                // A failed autosave may precede the tray request. Only retry
+                // revision conflicts here, never a validation or IO failure.
+                self.preferences_blocked = false;
+                self.preferences_dirty = true;
+            }
             if suppressed || self.preferences_blocked {
                 self.close_pending = false;
                 self.preferences_error.get_or_insert_with(|| {
@@ -3856,6 +3867,11 @@ impl Desktop {
         self.preferences_busy = true;
         self.preferences_dirty = false;
         let acknowledged_workspaces = saved_workspaces.clone();
+        #[cfg(target_os = "linux")]
+        let restart_base = self.restart_close_request.as_ref()
+            .and_then(|_| self.preferences_saved_baseline.clone());
+        #[cfg(not(target_os = "linux"))]
+        let restart_base: Option<NativePreferences> = None;
         let cache_preferences = monitter_gpui_desktop::startup_cache::Presentation::shell_preferences(
             &NativePreferences { revision: preferences.revision.clone(), data: monitter_lib::experimental_desktop::NativePreferenceData {
                 appearance: data.appearance.clone(), activity_grouping: data.activity_grouping,
@@ -3868,9 +3884,19 @@ impl Desktop {
         let transcripts = self.startup_transcript_lines(&cache_ids);
         let presentation = monitter_gpui_desktop::startup_cache::Presentation::capture(&self.snapshot, &cache_preferences, saved_workspaces.clone(), cache_layout, &cache_ids, &transcripts);
         let worker = cx.background_executor().spawn(async move {
+            let mut recovered = false;
             let revision = if save_workspaces {
                 match saved_workspaces.as_ref().ok_or_else(|| "Workspace preferences are not loaded.".to_owned()).and_then(|set| monitter_gpui_desktop::workspace_store::save(workspace_revision, set, saved_tile_theme, saved_auto_size_panes)) {
                     Ok(revision) => revision,
+                    Err(error) if restart_base.is_some() && restart_preferences::stale(&error) => {
+                        if let Err(error) = restart_preferences::preserve_layouts(saved_workspaces.as_ref().unwrap()) {
+                            return (None, Err(error));
+                        }
+                        recovered = true;
+                        // Do not advance the stale writer's CAS token if the
+                        // coordinator subsequently aborts.
+                        workspace_revision
+                    }
                     Err(error) => return (None, Err(error)),
                 }
             } else { workspace_revision };
@@ -3882,8 +3908,22 @@ impl Desktop {
                     Err(error) => return (Some(revision), Err(error)),
                 }
             }
-            let result = service.save_native_preferences(&preferences.revision, data);
-            if result.is_ok() {
+            let result = if let Some(base) = &restart_base {
+                if recovered {
+                    restart_preferences::save(&service, base, &data)
+                } else {
+                    match service.save_native_preferences(&preferences.revision, data.clone()) {
+                        Err(error) if restart_preferences::stale(&error) => {
+                            recovered = true;
+                            restart_preferences::save(&service, base, &data)
+                        }
+                        result => result,
+                    }
+                }
+            } else {
+                service.save_native_preferences(&preferences.revision, data)
+            };
+            if result.is_ok() && !recovered {
                 if let Err(error) = monitter_gpui_desktop::startup_cache::save(&presentation) {
                     eprintln!("[native-startup] cache_write={error}");
                 }
