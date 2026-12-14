@@ -2,3 +2,8 @@ public/downloads/
 
 .wrangler/
 worker-configuration.d.ts
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+relay.json

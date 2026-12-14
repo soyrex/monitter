@@ -4,6 +4,10 @@ The intended hosted endpoint is `wss://api.monitter.com/relay`. It is an opaque,
 two-socket relay: the public room routing ID appears only in the WebSocket URL,
 while the pairing secret and controller traffic remain encrypted application data.
 
+## Sites
+
+The same Worker can serve [Monitter Sites](../docs/SITES.md) on dedicated HTTPS hostnames. Sites uses its own publisher credentials, snapshot protocol and Durable Object class. Review the additional domain, signing secret, DNS verification and billing considerations in the setup guide before deploying. Public site bytes pass through the Worker in plaintext after TLS termination. The encrypted controller protocol below remains separate.
+
 ## Liveness negotiation
 
 New clients offer `relay-heartbeat-v1` in their join frame. When offered, the

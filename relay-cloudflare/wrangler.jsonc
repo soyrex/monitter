@@ -9,6 +9,10 @@
     {
       "pattern": "api.monitter.com",
       "custom_domain": true
+    },
+    {
+      "pattern": "s.monitter.com",
+      "custom_domain": true
     }
   ],
   "durable_objects": {
@@ -20,6 +24,10 @@
       {
         "name": "PAIRINGS",
         "class_name": "PairingRegistry"
+      },
+      {
+        "name": "SITES",
+        "class_name": "SiteRoom"
       }
     ]
   },
@@ -35,17 +43,19 @@
       "new_sqlite_classes": [
         "PairingRegistry"
       ]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": [
+        "SiteRoom"
+      ]
     }
   ],
   "account_id": "dcd4e18763e736678737420e8d1a2d7d",
   "assets": {
     "directory": "./public",
+    "binding": "ASSETS",
     "not_found_handling": "none",
-    "run_worker_first": [
-      "/relay",
-      "/health",
-      "/pairing",
-      "/pairing/*"
-    ]
+    "run_worker_first": true
   }
 }

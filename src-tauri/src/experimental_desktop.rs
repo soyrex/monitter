@@ -1134,6 +1134,7 @@ impl BackendService {
             service.dispatch_startup_queues();
             service.start_idle_collector();
             service.start_scheduler();
+            service.sites.resume();
             let backend = Self(Arc::new(Session {
                 lan_control: std::sync::Mutex::new(()),
                 service,
@@ -1214,6 +1215,11 @@ impl BackendService {
     pub fn control_project_orchestrator(&self, project_id: String, action: ProjectOrchestratorAction) -> Result<ProjectOrchestrator, String> {
         self.0.service.project_orchestrator_control(&project_id, action)
     }
+    pub(crate) fn sites(&self, action: crate::sites::SitesAction) -> Result<crate::sites::SitesState, String> {
+        self.ensure_running()?;
+        self.0.service.sites_action(action, None)
+    }
+
     pub fn save_schedule(&self, input: ScheduleInput) -> Result<NativeScheduleMutation, String> {
         self.ensure_running()?;
         let saved_id = self.0.service.save_schedule_native(input)?;
@@ -1981,6 +1987,10 @@ impl DesktopService {
             serde_json::json!({"id":id,"action":action}),
         )
     }
+    pub fn sites(&self, action: crate::sites::SitesAction) -> Result<crate::sites::SitesState, String> {
+        self.0.call("sites", serde_json::json!({"input":action}))
+    }
+
     pub fn pairing_host_invoke(&self, command: &str, args: Value) -> Result<Value, String> {
         pairing_host_invoke_with(command, args, |method, args| self.0.call(method, args))
     }

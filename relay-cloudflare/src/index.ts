@@ -1,4 +1,12 @@
+import { siteRoute, routeSite, isSiteHost, SiteRoom } from './sites';
+export { SiteRoom };
 export interface Env {
+  SITES: DurableObjectNamespace<SiteRoom>;
+  SITES_PUBLISH_TOKEN?: string;
+  SITES_HOST?: string;
+  SITES_CUSTOM_HOSTS?: string;
+  RELAY_HOSTS?: string;
+  ASSETS: Fetcher;
   ROOM: DurableObjectNamespace<RelayRoom>;
   PAIRINGS: DurableObjectNamespace<PairingRegistry>;
 }
@@ -556,6 +564,15 @@ export class PairingRegistry extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    const existingLocalRoute = local && (url.pathname === '/health' || url.pathname === '/relay' || url.pathname === '/pairing' || url.pathname.startsWith('/pairing/'));
+    if (!existingLocalRoute) {
+      const site = siteRoute(request, env);
+      if (site) return routeSite(request, env, site);
+      if (isSiteHost(request, env) || url.pathname.startsWith('/_sites/')) return new Response('Not found.', { status: 404 });
+    }
+    const legacyHosts = (env.RELAY_HOSTS || 'api.monitter.com,monitter-opaque-relay.soyrex.workers.dev').split(',').map(host => host.trim()).filter(Boolean);
+    if (!local && !legacyHosts.includes(url.hostname)) return new Response('Not found.', { status: 404 });
     if (url.pathname === '/health') return new Response('ok');
     if (url.pathname === '/pairing' || url.pathname.startsWith('/pairing/')) {
       const origin = request.headers.get('Origin');
@@ -571,7 +588,7 @@ export default {
       for (const [name, value] of cors(acceptedOrigin)) responseHeaders.set(name, value);
       return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
     }
-    if (url.pathname !== '/relay') return new Response('Not found.', { status: 404 });
+    if (url.pathname !== '/relay') return env.ASSETS.fetch(request);
     if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('WebSocket upgrade required.', { status: 426 });
     }

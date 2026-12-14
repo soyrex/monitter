@@ -1562,6 +1562,7 @@ pub(super) fn dispatch(backend: &BackendService, method: &str, args: Value) -> R
         "get_project_orchestrator" => encode(backend.get_project_orchestrator(arg(&args, "projectId")?)?),
         "configure_project_orchestrator" => encode(backend.configure_project_orchestrator(arg(&args, "input")?)?),
         "control_project_orchestrator" => encode(backend.control_project_orchestrator(arg(&args, "projectId")?, arg(&args, "action")?)?),
+        "sites" => encode(backend.sites(arg(&args, "input")?)?),
         "save_schedule" => encode(backend.save_schedule(arg(&args, "input")?)?),
         "schedule_action" => encode(backend.schedule_action(arg(&args, "id")?, arg(&args, "action")?)?),
         "pairing_host_invoke" => backend.pairing_host_invoke(

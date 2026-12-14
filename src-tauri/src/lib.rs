@@ -53,6 +53,8 @@ mod codex_app_server;
 mod codex_accounts;
 pub mod browser_links;
 mod browser_open;
+#[cfg(feature = "experimental-gpui")]
+pub mod sites;
 pub mod report_styles;
 mod collaboration;
 mod user_questions;
@@ -570,6 +572,8 @@ pub(crate) struct Service {
     quota_cache: Mutex<Option<(Instant, Vec<SubscriptionUsageSource>)>>,
     quota_refresh_lock: Mutex<()>,
     collaboration_wait: (Mutex<u64>, Condvar),
+    #[cfg(feature = "experimental-gpui")]
+    sites: sites::Sites,
     browser_open_requests: Mutex<browser_open::BrowserOpenQueue>,
     report_theme: Mutex<Option<report_styles::CapturedTheme>>,
     terminals: Mutex<HashMap<String, Arc<terminal::Session>>>,
@@ -1098,6 +1102,8 @@ impl Service {
             quota_cache: Mutex::new(None),
             quota_refresh_lock: Mutex::new(()),
             collaboration_wait: (Mutex::new(0), Condvar::new()),
+            #[cfg(feature = "experimental-gpui")]
+            sites: sites::Sites::new(&dir),
             browser_open_requests: Mutex::new(browser_open::BrowserOpenQueue::default()),
             report_theme: Mutex::new(None),
             terminals: Mutex::new(HashMap::new()),
@@ -8239,6 +8245,7 @@ impl Service {
         self.stopping.store(true,std::sync::atomic::Ordering::Release);
         #[cfg(feature = "experimental-gpui")]
         {
+            self.sites.stop();
             self.external_mcp_mode_c.stop();
             self.external_mcp_local.stop();
             self.external_mcp_wait.notify();
