@@ -1223,6 +1223,9 @@ impl Desktop {
         for pane in self.chat_panes.borrow().values() {
             pane.update(cx, |pane, cx| pane.startup_service_ready(cx));
         }
+        if let Some(pane) = &self.window.sites {
+            pane.update(cx, |pane, cx| pane.startup_service_ready(cx));
+        }
         // Deferred summary requests were never consumed by the cached phase.
         self.sync_notification_bell(cx);
     }

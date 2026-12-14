@@ -136,8 +136,15 @@ impl SitesPane {
             reset_fields: false,
             confirm: None,
         };
-        pane.request(SitesAction::List, false, cx);
+        pane.startup_service_ready(cx);
         pane
+    }
+    // A cached workspace can restore this pane before the owner session unlocks.
+    // Wait for authorization and only load the list. Never replay a mutation.
+    pub fn startup_service_ready(&mut self, cx: &mut Context<Self>) {
+        if self.service.workspace_commands_ready() && self.state.is_none() && !self.busy {
+            self.request(SitesAction::List, false, cx);
+        }
     }
     pub fn set_snapshot(
         &mut self,
@@ -820,7 +827,8 @@ mod tests {
         let pane = saved.unwrap();
         visual.run_until_parked();
         visual.update(|window,cx| pane.update(cx, |pane,cx| {
-            pane.error = None;
+            assert!(pane.error.is_none(), "must defer listing until the service is ready");
+            assert!(!pane.busy);
             pane.state = Some(serde_json::from_value(json!({
                 "paused":false, "configured":true, "publisherId":"a".repeat(64), "defaultHost":"s.monitter.com",
                 "sites":[{"id":"demo","taskId":"a","title":"Demo","path":"dist","revision":"12345678",
