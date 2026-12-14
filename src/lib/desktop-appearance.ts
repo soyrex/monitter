@@ -2,10 +2,10 @@ import { writable } from 'svelte/store';
 import type { AppThemePalette } from './app-theme';
 import { contrastForeground } from './accent-contrast';
 
-type Appearance = { palette: AppThemePalette; dark: boolean; scale: number; motion: boolean };
+type Appearance = { palette: AppThemePalette; dark: boolean; scale: number; motion: boolean; controlRadius?: number };
 export const desktopAppearance = writable<Appearance | null>(null);
 
-// The LAN host publishes only colors, scale and motion. Never import arbitrary CSS.
+// The LAN host publishes only colors, scale, motion and control radius. Never import arbitrary CSS.
 export function followDesktop() {
   let previous = '';
   let pending = false;
@@ -23,6 +23,8 @@ export function followDesktop() {
       if (typeof data?.dark !== 'boolean' || typeof data.motion !== 'boolean' ||
           !Number.isInteger(data.scale) || data.scale < 50 || data.scale > 300 ||
           !colors.every(k => typeof data.palette?.[k] === 'string' && /^#[0-9a-f]{6}$/i.test(data.palette[k]))) return;
+      if (typeof data.controlRadius !== 'number' || !Number.isFinite(data.controlRadius) || data.controlRadius < 0)
+        delete data.controlRadius;
       const key = JSON.stringify(data);
       if (controller.signal.aborted || previous === key) return;
       previous = key;

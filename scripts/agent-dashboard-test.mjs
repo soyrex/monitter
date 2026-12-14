@@ -37,7 +37,7 @@ try {
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url());
     if(url.origin!=='http://127.0.0.1:19436') return route.abort();
-    if(url.pathname==='/desktop-appearance.json') return route.fulfill({json:{dark:true,scale:100,motion:true,palette:{
+    if(url.pathname==='/desktop-appearance.json') return route.fulfill({json:{dark:true,scale:100,motion:true,controlRadius:3,palette:{
       paper:'#1c1c1e',sidebar:'#161618',panel:'#2c2c2e',soft:'#3a3a3c',line:'#565658',code:'#0e0e10',ink:'#f5f5f7',muted:'#98989d',accent:'#ff9f0a'
     }}});
     if(url.pathname==='/api/access') return route.fulfill({json:{required:true}});
@@ -124,6 +124,9 @@ try {
   await expect(view.locator('.back')).toHaveCSS('transform','matrix(1, 0, 0, 1, 0, 0)');
   await expect(view.locator('.back strong')).toHaveText('Browser toolbar');
   const back=view.locator('.back');
+  await expect(back.locator('.sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
+  await expect(view.locator('.flipped .card .sparkle-field')).toHaveCount(0);
+  await expect(back).toHaveCSS('border-radius','3px');
   const checkFaces=async()=>back.evaluate(el=>{
     const bar=el.querySelector('.track').getBoundingClientRect();
     const count=el.querySelector('small').getBoundingClientRect();
@@ -183,7 +186,10 @@ try {
     const frame=view.locator('.frame');
     const boxed=width>1340;
     await expect(frame).toHaveCSS('border-top-width',boxed?'1px':'0px');
+    await expect(frame).toHaveCSS('box-shadow',boxed?'rgb(255, 159, 10) 0px 0px 150px 0px':'none');
     await expect(frame).toHaveCSS('padding-left',boxed?'24px':'0px');
+    await expect(frame).toHaveCSS('border-radius',boxed?'3px':'0px');
+    await expect(view.locator('.card').first()).toHaveCSS('border-radius','3px');
     const box=await frame.boundingBox();
     assert.equal(box.width,boxed?1292:width-48);
     assert.equal(box.x,(width-box.width)/2);
@@ -280,7 +286,7 @@ try {
   fail=true;
   await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
   await expect(view.locator('.open-card').first()).toBeDisabled();
-  await expect(view.locator('.card .sparkle-field')).toHaveCount(0);
+  await expect(view.locator('.sparkle-field')).toHaveCount(0);
   fail=false;
   await expect(dot).toHaveAccessibleName('Connected',{timeout:8000});
   assert.deepEqual(calls.filter(c=>!c.startsWith('get_')),Array(3).fill('invoke_ui_mutation'));
@@ -294,6 +300,20 @@ try {
   await page.reload({waitUntil:'commit'});
   await page.waitForURL('**/mobile?owner=1&dashboard=1',{timeout:6000});
   assert(!(await page.context().cookies()).some(c=>c.name==='monitter-pairing-19436'));
+  expired=false;
+  await page.goto('http://127.0.0.1:19436/');
+  await page.getByLabel("LAN access code",{exact:true}).fill("123456");
+  await page.getByRole("button",{name:"Connect",exact:true}).click();
+  const launch=page.getByRole('button',{name:'Agent dashboard',exact:true});
+  await expect(launch).toBeVisible();
+  await expect(launch).toHaveText('');
+  await expect(page.locator('.sidebar-statistics .dashboard-launch')).toHaveCount(0);
+  const logo=page.locator('.brand-logo-button');
+  const iconBox=await launch.boundingBox(), logoBox=await logo.boundingBox();
+  assert(iconBox.x+iconBox.width<=logoBox.x && iconBox.y<60);
+  await page.locator('.brand').screenshot({path:out+'/header.png'});
+  await launch.click();
+  await expect(view).toBeVisible();
   assert.deepEqual(failures,[]);
   console.log('Dashboard gate, modal approvals and input, revisions, metrics, usage, exclusions, phone widths, disconnect and revocation passed.');
 } finally { await browser.close(); }

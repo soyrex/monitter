@@ -199,6 +199,7 @@
 <div class="receiver" class:flush data-monitter-startup-ready={source ? true : undefined}
   style:--bg={palette.paper} style:--tile={palette.panel} style:--edge={palette.line}
   style:--fg={palette.ink} style:--dim={palette.muted} style:--base={palette.sidebar}
+  style:--dashboard-radius={($desktopAppearance?.controlRadius ?? 8)+'px'}
   style:--highlight={$desktopAppearance?.palette.accent ?? $appTheme.accent ?? palette.accent}
   style:--ok={mode==='dark'?'#75d9a6':'#167044'} style:--warn={mode==='dark'?'#ffb341':'#945400'}>
   <section style:--desktop-scale={scale} style:font-weight={source?.settings.interfaceFontWeight ?? 400} style:font-family={source?.settings.interfaceFont ? JSON.stringify(source.settings.interfaceFont)+',system-ui,sans-serif' : undefined} class="frame" aria-label="Agent dashboard">
@@ -241,13 +242,14 @@
               {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
               {@const plan = card.preview}
               {@const key = JSON.stringify([card.task.id,plan?.id])}
+              {@const active = online && $desktopAppearance?.motion !== false && card.live && !card.request}
               {@const flipped = !!plan && flippedPlans.has(key)}
               <div class="flip" use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
                 <div class="tile card" inert={flipped} class:waiting={!!card.request}>
                   {#if !card.live && card.task.status === 'completed'}
                     <div class="completion-mark" aria-hidden="true"><SquareCheckBig size={56} /></div>
                   {/if}
-                  {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
+                  {#if active && !flipped}
                     <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
                   {/if}
                   <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
@@ -275,6 +277,9 @@
                     {#if flipped}<Activity size={17}/>{:else}<ListChecks size={18}/>{/if}
                   </button>
                   <div class="tile back" inert={!flipped} class:waiting={!!card.request}>
+                    {#if active && flipped}
+                      <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
+                    {/if}
                     <strong title={card.task.title}>{card.task.title || 'Untitled chat'}</strong>
                     <ol class="plan" aria-label="Work plan" tabindex="0" use:centerStep={flipped ? plan.position : 0}>
                       {#each plan.items as item,i}
@@ -361,7 +366,7 @@
 <style>
   .receiver{position:fixed;inset:0;z-index:9000;overflow:auto;overscroll-behavior:contain;display:flex;background:var(--base);color:var(--fg);font:16px/1.35 "IBM Plex Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:max(16px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
   .receiver *{box-sizing:border-box;min-width:0}
-  .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:20px;padding:20px 24px;box-shadow:0 12px 42px #0002}
+  .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:var(--dashboard-radius);padding:20px 24px;box-shadow:0 0 150px var(--highlight)}
   header,.heading,.title,.request,.quota,.metric,.event{display:flex;align-items:center;gap:12px}
   header{flex-wrap:wrap;row-gap:2px}
   h1,h2{padding:0;margin:0;line-height:1.2;font-family:inherit;font-weight:600;letter-spacing:-.02em;color:inherit}
@@ -369,7 +374,7 @@
   small,time,.stats{color:var(--dim)}
   .sync{width:9px;height:9px;border-radius:50%;background:currentColor;color:var(--ok)}
   .sync.offline,.attention h2,.waiting b,.request b,.event b{color:var(--warn)}
-  .receiver button{font:inherit;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:inherit;border-radius:8px;white-space:normal;height:auto}
+  .receiver button{font:inherit;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:inherit;border-radius:var(--dashboard-radius);white-space:normal;height:auto}
   .receiver button:disabled{cursor:default}
   .receiver button:focus-visible{outline:2px solid var(--highlight)}
   .receiver header button{display:grid;place-items:center;min-height:36px}
@@ -377,7 +382,7 @@
   h2{display:flex;align-items:center;gap:7px}
   .columns{display:grid;grid-template-columns:1.55fr 1fr;gap:18px}
   .stack{display:flex;flex-direction:column;gap:14px}
-  .tile,.receiver .card{padding:16px;background:var(--tile);border:1px solid var(--edge);border-radius:13px;overflow-wrap:anywhere}
+  .tile,.receiver .card{padding:16px;background:var(--tile);border:1px solid var(--edge);border-radius:var(--dashboard-radius);overflow-wrap:anywhere}
   .receiver .waiting,.attention{border-color:var(--warn);border-color:color-mix(in srgb,var(--warn) 52%,var(--edge))}
   .attention{background:color-mix(in srgb,var(--warn) 7%,var(--bg))}
   .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
@@ -399,11 +404,13 @@
   .has-plan .title b{margin-left:auto}
   .receiver .flip-toggle{position:absolute;top:5px;right:4px;width:44px;height:44px;display:grid;place-items:center;z-index:3;color:var(--fg)}
   .back{
+    position:relative;overflow:hidden;--accent:var(--highlight);--accent-ink:var(--highlight);
     display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:6px;transform:rotateY(-180deg);
     background:var(--base);
     background:color-mix(in srgb,var(--highlight) 16%,var(--tile));
     --dim:color-mix(in srgb,var(--fg) 78%,var(--tile));
   }
+  .back>:global(.sparkle-field){z-index:-1}
   .back>strong{padding-right:34px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
   .plan-progress{display:grid;grid-template-columns:1fr auto;align-items:center;gap:10px}
   .track{height:4px;border-radius:4px;overflow:hidden;background:var(--edge)}
@@ -446,7 +453,7 @@
   @media(max-width:980px){
     .columns{display:flex;flex-direction:column;gap:12px}
     .stack{display:contents}
-    .frame{padding:14px}
+    .frame{padding:14px;box-shadow:none}
   }
   @media(max-width:620px){
     .receiver{background:var(--bg)}

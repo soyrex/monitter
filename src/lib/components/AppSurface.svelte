@@ -6052,6 +6052,12 @@
   <aside bind:this={motionSidebar} class="sidebar" class:modern-tabs={snapshot?.settings.tabStyle === 'modern'} class:sidebar-compressed={sidebarCompressed} class:sidebar-selected={sidebarSelected} class:keyboard-active={sidebarSelected && (snapshot?.settings.showActivePaneBorder ?? true)} aria-label="Agents and tasks" tabindex="-1" inert={mobileSidebar && mobileMain} onfocusin={()=>{if(!mobileSidebar)sidebarSelected=true}} onpointerdowncapture={()=>{if(!mobileSidebar)sidebarSelected=true}} onkeydown={handleSidebarKeydown}>
     {#if !mobileSidebar}<SidebarResize side="left" collapsed={sidebarCompressed} oncollapse={value=>{sidebarCollapsed=value;railAgentId=null;railProjectId=null}}/>{/if}
     <div class="brand" use:responsiveBrand={sidebarCompressed}>
+      {#if isLanBrowser()}
+        <button type="button" class="icon brand-action dashboard-launch" aria-label="Agent dashboard"
+          use:tooltip={{content:'Agent dashboard',side:'bottom'}} onclick={()=>dashboardOpen=true}>
+          <LayoutDashboard size={18}/>
+        </button>
+      {/if}
       {#if mobileSidebar}
         <button class="icon brand-action" type="button" aria-label="Open Settings" title="Open Settings" onclick={()=>routeSettings()}><Cog size={18}/></button>
         {#if companionAvailable}<button class="icon brand-action" type="button" aria-label="Open Companion Mode" title="Companion Mode" onclick={openCompanion}><Bot size={18}/></button>{/if}
@@ -6212,9 +6218,6 @@
     {:else}
       <!-- svelte-ignore a11y_click_events_have_key_events (the footer opens Statistics from its non-control surface) -->
       <section class="sidebar-statistics" aria-label="Statistics" onclick={openStatistics}>
-      {#if isLanBrowser()}
-        <button class="dashboard-launch" onclick={event=>{event.stopPropagation();dashboardOpen=true}}><LayoutDashboard size={16}/> Agent dashboard</button>
-      {/if}
         <div class="statistics-body" id="sidebar-statistics-body">
           <div class="statistics-content">
             <UsageRings usage={sidebarUsage} expanded={true} showHeader={false} iconOnly={true}/>
@@ -7029,8 +7032,6 @@
 >
 
 <style>
-  .sidebar:has(.dashboard-launch){--sidebar-statistics-height:195px}
-  .dashboard-launch{width:calc(100% - 20px);display:flex;align-items:center;justify-content:center;gap:8px;min-height:40px;margin:4px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);font:500 14px var(--interface-font);cursor:pointer;flex:none}
   .live-channel-status { flex:none; min-height:0; max-height:120px; overflow:auto; padding:0 var(--chat-side-padding, clamp(25px,4vw,50px)); color:var(--danger,#bd655b); }
   .live-transcript-notice { margin:7px 0; white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; }
   .side-scroll, .brand, .agent-group, .project-group { position:relative; }
@@ -7296,6 +7297,10 @@
     letter-spacing: -0.02em;
   }
   .brand-logo-button { appearance:none; position:absolute; left:50%; margin:0; padding:0; border:0; color:inherit; background:transparent; cursor:pointer; translate:-50% 0; }
+  .sidebar-compressed .brand:has(.dashboard-launch) { flex-direction:column; height:auto; gap:4px; padding:6px 0; }
+  .sidebar-compressed .dashboard-launch ~ .brand-logo-button,
+  .mobile-navigation .dashboard-launch ~ .brand-logo-button { position:static; translate:none; margin-inline:auto; }
+  .mobile-navigation .dashboard-launch ~ .brand-actions { margin-left:0; }
   .brand-logo-button:focus-visible { outline:2px solid var(--accent); outline-offset:3px; border-radius:5px; }
   .brand { height: var(--pane-tabbar-height,52px); box-sizing: border-box; }
   .brand-full { display:inline-block; width:110px; height:34px; vertical-align:middle; }
