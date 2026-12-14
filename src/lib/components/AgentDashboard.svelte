@@ -1,5 +1,11 @@
 <script lang="ts">
   import { desktopAppearance } from '$lib/desktop-appearance';
+  import Activity from '@lucide/svelte/icons/activity';
+  import ChartPie from '@lucide/svelte/icons/chart-pie';
+  import ShieldAlert from '@lucide/svelte/icons/shield-alert';
+  import Flag from '@lucide/svelte/icons/flag';
+  import DashboardMeter from './DashboardMeter.svelte';
+  import { contextCleared } from '$lib/context-usage-data';
   import DashboardApproval from './DashboardApproval.svelte';
   import SparkleField from './SparkleField.svelte';
   import { onMount } from 'svelte';
@@ -19,7 +25,7 @@
   let windowWidth = $state(0);
   const scale = $derived(($desktopAppearance?.scale ?? 100) / 100);
   // Only draw the outer frame when its scaled width and both gutters fit.
-  const flush = $derived(!workspace && (windowWidth <= 980 || windowWidth <= 1292 * scale + 24));
+  const flush = $derived(!workspace && (windowWidth <= 980 || windowWidth <= 1292 * scale + 48));
   const system = matchMedia('(prefers-color-scheme: dark)');
   let dark = $state(system.matches);
   let snapshot = $state.raw<Snapshot | null>(null);
@@ -65,7 +71,7 @@
   const theme = $derived($desktopAppearance ? ($desktopAppearance.dark ? 'dark' : 'light') : source?.settings.theme);
   const mode = $derived(theme === 'light' || theme === 'dark' ? theme : dark ? 'dark' : 'light');
   const palette = $derived($desktopAppearance?.palette ?? applyThemeContrast(appThemePreset($appTheme[mode])[mode],mode,$appTheme.contrast));
-  const count = new Intl.NumberFormat(undefined,{notation:'compact',maximumFractionDigits:1});
+  const clears = $derived(new Map(source?.messages.filter(contextCleared).map(m => [m.taskId,m.createdAt] as const)));
   const time = (at: number) => new Date(at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
   const percent = (n: number | null | undefined) => n == null ? '—' : Math.round(n)+'%';
   const points = (v:number[],max:number) => v.map((n,i) => [1+i*198/(v.length-1), 33-32*n/max].join(',')).join(' ');
@@ -149,9 +155,11 @@
     {#snippet agentsHeader()}
       {@const status = online ? 'Connected' : source ? 'Offline · last known' : checked ? 'Reconnecting…' : 'Connecting…'}
       <header>
-        <h1><img src="/monitter-mark.png" width="20" height="20" alt=""/>Agents<span class="sync" class:offline={!online} role="status" title={status} aria-label={status}></span></h1>
-        {#if view}<small>{view.active-view.waiting} running · {view.waiting} waiting</small>{/if}
-        <button onclick={onclose}>Workspace</button>
+        <h1><button onclick={onclose} aria-label="Workspace" title="Workspace"><img src="/monitter-mark.png" width="20" height="20" alt=""/></button>Agents</h1>
+        <div class="summary">
+          {#if view}<small>{view.active-view.waiting} running · {view.waiting} waiting</small>{/if}
+          <span class="sync" class:offline={!online} role="status" title={status} aria-label={status}></span>
+        </div>
       </header>
     {/snippet}
     {#if view}
@@ -168,7 +176,7 @@
           {@render agentsHeader()}
           {#if view.requests.length}
             <section class="tile attention">
-              <h2>Needs you · {view.requests.length}</h2>
+              <h2><ShieldAlert size={17}/>Needs you · {view.requests.length}</h2>
               {#each view.requests as request (request.id)}
                 {@const task = view.byId.get(request.taskId)!}
                 <button class="request" disabled={!online || resolving} onclick={()=>reviewId=request.id}>
@@ -181,11 +189,11 @@
           <div class="cards">
             {#each view.cards as card (card.task.id)}
               {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
-              <button class="tile card" class:waiting={!!card.request} disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>
+              <div class="tile card" class:waiting={!!card.request}>
                 {#if online && $desktopAppearance?.motion !== false && card.live && !card.request}
                   <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
                 {/if}
-                <span class="title"><strong>{card.task.title || 'Untitled chat'}</strong>
+                <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
                   <b class:running={card.live && !card.request}>{card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}</b>
                 </span>
                 <small>{card.agent.name} · {card.task.provider}</small>
@@ -193,17 +201,18 @@
                 <span class="stats">
                   <span>Total<strong>{elapsed(card.prior == null ? null : card.prior+(card.live ? turn ?? 0 : 0))}</strong></span>
                   <span>{card.live?'This turn':'Last turn'}<strong>{elapsed(turn)}</strong></span>
-                  <span>Tokens<strong>{card.tokens == null?'—':count.format(card.tokens)}</strong></span>
-                  <span>Cost<strong>{card.cost == null?'—':'$'+card.cost.toFixed(2)}</strong></span>
+                  {#key JSON.stringify([card.task.nativeSessionId,clears.get(card.task.id)])}
+                    <DashboardMeter task={card.task} {online} tokens={card.tokens} cost={card.cost} clearedAt={clears.get(card.task.id) ?? null}/>
+                  {/key}
                 </span>
-              </button>
+              </div>
             {:else}<small>No recent agents</small>{/each}
           </div>
-          <small>Totals cover captured runs in the latest 50. Turn time includes waiting. A dash means unavailable.</small>
+          <small>Times use the latest 50 runs. Usage is per session when available. Tap cost to see tokens. Turn time includes waiting. A dash means unavailable.</small>
         </div>
         <div class="stack">
           {#if view.rings.length}
-            <section class="tile"><h2>Harness usage</h2>
+            <section class="tile"><h2><ChartPie size={17}/>Harness usage</h2>
               {#each view.rings as group}
                 {@const ring = group.ring}
                 <div class="quota">
@@ -230,7 +239,7 @@
             </section>
           {/if}
           <section class="tile">
-            <div class="heading"><h2>Machine</h2><small>Monitter processes</small></div>
+            <div class="heading"><h2><Activity size={17}/>Machine</h2><small>Monitter processes</small></div>
             {#each [cpu,ram] as values,i}
               <div class="metric">
                 <span>{i?'RAM':'CPU'}</span>
@@ -245,7 +254,7 @@
               </div>
             {/each}
           </section>
-          <section class="tile"><h2>Milestones</h2>
+          <section class="tile"><h2><Flag size={17}/>Milestones</h2>
             {#each view.milestones as item}
               <button class="event" disabled={!online} onclick={()=>onopen(item.task)}>
                 <time>{time(item.at)}</time><b class:running={!item.failed}>{item.failed?'!':'✓'}</b>
@@ -274,7 +283,9 @@
   .receiver button{font:inherit;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:inherit;border-radius:8px;white-space:normal;height:auto}
   .receiver button:disabled{cursor:default}
   .receiver button:focus-visible{outline:2px solid var(--highlight)}
-  .receiver header button{margin-left:auto;padding:6px 8px;font-size:14px;min-height:36px}
+  .receiver header button{display:grid;place-items:center;min-height:36px}
+  .summary{display:flex;align-items:center;gap:8px;margin-left:auto}
+  h2{display:flex;align-items:center;gap:7px}
   .columns{display:grid;grid-template-columns:1.55fr 1fr;gap:18px}
   .stack{display:flex;flex-direction:column;gap:14px}
   .tile,.receiver .card{padding:16px;background:var(--tile);border:1px solid var(--edge);border-radius:13px;overflow-wrap:anywhere}
@@ -282,7 +293,10 @@
   .attention{background:color-mix(in srgb,var(--warn) 7%,var(--bg))}
   .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
   .receiver .card{position:relative;isolation:isolate;overflow:hidden;--accent:var(--highlight);--accent-ink:var(--highlight);display:flex;flex-direction:column;align-items:stretch;gap:6px}
-  .card > span{position:relative;z-index:1}
+  .card > span:not(.title),.card > small{position:relative}
+  .receiver .open-card{font-weight:600;overflow-wrap:anywhere}
+  .open-card::after{content:"";position:absolute;inset:0;z-index:1}
+  .card:has(.open-card:enabled:hover){border-color:var(--highlight)}
   @media(min-width:981px){
     .frame{zoom:var(--desktop-scale)}
     .cards{flex:1 0 auto;grid-auto-rows:minmax(min-content,1fr)}
@@ -296,9 +310,9 @@
   .receiver b.running{color:var(--ok)}
   .receiver small{font-size:14px;display:block}
   .detail{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;margin-bottom:5px}
-  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding-top:8px;margin-top:auto;border-top:1px solid var(--edge);font-size:12px}
+  .stats{display:grid;grid-template-columns:1fr 1fr auto;gap:4px;padding-top:8px;margin-top:auto;border-top:1px solid var(--edge);font-size:12px}
   .stats strong{display:block;color:var(--fg);font-size:14px;font-weight:500}
-  .stats span:last-child{text-align:right}
+  .stats{align-items:center}
   .receiver .request,.receiver .event,.metric,.quota{margin-top:11px;padding-top:11px;border-top:1px solid var(--edge);border-radius:0;width:100%}
   .event{align-items:baseline;font-size:15px}
   .event time,.event b,.quota svg,.metric strong,.metric span{flex:none}
@@ -316,13 +330,13 @@
     .receiver{background:var(--bg)}
     .frame{padding:0;border:0;box-shadow:none}
     .cards{grid-template-columns:1fr}
-    header small{order:3;flex-basis:100%}
+    .receiver header small{font-size:12px}
     .receiver header button{min-height:44px}
     .tile,.receiver .card{padding:12px}
     .request{gap:8px}
   }
   .receiver.flush {
-    padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+    padding:max(24px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left));
     background:var(--bg);
   }
   .flush .frame {width:100%;margin:0;padding:0;border:0;border-radius:0;box-shadow:none}

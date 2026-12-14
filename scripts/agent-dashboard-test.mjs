@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 
 const now = Date.now();
 const agent = {id:'a',name:'Atlas',provider:'codex',hostId:'local',color:'#457fee',cwd:'/tmp',skills:[],expertise:[],responsibilities:[],instructions:'',description:''};
-const task = {id:'t',title:'Browser toolbar',provider:'codex',agentId:'a',hostId:'local',status:'running',createdAt:now-120000,updatedAt:now,archived:false,cwd:'/tmp',model:'',sandbox:'read-only',channelId:null,projectId:null,parentTaskId:null};
+const task = {id:'t',nativeSessionId:null,title:'Browser toolbar',provider:'codex',agentId:'a',hostId:'local',status:'running',createdAt:now-120000,updatedAt:now,archived:false,cwd:'/tmp',model:'',sandbox:'read-only',channelId:null,projectId:null,parentTaskId:null};
 const snapshot = {
   hosts:[{id:'local',kind:'local',name:'Desktop'}], agents:[agent,{...agent,id:'hidden',internal:true}],
   tasks:[task,{...task,id:'t2',title:'Mobile layout'}, {...task,id:'t3',archived:true,title:'Archived'}, {...task,id:'secret',title:'Private',agentId:'hidden'}],
@@ -50,7 +50,9 @@ try {
         if(fail)return route.fulfill({status:503,json:{ok:false}});
         if(args.revision===revision)unchanged++;
         result={revision,snapshot:args.revision===revision?null:snapshot};
-      }else if(command==='get_usage_overview')result=usage;
+      }else if(command==='get_usage_overview')result=args?.footerTaskId ? {...usage,sessionCost:{
+        taskId:args.footerTaskId,nativeSessionId:null,clearedAt:null,usd:args.footerTaskId==='t'?2.75:null,
+        totalTokens:args.footerTaskId==='t'?3200:4500,source:'Estimated API price'}} : usage;
       else if(command==='get_process_metrics'){
         sample++;
         result={sampledAt:now+sample*2000,rootPid:12,processes:[],logicalCpuCount:4,cpuTimeMs:sample*1600,residentMemoryBytes:(500+sample)*1048576};
@@ -72,14 +74,20 @@ try {
   await expect(view.locator('.card')).toHaveCount(2);
   await expect(view.locator('h1')).toHaveText('Agents');
   await expect(view.locator('h1 img')).toHaveCSS('width','20px');
-  const dot=view.locator('h1 .sync');
+  const dot=view.locator('header .sync');
   await expect(dot).toHaveText('');
   await expect(dot).toHaveAccessibleName('Connected');
   await expect(view).toContainText('Checking zoom controls');
   await expect(view).toContainText('Verified fixed header');
   await expect(view).not.toContainText('Secret instruction');
-  await expect(view).toContainText('$1.25');
-  await expect(view).toContainText('1.5K');
+  const meter=view.locator('.card:not(.waiting) .meter');
+  await expect(meter).toContainText('$2.75');
+  await expect(view.locator('.waiting .meter')).toContainText('4.5K');
+  await meter.click();
+  await expect(meter).toContainText('3.2K');
+  await meter.click();
+  await expect(meter).toContainText('$2.75');
+  await expect(view.locator('header')).not.toContainText('Workspace');
   await expect(view).toContainText('42%');
   await expect(view).toContainText('20%',{timeout:8000});
   assert(unchanged>0);
@@ -103,15 +111,16 @@ try {
   snapshot.approvalRequests=[{...request,id:'second'}];
   revision='second';
   await expect(view.locator('.request')).toHaveCount(1);
-  for(const width of [1440,1317,1316,1280,1024,768,430,390,320]){
+  for(const width of [1440,1341,1340,1280,1024,768,430,390,320]){
     await page.setViewportSize({width,height:844});
     const frame=view.locator('.frame');
-    const boxed=width>1316;
+    const boxed=width>1340;
     await expect(frame).toHaveCSS('border-top-width',boxed?'1px':'0px');
     await expect(frame).toHaveCSS('padding-left',boxed?'24px':'0px');
     const box=await frame.boundingBox();
-    assert.equal(box.width,boxed?1292:width-24);
+    assert.equal(box.width,boxed?1292:width-48);
     assert.equal(box.x,(width-box.width)/2);
+    if(!boxed) assert.equal(box.y,24);
   }
   for(const width of [320,390,430,768,1024]){
     await page.setViewportSize({width,height:844});
@@ -152,7 +161,7 @@ try {
   await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(2);
   fail=true;
   await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
-  await expect(view.locator('.card').first()).toBeDisabled();
+  await expect(view.locator('.open-card').first()).toBeDisabled();
   await expect(view.locator('.card .sparkle-field')).toHaveCount(0);
   fail=false;
   await expect(dot).toHaveAccessibleName('Connected',{timeout:8000});
