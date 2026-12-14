@@ -336,6 +336,7 @@
     .request{gap:8px}
   }
   .receiver.flush {
+    display:block;
     padding:max(24px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left));
     background:var(--bg);
   }

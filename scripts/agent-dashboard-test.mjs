@@ -122,6 +122,18 @@ try {
     assert.equal(box.x,(width-box.width)/2);
     if(!boxed) assert.equal(box.y,24);
   }
+  for(const [width,height] of [[320,480],[390,844],[768,650],[1024,360],[1280,900]]){
+    await page.setViewportSize({width,height});
+    await expect(view.locator('.frame')).toHaveCSS('border-top-width','0px');
+    const {gap,scrolls}=await view.evaluate(el=>{
+      el.scrollTop=el.scrollHeight;
+      const gap=el.getBoundingClientRect().bottom-el.querySelector('.columns').getBoundingClientRect().bottom;
+      const scrolls=el.scrollTop>0;
+      el.scrollTop=0;
+      return {gap,scrolls};
+    });
+    assert(scrolls ? Math.abs(gap-24)<1 : gap>=23.5, `Bottom gap at ${width}×${height} was ${gap}px`);
+  }
   for(const width of [320,390,430,768,1024]){
     await page.setViewportSize({width,height:844});
     assert(await view.evaluate(el=>el.scrollWidth<=el.clientWidth));
