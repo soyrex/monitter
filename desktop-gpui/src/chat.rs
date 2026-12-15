@@ -6192,17 +6192,6 @@ impl Render for ChatPane {
             )))
             .when_some(conversation_stage, |content, stage| content.child(stage))
             .child(agent_transcript_column(self.render_interactions(window, cx)))
-            .when(slash_open && conversation_composer, |content| {
-                content.child(
-                    div()
-                        .w_full()
-                        .px(px(composer_bottom))
-                        .flex_shrink_0()
-                        .child(transcript_column(
-                            div().w_full().px(px(5.)).child(slash_menu),
-                        )),
-                )
-            })
             .when_some(self.slash_notice.clone(), |content, notice| {
                 content.child(transcript_column(
                     div()
@@ -6262,6 +6251,19 @@ impl Render for ChatPane {
                                     .flex()
                                     .flex_col()
                                     .flex_shrink_0()
+                                    // The input's top border is the shared edge, even with a Git strip above.
+                                    .when(slash_open, |column| column.child(
+                                        div()
+                                            .debug_selector(|| "slash-command-frame".into())
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .border_1()
+                                            .border_b_0()
+                                            .border_color(design::composer_border_color(palette))
+                                            .when(!git_docked, |frame| frame.rounded_t(design::control_radius()))
+                                            .overflow_hidden()
+                                            .child(slash_menu),
+                                    ))
                                     .child(
                                         div().w_full().flex_shrink_0().overflow_hidden()
                                             .debug_selector(|| "composer-activation-viewport".into())
@@ -6288,7 +6290,7 @@ impl Render for ChatPane {
                                                     composer_color,
                                                 )
                                             })
-                                            .when(git_docked, |this| {
+                                            .when(git_docked || slash_open, |this| {
                                                 this.rounded_tl(px(0.)).rounded_tr(px(0.))
                                             })
                                             .child(self.attachments.clone())

@@ -535,11 +535,12 @@ fn slash_menu_stays_above_composer_as_results_change(cx: &mut TestAppContext) {
         visual.simulate_input(suffix);
         draw(visual);
         let menu = visual.debug_bounds("slash-command-menu").unwrap();
-        let composer = visual.debug_bounds("normal-chat-composer").unwrap();
-        assert!(
-            menu.bottom() < composer.top(),
-            "slash menu {menu:?} must leave space above the composer {composer:?}"
-        );
+        let frame = visual.debug_bounds("slash-command-frame").unwrap();
+        let input = visual.debug_bounds("composer-activation-viewport").unwrap();
+        assert_eq!(frame.left(), input.left());
+        assert_eq!(frame.right(), input.right());
+        assert_eq!(frame.bottom(), input.top());
+        assert_eq!(menu.bottom(), input.top(), "menu must meet the input exactly");
     }
 }
 

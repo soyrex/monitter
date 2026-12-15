@@ -10,7 +10,7 @@
 use crate::design::ui_scaled_px as px;
 use futures::channel::oneshot;
 use gpui_kit::{prelude::*, *};
-use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
+use gpui_kit::component::ThemeStyled as _;
 use monitter_lib::experimental_desktop::DesktopService;
 use serde_json::{Value, json};
 use std::{
@@ -440,8 +440,8 @@ impl SlashPalette {
             .flex()
             .flex_col()
             .popover_style(cx)
-            .mb(px(6.))
-            .font_family(cx.theme().font_family.clone());
+            .shadow_none()
+            .rounded(px(0.));
 
         menu = menu.child(gpui_kit::component::popup_header(
             "Commands".into(),
