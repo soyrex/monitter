@@ -437,6 +437,11 @@ fn command_wire_name(command: &'static str) -> &'static str {
     }
 }
 
+struct ExpandedSystemPrompt {
+    message_id: String,
+    resume_tail: bool,
+}
+
 pub struct ChatPane {
     dock_group: Option<WeakEntity<gpui_kit::component::dock::TabGroup>>,
     #[cfg(feature = "performance-profiling")]
@@ -575,6 +580,7 @@ pub struct ChatPane {
     pub(crate) approval_popup_open: bool,
     approval_focus: FocusHandle,
     pub(super) approval_details_expanded: bool,
+    expanded_system_prompt: Rc<std::cell::RefCell<Option<ExpandedSystemPrompt>>>,
     response_details_expanded: Rc<std::cell::RefCell<HashSet<String>>>,
     peer_details_expanded: Rc<std::cell::RefCell<HashSet<String>>>,
     companion_context: (Option<String>, String),
@@ -1178,6 +1184,7 @@ impl ChatPane {
             approval_popup_open: false,
             approval_focus: cx.focus_handle(),
             approval_details_expanded: false,
+            expanded_system_prompt: Rc::default(),
             response_details_expanded: Rc::new(std::cell::RefCell::new(HashSet::new())),
             peer_details_expanded: Rc::new(std::cell::RefCell::new(HashSet::new())),
             companion_context,
@@ -3087,6 +3094,44 @@ impl ChatPane {
         .detach();
         cx.notify();
     }
+
+    fn toggle_system_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(state) = self.transcripts.get(&self.task_id()) else {
+            return;
+        };
+        let Some(row) = state
+            .source_index(&format!("message:{id}"))
+            .filter(|row| *row < state.list.item_count())
+        else {
+            return;
+        };
+        let previous = self.expanded_system_prompt.take();
+        let following = state.list.is_following_tail();
+        state.list.splice(row..row + 1, 1);
+        if let Some(prompt) = previous.filter(|prompt| prompt.message_id == id) {
+            // Release messages held while reading a long prompt. Leave an
+            // existing history scroll position alone.
+            if prompt.resume_tail {
+                self.finish_bottom_jump(cx);
+                return;
+            }
+        } else {
+            self.expanded_system_prompt.replace(Some(ExpandedSystemPrompt {
+                message_id: id.to_owned(),
+                resume_tail: following,
+            }));
+            if following {
+                // Start at the toggle even when the profile exceeds the viewport.
+                state.list.set_follow_mode(FollowMode::Normal);
+                state.list.scroll_to(gpui_kit::ListOffset {
+                    item_ix: row,
+                    offset_in_item: gpui_kit::px(0.),
+                });
+            }
+        }
+        self.invalidate_transcript_list(cx);
+    }
+
     /// ListState carries geometry, not entity invalidation. Programmatic
     /// scroll/remeasure must invalidate its retained native render owner.
     pub(super) fn invalidate_transcript_list(&self, cx: &mut Context<Self>) {
@@ -4219,6 +4264,7 @@ impl ChatPane {
                 let streaming_bodies = self.streaming_bodies.clone();
                 let message_action_focus = self.message_action_focus.clone();
                 let copy_controls = self.copy_controls.clone();
+                let expanded_system_prompt = self.expanded_system_prompt.clone();
                 let response_details_expanded = self.response_details_expanded.clone();
                 let peer_details_expanded = self.peer_details_expanded.clone();
                 let activities = self.activity_rows.clone();
@@ -4651,6 +4697,12 @@ impl ChatPane {
                                 let peer = origin == message_presentation::Origin::Peer;
                                 let user = origin == message_presentation::Origin::User;
                                 let system = origin == message_presentation::Origin::System;
+                                let message_id = field(message, "id");
+                                let prompt = system && message_presentation::is_system_prompt(message);
+                                let prompt_expanded = prompt
+                                    && expanded_system_prompt.borrow().as_ref()
+                                        .is_some_and(|open| open.message_id == message_id);
+                                let prompt_collapsed = prompt && !prompt_expanded;
                                 let auxiliary = peer || system;
                                 let peer_comm = peer
                                     || (system && !field(message, "collaborationId").is_empty());
@@ -4672,6 +4724,8 @@ impl ChatPane {
                                 let mcp_sender = message["externalMcpSenderName"].as_str().filter(|_| user);
                                 let (operator_name, visible_text) = if user && mcp_sender.is_none() {
                                     split_operator_message(&field(message, "text"))
+                                } else if prompt_collapsed {
+                                    (None, String::new())
                                 } else {
                                     (None, field(message, "text"))
                                 };
@@ -4838,7 +4892,33 @@ impl ChatPane {
                                         format!("message-origin-{id}-{label}")
                                     })
                                 };
-                                if !joins_previous {
+                                if prompt {
+                                    let owner = pane.clone();
+                                    let id = message_id.clone();
+                                    let selector = format!("system-prompt-toggle-{id}");
+                                    metadata = metadata.mb_0().child(
+                                        Button::new(SharedString::from(selector.clone()))
+                                            .debug_selector(move || selector.clone())
+                                            .text()
+                                            .compact()
+                                            .icon(if prompt_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .label("System prompt")
+                                            .accessibility_label(if prompt_expanded {
+                                                "Collapse system prompt"
+                                            } else {
+                                                "Expand system prompt"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = owner.update(cx, |pane, cx| {
+                                                    pane.toggle_system_prompt(&id, cx);
+                                                });
+                                            }),
+                                    );
+                                } else if !joins_previous {
                                     metadata = metadata.child(origin_label);
                                 }
                                 #[cfg(test)]
@@ -4847,7 +4927,6 @@ impl ChatPane {
                                     metadata = metadata
                                         .debug_selector(move || format!("message-identity-{id}"));
                                 }
-                                let message_id = field(message, "id");
                                 let peer_expanded =
                                     peer_details_expanded.borrow().contains(&message_id);
                                 let group: SharedString =
@@ -5042,7 +5121,7 @@ impl ChatPane {
                                     .text_size(px(chat_size * body_scale))
                                     .line_height(px(chat_line_height * body_scale))
                                     .children(bubble_metadata.filter(|_| !peer_comm));
-                                if !peer_comm || peer_expanded || preview || group_member {
+                                if !prompt_collapsed && (!peer_comm || peer_expanded || preview || group_member) {
                                     body =
                                         body.child(if let Some(streaming_body) = &streaming_body {
                                             streaming_body.clone().into_any_element()

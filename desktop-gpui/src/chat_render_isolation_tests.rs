@@ -521,6 +521,52 @@ fn mount_retention_pane(
 
 #[cfg(feature = "performance-profiling")]
 #[gpui::test]
+fn new_chat_system_prompt_starts_collapsed_and_toggles(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let mut snapshot = retention_snapshot(0);
+    let prompt = format!(
+        "You are acting as Codex. You are an agent running inside the Monitter harness.\n\nAgent settings and instructions:\n\n{}",
+        "A long **instruction**.\n\n".repeat(80)
+    );
+    snapshot["messages"][0]["role"] = json!("system");
+    snapshot["messages"][0]["text"] = json!(prompt);
+    let (pane, visual) = mount_retention_pane(cx, Rc::new(snapshot.clone()));
+    visual.simulate_resize(size(px(420.), px(720.)));
+    draw(visual);
+    let toggle = "system-prompt-toggle-quiet-message";
+    let card = "system-message-quiet-message";
+    let compact = visual.debug_bounds(card).expect("system prompt card");
+    assert!(compact.size.height < px(64.), "{compact:?}");
+    assert!(compact.bottom() <= visual.debug_bounds("composer-activation-viewport").unwrap().top());
+    let button = visual.debug_bounds(toggle).expect("expand system prompt");
+    visual.simulate_click(button.center(), Default::default());
+    draw(visual);
+    assert!(visual.debug_bounds(card).unwrap().size.height > px(720.));
+    // Incoming rows can be held while the reader is away from the tail.
+    snapshot["messages"].as_array_mut().unwrap().push(json!({
+        "id":"first-input","taskId":"quiet-task","role":"user","text":"Hello","createdAt":2
+    }));
+    pane.update(visual, |pane, cx| {
+        pane.reconcile_history(snapshot["messages"].as_array().unwrap().clone(), false, cx);
+    });
+    draw(visual);
+    assert!(visual.debug_bounds(card).unwrap().size.height > px(720.));
+    let button = visual.debug_bounds(toggle).expect("collapse system prompt");
+    assert!(button.top() >= px(0.), "toggle must remain reachable");
+    visual.simulate_click(button.center(), Default::default());
+    draw(visual);
+    assert_eq!(visual.debug_bounds(card).unwrap().size.height, compact.size.height);
+    pane.read_with(visual, |pane, _| {
+        let transcript = &pane.transcripts["quiet-task"];
+        assert!(transcript.list.is_following_tail());
+        assert!(!transcript.has_pending_live());
+        assert_eq!(transcript.messages[0]["text"], prompt);
+    });
+    assert!(visual.debug_bounds("message-body-first-input").is_some());
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
 fn slash_menu_stays_above_composer_as_results_change(cx: &mut TestAppContext) {
     let (pane, visual) = mount_retention_pane(cx, Rc::new(retention_snapshot(0)));
     visual.update(|window, cx| {

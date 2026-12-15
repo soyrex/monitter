@@ -20,6 +20,21 @@ pub(super) fn origin(message: &Value) -> Origin {
     }
 }
 
+/// New chats store the profile produced by model::agent_instructions as
+/// ordinary system text. Recognize its identity line, never just the first
+/// visible row (which may be a notice at a paginated history boundary).
+pub(super) fn is_system_prompt(message: &Value) -> bool {
+    message["role"] == "system"
+        && ["senderAgentId", "collaborationId", "externalMcpSenderName"]
+            .iter()
+            .all(|key| message[*key].as_str().unwrap_or_default().is_empty())
+        && !message["attachments"].as_array().is_some_and(|a| !a.is_empty())
+        && message["text"].as_str().is_some_and(|text| {
+            text.starts_with("You are acting as ")
+                && text.contains(". You are an agent running inside the Monitter harness.")
+        })
+}
+
 pub(super) fn peer_label(_message: &Value, name: Option<&str>) -> String {
     let name = name
         .filter(|s| !s.trim().is_empty())
@@ -53,6 +68,26 @@ pub(super) fn neutral_colours(palette: Palette) -> NeutralColours {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn only_generated_system_prompts_are_collapsible() {
+        let prompt = "You are acting as Codex. You are an agent running inside the Monitter harness. Your user is Alex.";
+        let message = json!({"role":"system","text":prompt,"attachments":[]});
+        assert!(is_system_prompt(&message));
+        for (key, value) in [
+            ("role", json!("user")),
+            ("role", json!("assistant")),
+            ("text", json!("The owning agent was removed.")),
+            ("text", json!("Context Cleared")),
+            ("senderAgentId", json!("peer")),
+            ("collaborationId", json!("exchange")),
+            ("attachments", json!([{"id":"file"}])),
+        ] {
+            let mut other = message.clone();
+            other[key] = value;
+            assert!(!is_system_prompt(&other), "{key}");
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn message_presentation_uses_metadata_even_for_same_agent_profile() {
