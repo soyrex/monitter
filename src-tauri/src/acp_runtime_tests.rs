@@ -764,10 +764,7 @@ fn acp_steering_extension_metadata_is_opt_in_namespaced_and_bounded() {
 
 #[test]
 fn acp_collaboration_uses_scoped_http_server_and_revokes_on_stop() {
-    for (enabled, expected) in [
-        (true, "mcp-1-http-Authorization-http://127.0.0.1:"),
-        (false, "mcp-0---"),
-    ] {
+    for enabled in [true, false] {
         let capture = std::env::temp_dir().join(format!("monitter-acp-mcp-{}", crate::id()));
         let fixture = fixture_with_args(
             "mcp",
@@ -807,7 +804,7 @@ fn acp_collaboration_uses_scoped_http_server_and_revokes_on_stop() {
         });
         let captured = fs::read_to_string(&capture).unwrap_or_default();
         assert!(
-            captured.lines().any(|line| line.starts_with(expected)),
+            captured.lines().any(|line| line.starts_with("mcp-1-http-Authorization-http://127.0.0.1:")),
             "{captured}"
         );
         assert!(
@@ -815,6 +812,14 @@ fn acp_collaboration_uses_scoped_http_server_and_revokes_on_stop() {
             "fixture must not record a token: {captured}"
         );
 
+        // This backend still grants interface tools when collaboration is off.
+        let grant = fixture.existing_collaboration_grant(&task.id).unwrap().unwrap();
+        assert!(captured.contains(&grant.endpoint));
+        assert!(grant.enabled_tools.iter().any(|name| name == "interface_settings_get"));
+        assert_eq!(grant.enabled_tools.iter().any(|name| name == "list_agents"), enabled);
+        if !enabled {
+            assert!(grant.enabled_tools.iter().all(|name| name.starts_with("interface_")));
+        }
         fixture
             .resident_control(&task.id)
             .unwrap()
@@ -1529,6 +1534,7 @@ fn check_ssh_collaboration(hermes: bool) {
             host.default_cwd = cwd.to_string_lossy().into_owned();
             let agent = &mut snapshot.agents[0];
             agent.cwd = host.default_cwd.clone();
+            agent.collaboration_enabled = true;
             Ok(())
         })
         .unwrap();
