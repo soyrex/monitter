@@ -19,6 +19,9 @@ async-channel = "=2.5.0"
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 argon2 = "=0.5.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
+# The installed dev GUI can outlive the Cargo cache or its external drive.
+# Enable embedding for the full gpui-kit-assets catalogue in debug builds too.
+rust-embed = { version = "8", features = ["debug-embed"] }
 gpui-kit = { version = "=0.7.0", features = [
     "tree-sitter-rust", "tree-sitter-javascript", "tree-sitter-typescript",
     "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-bash",

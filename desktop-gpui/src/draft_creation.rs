@@ -2592,6 +2592,7 @@ mod draft_composer_tests {
 
 #[cfg(all(test, feature = "visual-export"))]
 mod picker_focus_tests {
+    use ::core::prelude::v1::test;
     use super::*;
     use gpui_kit::{TestAppContext, component::Root};
 

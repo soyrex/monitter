@@ -131,6 +131,7 @@ mod workspace_catalogue_asset_tests {
     fn every_workspace_picker_icon_resolves_to_bundled_svg() {
         for icon in gpui_kit::assets::IconName::ALL.iter().copied() {
             let bytes = DesktopIcons.load(icon.path().as_ref()).unwrap().unwrap();
+            assert!(matches!(bytes, Cow::Borrowed(_)), "icon must be embedded: {icon:?}");
             assert!(!bytes.is_empty(), "{icon:?}");
         }
     }

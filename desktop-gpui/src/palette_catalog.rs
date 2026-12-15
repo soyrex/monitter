@@ -1139,7 +1139,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    #[test]
+    #[::core::prelude::v1::test]
     fn terminal_palette_uses_launch_shell_only_without_custom_title() {
         use super::terminal_label;
         use serde_json::json;

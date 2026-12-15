@@ -1227,6 +1227,13 @@ impl Desktop {
         if let Some(pane) = &self.window.sites {
             pane.update(cx, |pane, cx| pane.startup_service_ready(cx));
         }
+        // A restored workspace can create both usage views before commands are allowed.
+        if let Some(widget) = &self.window.sidebar_usage {
+            widget.update(cx, |widget, cx| widget.startup_service_ready(cx));
+        }
+        if let Some(pane) = &self.window.usage {
+            pane.update(cx, |pane, cx| pane.startup_service_ready(cx));
+        }
         // Deferred summary requests were never consumed by the cached phase.
         self.sync_notification_bell(cx);
     }

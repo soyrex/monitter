@@ -1262,7 +1262,7 @@ pub struct SidebarUsageWidget {
 }
 
 impl SidebarUsageWidget {
-    /// Create the widget, kicking off the first quota + metrics refresh on
+    /// Start the first quota and metrics reads once authorized, each on
     /// a named `std::thread`. Mirror of `usage::UsagePane::new`.
     pub fn new(
         service: DesktopService,
@@ -1299,8 +1299,7 @@ impl SidebarUsageWidget {
             clock_pulse: 0,
             metrics_pulse: 0,
         };
-        widget.refresh_quota(cx);
-        widget.refresh_metrics(cx);
+        widget.startup_service_ready(cx);
         cx.spawn(async move |widget, cx| {
             let mut seconds = 0_u8;
             loop {
@@ -1321,6 +1320,11 @@ impl SidebarUsageWidget {
         })
         .detach();
         widget
+    }
+
+    pub(super) fn startup_service_ready(&mut self, cx: &mut Context<Self>) {
+        self.refresh_quota(cx);
+        self.refresh_metrics(cx);
     }
 
     /// Retain the fully composed desktop palette so this widget can be
@@ -1448,7 +1452,7 @@ impl SidebarUsageWidget {
     /// Explicit cache-aware quota refresh. The widget also calls this after
     /// the backend cache interval expires. Never called from `render`.
     pub fn refresh_quota(&mut self, cx: &mut Context<Self>) {
-        if self.usage_busy {
+        if self.usage_busy || !self.service.workspace_commands_ready() {
             return;
         }
         self.usage_request_generation = self.usage_request_generation.wrapping_add(1);
@@ -1490,7 +1494,7 @@ impl SidebarUsageWidget {
     }
 
     fn refresh_metrics(&mut self, cx: &mut Context<Self>) {
-        if self.metrics_busy {
+        if self.metrics_busy || !self.service.workspace_commands_ready() {
             return;
         }
         self.metrics_request_generation = self.metrics_request_generation.wrapping_add(1);
@@ -1566,7 +1570,7 @@ impl SidebarUsageWidget {
     /// parent can call this after a provider account/configuration change or
     /// from a user refresh affordance. Never invoked from render.
     pub fn refresh_quota_force(&mut self, cx: &mut Context<Self>) {
-        if self.usage_busy {
+        if self.usage_busy || !self.service.workspace_commands_ready() {
             return;
         }
         self.usage_request_generation = self.usage_request_generation.wrapping_add(1);
@@ -3124,5 +3128,29 @@ mod tests {
         // A quota change is visible to the observer before the next render.
         usage.invalidate();
         assert_eq!(usage.rings_revision, rings + 4);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn restored_sidebar_defers_usage_until_authorized(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let visual = cx.add_empty_window();
+        visual.update(|window, cx| {
+            let widget = cx.new(|cx| SidebarUsageWidget::new(
+                DesktopService::pending(), Rc::new(json!({})), None, window, cx,
+            ));
+            widget.update(cx, |widget, cx| {
+                widget.tick_metrics(cx);
+                widget.refresh_quota_force(cx);
+                assert_eq!(widget.usage_request_generation, 0);
+                assert_eq!(widget.metrics_request_generation, 0);
+                assert!(widget.last_quota_refresh_ms.is_none());
+            });
+        });
     }
 }

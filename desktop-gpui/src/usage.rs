@@ -147,9 +147,13 @@ impl UsagePane {
             usage_error: None,
             metrics_error: None,
         };
-        pane.refresh_usage("if-stale", cx);
-        pane.refresh_metrics(cx);
+        pane.startup_service_ready(cx);
         pane
+    }
+
+    pub(super) fn startup_service_ready(&mut self, cx: &mut Context<Self>) {
+        self.refresh_usage("if-stale", cx);
+        self.refresh_metrics(cx);
     }
 
     pub fn set_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
@@ -158,7 +162,7 @@ impl UsagePane {
     }
 
     fn refresh_usage(&mut self, policy: &'static str, cx: &mut Context<Self>) {
-        if self.usage_busy {
+        if self.usage_busy || !self.service.workspace_commands_ready() {
             return;
         }
         self.usage_busy = true;
@@ -188,7 +192,7 @@ impl UsagePane {
     }
 
     fn refresh_metrics(&mut self, cx: &mut Context<Self>) {
-        if self.metrics_busy {
+        if self.metrics_busy || !self.service.workspace_commands_ready() {
             return;
         }
         self.metrics_busy = true;
@@ -560,5 +564,25 @@ impl Render for UsagePane {
             );
         }
         content.child(self.render_processes(palette))
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn restored_usage_pane_defers_reads_until_authorized(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let visual = cx.add_empty_window();
+        visual.update(|window, cx| {
+            let pane = cx.new(|cx| UsagePane::new(DesktopService::pending(), &json!({}), window, cx));
+            pane.update(cx, |pane, cx| {
+                pane.refresh_usage("refresh", cx);
+                pane.refresh_metrics(cx);
+                assert!(!pane.usage_busy && !pane.metrics_busy);
+            });
+        });
     }
 }
