@@ -521,6 +521,30 @@ fn mount_retention_pane(
 
 #[cfg(feature = "performance-profiling")]
 #[gpui::test]
+fn slash_menu_stays_above_composer_as_results_change(cx: &mut TestAppContext) {
+    let (pane, visual) = mount_retention_pane(cx, Rc::new(retention_snapshot(0)));
+    visual.update(|window, cx| {
+        pane.read(cx)
+            .composer
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    });
+    draw(visual);
+    for suffix in ["/", "new", "xyz"] {
+        visual.simulate_input(suffix);
+        draw(visual);
+        let menu = visual.debug_bounds("slash-command-menu").unwrap();
+        let composer = visual.debug_bounds("normal-chat-composer").unwrap();
+        assert!(
+            menu.bottom() < composer.top(),
+            "slash menu {menu:?} must leave space above the composer {composer:?}"
+        );
+    }
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
 fn unaffected_publication_releases_old_global_history_without_repreparing_transcript(
     cx: &mut TestAppContext,
 ) {

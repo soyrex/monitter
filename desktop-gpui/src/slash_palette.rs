@@ -431,6 +431,7 @@ impl SlashPalette {
         let weak = cx.weak_entity();
         let mut menu = div()
             .id("slash-command-menu")
+            .debug_selector(|| "slash-command-menu".into())
             .role(Role::Menu)
             .aria_label("Available slash commands")
             .w_full()
@@ -439,10 +440,7 @@ impl SlashPalette {
             .flex()
             .flex_col()
             .popover_style(cx)
-            .rounded_t(cx.theme().radius)
-            .rounded_bl(px(0.))
-            .rounded_br(px(0.))
-            .mb(-px(10.))
+            .mb(px(6.))
             .font_family(cx.theme().font_family.clone());
 
         menu = menu.child(gpui_kit::component::popup_header(
@@ -457,8 +455,7 @@ impl SlashPalette {
             .max_h(px(225.))
             .overflow_y_scroll()
             .flex()
-            .flex_col()
-            .pb(px(10.));
+            .flex_col();
 
         for index in visible.into_iter().take(MAX_CANDIDATES) {
             let Some(item) = entries.get(index).cloned() else {
@@ -551,7 +548,7 @@ impl SlashPalette {
                         )
                         .px(px(11.))
                         .pt(px(9.))
-                        .pb(px(18.))
+                        .pb(px(9.))
                         .text_size(px(12. * font_ratio))
                         .text_color(rgb(palette.muted))
                         .child(
