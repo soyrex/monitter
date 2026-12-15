@@ -59,7 +59,11 @@ model ID; a nonempty ID must be advertised before Monitter sends the prompt.
 Configuration changes are acknowledged before the next prompt is released.
 
 When collaboration is enabled, Monitter passes its Rust HTTP MCP endpoint in
-`mcpServers`. The agent must advertise HTTP MCP support at initialization. Tokens
+`mcpServers`. Monitter checks HTTP MCP support at initialization. Hermes 1.0.0
+accepts HTTP servers with headers but omits `mcpCapabilities`. For that omission,
+Monitter recognizes the executable `hermes` with first argument `acp` and the
+reported name `hermes-agent`. An explicit capability object takes precedence.
+This applies locally and over SSH for both new and resumed sessions. Tokens
 are ephemeral Authorization headers inside the private session protocol frame,
 not launcher arguments or persisted agent settings. SSH uses the existing
 loopback-only reverse tunnel, which is stopped on owned teardown. No MCP helper

@@ -465,20 +465,29 @@ pub struct Capabilities {
     pub embedded_context: bool,
 }
 
-/// Whether per-session HTTP MCP servers may be sent to this agent. Support
-/// must be advertised, with one exception: the AGY CLI's native `agy acp`
-/// omits `mcpCapabilities` although it connects to HTTP servers, headers
-/// included (verified with 1.5.18). Both the launch and the reported agent name
-/// must match, and an advertised `mcpCapabilities` always wins.
+/// Hermes 1.0.0 accepts authenticated HTTP servers on new and resumed ACP
+/// sessions but omits `mcpCapabilities`. Only infer support for a known
+/// launch and matching agent identity. Explicit capabilities always win.
 pub fn supports_http_mcp(launch: &AcpLaunch, result: &Value) -> bool {
-    match result["agentCapabilities"].get("mcpCapabilities") {
-        Some(advertised) => advertised["http"] == true,
-        None => {
-            Path::new(&launch.command).file_name().is_some_and(|name| name == "agy")
-                && launch.args.first().is_some_and(|arg| arg == "acp")
-                && result["agentInfo"]["name"] == "Antigravity ACP Server"
-        }
+    let Some(caps) = result.get("agentCapabilities").and_then(Value::as_object) else {
+        return false;
+    };
+    if let Some(advertised) = caps.get("mcpCapabilities") {
+        return advertised.get("http").and_then(Value::as_bool) == Some(true);
     }
+    if launch.args.first().map(String::as_str) != Some("acp") {
+        return false;
+    }
+    let executable = Path::new(&launch.command)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let name = result.pointer("/agentInfo/name").and_then(Value::as_str);
+    matches!(
+        (executable, name),
+        (Some("hermes"), Some("hermes-agent"))
+            // AGY CLI 1.5.18 also omits the capability and supports headers.
+            | (Some("agy"), Some("Antigravity ACP Server"))
+    )
 }
 
 impl Capabilities {
@@ -549,16 +558,17 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    #[test]
-    fn http_mcp_requires_advertisement_except_for_native_agy() {
-        let supports = |command: &str, args: &[&str], name: &str, caps: Value| {
-            let launch = AcpLaunch {
-                command: command.into(),
-                args: args.iter().map(|arg| arg.to_string()).collect(),
-            };
-            let result = json!({"agentInfo":{"name":name},"agentCapabilities":caps});
-            supports_http_mcp(&launch, &result)
+    fn supports(command: &str, args: &[&str], name: &str, caps: Value) -> bool {
+        let launch = AcpLaunch {
+            command: command.into(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
         };
+        let result = json!({"agentInfo":{"name":name},"agentCapabilities":caps});
+        supports_http_mcp(&launch, &result)
+    }
+
+    #[test]
+    fn http_mcp_respects_advertisement_and_native_agy_identity() {
         let agy = "Antigravity ACP Server";
         assert!(supports("other", &[], "other", json!({"mcpCapabilities":{"http":true}})));
         assert!(!supports("other", &[], "other", json!({})));
@@ -569,6 +579,23 @@ mod tests {
         assert!(!supports("agy", &["acp"], "other", json!({})));
         assert!(!supports("custom-agent", &["acp"], agy, json!({})));
         assert!(!supports("agy", &[], agy, json!({})));
+    }
+
+    #[test]
+    fn hermes_http_mcp_requires_native_launch_and_omitted_capabilities() {
+        let hermes = "hermes-agent";
+        let caps = json!({"loadSession":true,"sessionCapabilities":{"resume":{}}});
+        assert!(supports("hermes", &["acp"], hermes, caps));
+        assert!(supports("/opt/bin/hermes", &["acp", "--safe-mode"], hermes, json!({})));
+        assert!(!supports("hermes", &[], hermes, json!({})));
+        assert!(!supports("hermes", &["chat", "acp"], hermes, json!({})));
+        assert!(!supports("hermes", &["acp"], "other", json!({})));
+        assert!(!supports("other", &["acp"], hermes, json!({})));
+        assert!(!supports("hermes", &["acp"], hermes, Value::Null));
+        for advertised in [json!({"http":false}), json!({}), json!({"http":"true"}), Value::Null] {
+            let caps = json!({"mcpCapabilities":advertised});
+            assert!(!supports("hermes", &["acp"], hermes, caps));
+        }
     }
 
     #[test]

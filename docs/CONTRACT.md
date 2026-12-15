@@ -1360,7 +1360,7 @@ The Gemini preset launches the installed AGY CLI's native ACP server
 `initialize` although it connects to per-session HTTP MCP servers, so Monitter
 treats an omitted value as HTTP support only when the launch is `agy acp` and
 the agent names itself `Antigravity ACP Server`. An advertised value always
-wins, and no other agent is assumed to support HTTP MCP. SSH profiles chosen from the mobile or web picker still use
+wins. SSH profiles chosen from the mobile or web picker still use
 `agy_acp_server.par`. The catalog keeps the bundled `monitter-agy-acp` headless
 bridge for local use; it requires Node.js, retains the AGY conversation ID for
 ACP `session/load`, and cannot attach HTTP MCP servers or relay approvals.
@@ -2046,8 +2046,11 @@ SSH stdin into the remote environment (or private ACP session frames); they neve
 arguments, persisted state, command previews or logs. No public listener or persistent remote service
 is installed. Codex uses `bearer_token_env_var`; Claude and OpenCode use native environment
 interpolation for the Authorization header. ACP receives an HTTP server definition over its private
-session pipe and must advertise `agentCapabilities.mcpCapabilities.http`; otherwise startup fails
-visibly before a prompt is sent. Other Python-based adapters and SSH supervisors are unaffected.
+session pipe. Monitter requires `agentCapabilities.mcpCapabilities.http` to be true
+unless a verified native adapter omits the entire `mcpCapabilities` field.
+For Hermes the executable must be `hermes`, the first argument `acp`, and the reported
+agent name `hermes-agent`. An explicit refusal always blocks injection before the prompt.
+Other Python-based adapters and SSH supervisors are unaffected.
 The broker rejects non-loopback browser origins, invalid/revoked grants, oversized input and unknown tools.
 
 The inbox uses Monitter's assigned native Gmail connector directly; it does not call a harness Gmail
