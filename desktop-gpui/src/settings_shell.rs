@@ -218,18 +218,11 @@ impl Desktop {
         };
         if category == "providers" {
             let catalog = self.render_model_catalog_content(palette, cx);
-            body = div()
-                .flex()
-                .flex_col()
-                .gap(px(design::space::SECTION))
-                .child(body)
-                .child(catalog)
-                .into_any_element();
+            body = settings_design::columns(body, catalog).into_any_element();
         }
         if category == "collaboration" {
             let boards = settings_general::render_boards(self, cx, palette);
-            body = div().w_full().flex().flex_col().gap(design::ui_scaled_px(16.))
-                .child(body).child(boards).into_any_element();
+            body = settings_design::columns(body, boards).into_any_element();
         }
         if matches!(category.as_str(), "providers" | "accounts" | "collaboration") {
             body = div().w_full().min_w_0().flex().flex_col().gap(design::ui_scaled_px(16.))

@@ -173,6 +173,22 @@ pub(crate) fn stack() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap(px(16.))
 }
 
+/// Two independent stacks share one page scroll. Flex wrapping uses the actual
+/// space after the sidebar and padding, without rebuilding controls on resize.
+pub(crate) fn columns(first: impl IntoElement, second: impl IntoElement) -> Div {
+    let basis = px(360.).max(body() * 26.);
+    let column = || div().min_w_0().flex_1().flex_basis(basis);
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(16.))
+        .child(column().child(first))
+        .child(column().child(second))
+}
+
 pub(crate) fn hint(text: impl Into<SharedString>, palette: Palette) -> Div {
     div()
         .min_w_0()

@@ -73,20 +73,13 @@ impl Desktop {
         let searching = !search.read(cx).value().trim().is_empty();
         let modal = self.window.preferences_open;
         let width = if modal {
-            (window.viewport_size().width * 0.9).min(px(1296.))
+            window.viewport_size().width * 0.9
         } else {
             window.viewport_size().width
         };
         let (nav_width, compact) = navigation_width(width);
         let narrow = width < px(520.).max(ui::body() * 32.);
         let gutter = if compact { px(14.) } else { px(28.) };
-        let content_width = px(
-            if matches!(destination.id, "projects" | "agents") && !searching {
-                1000.
-            } else {
-                760.
-            },
-        );
 
         let search_field = ui::input(search, palette)
             .cleanable(true)
@@ -272,8 +265,6 @@ impl Desktop {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .max_w(content_width)
-            .mx_auto()
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -335,8 +326,6 @@ impl Desktop {
                 page.child(
                     div()
                         .w_full()
-                        .max_w(content_width)
-                        .mx_auto()
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -360,8 +349,6 @@ impl Desktop {
                     page.child(
                         div()
                             .w_full()
-                            .max_w(content_width)
-                            .mx_auto()
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -382,16 +369,12 @@ impl Desktop {
             )
             .child(if searching {
                 self.preferences_results(state, palette, cx)
-                    .max_w(content_width)
-                    .mx_auto()
                     .into_any_element()
             } else {
                 div()
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
-                    .max_w(content_width)
-                    .mx_auto()
                     .child(body)
                     .into_any_element()
             });

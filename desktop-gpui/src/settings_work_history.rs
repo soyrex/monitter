@@ -752,9 +752,7 @@ impl WorkHistoryPane {
         if let Some(notice) = &self.notice {
             pane = pane.child(note(notice.clone(), palette));
         }
-        pane.child(collection)
-            .child(history)
-            .child(export)
+        pane.child(ui::columns(collection, ui::stack().child(history).child(export)))
             .into_any_element()
     }
 }

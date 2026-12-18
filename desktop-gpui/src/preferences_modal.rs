@@ -81,7 +81,7 @@ impl Desktop {
                     if !window.has_active_dialog(cx) { view.close_preferences(window, cx); }
                     cx.stop_propagation();
                 })))
-            .child(feedback::painted(div().id("preferences-card").w(size.width * 0.9).max_w(design::ui_scaled_px(1296.)).h(size.height * 0.9)
+            .child(feedback::painted(div().id("preferences-card").w(size.width * 0.9).h(size.height * 0.9)
                 .debug_selector(|| "preferences-card".to_string())
                 .min_w_0().min_h_0().flex().flex_col().overflow_hidden()
                 .shadow(vec![

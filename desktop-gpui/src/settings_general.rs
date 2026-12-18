@@ -4,7 +4,7 @@ use crate::settings::settings_design as ui;
 use crate::workspace_windows::DesktopContextExt as _;
 
 
-fn stack() -> Div { ui::stack().max_w(px(760.)).mx_auto() }
+fn stack() -> Div { ui::stack() }
 
 fn unsaved_bar(palette: Palette) -> Div {
     div().w_full().flex().flex_wrap().items_center().justify_between().gap(px(12.))
@@ -183,7 +183,7 @@ pub(super) fn render_behavior(
         settings["focusFollowsMouse"] == true,
     ));
 
-    stack().child(keyboard).child(focus).into_any_element()
+    ui::columns(keyboard, focus).into_any_element()
 }
 
 pub(super) fn render_conversation(
@@ -342,14 +342,11 @@ pub(super) fn render_conversation(
                         }
                     }
                 }))));
-    stack()
-        .child(messages)
-        .child(naming)
-        .child(voice)
-        .child(busy)
-        .child(streaming_controls(&presentation, cx, palette))
-        .child(activity)
-        .into_any_element()
+    ui::columns(
+        stack().child(messages).child(naming).child(voice).child(busy),
+        stack().child(streaming_controls(&presentation, cx, palette)).child(activity),
+    )
+    .into_any_element()
 }
 
 fn settings_naming_target(snapshot: &Value, id: &str) -> Option<(String, String)> {
@@ -475,16 +472,17 @@ pub(super) fn render_system_one(
     let settings = desktop.snapshot["settings"].clone();
     let backend = settings["systemOneBackend"].as_str().unwrap_or("type_safe");
     let routing = settings["systemOneRouting"].as_str().unwrap_or("off");
-    stack()
-        .child(presentation.card("System One backend", "Default backend for routing, classifications and advisory decisions. Agents can override this choice.", palette)
+    ui::columns(
+        presentation.card("System One backend", "Default backend for routing, classifications and advisory decisions. Agents can override this choice.", palette)
             .child(ui::row("Backend", "", palette).flex_wrap()
                 .child(choices(desktop, cx, palette, "systemOneBackend", "System One backend", backend,
                     &[("type_safe", "TypeSafe"), ("laya", "Local Laya")])))
-            .child(settings_hint("TypeSafe uses TYPESAFE_API_KEY from Environment & Secrets. Monitter starts the configured local Laya service on demand when its model is available.", palette)))
-        .child(presentation.card("System One routing", "Default routing for new tasks. Agents can inherit this setting or choose their own mode. Existing explicit agent settings are preserved.", palette)
+            .child(settings_hint("TypeSafe uses TYPESAFE_API_KEY from Environment & Secrets. Monitter starts the configured local Laya service on demand when its model is available.", palette)),
+        presentation.card("System One routing", "Default routing for new tasks. Agents can inherit this setting or choose their own mode. Existing explicit agent settings are preserved.", palette)
             .child(ui::row("Routing", "", palette).flex_wrap()
                 .child(choices(desktop, cx, palette, "systemOneRouting", "System One routing", routing,
                     &[("off", "Off"), ("recommend", "Recommend only"), ("safe_auto", "Safe auto-route")])))
-            .child(settings_hint("Routing can recommend models or apply the agent's model tier mappings. It never changes permissions or approvals.", palette)))
-        .into_any_element()
+            .child(settings_hint("Routing can recommend models or apply the agent's model tier mappings. It never changes permissions or approvals.", palette)),
+    )
+    .into_any_element()
 }

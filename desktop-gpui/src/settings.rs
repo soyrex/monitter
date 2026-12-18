@@ -1198,8 +1198,6 @@ impl Desktop {
         let loading = state.loading.contains(&id);
         let mut panel = div()
             .w_full()
-            .max_w(px(820.))
-            .mx_auto()
             .flex()
             .flex_col()
             .gap(px(design::space::TIGHT))
@@ -1359,8 +1357,17 @@ impl Desktop {
         state.search_target = Some(entry.label);
         let anchor = state.target_anchor.clone();
         // Lay out the destination card before requesting its nested anchor.
-        if entry.label != "Agent delegation" && matches!(entry.category, "profile" | "appearance" | "interface" | "typography" | "behaviour" | "conversation" | "collaboration") {
-            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+        if entry.label != "Agent delegation" && matches!(
+            entry.category,
+            "profile" | "appearance" | "interface" | "typography" | "behaviour"
+                | "conversation" | "collaboration" | "system-one" | "work-history"
+        ) {
+            window.on_next_frame(move |window, cx| {
+                anchor.scroll_to(window, cx);
+                // ScrollAnchor changes the offset on the following frame without
+                // invalidating the page. Repaint even when the window is idle.
+                window.on_next_frame(|window, _| window.refresh());
+            });
         }
         window.focus(&self.window.preferences_focus, cx);
         cx.notify();
@@ -1414,12 +1421,19 @@ mod modal_layout_tests {
         visual.update(|window, cx| window.draw(cx).clear(cx));
         let result = visual.debug_bounds("preferences-search-result-0").expect("typo has a visible result");
         visual.simulate_click(result.center(), Default::default());
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-        visual.update(|window, cx| window.draw(cx).clear(cx));
+        // Draw the destination and deliver the two callbacks that measure and
+        // scroll to the nested card. Drawing alone skips the platform frame loop.
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            for _ in 0..2 {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            }
+        });
         let card = visual.debug_bounds("settings-card-Primary window surface").expect("target card renders");
-        let dialog = visual.debug_bounds("preferences-card").unwrap();
-        assert!(card.top() >= dialog.top() && card.top() < dialog.bottom(), "target card scrolled into dialog");
+        let page = visual.debug_bounds("preferences-page").unwrap();
+        assert!(card.top() >= page.top() && card.top() + gpui_kit::px(48.) <= page.bottom(),
+            "target heading scrolled into page: {card:?} in {page:?}");
         assert!(card.size.height > gpui_kit::px(150.), "target card contains its controls as well as the header");
         visual.read(|cx| {
             let desktop = desktop.read(cx);
@@ -1515,23 +1529,70 @@ mod modal_layout_tests {
         });
     }
 
-    #[gpui_kit::test]
-    fn design_system_settings_modal_navigation_renders_rich_controls_and_stays_in_dialog(cx: &mut TestAppContext) {
+    fn preferences_window(cx: &mut TestAppContext) -> (Entity<Desktop>, &mut VisualTestContext) {
         cx.update(|cx| gpui_kit::init(cx));
-        let mut desktop_entity=None;
-        let (_, visual)=cx.add_window_view(|window,cx| {
-            let desktop=cx.new(|cx| {
-                let mut desktop=Desktop::new(window,cx);
-                desktop.snapshot=Rc::new(json!({"settings":{"theme":"dark","userName":"Preview","interfaceFontSize":14,"interfaceScale":100},"agents":[],"projects":[],"tasks":[]}));
-                desktop.preferences=Some(NativePreferences::default());
-                desktop.preferences_open=true;
+        let mut desktop_entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let desktop = cx.new(|cx| {
+                let mut desktop = Desktop::new(window, cx);
+                desktop.snapshot = Rc::new(json!({
+                    "settings": {"theme":"dark", "userName":"Preview", "interfaceFontSize":14, "interfaceScale":100},
+                    "agents":[], "projects":[], "tasks":[]
+                }));
+                desktop.preferences = Some(NativePreferences::default());
+                desktop.preferences_open = true;
                 desktop
             });
-            desktop_entity=Some(desktop.clone());
-            let harness=cx.new(|_| SettingsHarness{desktop});
-            gpui_kit::component::Root::new(harness,window,cx)
+            desktop_entity = Some(desktop.clone());
+            let harness = cx.new(|_| SettingsHarness { desktop });
+            gpui_kit::component::Root::new(harness, window, cx)
         });
-        let desktop=desktop_entity.unwrap();
+        (desktop_entity.unwrap(), visual)
+    }
+
+    #[gpui_kit::test]
+    fn preferences_columns_reflow_in_the_same_window(cx: &mut TestAppContext) {
+        let (desktop, visual) = preferences_window(cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        for (category, first, second) in [
+            ("appearance", "settings-card-Appearance mode", "settings-card-Primary window surface"),
+            ("interface", "settings-card-Tile layout", "settings-card-Interface scale"),
+            ("typography", "settings-card-Fonts", "settings-card-Line height"),
+            ("behaviour", "settings-card-Keyboard shortcuts", "settings-card-Workspace focus"),
+            ("conversation", "settings-card-Messages", "settings-card-Streaming replies"),
+            ("system-one", "settings-card-System One backend", "settings-card-System One routing"),
+        ] {
+            desktop.update(visual, |desktop, cx| {
+                desktop.native_settings.as_mut().unwrap().select_category(category);
+                cx.notify();
+            });
+            for width in [2400., 840., 2400.] {
+                visual.simulate_resize(size(gpui_kit::px(width), gpui_kit::px(960.)));
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                let dialog = visual.debug_bounds("preferences-card").unwrap();
+                let page = visual.debug_bounds("preferences-page").unwrap();
+                let left = visual.debug_bounds(first).unwrap();
+                let right = visual.debug_bounds(second).unwrap();
+                let tolerance = gpui_kit::px(1.);
+                assert_eq!(dialog.size.width, gpui_kit::px(width * 0.9));
+                assert_eq!(dialog.center().x, gpui_kit::px(width / 2.));
+                assert!(left.left() > page.left() && right.right() < page.right());
+                assert!((left.size.width - right.size.width).abs() <= tolerance, "{category}");
+                if width > 1000. {
+                    assert!(left.right() < right.left(), "{category}: {left:?} {right:?}");
+                    assert_eq!(left.top(), right.top(), "{category}");
+                    assert!(right.right() - left.left() > page.size.width * 0.9);
+                } else {
+                    assert_eq!(left.left(), right.left(), "{category}");
+                    assert!(left.bottom() < right.top(), "{category}: {left:?} {right:?}");
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn design_system_settings_modal_navigation_renders_rich_controls_and_stays_in_dialog(cx: &mut TestAppContext) {
+        let (desktop, visual) = preferences_window(cx);
         visual.simulate_resize(size(gpui_kit::px(1200.),gpui_kit::px(800.)));
         visual.update(|window,cx| window.draw(cx).clear(cx));
         assert!(visual.debug_bounds("settings-card-Your name").is_some());
@@ -1598,7 +1659,7 @@ mod modal_layout_tests {
         visual.simulate_resize(size(gpui_kit::px(1800.),gpui_kit::px(900.)));
         visual.update(|window,cx| window.draw(cx).clear(cx));
         let card=visual.debug_bounds("preferences-card").expect("modal card is present");
-        assert_eq!(card.size.width,(gpui_kit::px(1800.) * 0.9).min(design::ui_scaled_px(1296.)));
+        assert_eq!(card.size.width,gpui_kit::px(1800.) * 0.9);
         assert_eq!(card.center().x,gpui_kit::px(900.));
         visual.simulate_click(gpui_kit::point(gpui_kit::px(20.),gpui_kit::px(450.)),Default::default());
         visual.read(|cx| assert!(!desktop.read(cx).preferences_open,"outside click dismisses the modal"));

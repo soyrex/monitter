@@ -170,13 +170,8 @@ pub(super) fn render(
     let card = |title: &str, description: &str, palette: Palette| presentation.card(title, description, palette);
     let settings = desktop.snapshot["settings"].clone();
     let mono = cx.theme().mono_font_family.clone();
-    let mut content = div()
-        .w_full()
-        .max_w(px(760.))
-        .mx_auto()
-        .flex()
-        .flex_col()
-        .gap(px(crate::design::space::SECTION));
+    let mut primary = ui::stack();
+    let mut secondary = ui::stack();
 
     let theme = field(&settings, "theme");
     let surface = field(&settings, "windowSurface");
@@ -271,12 +266,11 @@ pub(super) fn render(
     theme_card = theme_card.child(ui::divider(palette)).child(ui::label("Workspace bar position", palette))
         .child(crate::workspace_bar_position::render_control(palette, cx));
     let advanced_open = state.appearance_advanced;
-    let mut advanced = div()
-        .flex()
-        .flex_col()
-        .gap(px(crate::design::space::SECTION));
+    let mut advanced = ui::stack();
+    let mut advanced_surfaces = ui::stack();
     if category == "appearance" {
-        content = content.child(appearance_mode).child(theme_card);
+        primary = primary.child(appearance_mode);
+        secondary = secondary.child(theme_card);
     }
     if category == "appearance" {
         let mode = crate::wallpaper_theme::mode();
@@ -323,7 +317,7 @@ pub(super) fn render(
                 }
                 cx.notify();
             }))));
-        content = content.child(wallpaper);
+        primary = primary.child(wallpaper);
     }
 
     let native = state.appearance.as_ref();
@@ -547,13 +541,13 @@ pub(super) fn render(
         .child(slider(&native.interface_scale, palette, desktop.preferences_busy))
         .child(range_footer("80%", "200%", palette));
         if category == "appearance" {
-            content = content.child(app_theme)
-                .child(contrast_card)
-                .when(!crate::omarchy_theme::enabled(), |content| content.child(accent_card))
-                .child(borders_card);
+            primary = primary.child(app_theme)
+                .when(!crate::omarchy_theme::enabled(), |column| column.child(accent_card));
+            secondary = secondary.child(contrast_card).child(borders_card);
         }
         if category == "interface" {
-            content = content.child(tile_layout).child(scale_card);
+            primary = primary.child(tile_layout);
+            secondary = secondary.child(scale_card);
         }
         if category == "appearance" && advanced_open {
             advanced = advanced.child(workspace_accent);
@@ -567,7 +561,7 @@ pub(super) fn render(
                 .child("Loading private native appearance preferences…"),
         );
         if category == "appearance" {
-            content = content.child(app_theme);
+            primary = primary.child(app_theme);
         }
     }
     if category == "appearance" {
@@ -577,7 +571,7 @@ pub(super) fn render(
         } else {
             format!("{radius} px")
         };
-        content = content.child(card(
+        secondary = secondary.child(card(
             "Control corner radius",
             "Adjust corners on panes, buttons, and other interface controls. Reset restores the default corners.",
             palette,
@@ -652,7 +646,7 @@ pub(super) fn render(
                 ),
             );
         }
-        advanced = advanced.child(blends);
+        advanced_surfaces = advanced_surfaces.child(blends);
     }
     if category == "interface" {
         let selected_motion = crate::native_motion::current();
@@ -664,7 +658,7 @@ pub(super) fn render(
                         cx.notify();
                     }))
             })));
-        content = content.child(motion);
+        primary = primary.child(motion);
         let selected_animation = crate::native_motion::ActivityAnimation::from_snapshot(
             settings["activityAnimation"].as_str(),
         );
@@ -700,7 +694,7 @@ pub(super) fn render(
                 .child("20%")
                 .child("90%"),
         );
-        content = content.child(activity_animation);
+        primary = primary.child(activity_animation);
         let auto_size_panes = desktop.dock.read(cx).auto_size_panes();
         let auto_size = card(
             "Auto Size Panes",
@@ -720,7 +714,7 @@ pub(super) fn render(
                     view.dock.update(cx, |dock, cx| dock.set_auto_size_panes(*enabled, window, cx));
                 })),
         ));
-        content = content.child(auto_size);
+        primary = primary.child(auto_size);
     }
 
     let density = ["tight", "normal", "spacious"][state
@@ -748,7 +742,7 @@ pub(super) fn render(
             .child("Spacious"),
     );
     if category == "interface" {
-        content = content.child(interface);
+        secondary = secondary.child(interface);
     }
     let mut interface =
         card(
@@ -777,7 +771,7 @@ pub(super) fn render(
     ] {
         if key == "showActivePaneBorder" {
             if category == "interface" {
-                content = content.child(interface);
+                primary = primary.child(interface);
             }
             interface = card(
                 "Pane appearance",
@@ -831,9 +825,13 @@ pub(super) fn render(
         .child(slider(&state.inactive_pane_opacity, palette, desktop.busy || !dim_inactive))
         .child(range_footer("10%", "90%", palette));
     if category == "interface" {
-        content = content.child(interface);
+        secondary = secondary.child(interface);
     }
 
+    let mut content = ui::stack();
+    if matches!(category, "appearance" | "interface") {
+        content = content.child(ui::columns(primary, secondary));
+    }
     if category == "appearance" {
         content = content.child(
             ui::button("appearance-advanced")
@@ -850,7 +848,7 @@ pub(super) fn render(
                 })),
         );
         if advanced_open {
-            content = content.child(advanced);
+            content = content.child(ui::columns(advanced, advanced_surfaces));
         }
     }
     let controls = &state.fonts;
@@ -938,8 +936,7 @@ pub(super) fn render(
         .child(range_footer("Compact · 1×", "Airy · 2.5×", palette))
         .child(settings_hint("These values are relative to each surface’s chosen font size. Terminal changes refit open terminal tabs immediately.", palette));
     if matches!(category, "typography" | "terminal") {
-        content = content.child(typography).child(line_heights).child(
-            card(
+        let terminal_theme = card(
                 "Terminal colour theme",
                 if crate::omarchy_theme::enabled() { "Monarchy controls terminal colours. Turn it off in Appearance to restore your saved terminal theme." } else { "Applies immediately to every native terminal in this workspace." },
                 palette,
@@ -959,8 +956,11 @@ pub(super) fn render(
                                 }
                             }))
                     })),
-            ),
-        );
+            );
+        content = content.child(ui::columns(
+            typography,
+            ui::stack().child(line_heights).child(terminal_theme),
+        ));
     }
 
     if let Some(error) = &desktop.preferences_error {
