@@ -5,9 +5,9 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        Disableable, FocusTrapElement as _, Sizable,
+        Disableable, FocusTrapElement as _,
         button::*,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
     },
     prelude::*,
     *,
@@ -415,9 +415,12 @@ impl SessionLock {
     }
     pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let retrying = self.retry_after.is_some_and(|t| Instant::now() < t);
-        let mut card=div().debug_selector(|| "settings-card-Session lock".into()).w_full().min_w_0().flex().flex_col().gap(px(14.)).p(px(18.)).rounded(px(10.)).border_1().border_color(rgb(self.palette.line)).bg(design::surface_color(self.palette.panel))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Session lock"))
-            .child(div().text_size(crate::settings::settings_text_size(0.8)).whitespace_normal().text_color(rgb(self.palette.muted)).child(if cfg!(target_os="macos") {"Use a 4–8 digit PIN to lock Monitter. Agents continue running. Lock with ⌘⇧L or the app menu."} else {"Use a 4–8 digit PIN to lock Monitter. Agents continue running. Lock with Ctrl+Shift+L or the app menu."}));
+        use crate::settings::settings_design as ui;
+        let mut card = ui::card("Session lock", if cfg!(target_os = "macos") {
+            "Set a 4–8 digit PIN. Lock Monitter with ⌘⇧L or the app menu. Agents keep running."
+        } else {
+            "Set a 4–8 digit PIN. Lock Monitter with Ctrl+Shift+L or the app menu. Agents keep running."
+        }, self.palette);
         if self.configured() {
             card = card.child(
                 div()
@@ -428,12 +431,12 @@ impl SessionLock {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(ui::font(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .child("Current PIN"),
                     )
                     .child(
-                        Input::new(&self.current)
+                        ui::input(&self.current, self.palette)
                             .aria_label("Current session PIN")
                             .disabled(self.busy),
                     ),
@@ -449,12 +452,12 @@ impl SessionLock {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(ui::font(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .child("New PIN"),
                     )
                     .child(
-                        Input::new(&self.pin)
+                        ui::input(&self.pin, self.palette)
                             .aria_label("New session PIN")
                             .disabled(self.busy),
                     ),
@@ -468,12 +471,12 @@ impl SessionLock {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(ui::font(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .child("Confirm PIN"),
                     )
                     .child(
-                        Input::new(&self.confirmation)
+                        ui::input(&self.confirmation, self.palette)
                             .aria_label("Confirm session PIN")
                             .disabled(self.busy),
                     ),
@@ -481,9 +484,9 @@ impl SessionLock {
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .flex_wrap().gap(px(8.))
                     .child(
-                        Button::new("save-session-pin")
+                        ui::button("save-session-pin")
                             .primary()
                             .label(if self.busy {
                                 "Saving…"
@@ -496,7 +499,7 @@ impl SessionLock {
                             .on_click(cx.listener(|view, _, window, cx| view.save_pin(window, cx))),
                     )
                     .child(
-                        Button::new("lock-monitter")
+                        ui::button("lock-monitter")
                             .label("Lock Monitter")
                             .disabled(self.busy || !self.configured())
                             .on_click(cx.listener(|view, _, window, cx| view.lock(window, cx))),
@@ -504,7 +507,7 @@ impl SessionLock {
             );
         if self.configured.is_none() && self.error.is_some() {
             card = card.child(
-                Button::new("retry-session-storage")
+                ui::button("retry-session-storage")
                     .label("Retry PIN storage")
                     .disabled(self.busy)
                     .on_click(cx.listener(|view, _, _, cx| view.retry_storage(cx))),

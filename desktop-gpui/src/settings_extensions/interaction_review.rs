@@ -215,7 +215,7 @@ impl ExtensionsPane {
                 .child(text(request, "summary")),
         );
         if let Some(detail) = request["detail"].as_str().filter(|value| !value.is_empty()) {
-            panel = panel.child(div().text_sm().child(detail.to_owned()));
+            panel = panel.child(div().text_size(ui::body()).child(detail.to_owned()));
         }
         if request["grantExpiresAt"].is_i64() {
             return panel
@@ -234,7 +234,7 @@ impl ExtensionsPane {
                 let key = text(question, "id");
                 let prompt = text(question, "question");
                 let multiple = question["selectionMode"] == "multiple";
-                panel = panel.child(div().text_sm().child(prompt.clone()));
+                panel = panel.child(div().text_size(ui::body()).child(prompt.clone()));
                 for (index, option) in list(question, "options").into_iter().enumerate() {
                     let choice_key = key.clone();
                     let checked = review

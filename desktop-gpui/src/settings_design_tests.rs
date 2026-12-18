@@ -1,10 +1,12 @@
 use super::*;
 use ::core::prelude::v1::test;
 use gpui_kit::{
-    AppContext as _, TestAppContext, VisualTestContext,
-    component::button::*,
+    TestAppContext, VisualTestContext,
     component::input::InputState,
-    component::{IndexPath, select::{Select, SelectState}},
+    component::{
+        IndexPath,
+        select::{Select, SelectState},
+    },
     size,
 };
 use serde_json::json;
@@ -19,7 +21,10 @@ impl Render for FieldHarness {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = crate::design::palette(&json!({"theme": self.theme}), window.appearance());
         let mut control = input(&self.input, palette);
-        assert_eq!(control.style().text.line_height, Some(relative(1.25).into()));
+        assert_eq!(
+            control.style().text.line_height,
+            Some(relative(1.25).into())
+        );
         assert_eq!(
             control.style().corner_radii.top_left,
             Some(gpui_kit::AbsoluteLength::Pixels(px(CONTROL_RADIUS))),
@@ -36,16 +41,19 @@ impl Render for FieldHarness {
         let mut label = label("Project name", palette);
         assert_eq!(
             label.style().text.font_size,
-            Some(gpui_kit::AbsoluteLength::Pixels(font(12.))),
+            Some(gpui_kit::AbsoluteLength::Pixels(font(13.))),
         );
-        let mut hint = hint("Used to identify this workspace in the project list.", palette);
+        let mut hint = hint(
+            "Used to identify this workspace in the project list.",
+            palette,
+        );
         assert_eq!(
             hint.style().text.font_size,
             Some(gpui_kit::AbsoluteLength::Pixels(font(12.))),
         );
-        let segment_height = control_height(28., 12.);
+        let segment_height = control_height(30., 13.);
         assert!(control.style().size.height.is_some());
-        assert!(segment_height >= font(12.) * 1.25 + crate::design::ui_scaled_px(8.));
+        assert!(segment_height >= font(13.) * 1.25 + crate::design::ui_scaled_px(8.));
         let select = Select::new(&self.select)
             .h(control_height(FIELD_HEIGHT, 13.))
             .line_height(relative(1.25))
@@ -58,37 +66,37 @@ impl Render for FieldHarness {
             .accessibility_label("Sample selection");
         div().size_full().p(px(12.)).bg(rgb(palette.paper)).child(
             stack().child(
-                card
-                    .child(
-                        field(
-                            "Project name",
-                            "Used to identify this workspace in the project list.",
-                            div()
-                                .debug_selector(|| "settings-design-input".into())
-                                .child(control),
+                card.child(
+                    field(
+                        "Project name",
+                        "Used to identify this workspace in the project list.",
+                        div()
+                            .debug_selector(|| "settings-design-input".into())
+                            .child(control),
+                        palette,
+                    )
+                    .debug_selector(|| "settings-design-field".into()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "settings-design-segment".into())
+                        .child(segment(
+                            "settings-design-segment-button",
+                            "Standard choice",
+                            true,
                             palette,
-                        )
-                        .debug_selector(|| "settings-design-field".into()),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "settings-design-segment".into())
-                            .child(
-                                Button::new("settings-design-segment-button")
-                                    .compact()
-                                    .h_auto().min_h(segment_height).max_w_full()
-                                    .text_size(font(12.))
-                                    .child(div().min_w_0().max_w_full().whitespace_normal()
-                                        .text_size(font(12.)).child("Standard choice")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "settings-design-select".into())
-                            .child(select),
-                    )
-                    .child(div().debug_selector(|| "settings-design-action".into())
-                        .child(button("settings-design-action-button").label("Save"))),
+                        )),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "settings-design-select".into())
+                        .child(select),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "settings-design-action".into())
+                        .child(button("settings-design-action-button").label("Save")),
+                ),
             ),
         )
     }
@@ -113,36 +121,53 @@ fn check_field_layout(visual: &mut VisualTestContext, width: f32, scale: u16) {
     let select = visual
         .debug_bounds("settings-design-select")
         .expect("closed native select renders its selected value");
-    let action = visual.debug_bounds("settings-design-action").expect("action button renders");
+    let action = visual
+        .debug_bounds("settings-design-action")
+        .expect("action button renders");
     assert!(action.size.height >= font(13.) * 1.25 + crate::design::ui_px(8., scale));
     assert!(action.left() >= card.left() && action.right() <= card.right());
     let input_content_height = font(13.) * 1.25 + crate::design::ui_px(16., scale);
-    let segment_content_height = font(12.) * 1.25 + crate::design::ui_px(8., scale);
-    let select_content_height = font(13.) * 1.25 + crate::design::ui_px(16., scale) + gpui_kit::px(2.);
+    let segment_content_height = font(13.) * 1.25 + crate::design::ui_px(8., scale);
+    let select_content_height =
+        font(13.) * 1.25 + crate::design::ui_px(16., scale) + gpui_kit::px(2.);
     assert!(input.size.height >= crate::design::ui_px(FIELD_HEIGHT, scale));
-    assert!(input.size.height >= input_content_height,
-        "input clips native text line height or standard vertical padding");
-    assert!(segment.size.height >= crate::design::ui_px(28., scale));
-    assert!(segment.size.height >= segment_content_height,
-        "segment clips native text line height or compact vertical padding");
+    assert!(
+        input.size.height >= input_content_height,
+        "input clips native text line height or standard vertical padding"
+    );
+    assert!(segment.size.height >= crate::design::ui_px(30., scale));
+    assert!(
+        segment.size.height >= segment_content_height,
+        "segment clips native text line height or compact vertical padding"
+    );
     assert!(select.size.height >= crate::design::ui_px(FIELD_HEIGHT, scale));
-    assert!(select.size.height + gpui_kit::px(1.) >= select_content_height,
-        "closed select clips its selected value, native line height, padding, or border");
+    assert!(
+        select.size.height + gpui_kit::px(1.) >= select_content_height,
+        "closed select clips its selected value, native line height, padding, or border"
+    );
     assert!(input.size.width > px(0.));
     let outer_padding = crate::design::ui_px(12., scale);
     // Native layout snaps fractional scale tokens to the device pixel grid.
     let snap = gpui_kit::px(1.);
-    assert!(card.size.width <= gpui_kit::px(width) - outer_padding * 2. + snap,
-        "viewport={width}, scale={scale}, type={:?}, card={card:?}, field={field:?}, input={input:?}", font(13.));
+    assert!(
+        card.size.width <= gpui_kit::px(width) - outer_padding * 2. + snap,
+        "viewport={width}, scale={scale}, type={:?}, card={card:?}, field={field:?}, input={input:?}",
+        font(13.)
+    );
     assert!(card.left() >= gpui_kit::px(0.) && card.right() <= gpui_kit::px(width));
     assert!(card.size.height > field.size.height);
     assert!(card.left() <= field.left() && card.right() >= field.right());
     assert!(card.top() <= field.top() && card.bottom() >= field.bottom());
     assert!(field.left() <= input.left() && field.right() >= input.right());
     assert!(field.top() <= input.top() && field.bottom() >= input.bottom());
-    assert!(field.size.height > input.size.height + crate::design::ui_px(12., scale),
-        "label, spacing and hint contribute to field height");
-    assert!(card.left() >= outer_padding - snap && card.right() <= gpui_kit::px(width) - outer_padding + snap);
+    assert!(
+        field.size.height > input.size.height + crate::design::ui_px(12., scale),
+        "label, spacing and hint contribute to field height"
+    );
+    assert!(
+        card.left() >= outer_padding - snap
+            && card.right() <= gpui_kit::px(width) - outer_padding + snap
+    );
     assert!(segment.left() >= card.left() && segment.right() <= card.right());
     assert!(segment.top() >= card.top() && segment.bottom() <= card.bottom());
     assert!(select.left() >= card.left() && select.right() <= card.right());
@@ -163,8 +188,10 @@ impl TypographyScaleGuard {
     }
 
     fn set(&self, font_size: f32, interface_scale: u16) {
-        super::super::SETTINGS_FONT_BITS
-            .store(f32::from(crate::design::ui_px(font_size, interface_scale)).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        super::super::SETTINGS_FONT_BITS.store(
+            f32::from(crate::design::ui_px(font_size, interface_scale)).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         crate::design::set_interface_scale(interface_scale);
     }
 }
@@ -201,7 +228,11 @@ fn shared_field_and_card_fit_configured_typography_in_light_dark_and_narrow_layo
                 cx,
             )
         });
-        let view = cx.new(|_| FieldHarness { input, select, theme: "dark" });
+        let view = cx.new(|_| FieldHarness {
+            input,
+            select,
+            theme: "dark",
+        });
         harness_entity = Some(view.clone());
         gpui_kit::component::Root::new(view, window, cx)
     });

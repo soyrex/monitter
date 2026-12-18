@@ -1,7 +1,7 @@
 //! Device-local placement of workspace tabs.
 use crate::Desktop;
-use gpui_kit::base::Selectable as _;
-use gpui_kit::{component::button::*, prelude::*, *};
+use crate::settings::settings_design as ui;
+use gpui_kit::{prelude::*, *};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,13 +45,11 @@ fn set_position(position: Position) -> Result<(), String> {
     *current = position;
     Ok(())
 }
-pub(crate) fn render_control(cx: &mut Context<Desktop>) -> Div {
+pub(crate) fn render_control(palette: crate::design::Palette, cx: &mut Context<Desktop>) -> Stateful<Div> {
     let selected = position();
-    div().flex().flex_wrap().gap(px(crate::design::space::TIGHT)).children(
+    ui::segments("Workspace bar position", palette).children(
         [Position::Top, Position::Bottom].map(|choice| {
-            Button::new(SharedString::from(format!("workspace-bar-position-{}", choice.id())))
-                .selected(selected == choice)
-                .label(if selected == choice { format!("✓ {}", choice.label()) } else { choice.label().to_owned() })
+            ui::segment(SharedString::from(format!("workspace-bar-position-{}", choice.id())), choice.label(), selected == choice, palette)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if let Err(error) = set_position(choice) { view.window.error = Some(error); }
                     cx.notify();

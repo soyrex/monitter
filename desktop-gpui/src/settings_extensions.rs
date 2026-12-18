@@ -9,7 +9,6 @@ use gpui_kit::component::{
     button::*,
     checkbox::Checkbox,
     input::{InputState, TextareaState},
-    switch::Switch,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -411,7 +410,7 @@ impl ExtensionsPane {
                 panel = panel.child(
                     div()
                         .p(px(crate::design::space::INSET))
-                        .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                        .text_size(ui::caption())
                         .text_color(rgb(palette.muted))
                         .child("Loading extension configuration…"),
                 );
@@ -528,7 +527,7 @@ impl ExtensionsPane {
                     );
                 let toggle_id = id.clone();
                 row = row.child(
-                    Switch::new(format!("extension-enable-{id}"))
+                    ui::switch(format!("extension-enable-{id}"))
                         .accessibility_label(if enabled { "Enabled" } else { "Disabled" })
                         .checked(enabled)
                         .disabled(self.busy)
@@ -600,7 +599,7 @@ impl ExtensionsPane {
                     );
                 let toggle_id = id.clone();
                 row = row.child(
-                    Switch::new(format!("skill-enable-{id}"))
+                    ui::switch(format!("skill-enable-{id}"))
                         .accessibility_label(if enabled { "Enabled" } else { "Disabled" })
                         .checked(enabled)
                         .disabled(self.busy)

@@ -913,7 +913,7 @@ impl Render for AgentHostPane {
                     form.child(
                         div()
                             .p(px(crate::design::space::INSET))
-                            .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                            .text_size(ui::caption())
                             .text_color(rgb(palette.muted))
                             .child("Choose another agent or create a new agent."),
                     ),

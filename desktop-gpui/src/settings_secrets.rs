@@ -182,7 +182,7 @@ impl SecretsPane {
                 panel = panel.child(
                     div()
                         .p(px(crate::design::space::INSET))
-                        .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                        .text_size(ui::caption())
                         .text_color(rgb(palette.muted))
                         .child("Loading secret metadata…"),
                 );
@@ -207,7 +207,7 @@ impl SecretsPane {
                 panel = panel.child(
                     div()
                         .p(px(crate::design::space::INSET))
-                        .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                        .text_size(ui::caption())
                         .text_color(rgb(palette.muted))
                         .child("No environment secrets are configured."),
                 );
@@ -237,7 +237,7 @@ impl SecretsPane {
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
                                 .child(
                                     div()
-                                        .text_size(crate::settings::settings_text_size(0.8))
+                                        .text_size(ui::caption())
                                         .text_color(rgb(palette.muted))
                                         .child(description.clone()),
                                 ),

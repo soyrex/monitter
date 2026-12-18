@@ -2,7 +2,7 @@
 //! Creating this entity never creates a browser view or takes keyboard focus.
 use crate::{design::ui_scaled_px as px, pairing_runtime::{Command, RuntimeHandle, Status}};
 use crate::settings::settings_design as ui;
-use gpui_kit::{component::{Disableable, button::*, switch::Switch}, prelude::*, *};
+use gpui_kit::{component::{Disableable, button::*}, prelude::*, *};
 use monitter_lib::experimental_desktop::DesktopService;
 use std::time::Duration;
 
@@ -50,18 +50,13 @@ impl Render for PairingHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette.unwrap_or_else(|| crate::design::palette(&serde_json::Value::Null, window.appearance()));
         let muted = rgb(palette.muted);
-        let mut panel = div().w_full().min_w_0().flex().flex_col().gap(px(14.)).p(px(16.))
-            .border_1().rounded(ui::card_radius(palette)).border_color(rgb(palette.hairline(0)))
-            .bg(crate::design::surface_color(palette.fill(0))).text_color(rgb(palette.ink))
-            .text_size(ui::font(13.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Pair a phone"))
-            .child(ui::hint("Scan this QR code in the Monitter iPhone app. Approve once to remember your phone until you revoke it.", palette))
+        let mut panel = ui::card("Pair a phone", "Scan the QR code in the Monitter iPhone app and compare the verification number before approving.", palette)
             .child(div().flex().items_center().justify_between().gap(px(12.)).py(px(14.))
                 .border_b_1().border_color(rgb(palette.hairline(0)))
                 .child(if self.status.enabled {
                     self.status.connection_state.clone()
                 } else { "Phone access is off".to_owned() })
-                .child(Switch::new("pairing-native-enabled").checked(self.status.enabled)
+                .child(ui::switch("pairing-native-enabled").checked(self.status.enabled)
                     .disabled(self.runtime.is_none()).accessibility_label("Enable phone pairing")
                     .on_change(cx.listener(|view, enabled, _, cx| view.command(Command::SetEnabled(*enabled), cx)))));
         if self.status.enabled {
@@ -84,20 +79,20 @@ impl Render for PairingHost {
                                     }
                                 }
                             }).w(px(280.)).h(px(280.)))
-                            .child(div().text_size(ui::font(12.)).text_color(muted).whitespace_normal().child("iPhone → Scan desktop QR. Compare the verification number, then choose Remember phone.")));
+                            .child(div().text_size(ui::caption()).text_color(muted).whitespace_normal().child("iPhone → Scan desktop QR. Compare the verification number, then choose Remember phone.")));
                     }
                     Err(_) => { panel = panel.child(div().child("QR code unavailable. Use the PIN below.")); }
                 }
             }
         }
         if let Some(note) = &self.status.migration_note {
-            panel = panel.child(div().text_size(ui::font(12.)).text_color(muted).whitespace_normal().child(note.clone()));
+            panel = panel.child(div().text_size(ui::caption()).text_color(muted).whitespace_normal().child(note.clone()));
         }
         if let Some(pin) = self.status.pin.clone().filter(|_| self.status.enabled) {
             let display = if self.reveal { format!("{} {} {}", &pin[..3], &pin[3..6], &pin[6..]) } else { "••• ••• •••".into() };
             panel = panel.child(div().flex().flex_col().gap(px(8.))
                 .child(div().text_size(ui::font(21.)).font_weight(FontWeight::SEMIBOLD).child(display))
-                .child(div().text_size(ui::font(12.)).text_color(muted).whitespace_normal().child("This PIN stays the same across restarts. Compare the verification number before approving a device."))
+                .child(div().text_size(ui::caption()).text_color(muted).whitespace_normal().child("This PIN stays the same across restarts. Compare the verification number before approving a device."))
                 .child(div().flex().gap(px(8.)).flex_wrap()
                     .child(ui::button("pairing-native-reveal").label(if self.reveal {"Hide PIN"} else {"Show PIN"})
                         .on_click(cx.listener(|view, _, _, cx| { view.reveal = !view.reveal; cx.notify(); })))
@@ -114,7 +109,7 @@ impl Render for PairingHost {
             panel = panel.child(div().flex().flex_col().gap(px(8.)).p(px(12.)).border_1().rounded(ui::card_radius(palette)).border_color(rgb(palette.hairline(0))).bg(crate::design::surface_color(palette.fill(1)))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} requests {} access", pending.name, pending.scope)))
                 .child(div().child(format!("Verification number: {}", pending.sas)))
-                .child(div().text_size(ui::font(12.)).text_color(muted).whitespace_normal().child("Approve only if the same number is displayed on the device you are pairing."))
+                .child(div().text_size(ui::caption()).text_color(muted).whitespace_normal().child("Approve only if the same number is displayed on the device you are pairing."))
                 .child(div().flex().gap(px(8.)).flex_wrap()
                     .child(ui::button(SharedString::from(format!("pair-once-{}", pending.id))).label("Allow once")
                         .on_click(cx.listener(move |view, _, _, cx| view.command(Command::Approve { id: approve.clone(), remember: false }, cx))))
@@ -140,6 +135,6 @@ impl Render for PairingHost {
                         .on_click(cx.listener(move |view, _, _, cx| view.command(Command::Revoke { public_key: device.public_key.clone(), scope: "controller".into() }, cx)))));
             }
         }
-        panel.child(div().text_size(ui::font(12.)).text_color(muted).whitespace_normal().child("Only the approved scope is available to each connected device."))
+        panel.child(div().text_size(ui::caption()).text_color(muted).whitespace_normal().child("Only the approved scope is available to each connected device."))
     }
 }

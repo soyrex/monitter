@@ -303,7 +303,7 @@ impl ServicePreferencesPane {
                         .child(text(&account, "label"))
                         .child(
                             div()
-                                .text_size(crate::settings::settings_text_size(0.8))
+                                .text_size(ui::caption())
                                 .text_color(rgb(palette.muted))
                                 .child(text(&account, "home")),
                         ),
@@ -358,7 +358,7 @@ impl ServicePreferencesPane {
                 };
                 group = group.child(
                     div()
-                        .text_size(crate::settings::settings_text_size(0.8))
+                        .text_size(ui::caption())
                         .text_color(rgb(palette.muted))
                         .child(format!(
                             "{} · {} · {} · {}",
@@ -462,7 +462,7 @@ impl ServicePreferencesPane {
             panel = panel.child(ui::error(error.clone(), palette));
         }
         if let Some(config) = self.mail.clone() {
-            panel = panel.child(div().text_size(crate::settings::settings_text_size(0.8)).child(format!("Google client ID: {}", text(&config, "clientId"))))
+            panel = panel.child(div().text_size(ui::caption()).child(format!("Google client ID: {}", text(&config, "clientId"))))
                 .child(note(format!("Client secret configured: {}", config["clientSecretConfigured"].as_bool().unwrap_or(false)), palette))
                 .child(field("OAuth client ID", "Google application client ID", ui::input(&self.mail_client_id, palette).aria_label("Google OAuth client ID"), palette))
                 .child(field("OAuth client secret", "Leave blank to keep the saved secret. Stored securely and never shown again.", ui::input(&self.mail_client_secret, palette).aria_label("Google OAuth client secret"), palette))

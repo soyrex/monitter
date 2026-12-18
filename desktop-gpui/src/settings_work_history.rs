@@ -8,7 +8,6 @@ use gpui_kit::{
         button::*,
         checkbox::Checkbox,
         input::InputState,
-        switch::Switch,
     },
     prelude::*,
     *,
@@ -551,7 +550,7 @@ impl WorkHistoryPane {
             .is_some_and(|settings| settings["enabled"] == true);
         let mut collection = presentation.card("Work History collection", "Private history stored on this desktop. Collection is prospective; earlier work is not reconstructed. Agent access requires separate owner grants.", palette)
             .child(ui::row("Collect new agent work", "", palette)
-                .child(Switch::new("work-history-enabled").checked(enabled).disabled(disabled || self.settings.is_none())
+                .child(ui::switch("work-history-enabled").checked(enabled).disabled(disabled || self.settings.is_none())
                     .accessibility_label("Collect new agent work locally")
                     .on_change(cx.listener(|pane, enabled, _, cx| pane.configure_enabled(*enabled, cx)))))
             .child(note(if enabled { "Collection is enabled for new activity. Refresh to check collector health." } else { "Collection is paused. Existing history stays available; activity while paused is not backfilled." }, palette));
@@ -746,7 +745,7 @@ impl WorkHistoryPane {
                     .child(ui::button("work-history-confirm-delete").compact().label("Permanently delete selected history").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| pane.confirm_delete(cx))))
                     .child(ui::button("work-history-cancel-delete").compact().label("Cancel").disabled(disabled).on_click(cx.listener(|pane, _, _, cx| { pane.confirmation = None; cx.notify(); }))));
         }
-        let mut pane = ui::stack().text_size(ui::font(13.));
+        let mut pane = ui::stack().text_size(ui::body());
         if let Some(error) = &self.error {
             pane = pane.child(ui::error(format!("Work History error: {error}"), palette));
         }

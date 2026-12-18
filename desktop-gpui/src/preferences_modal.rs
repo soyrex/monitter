@@ -67,6 +67,7 @@ impl Desktop {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.workspace_listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.focus_preferences_search(event, window, cx) { return; }
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) && !view.preferences_search_composing(window, cx) {
                     if !view.clear_preferences_search(window, cx) { view.close_preferences(window, cx); } cx.stop_propagation();
                 }
@@ -89,10 +90,6 @@ impl Desktop {
                 ])
                 .bg(crate::design::modal_surface_color(palette.paper)).rounded(design::radius_override().unwrap_or_else(|| design::ui_scaled_px(design::radius::MODAL))).border_1().border_color(rgb(palette.glow()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().min_h(crate::settings::settings_design::control_height(56., 15.)).flex_shrink_0().flex().flex_wrap().items_center().justify_between().gap(design::ui_scaled_px(8.)).py(design::ui_scaled_px(8.)).px(design::ui_scaled_px(design::space::SECTION)).border_b_1().border_color(rgb(palette.line))
-                    .child(div().text_size(crate::settings::settings_design::font(15.)).font_weight(FontWeight::SEMIBOLD).child("Preferences"))
-                    .child(Button::new("close-preferences").compact().h(crate::settings::settings_design::control_height(28., 13.)).text_size(crate::settings::settings_design::font(13.)).label("Done").accessibility_label("Close preferences")
-                        .on_click(cx.workspace_listener(|view, _, window, cx| view.close_preferences(window, cx)))))
                 .child(div().flex_1().min_h_0().min_w_0().child(content))
                 .opacity(progress)
                 // GPUI fades primitives independently; suppress shadow bleed.

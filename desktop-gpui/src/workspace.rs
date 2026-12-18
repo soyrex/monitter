@@ -680,7 +680,7 @@ impl Render for WorkspacePane {
                         cx.notify();
                     })),
             )
-            .child(div().text_sm().child("Applies to new local chats after saving. Each agent pane works on its own branch and worktree; existing chats keep their current folder."))
+            .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Applies to new local chats after saving. Each agent pane works on its own branch and worktree; existing chats keep their current folder."))
             .child(
                 Checkbox::new("project-build-management")
                     .label("Enable build management")
@@ -691,7 +691,7 @@ impl Render for WorkspacePane {
                         cx.notify();
                     })),
             )
-            .child(div().text_sm().child("Agents coordinate build requests, combine compatible ready changes and take turns using the build queue. They reuse useful artifacts and prune old builds and caches when disk space is low."))
+            .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Agents coordinate build requests, combine compatible ready changes and take turns using the build queue. They reuse useful artifacts and prune old builds and caches when disk space is low."))
             .child(ui::field("Board guidance", "", ui::textarea(&self.guidance, palette).aria_label("Board guidance").h(px(100.)).disabled(self.busy), palette))
             .child(
                 div().flex().justify_end().child(ui::button("save-project")
@@ -734,9 +734,9 @@ impl Render for WorkspacePane {
             } else {
                 "Paused"
             };
-            detail = detail.child(div().mt_4().border_t_1().border_color(rgb(palette.line)).pt_3().text_xl().child("Project coordinator"))
-                .child(div().text_sm().child("Choose an existing agent to plan and delegate the work you authorize below. Saving pauses the coordinator; start it separately when ready. Pausing does not stop an active turn. Ideas remain suggestions."))
-                .child(div().text_sm().child(format!("Status: {state} · Cycles used: {}", status.and_then(|s| s["cyclesUsed"].as_u64()).unwrap_or(0))))
+            detail = detail.child(div().mt_4().border_t_1().border_color(rgb(palette.line)).pt_3().text_size(ui::font(15.)).font_weight(FontWeight::SEMIBOLD).child("Project coordinator"))
+                .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Choose an existing agent to plan and delegate the work you authorize below. Saving pauses the coordinator; start it separately when ready. Pausing does not stop an active turn. Ideas remain suggestions."))
+                .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child(format!("Status: {state} · Cycles used: {}", status.and_then(|s| s["cyclesUsed"].as_u64()).unwrap_or(0))))
                 .child(ui::label("Coordinator agent", palette))
                 .child(agents)
                 .child(ui::field("Model override (optional)", "", ui::input(&self.coordinator_model, palette).aria_label("Model override (optional)").disabled(self.coordinator_busy || !self.coordinator_loaded), palette))
@@ -757,7 +757,7 @@ impl Render for WorkspacePane {
                 if task.as_ref().is_some_and(|task| {
                     matches!(text(task, "status").as_str(), "running" | "queued")
                 }) {
-                    detail = detail.child(div().text_sm().child("Coordinator turn is active."));
+                    detail = detail.child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Coordinator turn is active."));
                 }
                 detail = detail.child(
                     ui::button("coordinator-conversation")
@@ -815,7 +815,7 @@ impl Render for WorkspacePane {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_lg().child("Idea details"))
+                    .child(div().text_size(ui::font(15.)).font_weight(FontWeight::SEMIBOLD).child("Idea details"))
                     .child(ui::field(
                         "Idea title",
                         "",
@@ -841,7 +841,7 @@ impl Render for WorkspacePane {
                 div()
                     .flex_1()
                     .p(px(crate::design::space::INSET))
-                    .text_size(px(crate::design::SECONDARY_TEXT_SIZE))
+                    .text_size(ui::caption())
                     .text_color(rgb(palette.muted))
                     .child("Select an idea or add a new one.")
             };
@@ -852,7 +852,7 @@ impl Render for WorkspacePane {
                         .border_t_1()
                         .border_color(rgb(palette.line))
                         .pt_3()
-                        .text_xl()
+                        .text_size(ui::font(15.)).font_weight(FontWeight::SEMIBOLD)
                         .child("Idea List"),
                 )
                 .child(
@@ -871,8 +871,8 @@ impl Render for WorkspacePane {
                 .collect();
             if !worktree_tasks.is_empty() {
                 detail = detail
-                    .child(div().mt_4().text_xl().child("Agent worktrees"))
-                    .child(div().text_sm().child("Commit changes first, then stop the agent before merging. Both worktrees must be clean. Merge brings committed changes into the project; conflicts are rejected without changing the project."));
+                    .child(div().mt_4().text_size(ui::font(15.)).font_weight(FontWeight::SEMIBOLD).child("Agent worktrees"))
+                    .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Commit changes first, then stop the agent before merging. Both worktrees must be clean. Merge brings committed changes into the project; conflicts are rejected without changing the project."));
                 for task in worktree_tasks {
                     let task_id = text(&task, "id");
                     let running = matches!(text(&task, "status").as_str(), "running" | "queued");
@@ -886,7 +886,7 @@ impl Render for WorkspacePane {
                                 .rounded_md()
                                 .bg(crate::design::surface_color(palette.soft))
                                 .child(text(&task, "title"))
-                                .child(div().text_sm().child(format!(
+                                .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child(format!(
                                     "{} → {}",
                                     text(&task["agentWorktree"], "branch"),
                                     text(&task["agentWorktree"], "targetBranch")
@@ -908,7 +908,7 @@ impl Render for WorkspacePane {
                         );
                 }
             }
-            detail = detail.child(div().mt_4().text_xl().child("Coordination board"));
+            detail = detail.child(div().mt_4().text_size(ui::font(15.)).font_weight(FontWeight::SEMIBOLD).child("Coordination board"));
             if self.snapshot["settings"]["projectBoardEnabled"] == true {
                 for note in items(&self.snapshot, "projectBoardMessages")
                     .into_iter()

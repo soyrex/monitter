@@ -20,6 +20,8 @@ mod settings_appearance;
 mod settings_general;
 #[path = "settings_services.rs"]
 mod settings_services;
+#[path = "settings_frame.rs"]
+mod settings_frame;
 #[path = "settings_navigation.rs"]
 mod settings_navigation;
 #[path = "settings_shell.rs"]
@@ -180,6 +182,7 @@ pub(super) struct NativeSettings {
     search_selected: usize,
     search_results: Vec<&'static settings_search::Entry>,
     search_target: Option<&'static str>,
+    navigation_scroll: ScrollHandle,
     page_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
     target_anchor: ScrollAnchor,
@@ -323,7 +326,26 @@ impl NativeSettings {
         }
     }
 
-    pub(super) fn select_category(&mut self, category: &str) { self.category = settings_navigation::category(category).id.into(); self.page_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.))); }
+    pub(super) fn select_category(&mut self, category: &str) {
+        let destination = settings_navigation::category(category);
+        self.category = destination.id.into();
+        self.search_target = None;
+        self.page_scroll.set_offset(Default::default());
+        // The sidebar includes a heading before each group. Reveal deep links
+        // and search destinations even when the previous category was offscreen.
+        let mut group = "";
+        let mut headers = 0;
+        for (index, item) in settings_navigation::CATEGORIES.iter().enumerate() {
+            if item.group != group {
+                group = item.group;
+                headers += 1;
+            }
+            if item.id == destination.id {
+                self.navigation_scroll.scroll_to_item(index + headers);
+                break;
+            }
+        }
+    }
     // The native Lock Session action calls this when no PIN is configured.
     pub(super) fn select_security(&mut self) { self.select_category("security"); }
     pub fn new(settings: &Value, window: &mut Window, cx: &mut Context<Desktop>) -> Self {
@@ -374,6 +396,7 @@ impl NativeSettings {
             search_selected: 0,
             search_results: Vec::new(),
             search_target: None,
+            navigation_scroll: ScrollHandle::new(),
             page_scroll,
             search_scroll: ScrollHandle::new(),
             target_anchor,
@@ -1191,7 +1214,7 @@ impl Desktop {
             )
             .child("Read the current harness catalog; nothing changes until you apply a choice.")
             .child(
-                Button::new("load-models")
+                settings_design::button("load-models")
                     .label(if loading {
                         "Reading harness catalog…"
                     } else {
@@ -1232,7 +1255,7 @@ impl Desktop {
                 let model_id = field(model, "id");
                 let effort = model["defaultEffort"].clone();
                 let selected = field(&choice, "model") == model_id;
-                panel = panel.child(Button::new(SharedString::from(format!("model-{model_id}")))
+                panel = panel.child(settings_design::button(SharedString::from(format!("model-{model_id}")))
                     .label(format!("{}{}{} · {}", if selected { "✓ " } else { "" }, field(model, "name"),
                         catalog["curation"]["entries"].as_array().and_then(|entries| entries.iter().find(|entry| field(entry, "modelId") == model_id))
                             .map(|entry| field(entry, "note")).filter(|note| !note.trim().is_empty()).map(|note| format!(" ({note})")).unwrap_or_default(),
@@ -1253,7 +1276,7 @@ impl Desktop {
                     let effort_id = field(&effort, "id");
                     let current = field(&choice, "reasoningEffort");
                     panel = panel.child(
-                        Button::new(SharedString::from(format!("effort-{effort_id}")))
+                        settings_design::button(SharedString::from(format!("effort-{effort_id}")))
                             .label(format!(
                                 "{}Effort: {} · {}",
                                 if current == effort_id { "✓ " } else { "" },
@@ -1276,7 +1299,7 @@ impl Desktop {
                         let target = id.clone();
                         let selected = choice["fastMode"].as_bool() == Some(fast);
                         panel = panel.child(
-                            Button::new(if fast { "fast-on" } else { "fast-off" })
+                            settings_design::button(if fast { "fast-on" } else { "fast-off" })
                                 .label(format!(
                                     "{}Fast mode {}",
                                     if selected { "✓ " } else { "" },
@@ -1296,7 +1319,7 @@ impl Desktop {
                 }
             }
             panel = panel.child(
-                Button::new("apply-task-model")
+                settings_design::button("apply-task-model")
                     .primary()
                     .label("Apply to selected chat · next turn")
                     .disabled(self.window.busy || models.is_empty())
@@ -1384,8 +1407,9 @@ mod modal_layout_tests {
         visual.update(|window, cx| desktop.update(cx, |desktop, cx| {
             let state = desktop.native_settings.as_ref().unwrap();
             state.board_guidance.update(cx, |input, cx| input.set_value("Unsaved private draft", window, cx));
-            window.focus(&state.search.read(cx).focus_handle(cx), cx);
+            window.focus(&desktop.window.preferences_focus, cx);
         }));
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
         visual.simulate_input("transparncy");
         visual.update(|window, cx| window.draw(cx).clear(cx));
         let result = visual.debug_bounds("preferences-search-result-0").expect("typo has a visible result");
@@ -1511,6 +1535,14 @@ mod modal_layout_tests {
         visual.simulate_resize(size(gpui_kit::px(1200.),gpui_kit::px(800.)));
         visual.update(|window,cx| window.draw(cx).clear(cx));
         assert!(visual.debug_bounds("settings-card-Your name").is_some());
+        let toolbar = visual.debug_bounds("preferences-toolbar").unwrap();
+        let find = visual.debug_bounds("preferences-find").unwrap();
+        let page = visual.debug_bounds("preferences-page").unwrap();
+        let menu = visual.debug_bounds("preferences-navigation").unwrap();
+        assert!(find.top() >= toolbar.top() && find.bottom() <= toolbar.bottom());
+        assert!(find.size.width > gpui_kit::px(160.) && find.size.width < toolbar.size.width);
+        assert!(toolbar.bottom() <= page.top() && page.top() == menu.top());
+        assert!(menu.right() <= page.left());
         for (category,selector,card_selector) in [
             ("appearance","settings-nav-appearance","settings-card-Appearance mode"),
             ("interface","settings-nav-interface","settings-card-Tile layout"),
@@ -1545,6 +1577,8 @@ mod modal_layout_tests {
         visual.simulate_resize(size(gpui_kit::px(700.),gpui_kit::px(700.)));
         visual.update(|window,cx| window.draw(cx).clear(cx));
         let dialog = visual.debug_bounds("preferences-card").unwrap();
+        let find = visual.debug_bounds("preferences-find").unwrap();
+        assert!(find.left() >= dialog.left() && find.right() <= dialog.right());
         for selector in [
             "settings-nav-profile", "settings-nav-appearance", "settings-nav-interface",
             "settings-nav-typography", "settings-nav-behaviour", "settings-nav-conversation",

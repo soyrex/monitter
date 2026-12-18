@@ -2,7 +2,7 @@
 use super::*;
 use crate::settings::settings_design as ui;
 use crate::workspace_windows::DesktopContextExt as _;
-use gpui_kit::component::{Selectable as _, switch::Switch};
+
 
 fn stack() -> Div { ui::stack().max_w(px(760.)).mx_auto() }
 
@@ -24,7 +24,7 @@ fn toggle(
     enabled: bool,
 ) -> Div {
     settings_toggle(label, detail, enabled, palette).child(
-        Switch::new(SharedString::from(format!("settings-{key}")))
+        ui::switch(SharedString::from(format!("settings-{key}")))
             .checked(enabled)
             .disabled(desktop.busy)
             .accessibility_label(label.to_owned())
@@ -43,39 +43,13 @@ fn choices(
     current: &str,
     options: &[(&'static str, &'static str)],
 ) -> gpui_kit::Stateful<Div> {
-    div()
-        .w(px(320.))
-        .max_w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_wrap()
-        .gap(px(3.))
-        .p(px(3.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(rgb(palette.hairline(0)))
-        .bg(crate::design::surface_color(palette.fill(0)))
+    ui::segment_track(palette)
         .id(SharedString::from(format!("settings-segmented-{key}")))
         .role(Role::RadioGroup)
         .aria_label(label)
         .children(options.iter().map(|(value, text)| {
             let value = *value;
-            ui::button(SharedString::from(format!("settings-{key}-{value}")))
-                .ghost()
-                .compact()
-                .h_auto().min_h(ui::control_height(28., 12.)).max_w_full()
-                .flex_grow_1().flex_shrink_0()
-                .rounded(px(7.))
-                .text_size(ui::font(12.))
-                .text_color(rgb(if current == value { palette.accent } else { palette.ink }))
-                .bg(if current == value { crate::design::surface_color(palette.fill(3)) } else { crate::design::surface_color(palette.fill(0)) })
-                .border_1()
-                .border_color(rgb(if current == value { palette.hairline(1) } else { palette.hairline(0) }))
-                .child(div().min_w_0().max_w_full().whitespace_normal().text_size(ui::font(12.))
-                    .child(if current == value { format!("✓ {text}") } else { text.to_string() }))
-                .role(Role::RadioButton)
-                .selected(current == value)
-                .accessibility_label(*text)
+            ui::segment(SharedString::from(format!("settings-{key}-{value}")), *text, current == value, palette)
                 .disabled(desktop.busy)
                 .on_click(
                     cx.listener(move |view, _, _, cx| {
@@ -97,9 +71,9 @@ pub(super) fn render_profile(
         return settings_hint("Preferences are loading…", palette).into_any_element();
     };
     let name = state.user_name.clone();
-    let profile = settings_card("Your name", "Used by agents in new chats. Saved when you leave the field or press Enter.", palette)
+    let profile = settings_card("Your name", "Press Enter or leave the field to save.", palette)
         .child(div().w_full().max_w(px(420.)).child(
-            ui::input(&name, palette).aria_label("Your name").disabled(desktop.busy),
+            ui::input(&name, palette).prefix(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::User).size(px(16.))).aria_label("Your name").disabled(desktop.busy),
         ));
     stack().child(profile).into_any_element()
 }
@@ -184,9 +158,14 @@ pub(super) fn render_behavior(
                 rows.insert(1, ("Ctrl+W, then s / v".to_owned(), "Split the current pane"));
             }
             rows.insert(0, (format!("{command}+W"), "Close the current tab"));
-            rows.into_iter().map(|(keys, action)| div().w_full().min_w_0().flex().flex_wrap().gap(px(12.))
-                .child(div().w(px(240.)).max_w_full().flex_shrink_0().font_weight(FontWeight::MEDIUM).child(keys))
-                .child(div().flex_1().min_w(px(140.)).whitespace_normal().text_color(rgb(palette.muted)).child(action)))
+            rows.into_iter().map(|(keys, action)| div().w_full().min_w_0().flex().items_center()
+                .flex_wrap().justify_between().gap(px(8.))
+                .child(div().flex_1().flex_basis(px(190.)).min_w_0().whitespace_normal()
+                    .text_size(ui::font(13.)).child(action))
+                .child(div().max_w_full().whitespace_normal().px(px(8.)).py(px(4.))
+                    .text_size(ui::caption()).font_weight(FontWeight::MEDIUM)
+                    .rounded(ui::control_radius(palette)).border_1().border_color(rgb(palette.hairline(1)))
+                    .bg(design::surface_color(palette.fill(0))).child(keys)))
         })
         .child(settings_hint("Vim alternates reserve Ctrl+W as a pane-command prefix across the workspace. Native Neovim keeps Ctrl+W for editing in insert, command-line and terminal modes. Standard shortcuts remain available.", palette));
     let focus = settings_card(
@@ -252,7 +231,7 @@ pub(super) fn render_conversation(
         "Disable composer buttons",
         "Hide Send and Attach in chat and new-chat composers. Use Enter to send and drag files in to attach. Saved on this device.",
         crate::chat::composer_buttons_preference::enabled(), palette,
-    ).child(Switch::new("settings-disable-composer-buttons")
+    ).child(ui::switch("settings-disable-composer-buttons")
         .checked(crate::chat::composer_buttons_preference::enabled())
         .accessibility_label("Disable composer buttons")
         .on_change(cx.listener(|_, enabled, _, cx| {
@@ -272,7 +251,7 @@ pub(super) fn render_conversation(
             composer_autohide,
             palette,
         ).child(
-            Switch::new("settings-composer-autohide")
+            ui::switch("settings-composer-autohide")
                 .checked(composer_autohide)
                 .accessibility_label("Auto-hide composer")
                 .on_change(cx.listener(|_, enabled, _, cx| {
@@ -293,7 +272,7 @@ pub(super) fn render_conversation(
             minimap_enabled,
             palette,
         ).child(
-            Switch::new("settings-transcript-minimap")
+            ui::switch("settings-transcript-minimap")
                 .checked(minimap_enabled)
                 .accessibility_label("Transcript minimap")
                 .on_change(cx.listener(|_, enabled, _, cx| {
@@ -309,7 +288,7 @@ pub(super) fn render_conversation(
     let send = settings["sendWithEnter"] == true;
     let messages = settings_card(
         "Messages",
-        "Choose the keyboard shortcut that sends a task or channel message.",
+        "",
         palette,
     )
     .child(toggle(
@@ -326,15 +305,15 @@ pub(super) fn render_conversation(
         send,
     ));
     let voice_engine = field(&settings, "voiceTranscriptionEngine");
-    let voice = settings_card("Voice transcription", "Choose how voice recordings are transcribed on this desktop. The result is added to your editable message draft.", palette)
+    let voice = settings_card("Voice transcription", "Transcripts appear in your draft so you can edit them before sending.", palette)
         .child(ui::row("Transcription engine", "", palette).flex_wrap()
             .child(choices(desktop, cx, palette, "voiceTranscriptionEngine", "Voice transcription engine",
                 if voice_engine.is_empty() { "whisper" } else { &voice_engine },
                 &[("whisper", "Whisper (local)"), ("apple", "Apple on-device")])))
-        .child(settings_hint("Apple on-device transcription is available in the macOS app. Whisper remains the default. Voice recordings become editable draft text before you send them.", palette));
+        .child(settings_hint("Whisper is the default. Apple on-device transcription requires macOS.", palette));
     let busy = settings_card("Busy agents", "Choose what happens when you send another message during a running turn.", palette)
         .child(settings_toggle("Default to steering busy agents", "Off queues a message for the next turn. On steers a live Codex turn or an ACP agent that explicitly supports it; other harnesses queue safely.", settings["busyMessageMode"] == "steer", palette)
-            .child(Switch::new("settings-busy-message-mode").checked(settings["busyMessageMode"] == "steer")
+            .child(ui::switch("settings-busy-message-mode").checked(settings["busyMessageMode"] == "steer")
                 .disabled(desktop.busy).accessibility_label("Default to steering busy agents")
                 .on_change(cx.listener(|view, enabled, _, cx| {
                     view.patch_settings(json!({"busyMessageMode":if *enabled {"steer"} else {"queue"}}), cx);
@@ -347,7 +326,7 @@ pub(super) fn render_conversation(
         || "Select a chat pane before opening Settings.".to_owned(),
         |(_, title)| format!("Generate a title for “{title}” from its recent messages using Monitter Admin."),
     );
-    let naming = settings_card("Pane naming", "Choose how chat panes get their titles.", palette)
+    let naming = settings_card("Pane naming", "", palette)
         .child(toggle(desktop, cx, palette, "Allow agents to rename their panes",
             "Agents can update their own chat title when the purpose of their work changes. Off leaves all existing titles in place.",
             "allowAgentPaneRenames", settings["allowAgentPaneRenames"] == true))
@@ -410,7 +389,7 @@ pub(super) fn render_boards(
                 "Let Codex and Claude use built-in Monitter tools without asking each time. Host terminal commands and skill installation still need approval. Changes apply when the agent process next starts; running agents keep their current setting.",
                 mcp_approval_supported == Some(true),
                 palette,
-            ).child(Switch::new("settings-auto-approve-monitter-mcp")
+            ).child(ui::switch("settings-auto-approve-monitter-mcp")
                 .checked(mcp_approval_supported == Some(true))
                 .disabled(desktop.busy || mcp_approval_supported.is_none())
                 .accessibility_label("Automatically approve Monitter tools")
@@ -453,23 +432,14 @@ fn streaming_controls(presentation: &SearchCardPresentation, cx: &mut Context<De
     let settings_card = |title: &str, description: &str, palette: Palette| presentation.card(title, description, palette);
     use crate::streaming_display::{self, Mode, Options, Selection};
     let selected = streaming_display::current(cx);
-    let track = |id: &'static str| div().id(id).w(px(320.)).max_w_full().flex_shrink_0().flex().flex_wrap().gap(px(3.))
-        .p(px(3.)).rounded(px(10.)).border_1().border_color(rgb(palette.hairline(0)))
-        .bg(crate::design::surface_color(palette.fill(0)));
+    let track = |id: &'static str| ui::segment_track(palette).id(id);
     let mut card = settings_card("Streaming replies",
         "Show replies as they arrive, or reveal text one character at a time with a cursor. Saved on this desktop; existing history appears immediately.", palette)
         .child(ui::row("Display", "", palette).flex_wrap().child(track("streaming-display-track")
             .role(Role::RadioGroup).aria_label("Streaming display")
             .children(Mode::ALL.map(|mode| {
                 let active = selected.mode == mode;
-                ui::button(SharedString::from(format!("streaming-display-{}", mode.id())))
-                    .ghost().compact().h_auto().min_h(ui::control_height(28., 12.)).max_w_full().flex_grow_1().flex_shrink_0().rounded(px(7.))
-                    .text_size(ui::font(12.)).text_color(rgb(if active { palette.accent } else { palette.ink }))
-                    .bg(crate::design::surface_color(palette.fill(if active { 3 } else { 0 })))
-                    .border_1().border_color(rgb(palette.hairline(if active { 1 } else { 0 })))
-                    .role(Role::RadioButton).selected(active)
-                    .child(div().min_w_0().max_w_full().whitespace_normal().text_size(ui::font(12.))
-                        .child(if active { format!("✓ {}", mode.label()) } else { mode.label().to_owned() }))
+                ui::segment(SharedString::from(format!("streaming-display-{}", mode.id())), mode.label(), active, palette)
                     .accessibility_label(format!("Streaming display: {}", mode.label()))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         streaming_display::set(Options { mode, ..streaming_display::current(cx) }, cx); cx.notify();
@@ -479,14 +449,7 @@ fn streaming_controls(presentation: &SearchCardPresentation, cx: &mut Context<De
             .role(Role::RadioGroup).aria_label("Typing speed")
             .children([(120, "Slow"), (600, "Normal"), (1800, "Fast")].map(|(speed, label)| {
                 let active = selected.characters_per_second == speed;
-                ui::button(SharedString::from(format!("streaming-speed-{speed}")))
-                    .ghost().compact().h_auto().min_h(ui::control_height(28., 12.)).max_w_full().flex_grow_1().flex_shrink_0().rounded(px(7.))
-                    .text_size(ui::font(12.)).text_color(rgb(if active { palette.accent } else { palette.ink }))
-                    .bg(crate::design::surface_color(palette.fill(if active { 3 } else { 0 })))
-                    .border_1().border_color(rgb(palette.hairline(if active { 1 } else { 0 })))
-                    .role(Role::RadioButton).selected(active)
-                    .child(div().min_w_0().max_w_full().whitespace_normal().text_size(ui::font(12.))
-                        .child(if active { format!("✓ {label}") } else { label.to_owned() }))
+                ui::segment(SharedString::from(format!("streaming-speed-{speed}")), label, active, palette)
                     .accessibility_label(format!("Typing speed: {label}"))
                     .disabled(selected.mode != Mode::Typing)
                     .on_click(cx.listener(move |_, _, _, cx| {
