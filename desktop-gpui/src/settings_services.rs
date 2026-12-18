@@ -103,6 +103,15 @@ impl ServicePreferencesPane {
         pane
     }
 
+    pub(super) fn open_extension_tab(&self, label: &str, cx: &mut Context<Self>) {
+        let tab = match label {
+            "Skills" => "skills",
+            "Plugins" => "plugins",
+            _ => "servers",
+        };
+        self.extensions.update(cx, |pane, cx| pane.select_tab(tab, cx));
+    }
+
     pub fn set_snapshot(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         if self.snapshot != *snapshot {
             self.snapshot = snapshot.clone();
@@ -280,8 +289,8 @@ impl ServicePreferencesPane {
 
     fn render_accounts(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = card("Local Codex accounts", palette)
-            .child(note("Load the accounts available on this desktop. Choose an account for each agent in Configure agents.", palette))
-            .child(ui::button("settings-accounts-load").label("Load local accounts").disabled(self.busy.contains("accounts"))
+            .child(note("Check which Codex accounts are available on this desktop.", palette))
+            .child(ui::button("settings-accounts-load").label(if self.busy.contains("accounts") { "Loading…" } else if self.accounts.is_some() { "Refresh accounts" } else { "Load accounts" }).disabled(self.busy.contains("accounts"))
                 .on_click(cx.listener(|pane, _, _, cx| pane.invoke("accounts", "list_codex_accounts", json!({}), cx))));
         if let Some(accounts) = &self.accounts {
             let list = accounts.as_array().cloned().unwrap_or_default();
@@ -455,8 +464,8 @@ impl ServicePreferencesPane {
 
     fn render_mail(&mut self, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = card("Private Gmail integration", palette)
-            .child(note("Gmail credentials are held by the native owner service. Sign-in starts only after you press Connect; configured account access remains explicit per agent.", palette))
-            .child(ui::button("settings-mail-load").label("Load Mail settings").disabled(self.busy.contains("mail"))
+            .child(note("Load your Gmail configuration, then connect an account and choose which agents can read it. Loading settings does not start sign-in.", palette))
+            .child(ui::button("settings-mail-load").label(if self.busy.contains("mail") { "Working…" } else if self.mail.is_some() { "Refresh settings" } else { "Load Gmail settings" }).disabled(self.busy.contains("mail"))
                 .on_click(cx.listener(|pane, _, _, cx| pane.invoke("mail", "mail_get_config", json!({}), cx))));
         if let Some(error) = self.errors.get("mail") {
             panel = panel.child(ui::error(error.clone(), palette));
@@ -624,19 +633,21 @@ impl ServicePreferencesPane {
         let rules = rows(&self.snapshot, "approvalRules");
         if rules.is_empty() {
             panel = panel.child(note(
-                "No saved approval rules are present in this snapshot.",
+                "No saved rules. When you choose to always approve a request, its rule appears here.",
                 palette,
             ));
         }
         for rule in rules {
             let id = text(&rule, "id");
-            let label = format!(
-                "{} · {} · {} · {}",
-                text(&rule, "agentId"),
-                text(&rule, "hostId"),
-                text(&rule, "cwd"),
-                text(&rule, "tool")
-            );
+            let display_name = |kind: &str, key: &str| {
+                let id = text(&rule, key);
+                self.snapshot[kind].as_array()
+                    .and_then(|records| records.iter().find(|row| row["id"] == id))
+                    .map(|row| text(row, "name")).filter(|name| !name.is_empty()).unwrap_or(id)
+            };
+            let scope = format!("{} · {} · {}", display_name("agents", "agentId"),
+                display_name("hosts", "hostId"), text(&rule, "cwd"));
+            let tool = text(&rule, "tool");
             panel = panel.child(
                 div()
                     .flex()
@@ -646,10 +657,15 @@ impl ServicePreferencesPane {
                     .p(px(crate::design::space::INSET))
                     .rounded_md()
                     .bg(crate::design::surface_color(palette.paper))
-                    .child(label)
+                    .flex_wrap()
+                    .child(div().min_w_0().flex_1().flex_basis(px(200.)).flex().flex_col().gap(px(4.))
+                        .child(ui::label(tool.clone(), palette))
+                        .child(note(scope.clone(), palette)))
                     .child(
                         ui::button(SharedString::from(format!("settings-revoke-{id}")))
                             .label("Revoke")
+                            .accessibility_label(format!("Revoke {tool} for {scope}"))
+                            .disabled(self.busy.contains("approvals"))
                             .on_click(cx.listener(move |pane, _, _, cx| {
                                 pane.invoke(
                                     "approvals",

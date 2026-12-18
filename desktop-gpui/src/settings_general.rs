@@ -6,14 +6,6 @@ use crate::workspace_windows::DesktopContextExt as _;
 
 fn stack() -> Div { ui::stack() }
 
-fn unsaved_bar(palette: Palette) -> Div {
-    div().w_full().flex().flex_wrap().items_center().justify_between().gap(px(12.))
-        .p(px(12.)).rounded(px(10.)).border_1().border_color(rgb(palette.glow()))
-        .bg(crate::design::surface_color(palette.fill(1)))
-        .child(div().text_size(ui::font(12.)).font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(palette.ink)).child("1 unsaved change"))
-}
-
 fn toggle(
     desktop: &Desktop,
     cx: &mut Context<Desktop>,
@@ -59,23 +51,64 @@ fn choices(
         }))
 }
 
+fn send_with_enter(desktop: &Desktop, cx: &mut Context<Desktop>, palette: Palette) -> Div {
+    let enabled = desktop.snapshot["settings"]["sendWithEnter"] == true;
+    let hint = if enabled {
+        "Enter sends. Shift+Enter adds a new line."
+    } else if cfg!(target_os = "macos") {
+        "Enter adds a new line. ⌘ Enter sends."
+    } else {
+        "Enter adds a new line. Ctrl+Enter sends."
+    };
+    toggle(desktop, cx, palette, "Enter to send", hint, "sendWithEnter", enabled)
+}
+
+fn mouse_focus(desktop: &Desktop, cx: &mut Context<Desktop>, palette: Palette) -> Div {
+    toggle(desktop, cx, palette, "Focus follows mouse", "Activate a pane when the pointer enters it.",
+        "focusFollowsMouse", desktop.snapshot["settings"]["focusFollowsMouse"] == true)
+}
+
 pub(super) fn render_profile(
     desktop: &mut Desktop,
     _window: &mut Window,
-    _cx: &mut Context<Desktop>,
+    cx: &mut Context<Desktop>,
     palette: Palette,
 ) -> AnyElement {
-    let presentation = SearchCardPresentation::new(desktop);
-    let settings_card = |title: &str, description: &str, palette: Palette| presentation.card(title, description, palette);
     let Some(state) = desktop.native_settings.as_ref() else {
         return settings_hint("Preferences are loading…", palette).into_any_element();
     };
-    let name = state.user_name.clone();
-    let profile = settings_card("Your name", "Press Enter or leave the field to save.", palette)
-        .child(div().w_full().max_w(px(420.)).child(
-            ui::input(&name, palette).prefix(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::User).size(px(16.))).aria_label("Your name").disabled(desktop.busy),
-        ));
-    stack().child(profile).into_any_element()
+    let profile = SearchCardPresentation::new(desktop)
+        .card("Your name", "How agents address you in new chats. Press Enter or leave the field to save.", palette)
+        .child(ui::input(&state.user_name, palette).aria_label("Your name").disabled(desktop.busy));
+    let quick = ui::card("Quick settings", "Changes apply immediately.", palette)
+        .child(send_with_enter(desktop, cx, palette))
+        .child(ui::divider(palette))
+        .child(mouse_focus(desktop, cx, palette));
+    let mut links = ui::card("Shortcuts", "", palette).gap(px(6.));
+    for (category, target, title) in [
+        ("appearance", "Appearance mode", "Change light or dark mode"),
+        ("interface", "Interface scale", "Resize the interface"),
+        ("typography", "Font size", "Adjust fonts and text size"),
+        ("behaviour", "Keyboard shortcuts", "Choose keyboard shortcuts"),
+        ("agents", "Agents & hosts", "Set up an agent or SSH host"),
+        ("security", "Session lock", "Manage your lock PIN"),
+    ] {
+        let destination = settings_navigation::category(category);
+        links = links.child(
+            ui::button(SharedString::from(format!("preferences-jump-{category}")))
+                .ghost().w_full().justify_start().py(px(9.)).px(px(6.))
+                .accessibility_label(title)
+                .child(div().w_full().min_w_0().flex().gap(px(12.)).items_center()
+                    .debug_selector(move || format!("preferences-jump-{category}"))
+                    .child(gpui_kit::component::Icon::new(destination.icon.clone()).size(px(17.)))
+                    .child(div().flex_1().min_w_0().text_size(ui::body()).whitespace_normal().child(title))
+                    .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::ChevronRight).size(px(14.))))
+                .on_click(cx.workspace_listener(move |view, _, window, cx| {
+                    view.open_setting(category, target, window, cx);
+                })),
+        );
+    }
+    ui::columns(stack().child(profile).child(quick), links).into_any_element()
 }
 
 pub(super) fn render_security(
@@ -173,15 +206,7 @@ pub(super) fn render_behavior(
         "Set how split panes respond as you move through them.",
         palette,
     )
-    .child(toggle(
-        desktop,
-        cx,
-        palette,
-        "Focus follows mouse",
-        "Activate a pane when the pointer enters it.",
-        "focusFollowsMouse",
-        settings["focusFollowsMouse"] == true,
-    ));
+    .child(mouse_focus(desktop, cx, palette));
 
     ui::columns(keyboard, focus).into_any_element()
 }
@@ -196,13 +221,13 @@ pub(super) fn render_conversation(
     let settings = desktop.snapshot["settings"].clone();
     let mut activity = settings_card(
         "Conversation activity",
-        "Control supporting information shown alongside messages.",
+        "Choose what appears alongside replies.",
         palette,
     );
     for (label, detail, key, enabled) in [
         (
             "Show tool activity",
-            "Show collapsible blocks for activity supplied by the harness.",
+            "View the tools an agent uses during a reply.",
             "showToolActivity",
             settings["showToolActivity"].as_bool().unwrap_or(true),
         ),
@@ -220,49 +245,12 @@ pub(super) fn render_conversation(
         ),
         (
             "Show reasoning summaries",
-            "Show summaries supplied by the harness.",
+            "Show summaries when the agent provides them.",
             "showReasoningSummaries",
             settings["showReasoningSummaries"].as_bool().unwrap_or(true),
         ),
     ] {
         activity = activity.child(toggle(desktop, cx, palette, label, detail, key, enabled));
-    }
-    activity = activity.child(settings_toggle(
-        "Disable composer buttons",
-        "Hide Send and Attach in chat and new-chat composers. Use Enter to send and drag files in to attach. Saved on this device.",
-        crate::chat::composer_buttons_preference::enabled(), palette,
-    ).child(ui::switch("settings-disable-composer-buttons")
-        .checked(crate::chat::composer_buttons_preference::enabled())
-        .accessibility_label("Disable composer buttons")
-        .on_change(cx.listener(|_, enabled, _, cx| {
-            crate::chat::composer_buttons_preference::set(*enabled, cx);
-            cx.refresh_windows();
-            cx.notify();
-        }))));
-    if let Some(error) = cx.try_global::<crate::chat::composer_buttons_preference::Selection>()
-        .and_then(|selection| selection.error.as_deref()) {
-        activity = activity.child(ui::error(error.to_owned(), palette));
-    }
-    let composer_autohide = crate::chat::composer_autohide_preference::enabled();
-    activity = activity.child(
-        settings_toggle(
-            "Auto-hide composer",
-            "Hide empty composers in inactive panes. Drafts stay visible. Scrolling chat history hides the composer with either setting.",
-            composer_autohide,
-            palette,
-        ).child(
-            ui::switch("settings-composer-autohide")
-                .checked(composer_autohide)
-                .accessibility_label("Auto-hide composer")
-                .on_change(cx.listener(|_, enabled, _, cx| {
-                    crate::chat::composer_autohide_preference::set(*enabled, cx);
-                    cx.notify();
-                })),
-        ),
-    );
-    if let Some(error) = cx.try_global::<crate::chat::composer_autohide_preference::Selection>()
-        .and_then(|selection| selection.error.as_deref()) {
-        activity = activity.child(ui::error(error.to_owned(), palette));
     }
     let minimap_enabled = crate::chat::minimap_preference::enabled();
     activity = activity.child(
@@ -285,25 +273,45 @@ pub(super) fn render_conversation(
         .and_then(|selection| selection.error.as_deref()) {
         activity = activity.child(ui::error(error.to_owned(), palette));
     }
-    let send = settings["sendWithEnter"] == true;
-    let messages = settings_card(
-        "Messages",
-        "",
-        palette,
-    )
-    .child(toggle(
-        desktop,
-        cx,
-        palette,
-        "Enter to send",
-        if send {
-            "Enter sends. Shift+Enter adds a new line."
-        } else {
-            "Enter adds a new line. Use the Send button to send."
-        },
-        "sendWithEnter",
-        send,
-    ));
+    let mut messages = settings_card("Messages", "", palette)
+        .child(send_with_enter(desktop, cx, palette));
+    messages = messages.child(settings_toggle(
+        "Show composer buttons",
+        "Show Send and Attach beside the message field. You can always drag files into a chat.",
+        !crate::chat::composer_buttons_preference::enabled(), palette,
+    ).child(ui::switch("settings-disable-composer-buttons")
+        .checked(!crate::chat::composer_buttons_preference::enabled())
+        .accessibility_label("Show composer buttons")
+        .on_change(cx.listener(|_, enabled: &bool, _, cx| {
+            crate::chat::composer_buttons_preference::set(!*enabled, cx);
+            cx.refresh_windows();
+            cx.notify();
+        }))));
+    if let Some(error) = cx.try_global::<crate::chat::composer_buttons_preference::Selection>()
+        .and_then(|selection| selection.error.as_deref()) {
+        messages = messages.child(ui::error(error.to_owned(), palette));
+    }
+    let composer_autohide = crate::chat::composer_autohide_preference::enabled();
+    messages = messages.child(
+        settings_toggle(
+            "Auto-hide composer",
+            "Hide the message field in inactive panes when the draft is empty.",
+            composer_autohide,
+            palette,
+        ).child(
+            ui::switch("settings-composer-autohide")
+                .checked(composer_autohide)
+                .accessibility_label("Auto-hide composer")
+                .on_change(cx.listener(|_, enabled, _, cx| {
+                    crate::chat::composer_autohide_preference::set(*enabled, cx);
+                    cx.notify();
+                })),
+        ),
+    );
+    if let Some(error) = cx.try_global::<crate::chat::composer_autohide_preference::Selection>()
+        .and_then(|selection| selection.error.as_deref()) {
+        messages = messages.child(ui::error(error.to_owned(), palette));
+    }
     let voice_engine = field(&settings, "voiceTranscriptionEngine");
     let voice = settings_card("Voice transcription", "Transcripts appear in your draft so you can edit them before sending.", palette)
         .child(ui::row("Transcription engine", "", palette).flex_wrap()
@@ -311,14 +319,10 @@ pub(super) fn render_conversation(
                 if voice_engine.is_empty() { "whisper" } else { &voice_engine },
                 &[("whisper", "Whisper (local)"), ("apple", "Apple on-device")])))
         .child(settings_hint("Whisper is the default. Apple on-device transcription requires macOS.", palette));
-    let busy = settings_card("Busy agents", "Choose what happens when you send another message during a running turn.", palette)
-        .child(settings_toggle("Default to steering busy agents", "Off queues a message for the next turn. On steers a live Codex turn or an ACP agent that explicitly supports it; other harnesses queue safely.", settings["busyMessageMode"] == "steer", palette)
-            .child(ui::switch("settings-busy-message-mode").checked(settings["busyMessageMode"] == "steer")
-                .disabled(desktop.busy).accessibility_label("Default to steering busy agents")
-                .on_change(cx.listener(|view, enabled, _, cx| {
-                    view.patch_settings(json!({"busyMessageMode":if *enabled {"steer"} else {"queue"}}), cx);
-                }))))
-        .child(settings_hint("Follow-ups stay queued until the active harness confirms the steer. Queued messages appear above the input box.", palette));
+    let busy = settings_card("Busy agents", "When an agent is already working, queue your next message or steer the current turn. Agents without steering support always queue it.", palette)
+        .child(choices(desktop, cx, palette, "busyMessageMode", "Messages to busy agents",
+            if settings["busyMessageMode"] == "steer" { "steer" } else { "queue" },
+            &[("queue", "Queue for next turn"), ("steer", "Steer current turn")]));
     let active_chat = desktop.window.selected.as_deref().and_then(|id| {
         settings_naming_target(&desktop.snapshot, id)
     });
@@ -343,7 +347,7 @@ pub(super) fn render_conversation(
                     }
                 }))));
     ui::columns(
-        stack().child(messages).child(naming).child(voice).child(busy),
+        stack().child(messages).child(busy).child(voice).child(naming),
         stack().child(streaming_controls(&presentation, cx, palette)).child(activity),
     )
     .into_any_element()
@@ -360,68 +364,73 @@ pub(super) fn render_boards(
     palette: Palette,
 ) -> AnyElement {
     let presentation = SearchCardPresentation::new(desktop);
-    let settings_card = |title: &str, description: &str, palette: Palette| presentation.card(title, description, palette);
-    let settings = desktop.snapshot["settings"].clone();
-    if let Some(state) = desktop.native_settings.as_ref() {
-        let guidance = state.board_guidance.clone();
-        let length = guidance.read(cx).value().chars().count();
-        let dirty = guidance.read(cx).value().as_str() != field(&settings, "boardGuidanceText");
-        let boards = settings_card("Project boards", "Private coordination notes shown as #channels for each project.", palette)
-            .child(toggle(desktop, cx, palette, "Enable project boards", "Agents working in a project receive recent notes at turn start and can check for newer notes at meaningful checkpoints. Posting never wakes another agent. Turning this off hides boards but preserves their notes.", "projectBoardEnabled", settings["projectBoardEnabled"] == true))
-            .child(ui::field("Default agent guidance",
-                &format!("{length}/8000 characters. Project-specific guidance overrides this; blank uses Monitter's built-in wording. Guidance is context and does not grant permission."),
-                ui::textarea(&guidance, palette).aria_label("Default project-board guidance").h(px(150.)).disabled(desktop.busy), palette))
-            .child(div().flex().justify_end()
-                .child(ui::button("reset-board-guidance").label("Reset to built-in wording").disabled(desktop.busy)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if let Some(state) = &view.native_settings {
-                            state.board_guidance.update(cx, |area, cx| area.set_value("", window, cx));
-                        }
-                        view.patch_settings(json!({"boardGuidanceText":null}), cx);
-                    }))));
-        let mcp_approval_supported = settings.get("autoApproveMonitterMcp").and_then(Value::as_bool);
-        let mcp_approval = settings_card("Monitter MCP approvals", "Choose whether built-in Monitter tools can run without a harness approval prompt.", palette)
-            .child(settings_toggle(
-                "Automatically approve Monitter tools",
-                "Let Codex and Claude use built-in Monitter tools without asking each time. Host terminal commands and skill installation still need approval. Changes apply when the agent process next starts; running agents keep their current setting.",
-                mcp_approval_supported == Some(true),
-                palette,
-            ).child(ui::switch("settings-auto-approve-monitter-mcp")
-                .checked(mcp_approval_supported == Some(true))
-                .disabled(desktop.busy || mcp_approval_supported.is_none())
+    let Some(state) = desktop.native_settings.as_ref() else {
+        return settings_hint("Preferences are loading…", palette).into_any_element();
+    };
+    let settings = &desktop.snapshot["settings"];
+    let guidance = state.board_guidance.clone();
+    let value = guidance.read(cx).value();
+    let length = value.chars().count();
+    let dirty = state.guidance_changed(settings, cx);
+    let boards = presentation.card("Project boards", "Each project can have a private board for agent coordination.", palette)
+        .child(toggle(desktop, cx, palette, "Enable project boards",
+            "Share recent notes with agents at the start of each turn. Turning boards off keeps your notes.",
+            "projectBoardEnabled", settings["projectBoardEnabled"] == true))
+        .child(ui::divider(palette))
+        .child(ui::field("Default agent guidance",
+            "A project can override this text. Leave it blank to use the built-in guidance. This text grants no permissions.",
+            ui::textarea(&guidance, palette).aria_label("Default project-board guidance").h(px(150.)).disabled(desktop.busy), palette))
+        .child(div().flex().flex_wrap().items_center().justify_between().gap(px(8.))
+            .child(if length > 8000 {
+                ui::error(format!("Remove {} characters to save.", length - 8000), palette)
+            } else {
+                ui::hint(format!("{length} / 8000{}", if dirty { " · Unsaved changes" } else { "" }), palette)
+            })
+            .child(ui::button("reset-board-guidance").ghost().compact().label("Use built-in guidance")
+                .disabled(desktop.busy || value.is_empty())
+                .on_click(cx.workspace_listener(|view, _, window, cx| {
+                    if let Some(state) = &view.native_settings {
+                        state.board_guidance.update(cx, |area, cx| area.set_value("", window, cx));
+                    }
+                }))))
+        .when(dirty, |card| card.child(div().flex().justify_end().flex_wrap().gap(px(8.))
+            .child(ui::button("discard-board-guidance").label("Discard").disabled(desktop.busy)
+                .on_click(cx.workspace_listener(|view, _, window, cx| {
+                    let persisted = field(&view.snapshot["settings"], "boardGuidanceText");
+                    if let Some(state) = &view.native_settings {
+                        state.board_guidance.update(cx, |area, cx| area.set_value(persisted, window, cx));
+                    }
+                })))
+            .child(ui::button("save-board-guidance").primary().label("Save guidance").disabled(desktop.busy || length > 8000)
+                .on_click(cx.workspace_listener(|view, _, _, cx| {
+                    let Some(state) = &view.native_settings else { return; };
+                    let text = state.board_guidance.read(cx).value().to_string();
+                    if text.chars().count() > 8000 { return; }
+                    view.patch_settings(json!({"boardGuidanceText":if text.trim().is_empty() {Value::Null} else {json!(text)}}), cx);
+                })))));
+    boards.into_any_element()
+}
+
+pub(super) fn render_tool_approvals(
+    desktop: &Desktop,
+    cx: &mut Context<Desktop>,
+    palette: Palette,
+) -> AnyElement {
+    let approval = desktop.snapshot["settings"].get("autoApproveMonitterMcp").and_then(Value::as_bool);
+    let enabled = approval == Some(true);
+    SearchCardPresentation::new(desktop)
+        .card("Monitter MCP approvals", "Changes take effect the next time the agent process starts.", palette)
+        .child(settings_toggle("Automatically approve Monitter tools",
+            "Let Codex and Claude use built-in Monitter tools without asking. Host terminal commands and skill installations still require approval.",
+            enabled, palette)
+            .child(ui::switch("settings-auto-approve-monitter-mcp")
+                .checked(enabled)
+                .disabled(desktop.busy || approval.is_none())
                 .accessibility_label("Automatically approve Monitter tools")
-                .on_change(cx.listener(|view, enabled, _, cx| {
+                .on_change(cx.workspace_listener(|view, enabled, _, cx| {
                     view.patch_settings(json!({"autoApproveMonitterMcp":*enabled}), cx);
                 }))))
-            .child(if mcp_approval_supported.is_none() {
-                settings_hint("This setting requires a Monitter backend update.", palette)
-            } else {
-                settings_hint("This setting affects future harness launches and resumes after the current process retires.", palette)
-            });
-        let mut content = stack().child(boards).child(mcp_approval);
-        if dirty {
-            content = content.child(unsaved_bar(palette).child(div().flex().flex_wrap().gap(px(8.))
-                .child(ui::button("discard-board-guidance").label("Discard").disabled(desktop.busy)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        let persisted = field(&view.snapshot["settings"], "boardGuidanceText");
-                        if let Some(state) = &view.native_settings {
-                            state.board_guidance.update(cx, |area, cx| area.set_value(persisted, window, cx));
-                        }
-                    })))
-                .child(ui::button("save-board-guidance").primary().label("Save guidance").disabled(desktop.busy || length > 8000)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let Some(state) = &view.native_settings else { return; };
-                        let text = state.board_guidance.read(cx).value().to_string();
-                        if text.chars().count() > 8000 {
-                            view.error = Some("Board guidance is limited to 8,000 characters.".into()); cx.notify(); return;
-                        }
-                        view.patch_settings(json!({"boardGuidanceText":if text.trim().is_empty() {Value::Null} else {json!(text)}}), cx);
-                    })))));
-        }
-        return content.into_any_element();
-    }
-    stack()
-        .child(settings_hint("Preferences are loading…", palette))
+        .when(approval.is_none(), |card| card.child(settings_hint("Update the Monitter backend to change this setting.", palette)))
         .into_any_element()
 }
 

@@ -32,7 +32,7 @@ fn navigation_width(available: Pixels) -> (Pixels, bool) {
 
 impl Desktop {
     pub(crate) fn focus_preferences_search(
-        &self,
+        &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -51,10 +51,12 @@ impl Desktop {
         {
             return false;
         }
-        let Some(state) = self.window.native_settings.as_ref() else {
+        let Some(state) = self.window.native_settings.as_mut() else {
             return false;
         };
+        state.browsing = false;
         window.focus(&state.search.read(cx).focus_handle(cx), cx);
+        cx.notify();
         cx.stop_propagation();
         true
     }
@@ -77,15 +79,19 @@ impl Desktop {
         } else {
             window.viewport_size().width
         };
-        let (nav_width, compact) = navigation_width(width);
-        let narrow = width < px(520.).max(ui::body() * 32.);
+        let (nav_width, collapsed) = navigation_width(width);
+        let browsing = state.browsing && !searching;
+        let compact = collapsed && !browsing;
+        let nav_width = if browsing { width - gpui_kit::px(2.) } else { nav_width };
+        let can_return = !searching && !browsing && state.previous_search.is_some();
+        let narrow = width < px(436.).max(ui::body() * 30.);
         let gutter = if compact { px(14.) } else { px(28.) };
 
         let search_field = ui::input(search, palette)
             .cleanable(true)
             .prefix(icon(IconName::Search, palette.muted))
             .aria_label("Search preferences")
-            .when(!narrow && !searching, |input| {
+            .when(!collapsed && !browsing && !searching, |input| {
                 input.suffix(
                     ui::hint(
                         if cfg!(target_os = "macos") {
@@ -101,6 +107,14 @@ impl Desktop {
                     .border_color(rgb(palette.hairline(1))),
                 )
             });
+        let search_box = div()
+            .min_w_0()
+            .debug_selector(|| "preferences-find".into())
+            .when(narrow, |field| field.w_full().flex_shrink_0())
+            .when(!narrow, |field| field.flex_1().max_w(px(400.)))
+            .child(search_field)
+            .into_any_element();
+        let mut search_box = Some(search_box);
         let header = div()
             .debug_selector(|| "preferences-toolbar".into())
             .w_full()
@@ -115,7 +129,53 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(palette.hairline(0)))
             .bg(design::surface_color(palette.panel))
-            .when(!narrow, |header| {
+            .when(collapsed || browsing, |header| {
+                header.child(
+                    ui::button("preferences-browse")
+                        .compact()
+                        .flex_shrink_0()
+                        .child(div().debug_selector(|| "preferences-browse".into()).child(if browsing { "Back" } else { "Browse" }))
+                        .accessibility_label(if browsing { "Back to settings" } else { "Browse all categories" })
+                        .on_click(cx.workspace_listener(|view, _, window, cx| {
+                            if !view.window.native_settings.as_ref().is_some_and(|s| s.browsing) {
+                                view.clear_preferences_search(window, cx);
+                                if let Some(state) = &mut view.window.native_settings {
+                                    state.browsing = true;
+                                    state.navigation_scroll.set_offset(Default::default());
+                                }
+                            } else if let Some(state) = &mut view.window.native_settings {
+                                state.browsing = false;
+                                state.reveal_category();
+                            }
+                            window.focus(&view.window.preferences_focus, cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(can_return, |header| {
+                header.child(
+                    ui::button("preferences-back-to-results")
+                        .compact()
+                        .ghost()
+                        .flex_shrink_0()
+                        .accessibility_label("Back to search results")
+                        .child(icon(IconName::ChevronLeft, palette.ink))
+                        .child(div().debug_selector(|| "preferences-results-back".into()).child("Results"))
+                        .on_click(cx.workspace_listener(|view, _, window, cx| {
+                            let Some(state) = &mut view.window.native_settings else { return; };
+                            let Some((query, index)) = state.previous_search.take() else { return; };
+                            // Programmatic input replacement doesn't emit a Change event.
+                            state.search_results = settings_search::search(&query);
+                            state.search_target = None;
+                            state.search_selected = index.min(state.search_results.len().saturating_sub(1));
+                            state.search_scroll.scroll_to_item(state.search_selected);
+                            state.search.update(cx, |input, cx| input.set_value(query, window, cx));
+                            window.focus(&state.search.read(cx).focus_handle(cx), cx);
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!collapsed && !browsing && !can_return, |header| {
                 header.child(
                     div()
                         .flex()
@@ -131,14 +191,10 @@ impl Desktop {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(400.))
-                    .debug_selector(|| "preferences-find".into())
-                    .child(search_field),
-            )
+            .when(!narrow, |header| header.children(search_box.take()))
+            .when(!status.is_empty() && !searching && !browsing && !collapsed, |header| {
+                header.child(ui::hint(status.to_owned(), palette).flex_shrink_0())
+            })
             .when(modal, |header| {
                 header.child(
                     ui::button("close-preferences")
@@ -147,7 +203,7 @@ impl Desktop {
                         .flex_shrink_0()
                         .border_1()
                         .border_color(rgb(palette.hairline(1)))
-                        .label("Done")
+                        .label("Close")
                         .accessibility_label("Close preferences")
                         .on_click(cx.workspace_listener(|view, _, window, cx| {
                             view.close_preferences(window, cx)
@@ -182,6 +238,7 @@ impl Desktop {
             }
             let id = item.id;
             let selected = !searching && destination.id == id;
+            let draft = id == "collaboration" && state.guidance_changed(&self.snapshot["settings"], cx);
             rows.push(
                 ui::button(SharedString::from(format!("settings-category-{id}")))
                     .ghost()
@@ -195,8 +252,8 @@ impl Desktop {
                     .px(px(9.))
                     .rounded(ui::control_radius(palette))
                     .when(selected, |row| row.bg(ui::selection(palette)))
-                    .accessibility_label(item.label)
-                    .tooltip(format!("{} — {}", item.label, item.description))
+                    .accessibility_label(if draft { "Collaboration, unsaved guidance" } else { item.label })
+                    .when(compact, |row| row.tooltip(format!("{} — {}", item.label, item.description)))
                     .child(
                         div()
                             .debug_selector(move || format!("settings-nav-{id}"))
@@ -204,7 +261,7 @@ impl Desktop {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(if compact { 3. } else { 10. }))
                             .when(compact, |row| row.justify_center())
                             .child(icon(
                                 item.icon.clone(),
@@ -214,7 +271,17 @@ impl Desktop {
                                     ui::secondary(palette)
                                 },
                             ))
-                            .when(!compact, |row| {
+                            .when(draft, |row| row.child(
+                                div().flex_shrink_0().size(px(6.)).rounded_full().bg(rgb(palette.tint()))
+                                    .debug_selector(|| "preferences-guidance-draft".into())
+                            ))
+                            .when(browsing, |row| row.child(
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                                    .child(div().text_size(ui::body()).font_weight(FontWeight::MEDIUM)
+                                        .whitespace_normal().child(item.label))
+                                    .child(ui::hint(item.description, palette))
+                            ).child(icon(IconName::ChevronRight, palette.muted)))
+                            .when(!collapsed && !browsing, |row| {
                                 row.child(
                                     div()
                                         .flex_1()
@@ -287,7 +354,7 @@ impl Desktop {
                                 destination.label
                             }),
                     )
-                    .when(!status.is_empty(), |row| {
+                    .when(collapsed && !status.is_empty(), |row| {
                         row.child(ui::hint(status.to_owned(), palette))
                     }),
             )
@@ -309,7 +376,7 @@ impl Desktop {
         let page = div()
             .id(SharedString::from(format!(
                 "native-preferences-page-scroll-{}",
-                destination.id
+                if searching { "results" } else { destination.id }
             )))
             .debug_selector(|| "preferences-page".into())
             .h_full()
@@ -320,7 +387,7 @@ impl Desktop {
             .gap(px(18.))
             .p(gutter)
             .overflow_y_scroll()
-            .track_scroll(&state.page_scroll)
+            .when(!searching, |page| page.track_scroll(&state.page_scroll))
             .child(page_heading)
             .when_some(self.window.error.clone(), |page, error| {
                 page.child(
@@ -425,6 +492,10 @@ impl Desktop {
             .text_size(ui::body())
             .text_color(rgb(palette.ink))
             .child(header)
+            .when_some(search_box, |frame, field| {
+                frame.child(div().flex_shrink_0().px(px(12.)).py(px(8.))
+                    .bg(design::surface_color(palette.panel)).child(field))
+            })
             .child(
                 div()
                     .flex_1()
@@ -442,7 +513,7 @@ impl Desktop {
                                     .mode(ScrollbarMode::Hover),
                             ),
                     )
-                    .child(
+                    .when(!browsing, |frame| frame.child(
                         div()
                             .relative()
                             .flex()
@@ -458,7 +529,7 @@ impl Desktop {
                                 })
                                 .mode(ScrollbarMode::Hover),
                             ),
-                    ),
+                    )),
             )
             .into_any_element()
     }
@@ -484,9 +555,12 @@ impl Desktop {
         if state.search_results.is_empty() {
             return list.child(ui::card(
                 "No matching settings",
-                "Try a shorter search or browse the categories.",
+                "Try a shorter phrase or a related word.",
                 palette,
-            ));
+            ).child(ui::button("preferences-reset-search").label("Clear search")
+                .on_click(cx.workspace_listener(|view, _, window, cx| {
+                    view.clear_preferences_search(window, cx);
+                }))));
         }
         for (index, entry) in state.search_results.iter().copied().enumerate() {
             let category = settings_navigation::category(entry.category);

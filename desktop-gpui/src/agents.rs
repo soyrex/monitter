@@ -921,8 +921,23 @@ impl Render for AgentHostPane {
             }
             let draft = self.agent_value(cx);
             let internal = draft["internal"] == true;
-            form=form.child(ui::hint("These settings apply to newly created chats. Existing CLI authentication and native sessions are preserved.", palette))
-                ;
+            form = form.child(ui::hint("Use Save agent to apply changes to new chats. Existing sessions keep their settings.", palette))
+                .child(ui::label("Harness", palette));
+            let mut harnesses = ui::segments("Harness", palette).flex_shrink_0();
+            let launcher = text(&draft["acp"], "command");
+            let active = match draft["provider"].as_str().unwrap_or_default() {
+                "acp" => match std::path::Path::new(&launcher).file_name().and_then(|name| name.to_str()) {
+                    Some("opencode") => "opencode",
+                    Some("hermes") => "hermes",
+                    Some("omp") => "omp",
+                    Some("freehand") if cfg!(target_os = "linux") => "freehand",
+                    Some("mona-acp") => "mona",
+                    Some("mcode") => "minimax",
+                    Some("agy" | "monitter-agy-acp") => "gemini",
+                    _ => "custom",
+                },
+                provider => provider,
+            };
             for (key, provider, label, command, args) in [
                 ("codex", "codex", "Codex", None, None),
                 ("claude", "claude", "Claude Code", None, None),
@@ -948,10 +963,8 @@ impl Render for AgentHostPane {
                     Some(""),
                 ),
             ] {
-                form = form.child(
-                    ui::button(key)
-                        .compact()
-                        .label(label)
+                harnesses = harnesses.child(
+                    ui::segment(key, label, active == key, palette)
                         .disabled(self.busy || (key == "freehand" && !items(&self.snapshot, "hosts").iter().any(|host| host["id"] == draft["hostId"] && host["kind"] == "local")))
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             let executable = if key == "freehand" {
@@ -987,6 +1000,7 @@ impl Render for AgentHostPane {
                         })),
                 );
             }
+            form = form.child(harnesses);
             for (key, label) in AGENT_FIELDS {
                 if *key == "acpCommand" && text(&draft, "provider") != "acp" {
                     continue;
@@ -994,7 +1008,7 @@ impl Render for AgentHostPane {
                 if *key == "codexHome" && text(&draft, "provider") != "codex" {
                     continue;
                 }
-                if key.starts_with("tier") && text(&draft, "jevRouting") == "off" {
+                if key.starts_with("tier") {
                     continue;
                 }
                 form = form.child(ui::field(
@@ -1007,21 +1021,12 @@ impl Render for AgentHostPane {
                 ));
             }
             form = form.child(ui::label("Saved target host", palette));
+            let mut hosts = ui::segments("Saved target host", palette).flex_shrink_0();
             for host in items(&self.snapshot, "hosts") {
                 let id = text(&host, "id");
-                form = form.child(
-                    ui::button(SharedString::from(format!("agent-host-{id}")))
-                        .compact()
-                        .label(format!(
-                            "{} · {}{}",
-                            text(&host, "name"),
-                            text(&host, "kind"),
-                            if text(&draft, "hostId") == id {
-                                " ✓"
-                            } else {
-                                ""
-                            }
-                        ))
+                let label = format!("{} · {}", text(&host, "name"), text(&host, "kind"));
+                hosts = hosts.child(
+                    ui::segment(SharedString::from(format!("agent-host-{id}")), label, draft["hostId"] == id, palette)
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             pane.agent["hostId"] = json!(id);
@@ -1032,7 +1037,8 @@ impl Render for AgentHostPane {
                         })),
                 );
             }
-            form = form.child("Access for new chats");
+            form = form.child(hosts).child(ui::divider(palette)).child(ui::label("Access for new chats", palette));
+            let mut access = ui::segments("Access for new chats", palette).flex_shrink_0();
             let provider = text(&draft, "provider");
             let command = text(&draft["acp"], "command").to_lowercase();
             let hermes = provider == "hermes" || command.rsplit('/').next() == Some("hermes");
@@ -1071,15 +1077,9 @@ impl Render for AgentHostPane {
                     "full-access" => choices.2,
                     _ => choices.1,
                 };
-                form = form.child(
-                    ui::button(level)
-                        .compact()
-                        .label(format!(
-                            "{}{}{}",
-                            label,
-                            if current == level { " ✓" } else { "" },
-                            if supported { "" } else { " · unavailable" }
-                        ))
+                let text_label = if supported { label.to_owned() } else { format!("{label} · unavailable") };
+                access = access.child(
+                    ui::segment(level, text_label, current == level, palette)
                         .disabled(self.busy || !supported)
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             let provider = text(&pane.agent, "provider");
@@ -1090,6 +1090,7 @@ impl Render for AgentHostPane {
                         })),
                 );
             }
+            form = form.child(access);
             if provider == "opencode" {
                 form = form.child("OpenCode uses its configured permission policy; read-only and full-access modes are unavailable.");
             }
@@ -1104,77 +1105,54 @@ impl Render for AgentHostPane {
             if gemini {
                 form = form.child("Gemini's lowest supported permission level allows edits.");
             }
-            form=form.child("Access is validated by the saved harness and backend. System One routing never grants permissions.");
+            form = form.child(ui::hint("The harness and backend enforce permissions. Routing never grants additional access.", palette));
             for (key, label) in [
                 ("collaborationEnabled", "Allow collaboration"),
                 ("terminalExecutionEnabled", "Allow native terminal requests"),
                 ("jevDecisionsEnabled", "Enable System One decision tools"),
             ] {
                 let enabled = draft[key] == true;
-                form = form.child(
-                    ui::button(key)
-                        .compact()
-                        .label(format!("{}: {}", label, if enabled { "on" } else { "off" }))
+                form = form.child(ui::row(label, "", palette).child(
+                    ui::switch(key)
+                        .accessibility_label(label)
+                        .checked(enabled)
                         .disabled(self.busy || (internal && key == "collaborationEnabled"))
-                        .on_click(cx.listener(move |pane, _, _, cx| {
-                            pane.agent[key] = json!(!enabled);
+                        .on_change(cx.listener(move |pane, value: &bool, _, cx| {
+                            pane.agent[key] = json!(*value);
                             cx.notify();
                         })),
-                );
+                ));
             }
-            form = form.child("System One backend applies to routing and advisory decisions. Inherit uses the global setting. Monitter starts the configured local Laya service on demand when its model is available. If it requires authentication, save LAYA_API_KEY in Environment & Secrets.");
-            for (backend, label) in [
-                ("inherit", "Use global setting"),
-                ("type_safe", "TypeSafe"),
-                ("laya", "Laya local"),
+            form = form.child(ui::divider(palette))
+                .child(ui::label("System One", palette))
+                .child(ui::hint("Use the global settings or override them for this agent. For local Laya authentication, set LAYA_API_KEY in Environment & secrets.", palette));
+            for (key, title, options) in [
+                ("decisionBackend", "Backend", &[("inherit", "Use global setting"), ("type_safe", "TypeSafe"), ("laya", "Local Laya")][..]),
+                ("jevRouting", "Routing", &[("inherit", "Use global setting"), ("off", "Off"), ("recommend", "Recommend only"), ("safe_auto", "Safe auto-route")][..]),
             ] {
-                form = form.child(
-                    ui::button(format!("decision-backend-{backend}"))
-                        .compact()
-                        .label(format!(
-                            "System One backend: {label}{}",
-                            if (text(&draft, "decisionBackend").is_empty() && backend == "inherit")
-                                || text(&draft, "decisionBackend") == backend
-                            {
-                                " ✓"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |pane, _, _, cx| {
-                            pane.agent["decisionBackend"] = json!(backend);
-                            cx.notify();
-                        })),
-                );
+                let current = text(&draft, key);
+                let mut control = ui::segments(title, palette).flex_shrink_0();
+                for &(value, label) in options {
+                    let selected = current == value || (current.is_empty() && value == "inherit");
+                    control = control.child(
+                        ui::segment(SharedString::from(format!("agent-{key}-{value}")), label, selected, palette)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |pane, _, _, cx| {
+                                pane.agent[key] = json!(value);
+                                cx.notify();
+                            })),
+                    );
+                }
+                form = form.child(ui::label(title, palette)).child(control);
             }
-            for (mode, label) in [
-                ("inherit", "Use global setting"),
-                ("off", "Off"),
-                ("recommend", "Recommend only"),
-                ("safe_auto", "Safe auto-route"),
-            ] {
-                form = form.child(
-                    ui::button(mode)
-                        .compact()
-                        .label(format!(
-                            "System One routing: {}{}",
-                            label,
-                            if text(&draft, "jevRouting") == mode
-                                || (text(&draft, "jevRouting").is_empty() && mode == "inherit")
-                            {
-                                " ✓"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |pane, _, _, cx| {
-                            pane.agent["jevRouting"] = json!(mode);
-                            cx.notify();
-                        })),
-                );
+            if draft["jevRouting"] != "off" {
+                for (key, label) in AGENT_FIELDS.iter().filter(|(key, _)| key.starts_with("tier")) {
+                    form = form.child(ui::field(*label, "",
+                        ui::input(self.agent_form.inputs.get(key).unwrap(), palette)
+                            .aria_label(*label).disabled(self.busy), palette));
+                }
             }
+            form = form.child(ui::divider(palette)).child(ui::label("Instructions and skills", palette));
             for (key, label) in AGENT_TEXT {
                 if *key == "acpArgs" && text(&draft, "provider") != "acp" {
                     continue;
@@ -1506,20 +1484,11 @@ impl Render for AgentHostPane {
                 form = form.child(removal);
             }
         } else {
-            form=form.child(ui::hint("SSH uses saved/system authentication and normal host-key checks. Only key paths are edited; no credential contents are loaded.", palette));
-            for kind in ["local", "ssh"] {
-                form = form.child(
-                    ui::button(kind)
-                        .compact()
-                        .label(format!(
-                            "{}{}",
-                            kind,
-                            if text(&self.host, "kind") == kind {
-                                " ✓"
-                            } else {
-                                ""
-                            }
-                        ))
+            form=form.child(ui::hint("SSH uses your system credentials and checks host keys. Enter the path to your key, never its contents.", palette));
+            let mut connection = ui::segments("Connection type", palette).flex_shrink_0();
+            for (kind, label) in [("local", "Local"), ("ssh", "SSH")] {
+                connection = connection.child(
+                    ui::segment(kind, label, self.host["kind"] == kind, palette)
                         .disabled(self.busy)
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             pane.host["kind"] = json!(kind);
@@ -1528,6 +1497,7 @@ impl Render for AgentHostPane {
                         })),
                 );
             }
+            form = form.child(ui::label("Connection type", palette)).child(connection);
             for (key, label) in HOST_FIELDS {
                 if text(&self.host, "kind") == "local"
                     && ["address", "user", "port", "identityFile"].contains(key)
@@ -1543,7 +1513,7 @@ impl Render for AgentHostPane {
             }
             form = form.child(
                 ui::button("probe-host")
-                    .label("Probe configured host / executable versions")
+                    .label("Test connection and check versions")
                     .disabled(self.busy)
                     .on_click(cx.listener(|pane, _, _, cx| match pane.host_value(cx) {
                         Ok(host) => {

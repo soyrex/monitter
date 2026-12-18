@@ -5,7 +5,6 @@ use gpui_kit::{
     component::{
         Disableable, Selectable,
         button::*,
-        checkbox::Checkbox,
         input::{InputState, TextareaState},
         select::{Select, SelectEvent, SelectItem, SelectState},
         IndexPath,
@@ -132,7 +131,7 @@ impl WorkspacePane {
             .map(|h| {
                 (
                     text(&h, "id"),
-                    text(&h, "name"),
+                    if h["kind"] == "local" { "Local".to_owned() } else { text(&h, "name") },
                     cx.new(|cx| {
                         InputState::new(window, cx).placeholder("Workspace folder (optional)")
                     }),
@@ -642,7 +641,7 @@ impl Render for WorkspacePane {
             );
         }
         }
-        let mut detail = ui::card("Project details", "", palette)
+        let mut detail = ui::card("Project details", "Use Save project to apply changes to this project.", palette)
             .debug_selector(|| "project-settings-detail".into())
             .flex_1()
             .min_w_0()
@@ -670,29 +669,25 @@ impl Render for WorkspacePane {
             ));
         }
         detail = detail
-            .child(
-                Checkbox::new("project-agent-worktrees")
-                    .label("Use a separate worktree for each agent pane")
+            .child(ui::row("Separate worktrees", "Give each new local agent pane its own branch and worktree. Existing chats keep their folders.", palette)
+                .child(ui::switch("project-agent-worktrees")
+                    .accessibility_label("Use a separate worktree for each agent pane")
                     .checked(self.agent_worktrees_enabled)
                     .disabled(self.busy)
                     .on_change(cx.listener(|pane, checked, _, cx| {
                         pane.agent_worktrees_enabled = *checked;
                         cx.notify();
-                    })),
-            )
-            .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Applies to new local chats after saving. Each agent pane works on its own branch and worktree; existing chats keep their current folder."))
-            .child(
-                Checkbox::new("project-build-management")
-                    .label("Enable build management")
+                    }))))
+            .child(ui::row("Build management", "Coordinate agents through a shared build queue and reuse compatible build artifacts.", palette)
+                .child(ui::switch("project-build-management")
+                    .accessibility_label("Enable build management")
                     .checked(self.build_management_enabled)
                     .disabled(self.busy)
                     .on_change(cx.listener(|pane, checked, _, cx| {
                         pane.build_management_enabled = *checked;
                         cx.notify();
-                    })),
-            )
-            .child(div().text_size(ui::caption()).text_color(rgb(ui::secondary(palette))).child("Agents coordinate build requests, combine compatible ready changes and take turns using the build queue. They reuse useful artifacts and prune old builds and caches when disk space is low."))
-            .child(ui::field("Board guidance", "", ui::textarea(&self.guidance, palette).aria_label("Board guidance").h(px(100.)).disabled(self.busy), palette))
+                    }))))
+            .child(ui::field("Board guidance", "Leave blank to use the default in Collaboration.", ui::textarea(&self.guidance, palette).aria_label("Board guidance").h(px(100.)).disabled(self.busy), palette))
             .child(
                 div().flex().justify_end().child(ui::button("save-project")
                     .primary().label("Save project")

@@ -263,8 +263,6 @@ pub(super) fn render(
                 }).detach();
             }))));
     }
-    theme_card = theme_card.child(ui::divider(palette)).child(ui::label("Workspace bar position", palette))
-        .child(crate::workspace_bar_position::render_control(palette, cx));
     let advanced_open = state.appearance_advanced;
     let mut advanced = ui::stack();
     let mut advanced_surfaces = ui::stack();
@@ -456,7 +454,7 @@ pub(super) fn render(
         );
         let accent_card = card(
             "Accent colour",
-            "Use one accent in both modes and adjust its surface tint.",
+            "Swatches apply immediately. Press Enter or leave the field to save a custom colour.",
             palette,
         )
         .child(div().flex().items_center().gap(px(10.)).children(
@@ -479,7 +477,7 @@ pub(super) fn render(
             }),
         ))
         .child(ColorPicker::new(&native.accent_picker).label("Custom accent colour"))
-        .child(ui::label("Custom accent (#RRGGBB; blank uses each palette accent)", palette))
+        .child(ui::label("Hex colour (#RRGGBB) · Leave blank for the palette default", palette))
         .child(
             div().w_full().max_w(px(280.)).child(
                 ui::input(&native.accent, palette)
@@ -490,20 +488,7 @@ pub(super) fn render(
         .child(slider_heading("Surface tint", format!("{}%", native.tint.read(cx).value().end().round() as u16), mono.clone(), palette)
             .child(slider_reset("reset-tint", &native.tint, 5., cx)))
         .child(slider(&native.tint, palette, desktop.preferences_busy))
-        .child(range_footer("0%", "50%", palette))
-        .child(
-            div().w_full().flex().justify_end().pt(px(8.)).child(
-                ui::button("save-native-appearance")
-                    .primary()
-                    .label(if desktop.preferences_busy {
-                        "Saving…"
-                    } else {
-                        "Save palette settings"
-                    })
-                    .disabled(desktop.preferences_busy || desktop.preferences.is_none())
-                    .on_click(cx.listener(|view, _, _, cx| view.save_native_appearance(cx))),
-            ),
-        );
+        .child(range_footer("0%", "50%", palette));
 
         let borders_card = card(
             "Borders & dividers",
@@ -598,7 +583,7 @@ pub(super) fn render(
     }
     let palette_source = card(
         "Native palette source",
-        "Choose the native rendering palette source.",
+        "Preview the default or warm palette in this session.",
         palette,
     )
     .child(
@@ -747,9 +732,12 @@ pub(super) fn render(
     let mut interface =
         card(
             "Tabs",
-            "Choose a classic rounded strip or a modern full-height straight-edge strip.",
+            "Classic tabs have rounded corners. Modern tabs fill the bar.",
             palette,
         )
+        .child(ui::label("Workspace bar position", palette))
+        .child(crate::workspace_bar_position::render_control(palette, cx))
+        .child(ui::divider(palette))
         .child(ui::label("Tab style", palette))
         .child(ui::segments("Tab style", palette).children(
             ["classic", "modern"].map(|value| {
@@ -765,7 +753,7 @@ pub(super) fn render(
         ));
     for (label, key, default) in [
         ("Show tab close buttons", "showTabCloseButtons", true),
-        ("Auto hide tabs", "autoHideTabs", false),
+        ("Auto-hide tabs", "autoHideTabs", false),
         ("Highlight active pane", "showActivePaneBorder", true),
         ("Dim inactive panes", "dimInactivePanes", true),
     ] {
@@ -836,9 +824,9 @@ pub(super) fn render(
         content = content.child(
             ui::button("appearance-advanced")
                 .label(if advanced_open {
-                    "▾ Advanced native controls"
+                    "▾ Advanced colours and surfaces"
                 } else {
-                    "▸ Advanced native controls"
+                    "▸ Advanced colours and surfaces"
                 })
                 .on_click(cx.listener(|view, _, _, cx| {
                     if let Some(state) = view.native_settings.as_mut() {

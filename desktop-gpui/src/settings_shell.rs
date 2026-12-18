@@ -166,7 +166,14 @@ impl Desktop {
                         }));
                     }
                 }
+                // Consume deep links once so manual switches keep their selection.
+                let target = self.window.native_settings.as_mut().and_then(|state| state.search_target.take());
                 if let Some(editor) = &self.window.agent_editor {
+                    match target {
+                        Some("SSH hosts") => editor.update(cx, |editor, cx| editor.show_hosts(cx)),
+                        Some("Agents & hosts") => editor.update(cx, |editor, cx| editor.show_agents(cx)),
+                        _ => {}
+                    }
                     if self.window.agent_editor_revision != self.revision {
                         editor.update(cx, |editor, cx| {
                             editor.set_snapshot(&self.snapshot, window, cx)
@@ -216,6 +223,10 @@ impl Desktop {
                 .child("Choose a settings category.")
                 .into_any_element(),
         };
+        if category == "approvals" {
+            let tools = settings_general::render_tool_approvals(self, cx, palette);
+            body = settings_design::columns(body, tools).into_any_element();
+        }
         if category == "providers" {
             let catalog = self.render_model_catalog_content(palette, cx);
             body = settings_design::columns(body, catalog).into_any_element();
@@ -227,18 +238,21 @@ impl Desktop {
         if matches!(category.as_str(), "providers" | "accounts" | "collaboration") {
             body = div().w_full().min_w_0().flex().flex_col().gap(design::ui_scaled_px(16.))
                 .child(div().flex().items_center().justify_between().flex_wrap().gap(design::ui_scaled_px(8.))
-                    .child(settings_hint("Configure these choices for each agent.", palette))
+                    .child(settings_hint("Change these assignments in Agents & hosts.", palette))
                     .child(settings_design::button("preferences-open-agents").compact().label("Configure agents")
                         .on_click(cx.workspace_listener(|view, _, _, cx| {
-                            if let Some(state) = &mut view.window.native_settings { state.select_category("agents"); }
+                            if let Some(state) = &mut view.window.native_settings {
+                                state.select_category("agents");
+                                state.search_target = Some("Agents & hosts");
+                            }
                             cx.notify();
                         }))))
                 .child(body).into_any_element();
         }
         let status = if self.preferences_busy {
-            "Saving private preferences…"
+            "Saving…"
         } else if self.window.busy {
-            "Saving settings…"
+            "Saving…"
         } else if self.window.native_settings.as_ref().is_some_and(|state|
             state.saved_feedback.as_ref().is_some_and(|(saved_category, at)| saved_category == &category && at.elapsed() < std::time::Duration::from_millis(1200))) {
             "Saved"

@@ -179,6 +179,8 @@ pub(super) struct NativeSettings {
     pending_shared_save: Option<String>,
     pending_private_save: Option<(String, Value)>,
     search: Entity<InputState>,
+    browsing: bool,
+    previous_search: Option<(String, usize)>,
     search_selected: usize,
     search_results: Vec<&'static settings_search::Entry>,
     search_target: Option<&'static str>,
@@ -326,11 +328,21 @@ impl NativeSettings {
         }
     }
 
+    fn guidance_changed(&self, settings: &Value, cx: &App) -> bool {
+        self.board_guidance.read(cx).value().as_str() != field(settings, "boardGuidanceText")
+    }
+
     pub(super) fn select_category(&mut self, category: &str) {
         let destination = settings_navigation::category(category);
         self.category = destination.id.into();
+        self.browsing = false;
+        self.previous_search = None;
         self.search_target = None;
         self.page_scroll.set_offset(Default::default());
+        self.reveal_category();
+    }
+
+    fn reveal_category(&self) {
         // The sidebar includes a heading before each group. Reveal deep links
         // and search destinations even when the previous category was offscreen.
         let mut group = "";
@@ -340,7 +352,7 @@ impl NativeSettings {
                 group = item.group;
                 headers += 1;
             }
-            if item.id == destination.id {
+            if item.id == self.category {
                 self.navigation_scroll.scroll_to_item(index + headers);
                 break;
             }
@@ -393,6 +405,8 @@ impl NativeSettings {
             pending_shared_save: None,
             pending_private_save: None,
             search: cx.new(|cx| InputState::new(window, cx).placeholder("Search preferences…")),
+            browsing: false,
+            previous_search: None,
             search_selected: 0,
             search_results: Vec::new(),
             search_target: None,
@@ -499,9 +513,13 @@ impl NativeSettings {
                     if let Some(state) = &mut view.native_settings {
                         let query = input.read(cx).value();
                         state.search_selected = 0;
-                        if !query.trim().is_empty() { state.search_target = None; state.page_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.))); }
+                        if !query.trim().is_empty() {
+                            state.browsing = false;
+                            state.previous_search = None;
+                            state.search_target = None;
+                        }
                         state.search_results = settings_search::search(&query);
-                        state.search_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+                        state.search_scroll.set_offset(Default::default());
                     }
                     cx.notify();
                 }
@@ -1190,33 +1208,18 @@ impl Desktop {
         cx: &mut Context<Desktop>,
     ) -> AnyElement {
         let Some(id) = self.window.selected.clone() else {
-            return div()
-                .child("Select a chat to read its actual provider model catalog.")
+            return settings_design::card("Chat model", "Select a chat before opening Preferences to change its model.", palette)
                 .into_any_element();
         };
         let state = self.window.native_settings.as_ref().unwrap();
         let loading = state.loading.contains(&id);
-        let mut panel = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(design::space::TIGHT))
-            .p(px(design::space::INSET))
-            .border_1()
-            .rounded(px(crate::design::radius::CARD))
-            .bg(crate::design::surface_color(palette.card))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Selected chat model"),
-            )
-            .child("Read the current harness catalog; nothing changes until you apply a choice.")
+        let mut panel = settings_design::card("Chat model", "Load the models available for the selected chat. Choose a model, then apply it to this chat.", palette)
             .child(
                 settings_design::button("load-models")
                     .label(if loading {
-                        "Reading harness catalog…"
+                        "Loading models…"
                     } else {
-                        "Read actual harness model catalog"
+                        "Load available models"
                     })
                     .disabled(loading)
                     .on_click(cx.workspace_listener(|view, _, window, cx| view.load_model_catalog(window, cx))),
@@ -1338,6 +1341,12 @@ impl Desktop {
     }
     pub(super) fn clear_preferences_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(state) = &mut self.window.native_settings else { return false; };
+        if state.browsing {
+            state.browsing = false;
+            state.reveal_category();
+            cx.notify();
+            return true;
+        }
         if state.search.read(cx).value().is_empty() { return false; }
         state.search.update(cx, |input, cx| input.set_value("", window, cx));
         state.search_selected = 0;
@@ -1350,18 +1359,34 @@ impl Desktop {
         let Some(state) = &mut self.window.native_settings else { return; };
         if state.search.read(cx).value().trim().is_empty() { return; }
         let Some(entry) = state.search_results.get(state.search_selected).copied() else { return; };
+        let previous = (state.search.read(cx).value().to_string(), state.search_selected);
         state.search_results.clear();
-        state.select_category(entry.category);
-        state.appearance_advanced = true;
         state.search.update(cx, |input, cx| input.set_value("", window, cx));
-        state.search_target = Some(entry.label);
+        self.open_setting(entry.category, entry.label, window, cx);
+        if let Some(state) = &mut self.window.native_settings {
+            state.previous_search = Some(previous);
+        }
+    }
+
+    fn open_setting(&mut self, category: &'static str, label: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.window.native_settings else { return; };
+        state.select_category(category);
+        if category == "appearance" && settings_search::advanced(label) {
+            state.appearance_advanced = true;
+        }
+        state.search_target = Some(label);
+        if category == "extensions" {
+            if let Some(services) = &state.services {
+                services.update(cx, |pane, cx| pane.open_extension_tab(label, cx));
+            }
+        }
         let anchor = state.target_anchor.clone();
         // Lay out the destination card before requesting its nested anchor.
-        if entry.label != "Agent delegation" && matches!(
-            entry.category,
+        if label != "Agent delegation" && matches!(
+            category,
             "profile" | "appearance" | "interface" | "typography" | "behaviour"
                 | "conversation" | "collaboration" | "system-one" | "work-history"
-        ) {
+        ) || label == "Automatically approve Monitter tools" {
             window.on_next_frame(move |window, cx| {
                 anchor.scroll_to(window, cx);
                 // ScrollAnchor changes the offset on the following frame without
@@ -1416,6 +1441,8 @@ mod modal_layout_tests {
             state.board_guidance.update(cx, |input, cx| input.set_value("Unsaved private draft", window, cx));
             window.focus(&desktop.window.preferences_focus, cx);
         }));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("preferences-guidance-draft").is_some());
         visual.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
         visual.simulate_input("transparncy");
         visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -1548,6 +1575,46 @@ mod modal_layout_tests {
             gpui_kit::component::Root::new(harness, window, cx)
         });
         (desktop_entity.unwrap(), visual)
+    }
+
+    #[gpui_kit::test]
+    fn preferences_shortcuts_browse_and_return_preserve_context(cx: &mut TestAppContext) {
+        let (desktop, visual) = preferences_window(cx);
+        visual.simulate_resize(size(gpui_kit::px(1740.), gpui_kit::px(980.)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let shortcut = visual.debug_bounds("preferences-jump-interface").unwrap();
+        visual.simulate_click(shortcut.center(), Default::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.read(|cx| {
+            let state = desktop.read(cx).native_settings.as_ref().unwrap();
+            assert_eq!(state.category, "interface");
+            assert_eq!(state.search_target, Some("Interface scale"));
+            assert!(!state.appearance_advanced);
+        });
+        visual.simulate_resize(size(gpui_kit::px(680.), gpui_kit::px(760.)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let browse = visual.debug_bounds("preferences-browse").unwrap();
+        visual.simulate_click(browse.center(), Default::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("settings-nav-profile").unwrap().size.width > gpui_kit::px(300.));
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("settings-card-Tile layout").is_some());
+        visual.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+        visual.simulate_input("font");
+        visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes("enter");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let back = visual.debug_bounds("preferences-results-back").unwrap();
+        visual.simulate_click(back.center(), Default::default());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("preferences-search-result-1").is_some());
+        visual.read(|cx| {
+            let state = desktop.read(cx).native_settings.as_ref().unwrap();
+            assert_eq!(state.search.read(cx).value().as_str(), "font");
+            assert_eq!(state.search_selected, 1);
+            assert!(!desktop.read(cx).busy);
+        });
     }
 
     #[gpui_kit::test]

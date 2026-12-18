@@ -173,6 +173,11 @@ impl ExtensionsPane {
         cx.notify();
     }
 
+    pub(super) fn select_tab(&mut self, tab: &'static str, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.notify();
+    }
+
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.invoke("get_extension_config", json!({}), cx);
     }
@@ -397,7 +402,7 @@ impl ExtensionsPane {
             }
         }
         let mut panel = super::card("MCP servers, skills and plugins", palette)
-            .child(super::note("Private local configuration. Editing never starts or restarts an agent; changes apply at the next harness launch.", palette));
+            .child(super::note("Changes stay on this desktop and take effect the next time the agent starts.", palette));
         if let Some(error) = &self.error {
             panel = panel.child(ui::error(error.clone(), palette));
         }
@@ -424,41 +429,15 @@ impl ExtensionsPane {
             return panel.into_any_element();
         }
         let config = self.config.clone().unwrap_or(Value::Null);
-        panel = panel.child(
-            div()
-                .flex()
-                .gap(px(crate::design::space::TIGHT))
-                .child(
-                    ui::button("extensions-refresh")
-                        .label("Refresh")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|pane, _, _, cx| pane.load(cx))),
-                )
-                .child(
-                    ui::button("extensions-tab-servers")
-                        .label("MCP servers")
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.tab = "servers";
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    ui::button("extensions-tab-skills")
-                        .label("Skills")
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.tab = "skills";
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    ui::button("extensions-tab-plugins")
-                        .label("Plugins")
-                        .on_click(cx.listener(|pane, _, _, cx| {
-                            pane.tab = "plugins";
-                            cx.notify();
-                        })),
-                ),
-        );
+        let mut tabs = ui::segments("Extension type", palette);
+        for (tab, label) in [("servers", "MCP servers"), ("skills", "Skills"), ("plugins", "Plugins")] {
+            tabs = tabs.child(ui::segment(SharedString::from(format!("extensions-tab-{tab}")), label, self.tab == tab, palette)
+                .on_click(cx.listener(move |pane, _, _, cx| pane.select_tab(tab, cx))));
+        }
+        panel = panel.child(div().flex().flex_wrap().items_center().justify_between().gap(px(8.))
+            .child(tabs)
+            .child(ui::button("extensions-refresh").label("Refresh").disabled(self.busy)
+                .on_click(cx.listener(|pane, _, _, cx| pane.load(cx)))));
         if self.tab == "servers" {
             panel = panel.child(super::note("Enabled servers are available only to assigned agents. Leaving assignment blank means no agent can use it.", palette))
                 .child(div().flex().flex_wrap().gap(px(7.))
