@@ -4896,22 +4896,34 @@ impl ChatPane {
                                     let owner = pane.clone();
                                     let id = message_id.clone();
                                     let selector = format!("system-prompt-toggle-{id}");
-                                    metadata = metadata.mb_0().child(
+                                    let action = if prompt_expanded {
+                                        "Collapse system prompt"
+                                    } else {
+                                        "Expand system prompt"
+                                    };
+                                    let started = div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .font_family(chat_family.clone())
+                                        .font_weight(chat_weight)
+                                        .text_size(px(chat_size))
+                                        .line_height(px(chat_size * 1.35))
+                                        .child(message_presentation::session_start_label(&task_snapshot, message));
+                                    #[cfg(test)]
+                                    let started = {
+                                        let id = id.clone();
+                                        started.debug_selector(move || format!("session-start-{id}"))
+                                    };
+                                    metadata = metadata.mb_0().child(started).child(
                                         Button::new(SharedString::from(selector.clone()))
                                             .debug_selector(move || selector.clone())
-                                            .text()
-                                            .compact()
-                                            .icon(if prompt_expanded {
-                                                IconName::ChevronDown
-                                            } else {
-                                                IconName::ChevronRight
-                                            })
-                                            .label("System prompt")
-                                            .accessibility_label(if prompt_expanded {
-                                                "Collapse system prompt"
-                                            } else {
-                                                "Expand system prompt"
-                                            })
+                                            .ghost()
+                                            .with_size(px(24.))
+                                            .flex_shrink_0()
+                                            .icon(IconName::Info)
+                                            .accessibility_label(action)
+                                            .tooltip(action)
                                             .on_click(move |_, _, cx| {
                                                 let _ = owner.update(cx, |pane, cx| {
                                                     pane.toggle_system_prompt(&id, cx);
@@ -5036,7 +5048,7 @@ impl ChatPane {
                                         metadata = metadata.child(actions);
                                     }
                                 }
-                                if !joins_previous && crate::timestamps::local_datetime(timestamp).is_some() {
+                                if !prompt && !joins_previous && crate::timestamps::local_datetime(timestamp).is_some() {
                                     let timestamp_label = div()
                                             .ml_auto()
                                             .flex_shrink_0()
@@ -5093,7 +5105,7 @@ impl ChatPane {
                                         }
                                     });
                                 }
-                                let body_scale = if auxiliary { 0.86 } else { 1. };
+                                let body_scale = if auxiliary && !prompt { 0.86 } else { 1. };
                                 let mut body = div()
                                     .id(SharedString::from(format!("message-body-{message_id}")))
                                     .w_full()
@@ -5108,12 +5120,12 @@ impl ChatPane {
                                     } else {
                                         palette.ink
                                     }))
-                                    .font_family(if system {
+                                    .font_family(if system && !prompt {
                                         interface_family.clone()
                                     } else {
                                         chat_family.clone()
                                     })
-                                    .font_weight(if auxiliary {
+                                    .font_weight(if auxiliary && !prompt {
                                         FontWeight::NORMAL
                                     } else {
                                         chat_weight
@@ -5181,7 +5193,9 @@ impl ChatPane {
                                     bubble = bubble.rounded_tl(tl).rounded_tr(tr).rounded_bl(bl).rounded_br(br);
                                 }
                                 if auxiliary && !peer_comm {
-                                    body = body.p(px(space::INSET));
+                                    body = body
+                                        .px(px(space::INSET))
+                                        .py(px(if prompt_collapsed { 6. } else { space::INSET }));
                                     bubble = bubble
                                         .border(gpui_kit::px(scale))
                                         .border_color(design::surface_color(neutral.border));

@@ -531,14 +531,25 @@ fn new_chat_system_prompt_starts_collapsed_and_toggles(cx: &mut TestAppContext) 
     snapshot["messages"][0]["role"] = json!("system");
     snapshot["messages"][0]["text"] = json!(prompt);
     let (pane, visual) = mount_retention_pane(cx, Rc::new(snapshot.clone()));
-    visual.simulate_resize(size(px(420.), px(720.)));
-    draw(visual);
     let toggle = "system-prompt-toggle-quiet-message";
     let card = "system-message-quiet-message";
-    let compact = visual.debug_bounds(card).expect("system prompt card");
-    assert!(compact.size.height < px(64.), "{compact:?}");
-    assert!(compact.bottom() <= visual.debug_bounds("composer-activation-viewport").unwrap().top());
+    visual.simulate_resize(size(px(700.), px(720.)));
+    draw(visual);
+    let wide = visual.debug_bounds("session-start-quiet-message").unwrap();
+    let line = design::ui_scaled_px(design::CHAT_FONT_SIZE * 1.35);
+    assert!((wide.size.height - line).abs() <= px(1.), "{wide:?}");
+    visual.simulate_resize(size(px(420.), px(720.)));
+    draw(visual);
+    let header = visual.debug_bounds("message-identity-quiet-message").unwrap();
+    let label = visual.debug_bounds("session-start-quiet-message").unwrap();
     let button = visual.debug_bounds(toggle).expect("expand system prompt");
+    assert_eq!(label.left(), header.left());
+    assert!(label.right() < button.left());
+    assert_eq!(button.right(), header.right());
+    assert!(visual.debug_bounds("message-time-quiet-message").is_none());
+    let compact = visual.debug_bounds(card).expect("system prompt card");
+    assert!(compact.size.height < px(64.), "{compact:?} {label:?} {button:?}");
+    assert!(compact.bottom() <= visual.debug_bounds("composer-activation-viewport").unwrap().top());
     visual.simulate_click(button.center(), Default::default());
     draw(visual);
     assert!(visual.debug_bounds(card).unwrap().size.height > px(720.));
@@ -563,6 +574,19 @@ fn new_chat_system_prompt_starts_collapsed_and_toggles(cx: &mut TestAppContext) 
         assert_eq!(transcript.messages[0]["text"], prompt);
     });
     assert!(visual.debug_bounds("message-body-first-input").is_some());
+
+    // A larger chat font must wrap the start line without displacing the icon.
+    snapshot["settings"]["chatFontSize"] = json!(22);
+    pane.update(visual, |pane, cx| pane.sync(Rc::new(snapshot), None, cx));
+    visual.simulate_resize(size(px(320.), px(720.)));
+    draw(visual);
+    let wrapped = visual.debug_bounds("session-start-quiet-message").unwrap();
+    let info = visual.debug_bounds(toggle).unwrap();
+    let header = visual.debug_bounds("message-identity-quiet-message").unwrap();
+    assert!(wrapped.size.height >= px(65.), "{wrapped:?}");
+    assert!(wrapped.right() < info.left());
+    assert_eq!(info.right(), header.right());
+    assert!(info.right() <= px(320.));
 }
 
 #[cfg(feature = "performance-profiling")]

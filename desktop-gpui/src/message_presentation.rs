@@ -35,6 +35,14 @@ pub(super) fn is_system_prompt(message: &Value) -> bool {
         })
 }
 
+pub(super) fn session_start_label(task: &Value, message: &Value) -> String {
+    [task, message]
+        .into_iter()
+        .find_map(|row| row["createdAt"].as_i64().and_then(crate::timestamps::local_datetime))
+        .map(|start| start.format("Session started at: %-I:%M %P on: %d/%m/%Y.").to_string())
+        .unwrap_or_else(|| "Session start time unavailable".into())
+}
+
 pub(super) fn peer_label(_message: &Value, name: Option<&str>) -> String {
     let name = name
         .filter(|s| !s.trim().is_empty())
@@ -68,6 +76,20 @@ pub(super) fn neutral_colours(palette: Palette) -> NeutralColours {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[::core::prelude::v1::test]
+    fn system_prompt_shows_local_session_start_with_message_fallback() {
+        use chrono::{Local, TimeZone};
+        let at = Local.with_ymd_and_hms(2026, 12, 18, 15, 7, 0).single().unwrap();
+        let created = json!({"createdAt": at.timestamp_millis()});
+        let expected = "Session started at: 3:07 pm on: 18/12/2026.";
+        assert_eq!(session_start_label(&created, &json!({"createdAt": 1})), expected);
+        assert_eq!(session_start_label(&Value::Null, &created), expected);
+        assert_eq!(
+            session_start_label(&json!({"createdAt": i64::MAX}), &Value::Null),
+            "Session start time unavailable"
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn only_generated_system_prompts_are_collapsible() {
