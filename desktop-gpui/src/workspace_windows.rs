@@ -1050,6 +1050,8 @@ impl Desktop {
                 monitter_gpui_desktop::workspace_order::remove(set, removal);
             }
             set.active_id = id.to_owned();
+            // The selected workspace is shared even if neither dock changed.
+            self.workspaces_dirty = true;
         }
         if let Some(removal) = removal {
             self.workspace_view_cache.remove(&removal);
@@ -2181,6 +2183,16 @@ impl Desktop {
         if let Err(error) = self.workspace_window_assignments.reconcile(&ids) {
             self.preferences_error = Some(error);
             self.workspace_window_assignments = WorkspaceWindowState::new(&ids).unwrap_or_default();
+        }
+        // The terminal may have changed order and selection while GPUI was
+        // closed. Keep detached hosts' assignments device-local.
+        if self.workspace_window_assignments.windows().len() == 1 {
+            let primary = self.workspace_window_assignments.primary_window_id().clone();
+            if let Err(error) = workspace_sync::arrange(
+                &mut self.workspace_window_assignments, &primary, set,
+            ) {
+                self.preferences_error = Some(error);
+            }
         }
         let active = self
             .workspace_window_assignments

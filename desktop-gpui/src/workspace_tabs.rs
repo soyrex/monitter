@@ -598,6 +598,10 @@ impl Desktop {
             set.items.iter().find(|item| Some(&item.id) == active.as_ref()))
             .and_then(|item| item.layout.as_ref())
             .and_then(crate::workspace_visibility::remembered_focus);
+        let local_focus = self.workspace_sync_focus.take();
+        let remembered = local_focus.as_deref()
+            .filter(|id| Self::saved_visible_pane_ids(layout).contains(*id))
+            .or(remembered);
         for id in crate::workspace_visibility::focus_candidates(layout, remembered) {
             if self.window.dock.update(cx, |dock, cx| dock.focus(&id, window, cx)) { break; }
         }

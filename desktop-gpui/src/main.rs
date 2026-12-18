@@ -141,6 +141,7 @@ mod terminal_theme;
 mod timestamps;
 mod workspace_visibility;
 mod workspace_tabs;
+mod workspace_sync;
 mod saved_layout_preview;
 mod workspace_favicon;
 mod report_theme;
@@ -499,6 +500,9 @@ struct Desktop {
     preferences_error: Option<String>,
     preferences_save_timer: Option<Task<()>>,
     interface_settings_refresh: Option<Task<()>>,
+    workspace_sync: Option<Task<()>>,
+    workspace_sync_focus: Option<String>,
+    workspace_conflict_discard: bool,
     interface_device_settings_task: Option<Task<()>>,
     close_pending: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -825,6 +829,9 @@ impl Desktop {
             preferences_dirty: false,
             preferences_busy: false,
             interface_settings_refresh: None,
+            workspace_sync: None,
+            workspace_sync_focus: None,
+            workspace_conflict_discard: false,
             interface_device_settings_task: None,
             preferences_error: None,
             preferences_save_timer: None,
@@ -925,6 +932,7 @@ impl Desktop {
                         }
                         view.start_tab_name_refresh(cx);
                         view.start_interface_settings_refresh(cx);
+                        view.start_workspace_sync(cx);
                         view.start_interface_device_settings(cx);
                         view.load_preferences(cx);
                         view.refresh(cx);
@@ -1011,6 +1019,7 @@ impl Desktop {
                     self.service = Some(service);
                     self.start_tab_name_refresh(cx);
                     self.start_interface_settings_refresh(cx);
+                    self.start_workspace_sync(cx);
                     self.start_interface_device_settings(cx);
                     self.preferences_generation = self.preferences_generation.wrapping_add(1);
                     self.preferences_save_timer = None;
@@ -3729,6 +3738,42 @@ impl Desktop {
         self.preferences_busy = false;
         match result {
             Ok((mut preferences, workspace_revision, stored_workspaces, auto_size_panes)) => {
+                // A reload cannot acknowledge a remote revision while keeping
+                // unsaved local workspace edits: that would authorize an
+                // otherwise stale save to overwrite the remote state.
+                if self.preferences.is_some() && self.workspaces_dirty
+                    && self.workspace_store_revision != workspace_revision
+                    && !self.workspace_conflict_discard {
+                    self.preferences_error = Some("Workspaces changed elsewhere while local edits were pending. Local edits are preserved; resolve the conflict before saving.".into());
+                    self.preferences_blocked = true;
+                    cx.notify();
+                    return;
+                }
+                if self.workspace_conflict_discard {
+                    self.workspace_conflict_discard = false;
+                    if self.preferences_generation != generation {
+                        self.preferences_error = Some("Workspaces changed again while reloading. Local edits are preserved; retry the reload.".into());
+                        self.preferences_blocked = true;
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(set) = &stored_workspaces {
+                        if self.workspace_window_handles().len() == 1 {
+                            let mut assignments = self.workspace_window_assignments.clone();
+                            if let Err(error) = workspace_sync::arrange(&mut assignments, &self.current_workspace_window, set) {
+                                self.preferences_error = Some(error);
+                                self.preferences_blocked = true;
+                                cx.notify();
+                                return;
+                            }
+                            self.workspace_window_assignments = assignments;
+                            self.window.active_workspace_id = Some(set.active_id.clone());
+                            self.workspace_view_cache.clear();
+                            self.workspace_interface_preload_prepared.clear();
+                        }
+                    }
+                    self.workspaces_dirty = false;
+                }
                 if self.workspaces_dirty {
                     if let Some(current) = &self.preferences { preferences.data.appearance.tile_theme = current.data.appearance.tile_theme; }
                 }
@@ -3793,6 +3838,7 @@ impl Desktop {
                 self.preferences_error = None;
             }
             Err(error) => {
+                self.workspace_conflict_discard = false;
                 eprintln!("[native-preferences] operation=load generation={generation} result=error");
                 self.preferences_error = Some(error);
                 self.preferences_blocked = true;
@@ -6555,9 +6601,12 @@ impl Render for Desktop {
                     .bg(crate::design::surface_color(palette.paper)).border_1().border_color(rgb(palette.line))
                     .child(div().text_color(rgb(palette.err())).child(format!("Workspace layout: {error}")))
                     .child(div().flex().flex_wrap().gap_2()
-                        .child(Button::new("reload-native-layout").compact().label("Reload saved workspace")
+                        .child(Button::new("reload-native-layout").compact().label(if error.starts_with("Workspaces changed") { "Discard local edits and reload" } else { "Reload saved workspace" })
                             .disabled(self.preferences_busy)
-                            .on_click(cx.workspace_listener(|view, _, _, cx| view.load_preferences(cx))))
+                            .on_click(cx.workspace_listener(|view, _, _, cx| {
+                                view.workspace_conflict_discard = view.preferences_error.as_deref().is_some_and(|error| error.starts_with("Workspaces changed"));
+                                view.load_preferences(cx);
+                            })))
                         .child(Button::new("save-current-native-layout").compact().label("Retry save")
                             .disabled(self.preferences_busy)
                             .on_click(cx.workspace_listener(|view, _, _, cx| {
