@@ -20,6 +20,8 @@ struct NativeUiChangesArgs {
 struct Hello {
     version: u32,
     profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer: Option<desktop_peer::Peer>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -425,7 +427,7 @@ mod unix {
     }
     impl DesktopServer {
         pub fn start() -> Result<Self, String> {
-            let profile = secure_profile(&super::super::profile_dir()?, true)?;
+            let profile = secure_profile(&super::super::local_profile_dir()?, true)?;
             let lease = Lease::acquire(&profile)?;
             // Acquire the server lease before any service/database startup.
             let backend = BackendService::open()?;
@@ -542,6 +544,40 @@ mod unix {
         }
     }
 
+    // Terminate the local handshake before opening one SSH-forwarded Unix
+    // connection. Send a *plain* hello downstream, so links never recurse.
+    // The owner supplies the instance fence, subscription and replay tickets.
+    fn relay(mut client: UnixStream, peer: desktop_peer::Peer, stopping: &AtomicBool) -> Result<(), String> {
+        peer.validate()?;
+        let dir = peer.socket.parent().ok_or("Missing desktop link directory.")?;
+        owner_metadata(dir, true)?;
+        if dir.canonicalize().map_err(|e| e.to_string())? != dir {
+            return Err("Linked socket directory must be canonical.".into());
+        }
+        let (mut owner, welcome) = connect_socket_typed(&peer.profile, &peer.socket)
+            .map_err(|error| error.message)?;
+        write_frame(&mut client, &welcome)?;
+        let request: Request = read_frame(&mut client)?;
+        let subscription = request.method == "subscribe_changes";
+        owner.set_read_timeout(Some(Duration::from_secs(if subscription { 5 } else { 360 })))
+            .map_err(|e| e.to_string())?;
+        write_frame(&mut owner, &request)?;
+        if subscription {
+            // Heartbeats bound shutdown latency even when no data changes.
+            let response: Response = read_frame(&mut owner)?;
+            write_frame(&mut client, &response)?;
+            while response.error.is_none() && !stopping.load(Ordering::Acquire) {
+                let event: Event = read_frame(&mut owner)?;
+                write_frame(&mut client, &event)?;
+            }
+        } else {
+            // One response. Preserve the owner's framing and avoid buffering
+            // a second copy of large transcript responses.
+            std::io::copy(&mut owner, &mut client).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     fn serve(mut stream: UnixStream, state: &Arc<ServerState>) -> Result<(), String> {
         // BSD/macOS accepts inherit listener O_NONBLOCK. Restore blocking I/O
         // before framed reads: a normal gap between hello and request must not
@@ -559,6 +595,12 @@ mod unix {
         let hello: Hello = read_frame(&mut stream)?;
         if hello.version != VERSION || hello.profile != state.profile.to_string_lossy() {
             return Err("Incompatible private IPC handshake.".into());
+        }
+        if let Some(peer) = hello.peer {
+            if state.stopping.load(Ordering::Acquire) {
+                return Err("Local server is shutting down.".into());
+            }
+            return relay(stream, peer, &state.stopping);
         }
         write_frame(
             &mut stream,
@@ -690,7 +732,7 @@ mod unix {
     }
     fn read_only_request(method: &str, args: &Value) -> bool {
         match method {
-            "read_voice_receipt" | "read_browser_open_requests" | "read_ui_changes" | "read_native_ui_changes" | "read_native_ui_changes_v2" | "confirm_native_command" | "read_idle_runtime_status" | "read_task_messages" | "read_channel_messages" | "read_attachment_file" | "load_native_preferences" | "read_lan_status" | "get_agent_extension_assignments" | "subscribe_changes" => true,
+            "workspace_revision" | "workspace_load" | "workspace_layouts" | "read_voice_receipt" | "read_browser_open_requests" | "read_ui_changes" | "read_native_ui_changes" | "read_native_ui_changes_v2" | "confirm_native_command" | "read_idle_runtime_status" | "read_task_messages" | "read_channel_messages" | "read_attachment_file" | "load_native_preferences" | "read_lan_status" | "get_agent_extension_assignments" | "subscribe_changes" => true,
             "invoke" | "pairing_host_invoke" => matches!(args["command"].as_str(), Some("get_task_captured_events" | "read_admin_activity" | "get_snapshot" | "get_ui_snapshot" | "get_ui_delta" | "get_process_metrics" | "get_task_messages" | "get_channel_messages" | "get_task_events" | "get_task_event_detail" | "get_usage_overview" | "get_task_goal" | "get_task_slash_commands" | "get_subagent_transcript" | "get_task_git_status" | "get_task_git_diff" | "list_terminals" | "read_terminal" | "get_command_capabilities")),
             _ => false,
         }
@@ -699,6 +741,8 @@ mod unix {
     struct ClientState {
         profile: PathBuf,
         socket: PathBuf,
+        peer: Option<desktop_peer::Peer>,
+        preferences: Option<NativePreferenceStore>,
         instance: String,
         disconnected: AtomicBool,
     }
@@ -710,17 +754,28 @@ mod unix {
             Self(Arc::new(ClientState {
                 profile: PathBuf::new(),
                 socket: PathBuf::new(),
+                peer: None,
+                preferences: None,
                 instance: "synthetic-ui-fixture".into(),
                 disconnected: AtomicBool::new(true),
             }))
         }
         pub(crate) fn connect(profile: &Path) -> Result<Self, String> {
+            Self::connect_to(profile, desktop_peer::configured()?)
+        }
+        fn connect_to(profile: &Path, peer: Option<desktop_peer::Peer>) -> Result<Self, String> {
             let profile = secure_profile(profile, false)?;
             let socket = socket_path(&profile, false)?;
-            let (_, welcome) = retry_client(true, || connect_socket_typed(&profile, &socket), thread::sleep)?;
+            let (_, welcome) = retry_client(true, || connect_via(&profile, &socket, peer.clone()), thread::sleep)?;
+            let preferences = match &peer {
+                Some(link) => Some(NativePreferenceStore::new(secure_profile(&link.cache(&profile), true)?)),
+                None => None,
+            };
             Ok(Self(Arc::new(ClientState {
                 profile,
                 socket,
+                peer,
+                preferences,
                 instance: welcome.instance_id,
                 disconnected: AtomicBool::new(false),
             })))
@@ -735,7 +790,7 @@ mod unix {
             if self.0.disconnected.load(Ordering::Acquire) {
                 return Err(ClientFailure::permanent("The experimental GUI client is disconnected."));
             }
-            let (stream, welcome) = connect_socket_typed(&self.0.profile, &self.0.socket)?;
+            let (stream, welcome) = connect_via(&self.0.profile, &self.0.socket, self.0.peer.clone())?;
             if welcome.instance_id != self.0.instance {
                 return Err(ClientFailure::permanent("Experimental backend was restarted. Reconnect and refresh state before issuing commands."));
             }
@@ -747,6 +802,27 @@ mod unix {
             args: Value,
         ) -> Result<T, String> {
             let id = uuid::Uuid::new_v4().to_string();
+            if self.0.disconnected.load(Ordering::Acquire) {
+                return Err("The experimental GUI client is disconnected.".into());
+            }
+            if let Some(local) = &self.0.preferences {
+                // A second device should not consume the owner's pending UI
+                // requests or replace their drafts, appearance or browser tabs.
+                match method {
+                    // The picker returns a path on this device. Read it here
+                    // before sending the selected bytes to the task owner.
+                    "read_attachment_file" => return Self::connect_to(&self.0.profile, None)?.call(method, args),
+                    "load_native_preferences" => return serde_json::from_value(encode(local.load()?)?).map_err(|e| e.to_string()),
+                    "save_native_preferences_receipt" => {
+                        let saved = local.save(&arg::<String>(&args, "expectedRevision")?, arg(&args, "data")?)?;
+                        return serde_json::from_value(encode(NativePreferenceReceipt { revision: saved.revision })?).map_err(|e| e.to_string());
+                    }
+                    "device_preferences_pending" | "read_browser_open_requests" =>
+                        return serde_json::from_value(serde_json::json!([])).map_err(|e| e.to_string()),
+                    "publish_report_theme" => return serde_json::from_value(Value::Null).map_err(|e| e.to_string()),
+                    _ => {}
+                }
+            }
             let read_only = read_only_request(method, &args);
             if !read_only {
                 // Reserving cannot execute the target. Older v1 servers reject
@@ -883,6 +959,9 @@ mod unix {
         connect_socket_typed(profile, socket).map_err(|e| e.message)
     }
     fn connect_socket_typed(profile: &Path, socket: &Path) -> Result<(UnixStream, Welcome), ClientFailure> {
+        connect_via(profile, socket, None)
+    }
+    fn connect_via(profile: &Path, socket: &Path, peer: Option<desktop_peer::Peer>) -> Result<(UnixStream, Welcome), ClientFailure> {
         let metadata = owner_metadata(socket, false).map_err(ClientFailure::permanent)?;
         if !metadata.file_type().is_socket() {
             return Err(ClientFailure::permanent("Private IPC endpoint is not a socket."));
@@ -900,6 +979,7 @@ mod unix {
             &Hello {
                 version: VERSION,
                 profile: profile.to_string_lossy().into_owned(),
+                peer,
             },
             false,
         )?;
@@ -1263,6 +1343,210 @@ mod unix {
             std::fs::remove_dir_all(root).unwrap();
         }
 
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires local OpenSSH tools and Python 3"]
+        fn shared_desktop_opens_over_ssh() {
+            if let Ok(expected) = std::env::var("MONITTER_TEST_OWNER_INSTANCE") {
+                assert_eq!(shared_desktop_host(), Some("peer"));
+                let service = DesktopService::connect().unwrap();
+                assert_eq!(service.server_instance_id(), expected);
+                let mut agent = service.read_ui_changes(None).unwrap().snapshot.unwrap().agents[0].clone();
+                agent.name = "Linked over SSH".into();
+                service.enable_workspace_commands();
+                service.invoke("save_agent", json!({"agent": agent})).unwrap();
+                let (rev, current, _, _) = workspace_store::load().unwrap();
+                assert!(current.is_none());
+                let id = uuid::Uuid::new_v4().to_string();
+                let set = NativeWorkspaceSet {
+                    active_id: id.clone(),
+                    items: vec![NativeWorkspace {
+                        id, name: "Shared".into(), icon: "folder".into(),
+                        color: "#123456".into(), url: None, layout: None,
+                    }],
+                };
+                workspace_store::save(rev, &set, NativeTileTheme::Tern, true).unwrap();
+                assert_eq!(workspace_store::revision().unwrap(), 1);
+                assert_eq!(workspace_store::load().unwrap().1, Some(set));
+                return;
+            }
+            let (local_root, local) = fixture();
+            let (owner_root, owner) = fixture();
+            let status = std::process::Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/test-monitter-share.py"))
+                .arg(&owner.state.profile)
+                .arg(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "experimental_desktop::ipc::unix::tests::shared_desktop_opens_over_ssh"])
+                .env("MONITTER_GPUI_PROFILE_DIR", &local.state.profile)
+                .env("MONITTER_TEST_OWNER_INSTANCE", owner.instance_id())
+                .status().unwrap();
+            let direct = Client::connect(&owner.state.profile).unwrap();
+            let state: UiDeltaResponse = direct.call("read_ui_changes", json!({"revision": null})).unwrap();
+            let name = state.snapshot.unwrap().agents[0].name.clone();
+            let rev = direct.call::<i64>("workspace_revision", Value::Null).unwrap();
+            let local_layout = local.state.profile.join("named-workspaces.sqlite3").exists();
+            retire(local_root, local);
+            retire(owner_root, owner);
+            assert!(status.success());
+            assert_eq!(name, "Linked over SSH");
+            assert_eq!(rev, 1);
+            assert!(!local_layout);
+        }
+
+        // A hard link exercises the same Unix socket transport as an SSH
+        // forward, with two real services and no dependence on user SSH keys.
+        #[test]
+        fn shared_desktop_routes_agents_feed_layouts_and_mutations_only_to_owner() {
+            let (local_root, local) = fixture();
+            let (owner_root, owner) = fixture();
+            let socket = local.state.profile.join("owner.sock");
+            std::fs::hard_link(&owner.socket, &socket).unwrap();
+            let link = desktop_peer::Peer {
+                socket: socket.clone(),
+                profile: owner.state.profile.clone(),
+                host: "omar".into(),
+            };
+            let direct = Client::connect(&owner.state.profile).unwrap();
+            let home = Client::connect(&local.state.profile).unwrap();
+            let remote = Client::connect_to(&local.state.profile, Some(link.clone())).unwrap();
+            assert_eq!(remote.instance_id(), direct.instance_id());
+            assert_ne!(remote.instance_id(), home.instance_id());
+            let snapshot = |client: &Client| {
+                client
+                    .call::<UiDeltaResponse>("read_ui_changes", json!({"revision":null}))
+                    .unwrap()
+                    .snapshot
+                    .unwrap()
+            };
+            let mut agent = snapshot(&direct).agents[0].clone();
+            assert_eq!(snapshot(&remote).agents[0].id, agent.id);
+            let mut feed = remote.subscription_socket().unwrap();
+            assert!(remote.next_subscription_event(&mut feed).unwrap().changed);
+            agent.name = "Shared agent".into();
+            direct
+                .call::<Value>(
+                    "invoke",
+                    json!({"command":"save_agent","args":{"agent":agent}}),
+                )
+                .unwrap();
+            assert!(remote.next_subscription_event(&mut feed).unwrap().changed);
+            assert_eq!(snapshot(&remote).agents[0].name, agent.name);
+            agent.description = "Edited on Razer".into();
+            remote
+                .call::<Value>(
+                    "invoke",
+                    json!({"command":"save_agent","args":{"agent":agent}}),
+                )
+                .unwrap();
+            assert_eq!(snapshot(&direct).agents[0].description, agent.description);
+            let task = remote.call::<Value>("invoke", json!({"command":"create_task","args":{"input":{"agentId":agent.id,"title":"Shared chat"}}})).unwrap();
+            let id = task["id"].as_str().unwrap();
+            assert!(snapshot(&direct).tasks.iter().any(|t| t.id == id));
+            assert!(!snapshot(&home).tasks.iter().any(|t| t.id == id));
+            let workspace_id = uuid::Uuid::new_v4().to_string();
+            let layout = json!({"version":1,"center":{"panel_name":"MonitterNativePane","children":[],"info":{"panel":{"id":id}}}});
+            let set = json!({"activeId":workspace_id,"items":[{"id":workspace_id,"name":"Dev","icon":"code","color":"#41C968","layout":layout}]});
+            let save = json!({"revision":0, "set":set, "theme":NativeTileTheme::Tern, "autoSizePanes":true});
+            assert_eq!(
+                direct.call::<i64>("workspace_save", save.clone()).unwrap(),
+                1
+            );
+            let loaded = remote.call::<Value>("workspace_load", Value::Null).unwrap();
+            assert_eq!(loaded[0], 1);
+            assert_eq!(loaded[1]["items"][0]["layout"], layout);
+            assert!(remote
+                .call::<i64>("workspace_save", save.clone())
+                .unwrap_err()
+                .contains("changed"));
+            let mut rename = save;
+            rename["revision"] = json!(1);
+            rename["set"]["items"][0]["name"] = json!("Renamed");
+            assert_eq!(remote.call::<i64>("workspace_save", rename).unwrap(), 2);
+            assert_eq!(
+                direct
+                    .call::<i64>("workspace_revision", Value::Null)
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                home.call::<i64>("workspace_revision", Value::Null).unwrap(),
+                0
+            );
+            let saved = remote
+                .call::<Value>(
+                    "workspace_capture",
+                    json!({"workspaceId":workspace_id,"label":"First","layout":layout}),
+                )
+                .unwrap();
+            let layouts = direct
+                .call::<Value>("workspace_layouts", json!({"workspaceId":workspace_id}))
+                .unwrap();
+            assert_eq!(layouts["layouts"][0]["id"], saved["id"]);
+            let mut prefs: NativePreferences =
+                remote.call("load_native_preferences", Value::Null).unwrap();
+            prefs.data.drafts.insert(id.into(), "private".into());
+            remote
+                .call::<NativePreferenceReceipt>(
+                    "save_native_preferences_receipt",
+                    json!({"expectedRevision":prefs.revision,"data":prefs.data}),
+                )
+                .unwrap();
+            assert_eq!(
+                remote
+                    .call::<NativePreferences>("load_native_preferences", Value::Null)
+                    .unwrap()
+                    .data
+                    .drafts[id],
+                "private"
+            );
+            for other in [&direct, &home] {
+                assert!(other
+                    .call::<NativePreferences>("load_native_preferences", Value::Null)
+                    .unwrap()
+                    .data
+                    .drafts
+                    .is_empty());
+            }
+            drop(feed);
+            std::fs::remove_file(&socket).unwrap();
+            assert!(remote
+                .call::<Value>(
+                    "invoke",
+                    json!({"command":"save_agent","args":{"agent":agent}})
+                )
+                .is_err());
+            assert!(snapshot(&home).agents.iter().all(|a| a.id != agent.id));
+            std::fs::hard_link(&owner.socket, &socket).unwrap();
+            assert_eq!(snapshot(&remote).agents[0].description, agent.description);
+            drop(remote);
+            retire(local_root, local);
+            retire(owner_root, owner);
+        }
+
+        #[test]
+        fn shared_desktop_rejects_bad_endpoints_and_public_forward_directories() {
+            let (root, server) = fixture();
+            let dir = root.join("public");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut peer = desktop_peer::Peer {
+                socket: dir.join("owner.sock"),
+                profile: server.state.profile.clone(),
+                host: "omar".into(),
+            };
+            std::fs::hard_link(&server.socket, &peer.socket).unwrap();
+            let (left, _right) = UnixStream::pair().unwrap();
+            assert!(relay(left, peer.clone(), &server.state.stopping)
+                .unwrap_err()
+                .contains("permissions"));
+            peer.socket = "relative/owner.sock".into();
+            assert!(peer.validate().is_err());
+            peer.socket = dir.join("owner.sock");
+            peer.profile = "/wrong".into();
+            assert!(peer.validate().is_err());
+            retire(root, server);
+        }
+
         #[test]
         fn ipc_retry_change_feed_reopens_after_drop_and_wakes_for_catchup() {
             let (root, server) = fixture();
@@ -1453,10 +1737,12 @@ mod unix {
             let (root, server) = fixture();
             for hello in [
                 Hello {
+                    peer: None,
                     version: VERSION + 1,
                     profile: server.state.profile.to_string_lossy().into_owned(),
                 },
                 Hello {
+                    peer: None,
                     version: VERSION,
                     profile: "com.monitter.desktop".into(),
                 },
@@ -1549,6 +1835,10 @@ pub(super) fn dispatch(backend: &BackendService, method: &str, args: Value) -> R
         "device_preferences_pending" => encode(backend.device_preferences_pending()?),
         "device_preferences_claim" => encode(backend.device_preferences_claim(&arg::<String>(&args, "id")?)?),
         "device_preferences_complete" => { backend.device_preferences_complete(&arg::<String>(&args, "id")?, arg(&args, "value")?, arg(&args, "error")?)?; Ok(Value::Null) },
+        method if method.starts_with("workspace_") => {
+            backend.ensure_running()?;
+            workspace_store::dispatch(&backend.0.service.native_preferences.dir, method, args)
+        }
         "load_native_preferences" => encode(backend.load_native_preferences()?),
         "import_project_history" => encode(backend.import_project_history(arg(&args, "input")?)?),
         "validate_project_history" => { backend.validate_project_history(arg(&args, "input")?)?; Ok(Value::Null) },

@@ -1,26 +1,9 @@
 //! Observe the shared workspace CAS row without blocking the UI thread.
 use crate::*;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use monitter_gpui_desktop::workspace_store::revision;
 
 fn is_new_revision(known: i64, observed: i64) -> bool {
     observed > known
-}
-
-fn revision() -> Result<i64, String> {
-    let path = monitter_lib::experimental_desktop::profile_dir()?.join("named-workspaces.sqlite3");
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|error| error.to_string())?;
-    db.busy_timeout(std::time::Duration::from_millis(250))
-        .map_err(|error| error.to_string())?;
-    db.query_row("SELECT revision FROM workspaces WHERE id=1", [], |row| {
-        row.get(0)
-    })
-    .optional()
-    .map(|revision| revision.unwrap_or(0))
-    .map_err(|error| error.to_string())
 }
 
 pub(super) fn arrange(

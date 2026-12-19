@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Open a linked Monitter desktop over a private OpenSSH Unix socket forward."""
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# Run a fixed read-only lookup in the SSH login account. No user-supplied
+# arguments are evaluated by a remote shell. Match the private Rust IPC path.
+DISCOVER = r"""
+import hashlib, json, os, stat, sys
+from pathlib import Path
+app = "com.monitter.gpui.experimental"
+base = Path.home() / "Library/Application Support" if sys.platform == "darwin" else Path(os.environ.get("XDG_DATA_HOME", ""))
+if not base.is_absolute():
+    base = Path.home() / ".local/share"
+profile = Path(os.environ.get("MONITTER_GPUI_PROFILE_DIR", base / app)).resolve(strict=True)
+key = hashlib.sha256(os.fsencode(profile)).hexdigest()[:16]
+directory = Path("/tmp").resolve() / f"monitter-gpui-{os.geteuid()}-{key}"
+sock = directory / "backend.sock"
+for path, kind in [(profile, stat.S_ISDIR), (directory, stat.S_ISDIR), (sock, stat.S_ISSOCK)]:
+    info = path.lstat()
+    if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise SystemExit("Unsafe Monitter owner profile or socket.")
+print(json.dumps([str(profile), str(sock)]))
+"""
+SSH = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+       "-oConnectTimeout=8", "-oServerAliveInterval=10", "-oServerAliveCountMax=2",
+       "-oControlPath=none", "-oForwardAgent=no", "-oForwardX11=no"]
+
+
+def discover(host):
+    result = subprocess.run([*SSH, "--", host, "python3 -I -"], input=DISCOVER,
+                            text=True, stdout=subprocess.PIPE, timeout=20, check=True)
+    profile, sock = json.loads(result.stdout)
+    if (not Path(profile).is_absolute() or Path(profile).name != "com.monitter.gpui.experimental"
+            or not re.fullmatch(r"/(?:private/)?tmp/monitter-gpui-[0-9]+-[0-9a-f]{16}/backend\.sock", sock)):
+        raise ValueError("Invalid owner profile or socket.")
+    return profile, sock
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+@contextlib.contextmanager
+def tunnel(host, sock, remote):
+    sock.unlink(missing_ok=True)
+    process = subprocess.Popen([*SSH, "-N", "-oExitOnForwardFailure=yes",
+                                "-oStreamLocalBindMask=0177", "-L", f"{sock}:{remote}",
+                                "--", host], stdin=subprocess.DEVNULL)
+    try:
+        until = time.monotonic() + 12
+        while not sock.is_socket():
+            if process.poll() is not None or time.monotonic() >= until:
+                raise ConnectionError("Could not establish the Monitter SSH forward.")
+            time.sleep(0.05)
+        yield process
+    finally:
+        stop(process)
+
+
+def run(host, desktop):
+    profile, remote = discover(host)
+    with tempfile.TemporaryDirectory(prefix="monitter-peer-", dir="/tmp") as directory:
+        sock = Path(directory).resolve() / "owner.sock"
+        config = json.dumps(dict(socket=str(sock), host=host, profile=profile))
+        client = None
+        delay = 1
+        try:
+            while client is None or client.poll() is None:
+                try:
+                    with tunnel(host, sock, remote) as ssh:
+                        if client is None:
+                            print(f"Opening Monitter on {host}. Commands run on the owner.", file=sys.stderr)
+                            client = subprocess.Popen([desktop], env={**os.environ, "MONITTER_DESKTOP_PEER": config})
+                        started = time.monotonic()
+                        while client.poll() is None and ssh.poll() is None:
+                            time.sleep(0.5)
+                        if time.monotonic() - started > 30:
+                            delay = 1
+                except ConnectionError:
+                    if client is None:
+                        raise
+                if client.poll() is None:
+                    print(f"SSH to {host} disconnected. Reconnecting…", file=sys.stderr)
+                    try:
+                        client.wait(timeout=delay)
+                    except subprocess.TimeoutExpired:
+                        delay = min(delay * 2, 16)
+            return client.returncode
+        finally:
+            if client is not None:
+                stop(client)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", help="Trusted SSH host or user@host owning the workspace")
+    parser.add_argument("--desktop", default="monitter", help="Path to the matching GPUI client")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,254}", args.host):
+        parser.error("Use a simple SSH host alias or user@host.")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        return run(args.host, args.desktop)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        print(f"Cannot open shared Monitter desktop: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

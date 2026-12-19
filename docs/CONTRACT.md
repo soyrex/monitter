@@ -168,7 +168,26 @@ visible `Unknown workspace` fallback. Search, task identity, execution, Watch
 navigation and communication records remain unchanged. A nondefault value
 requires the updated experimental backend preference schema and adds no LAN or
 mobile command.
-Named GPUI workspace presentation is stored in private device-local
+An opt-in [linked desktop](agent-sync.md) passes a private `peer` object
+(`socket`, `profile`, `host`) in the local Unix IPC hello. The local backend
+checks a same-user private Unix socket, then sends a single ordinary hello
+through the SSH forward. The owner returns the instance ID and handles the
+change feed, agent edits, replay tickets, task commands and workspace writes.
+There is no peer chaining, local execution fallback or added LAN grant.
+The linked client keeps its startup cache and native preferences in a
+host/profile-specific local directory. Device preference requests and browser
+open requests stay with the owner device.
+
+Private owner IPC reads `workspace_revision`, `workspace_load` and
+`workspace_layouts` return the revision, the desktop workspace tuple
+(revision, optional set, optional theme, auto-size flag), and saved layouts
+with warnings respectively. `workspace_save` accepts `revision`, `set`, `theme`
+and `autoSizePanes` and returns the committed revision. `workspace_capture`,
+`workspace_rename` and `workspace_delete` use the same validated, workspace-scoped
+saved layout operations as the owner GUI. The client cannot specify a database
+path. Unlinked clients retain their original direct SQLite access.
+
+Named GPUI workspace presentation is stored in the owner’s private
 `named-workspaces.sqlite3`, using transactional revision guards and a 512 KiB
 payload limit. It stores the local `tileTheme` choice and a workspace set with `activeId` and 1–24 items with unique UUID IDs,
 nonblank names up to 80 characters without control characters, `#RRGGBB` colours,

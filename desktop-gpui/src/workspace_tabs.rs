@@ -1746,7 +1746,8 @@ impl Desktop {
         // Lowest-priority controls leave a narrow bar first. Each hidden action
         // stays reachable: splits through ⌘D/⌘⇧D, Auto Size Panes and the
         // activity overview through the command menu, usage through its route.
-        let show_graph = density >= BarDensity::Full;
+        let shared_host = monitter_lib::experimental_desktop::shared_desktop_host();
+        let show_graph = density >= BarDensity::Full && shared_host.is_none();
         let show_auto_size = density >= BarDensity::Full;
         let show_clock = density >= BarDensity::Reduced;
         let show_usage_rings = density >= BarDensity::Reduced;
@@ -1784,6 +1785,11 @@ impl Desktop {
             .when(show_clock, |controls| controls
                 .child(divider())
                 .children(self.window.workspace_clock.clone()))
+            .when_some(shared_host, |controls, host| controls
+                .child(divider())
+                .child(div().max_w(px(76.)).truncate().text_size(px(12.))
+                    .text_color(rgb(palette.accent))
+                    .child(format!("↗ {host}"))))
             .when(show_graph, |controls| controls
             .child(divider())
             .child(div().debug_selector(|| "workspace-resource-graph".into())

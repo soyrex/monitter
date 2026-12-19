@@ -1121,7 +1121,7 @@ impl BackendService {
     /// owner-local record method, never open another profile through Service.
     pub fn open() -> Result<Self, String> {
         {
-            let dir = profile_dir()?;
+            let dir = local_profile_dir()?;
             validate_profile(&dir)?;
             let service = Service::open(None, dir)?;
             if let Err(error) = service.initialize_collaboration() {
@@ -1651,13 +1651,36 @@ impl BackendService {
     }
 }
 
+#[path = "desktop_peer.rs"]
+mod desktop_peer;
+#[path = "workspace_order.rs"]
+pub mod workspace_order;
+#[path = "workspace_store.rs"]
+pub mod workspace_store;
 #[path = "experimental_desktop_ipc.rs"]
 mod ipc;
 pub use ipc::DesktopServer;
 
-/// Only the menu-bar server calls this before acquiring its private IPC lease.
-/// GUI callers may inspect the path but must never open its database themselves.
+pub fn shared_desktop_host() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| desktop_peer::configured().ok().flatten().map(|peer| peer.host)).as_deref()
+}
+
+pub fn sharing_desktop() -> bool {
+    std::env::var_os(desktop_peer::ENV).is_some()
+}
+
+/// A linked GUI has its own startup cache, drafts and device preferences.
+/// The local server's socket and database still use the original profile.
 pub fn profile_dir() -> Result<PathBuf, String> {
+    let local = local_profile_dir()?;
+    Ok(match desktop_peer::configured()? {
+        Some(peer) => peer.cache(&local),
+        None => local,
+    })
+}
+
+fn local_profile_dir() -> Result<PathBuf, String> {
     if let Some(value) = std::env::var_os("MONITTER_GPUI_PROFILE_DIR") {
         let path = PathBuf::from(value);
         if path.as_os_str().is_empty() || !path.is_absolute() {
@@ -1830,12 +1853,16 @@ impl DesktopService {
     pub fn connect() -> Result<Self, String> {
         // Client identity is fixed to the server instance. Reconnecting creates
         // a fresh capability cache; facade clones share this instance's result.
-        ipc::Client::connect(&profile_dir()?).map(|client| Self(DesktopClient::connected(client), Arc::new(std::sync::atomic::AtomicBool::new(false))))
+        ipc::Client::connect(&local_profile_dir()?).map(|client| Self(DesktopClient::connected(client), Arc::new(std::sync::atomic::AtomicBool::new(false))))
     }
     /// Only Absent permits the launcher to start a missing/stale backend.
     /// Permission, authentication, and live protocol failures remain visible.
     pub fn server_availability() -> Result<BackendAvailability, String> {
-        ipc::server_availability(&profile_dir()?)
+        let status = ipc::server_availability(&local_profile_dir()?)?;
+        if sharing_desktop() && status == BackendAvailability::Absent {
+            return Err("Start the local Monitter backend before opening a shared desktop.".into());
+        }
+        Ok(status)
     }
     pub fn server_instance_id(&self) -> &str {
         self.0.instance_id()
