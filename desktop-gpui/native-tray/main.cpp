@@ -96,16 +96,37 @@ public:
         if (!agentsInitialized || list != lastAgents) {
             agentsInitialized = true;
             lastAgents = list;
-            agents->clear();
+            // Qt's D-Bus menu IDs wrap after 65,536 allocations. Rebuilding
+            // this submenu can silently disconnect permanent restart actions.
+            // Keep at most kMaxAgents + 1 slots for the lifetime of the menu.
+            const auto slotsInUse = agents->actions();
             int count = 0;
+            auto showEntry = [&](const QString &label) {
+                QAction *entry = slotsInUse.value(count++);
+                if (!entry) {
+                    entry = agents->addAction(label);
+                    entry->setEnabled(false);
+                } else {
+                    if (entry->text() != label) entry->setText(label);
+                    entry->setVisible(true);
+                }
+            };
             for (const QJsonValue &value : list) {
                 if (!value.isString()) continue;
-                if (count++ >= kMaxAgents) break;
-                QAction *entry = agents->addAction(safeLabel(value.toString()));
-                entry->setEnabled(false);
+                if (count >= kMaxAgents) {
+                    showEntry(QStringLiteral("More agents…"));
+                    break;
+                }
+                showEntry(safeLabel(value.toString()));
             }
-            if (!count) agents->addAction(QStringLiteral("No running agents"))->setEnabled(false);
-            if (list.size() > kMaxAgents) agents->addAction(QStringLiteral("More agents…"))->setEnabled(false);
+            if (!count) showEntry(QStringLiteral("No running agents"));
+            for (int i = count; i < slotsInUse.size(); ++i) {
+                QAction *entry = slotsInUse.at(i);
+                if (entry->isVisible()) {
+                    entry->setVisible(false);
+                    entry->setText(QString());
+                }
+            }
         }
         const bool busy = state.value(QStringLiteral("busy")).toBool(true);
         const bool pending = state.value(QStringLiteral("restartPending")).toBool(false);
@@ -168,7 +189,18 @@ public:
         update(QJsonObject{{"status", "Changed"}, {"busy", false}, {"restartPending", true}, {"activeAgents", QJsonArray{"Agent & one"}}});
         if (!agentEntry || agents->actions().first() != agentEntry || icon.toolTip() != QStringLiteral("Monitter — Changed")) return false;
         update(QJsonObject{{"busy", false}, {"activeAgents", QJsonArray{"Another agent"}}});
-        if (agentEntry || agents->actions().first()->text() != "Another agent") return false;
+        if (!agentEntry || agentEntry != emptyEntry || agentEntry->text() != "Another agent") return false;
+        QJsonArray many;
+        for (int i = 0; i <= kMaxAgents; ++i) many.append(QString::number(i));
+        update(QJsonObject{{"busy", false}, {"activeAgents", many}});
+        const auto entries = agents->actions();
+        if (entries.size() != kMaxAgents + 1 || entries.last()->text() != QStringLiteral("More agents…")) return false;
+        update(QJsonObject{{"busy", false}});
+        if (!agentEntry || agentEntry->text() != "No running agents") return false;
+        for (int i = 1; i < entries.size(); ++i)
+            if (entries.at(i)->isVisible() || !entries.at(i)->text().isEmpty()) return false;
+        update(QJsonObject{{"busy", false}, {"activeAgents", many}});
+        if (entries != agents->actions() || !entries.last()->isVisible() || entries.last()->isEnabled()) return false;
         if (retry->isVisible() || retry->isEnabled()) return false;
         update(QJsonObject{{"busy", false}, {"restartPending", true}, {"restartRetryable", true}});
         if (!retry->isVisible() || !retry->isEnabled() || !cancel->isEnabled() || restartNow->isEnabled()) return false;
