@@ -58,6 +58,13 @@ with commands.open() as c:
             pending += data
             while b'\n' in pending:
                 line, pending = pending.split(b'\n', 1)
+                # Simulate a menu event already in flight at the first poll.
+                # Consume it once so the replacement cannot restart itself.
+                initial = p / 'initial-command'
+                if initial.exists():
+                    action = initial.read_text()
+                    initial.unlink()
+                    print(json.dumps({'action': action}), flush=True)
                 with (p/'states').open('ab') as f:
                     f.write(str(os.getppid()).encode() + b' ' + line + b'\n')
         command = c.readline().strip()
@@ -219,6 +226,31 @@ def main():
             assert not live(restarted_gui), 'confirmed quit left test GUI alive'
             proc = None
             print('PASS: confirmed quit closes GUI and backend')
+
+            # A background poll used to set busy and silently discard both
+            # commands before the next iteration processed the poll result.
+            for action in ('restart_when_idle', 'request_restart_now'):
+                before = set(profile.glob('restart-*.receipt.json'))
+                before_guis = len(lines(root/'guis'))
+                (root/'initial-command').write_text(action)
+                proc = subprocess.Popen([str(server), '--gui-app', str(gui)], env=env, stdout=log, stderr=log)
+                pid = proc.pid
+                wait_for(f'{action} accepted at startup', lambda: not live(pid), 35)
+                assert proc.wait(timeout=5) == 0
+                wait_for(f'{action} handoff', lambda: any(
+                    path not in before and '"Complete"' in path.read_text()
+                    for path in profile.glob('restart-*.receipt.json')), 45)
+                replacement = int(lines(root/'helpers')[-1])
+                assert replacement != pid and assert_owned(replacement, server, profile)
+                assert len(lines(root/'guis')) == before_guis + 1
+                reopened = int(lines(root/'guis')[-1])
+                assert assert_owned(reopened, gui, profile)
+                wait_ready(root, replacement)
+                send(root, replacement, 'quit')
+                wait_for('test replacement shutdown', lambda: not live(replacement), 35)
+                assert not live(reopened)
+                proc = None
+                print(f'PASS: {action} survives the initial activity poll')
         except Exception:
             log.flush()
             print('--- isolated backend log ---', file=sys.stderr)
