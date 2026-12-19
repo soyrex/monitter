@@ -53,6 +53,12 @@ const commandUpdate=()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'sessio
 const routerTrace=()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'router_trace',trace:{traceId:'fixture-route',trigger:'initial_prompt',applied:false,requestedModel:'gpt-6-astra',requestedEffort:'max',newModel:'gpt-5.5',newEffort:'high',applicationError:'model unavailable',confidence:0.9,rationale:'fixture rollback'}}}}));
 readline.createInterface({input:process.stdin}).on('line', line=>{
  const frame=JSON.parse(line);
+ if(frame.method==='initialize' && process.argv[2]==='acp') {
+   // Native Hermes launch. Continue with the same two-turn SSH scenario below.
+   process.argv[2]='mcp-hold-second';
+   reply(frame.id,{protocolVersion:1,agentInfo:{name:'hermes-agent',version:'1.0.0'},agentCapabilities:{loadSession:true,sessionCapabilities:{resume:{}}}});
+   return;
+ }
  if(frame.method==='initialize') { const recovery=process.argv[2]==='load'?{loadSession:true}:process.argv[2]==='resume'?{sessionCapabilities:{resume:{}}}:{}; const http=process.argv[2]==='managed-no-http'?{}:{mcpCapabilities:{http:true}}; const steer=process.argv[2]==='mcode-steer'?{'minimax-code/extensions':{version:1,methods:['mcode/session/steer']}}:['mona-steer','mona-steer-retry'].includes(process.argv[2])?{'mona/extensions':{version:1,methods:['mona/session/steer']}}:null; reply(frame.id,{protocolVersion:1,agentCapabilities:{...recovery,...http},...(steer?{_meta:steer}:{})}); }
  else if(frame.method==='session/new') { if(['mcp','mcp-hold-second'].includes(process.argv[2]) && process.argv[3]) { const servers=frame.params.mcpServers ?? []; const headers=(servers[0]?.headers ?? []).map(item=>item.name).join(','); fs.appendFileSync(process.argv[3],`mcp-${servers.length}-${servers[0]?.type ?? ''}-${headers}-${servers[0]?.url ?? ''}\n`); } if(process.argv[2]==='managed' && process.argv[3]) fs.appendFileSync(process.argv[3],`session:${JSON.stringify(frame.params.mcpServers ?? [])}\n`); const mcode=process.argv[2]==='mcode-steer'?{sessionId:'fixture-session',configOptions:[{id:'permissionMode',name:'Permission mode',category:'_permission',type:'select',currentValue:'auto',options:[{value:'default',name:'Ask'},{value:'auto',name:'Auto'},{value:'bypassPermissions',name:'Full access'}]}]}:null; const thought=process.argv[2]==='thought-delayed'||process.argv[2]==='thought-reject'?{sessionId:'fixture-session',configOptions:[{id:'effort',name:'Effort',category:'thought_level',type:'select',currentValue:'default',options:[{value:'default',name:'Default'},{value:'low',name:'Low'}]}]}:null; const stale=process.argv[2]==='model-thought-stale'?{sessionId:'fixture-session',configOptions:[{id:'opaque-model',name:'Model',category:'model',type:'select',currentValue:'default',options:[{value:'default',name:'Default'},{value:'other/model',name:'Other'}]},{id:'effort',name:'Effort',category:'thought_level',type:'select',currentValue:'default',options:[{value:'default',name:'Default'},{value:'low',name:'Low'}]}]}:null; reply(frame.id,stale??thought??mcode??(['model','model-delayed','model-reject'].includes(process.argv[2])?{sessionId:'fixture-session',configOptions:[{id:'opaque-model',name:'Model',category:'model',type:'select',currentValue:'default',options:[{value:'default',name:'Default'},{value:'other/model',name:'Other'}]}]}:{sessionId:'fixture-session'})); if(process.argv[2]==='commands') commandUpdate(); }
  else if(frame.method==='session/load'||frame.method==='session/resume'){ session=frame.params.sessionId; reply(frame.id,{}); }
@@ -758,10 +764,7 @@ fn acp_steering_extension_metadata_is_opt_in_namespaced_and_bounded() {
 
 #[test]
 fn acp_collaboration_uses_scoped_http_server_and_revokes_on_stop() {
-    for (enabled, expected) in [
-        (true, "mcp-1-http-Authorization-http://127.0.0.1:"),
-        (false, "mcp-0---"),
-    ] {
+    for enabled in [true, false] {
         let capture = std::env::temp_dir().join(format!("monitter-acp-mcp-{}", crate::id()));
         let fixture = fixture_with_args(
             "mcp",
@@ -801,7 +804,7 @@ fn acp_collaboration_uses_scoped_http_server_and_revokes_on_stop() {
         });
         let captured = fs::read_to_string(&capture).unwrap_or_default();
         assert!(
-            captured.lines().any(|line| line.starts_with(expected)),
+            captured.lines().any(|line| line.starts_with("mcp-1-http-Authorization-http://127.0.0.1:")),
             "{captured}"
         );
         assert!(
@@ -809,6 +812,14 @@ fn acp_collaboration_uses_scoped_http_server_and_revokes_on_stop() {
             "fixture must not record a token: {captured}"
         );
 
+        // This backend still grants interface tools when collaboration is off.
+        let grant = fixture.existing_collaboration_grant(&task.id).unwrap().unwrap();
+        assert!(captured.contains(&grant.endpoint));
+        assert!(grant.enabled_tools.iter().any(|name| name == "interface_settings_get"));
+        assert_eq!(grant.enabled_tools.iter().any(|name| name == "list_agents"), enabled);
+        if !enabled {
+            assert!(grant.enabled_tools.iter().all(|name| name.starts_with("interface_")));
+        }
         fixture
             .resident_control(&task.id)
             .unwrap()
@@ -1471,6 +1482,16 @@ fn resident_acp_rejects_a_concurrent_turn_while_model_configuration_is_pending()
 
 #[test]
 fn ssh_shim_runs_real_supervisor_with_spaced_cwd_two_turns_and_cancel() {
+    check_ssh_collaboration(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn hermes_acp_over_ssh_attaches_scoped_http_without_advertisement() {
+    check_ssh_collaboration(true);
+}
+
+fn check_ssh_collaboration(hermes: bool) {
     let capture = std::env::temp_dir().join(format!("monitter-acp-ssh-mcp-{}", crate::id()));
     let fixture = fixture_with_args(
         "ssh-supervisor",
@@ -1479,6 +1500,19 @@ fn ssh_shim_runs_real_supervisor_with_spaced_cwd_two_turns_and_cancel() {
             capture.to_string_lossy().into_owned(),
         ],
     );
+    #[cfg(unix)]
+    if hermes {
+        let executable = fixture.root.join("hermes");
+        std::os::unix::fs::symlink(&fixture.script, &executable).unwrap();
+        fixture
+            .mutate(None, |snapshot| {
+                let launch = snapshot.agents[0].acp.as_mut().unwrap();
+                launch.command = executable.to_string_lossy().into_owned();
+                launch.args[0] = "acp".into();
+                Ok(())
+            })
+            .unwrap();
+    }
     let shim = fixture.root.join("ssh shim");
     fs::write(
         &shim,
@@ -1500,6 +1534,7 @@ fn ssh_shim_runs_real_supervisor_with_spaced_cwd_two_turns_and_cancel() {
             host.default_cwd = cwd.to_string_lossy().into_owned();
             let agent = &mut snapshot.agents[0];
             agent.cwd = host.default_cwd.clone();
+            agent.collaboration_enabled = true;
             Ok(())
         })
         .unwrap();
