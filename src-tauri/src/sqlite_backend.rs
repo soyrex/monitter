@@ -186,12 +186,20 @@ impl Database {
         work_records: &[crate::work_log::PendingRecord],
         removed_usage: &[RunUsageSample],
         voice: Option<&crate::VoiceAdmissionRecord>,
+        archived_update: Option<&RunEvent>,
     ) -> Result<(), String> {
         let mut connection = self.lock()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
         diff_state(&transaction, before, after)?;
+        if let Some(event) = archived_update {
+            let rows = transaction.execute(
+                "UPDATE entities SET payload=?1 WHERE collection='events' AND id=?2 AND task_id=?3 AND created_at=?4",
+                params![serde_json::to_string(event).map_err(|e|e.to_string())?,event.id,event.task_id,event.created_at])
+                .map_err(|e| e.to_string())?;
+            if rows != 1 { return Err("Missing archived tool event.".into()); }
+        }
         if let Some(voice) = voice {
             transaction.execute("INSERT INTO entities(collection,id,position,task_id,created_at,payload) VALUES('voiceAdmissions',?1,0,?2,NULL,?3)", params![voice.id, voice.task_id, voice.payload]).map_err(|e| e.to_string())?;
         }
@@ -358,12 +366,12 @@ impl Database {
             hosts: read_vec(&connection, "hosts")?,
             agents: read_vec(&connection, "agents")?,
             tasks: read_vec(&connection, "tasks")?,
-            messages: read_history(&connection, "messages", resident)?,
+            messages: read_history(&connection, "messages", resident, |_| false)?,
             mail_batches: read_vec(&connection, "mail_batches")?,
             work_plans: read_vec(&connection, "work_plans")?,
             build_requests: read_vec(&connection, "build_requests")?,
             build_runs: read_vec(&connection, "build_runs")?,
-            events: read_history(&connection, "events", resident)?,
+            events: read_history(&connection, "events", resident, |event: &Arc<RunEvent>| crate::resident_history::pageable(event))?,
             channels: read_channels(&connection,resident)?,
             project_board_messages: read_vec(&connection, "project_board_messages")?,
             projects: read_vec(&connection, "projects")?,
@@ -476,6 +484,13 @@ impl Database {
             }).transpose()?
         };
         Ok(Some((task_id, payload, delivery)))
+    }
+    pub(crate) fn event_by_id(&self, id: &str) -> Result<Option<RunEvent>, String> {
+        let connection = self.lock()?;
+        let payload: Option<String> = connection.query_row(
+            "SELECT payload FROM entities WHERE collection='events' AND id=?1",
+            [id], |row| row.get(0)).optional().map_err(|e| e.to_string())?;
+        payload.map(|text| serde_json::from_str(&text).map_err(|e| e.to_string())).transpose()
     }
     pub(crate) fn task_event(&self,task_id:&str,event_id:&str)->Result<RunEvent,String> {
         let connection=self.lock()?;
@@ -931,13 +946,11 @@ fn diff_state(
     )?;
     diff_vec(transaction, "build_requests", &before_snapshot.build_requests, &after_snapshot.build_requests, plain_id)?;
     diff_vec(transaction, "build_runs", &before_snapshot.build_runs, &after_snapshot.build_runs, plain_id)?;
-    diff_history(
-        transaction,
-        "events",
-        &before_snapshot.events,
-        &after_snapshot.events,
-        event_key,
-    )?;
+    if before_snapshot.events.has_omitted_rows {
+        diff_resident_events(transaction, before_snapshot, after_snapshot)?;
+    } else {
+        diff_history(transaction, "events", &before_snapshot.events, &after_snapshot.events, event_key)?;
+    }
     diff_channels(
         transaction,
         &before_snapshot.channels,
@@ -1238,6 +1251,85 @@ fn write_history<T: HistoryRecord + Clone + Serialize>(
     write_vec(transaction, collection, &rows, |value| key(*value))
 }
 
+/// A resident event window omits old diagnostics. Only complete task removal
+/// deletes those rows. Appends go after the durable tail and updates stay at
+/// their original position, regardless of the vector's current offsets.
+fn diff_resident_events(tx: &Transaction<'_>, before: &Snapshot, after: &Snapshot) -> Result<(), String> {
+    let old = &before.events;
+    let new = &after.events;
+    let current: HashSet<_> = after.tasks.iter().map(|t| t.id.as_str()).collect();
+    let removed: HashSet<_> = before.tasks.iter()
+        .filter(|t| !current.contains(t.id.as_str()))
+        .map(|t| t.id.as_str()).collect();
+    let mut touched = std::collections::BTreeSet::new();
+    match new.delta_since(old) {
+        HistoryDelta::Incremental { changes, .. } if removed.is_empty() => {
+            for change in changes {
+                match change {
+                    HistoryChange::Append { index } | HistoryChange::Update { index } => {
+                        if old.get(index).is_some_and(|row| row.id != new[index].id) {
+                            return Err("Cannot change an ID in a partial event history.".into());
+                        }
+                        touched.insert(index);
+                    }
+                    HistoryChange::TruncateFrom { .. } => return Err("Cannot truncate a partial event history.".into()),
+                }
+            }
+        }
+        // Bulk imports and task deletion invalidate the incremental index.
+        // Fail closed on any other structural edit instead of renumbering an
+        // incomplete view over the top of retained SQLite rows.
+        _ => {
+            let mut retained = old.iter().filter(|event| !removed.contains(event.task_id.as_str()));
+            for (index, event) in new.iter().enumerate() {
+                if removed.contains(event.task_id.as_str()) {
+                    return Err("Removed task still has resident events.".into());
+                }
+                if let Some(previous) = retained.next() {
+                    if previous.id != event.id { return Err("Cannot reorder a partial event history.".into()); }
+                    if previous == event { continue; }
+                }
+                touched.insert(index);
+            }
+            if retained.next().is_some() { return Err("Cannot truncate a partial event history.".into()); }
+        }
+    }
+    for task in &removed {
+        tx.execute("DELETE FROM entities WHERE collection='events' AND task_id=?1", [task])
+            .map_err(|e| e.to_string())?;
+    }
+    if !removed.is_empty() {
+        // Keep the contiguous order invariant for full reads and older clients.
+        tx.execute("WITH ranked AS MATERIALIZED (
+            SELECT rowid AS rid, row_number() OVER (ORDER BY position) - 1 AS pos
+            FROM entities WHERE collection='events'
+        ) UPDATE entities SET position=ranked.pos FROM ranked
+          WHERE entities.rowid=ranked.rid AND entities.position<>ranked.pos", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if touched.is_empty() { return Ok(()); }
+    let mut tail: i64 = tx.query_row("SELECT COALESCE(MAX(position),-1)+1 FROM entities WHERE collection='events'",
+        [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let mut statements = EntityStatements::new(tx);
+    for index in touched {
+        let value = &new[index];
+        let (id, task, created) = event_key(value);
+        if new.index_of_id(id).map_err(|e| e.to_string())? != Some(index) {
+            return Err("Invalid resident event identity index".into());
+        }
+        if let Some(previous) = old.get_by_id(id).map_err(|e| e.to_string())? {
+            if previous == value { continue; }
+            let position: i64 = tx.query_row("SELECT position FROM entities WHERE collection='events' AND id=?1",
+                [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            statements.put_history("events", id, position as usize, task, created, value, new.payload_is_cold(id))?;
+        } else {
+            statements.insert_new("events", id, tail as usize, task, created, value)?;
+            tail += 1;
+        }
+    }
+    Ok(())
+}
+
 fn diff_history<T: HistoryRecord + Clone + Serialize + PartialEq>(
     transaction: &Transaction<'_>,
     collection: &str,
@@ -1529,7 +1621,7 @@ fn diff_cold_history<T: HistoryRecord + Clone + Serialize + PartialEq>(transacti
     for id in old.keys() { if !seen.contains(*id) { statements.delete_entity(collection,id)?; } }
     Ok(())
 }
-fn read_history<T: DeserializeOwned + HistoryRecord + HasId>(connection: &Connection, collection: &str, resident: bool) -> Result<History<T>,String> {
+fn read_history<T: DeserializeOwned + HistoryRecord + HasId>(connection: &Connection, collection: &str, resident: bool, pageable: impl Fn(&T) -> bool) -> Result<History<T>,String> {
     if !resident { return Ok(read_vec(connection,collection)?.into_iter().collect()); }
     let (limit,field,protected) = if collection == "events" {
         (crate::resident_history::HOT_EVENTS,"detail","json_extract(payload,'$.kind')='jevDecision' OR (rank<=512 AND json_extract(payload,'$.kind') NOT IN ('log','output'))")
@@ -1538,19 +1630,31 @@ fn read_history<T: DeserializeOwned + HistoryRecord + HasId>(connection: &Connec
     };
     // SQLite strips cold payload strings before crossing into Rust; startup
     // never materializes historical bodies just to discard them again.
-    let sql=format!("WITH ranked AS (SELECT id,position,ROW_NUMBER() OVER(PARTITION BY task_id ORDER BY position DESC) rank FROM entities WHERE collection=?1) SELECT ranked.id,ranked.position,CASE WHEN rank<=?2 OR ({protected}) THEN payload ELSE json_set(payload,'$.{field}','') END,NOT (rank<=?2 OR COALESCE(({protected}),0)) FROM ranked JOIN entities ON entities.collection=?1 AND entities.id=ranked.id ORDER BY ranked.position");
+    let sql=format!("WITH ranked AS (SELECT id,position,ROW_NUMBER() OVER(PARTITION BY task_id ORDER BY position DESC) rank FROM entities WHERE collection=?1) SELECT ranked.id,ranked.position,CASE WHEN rank<=?2 OR ({protected}) THEN payload ELSE json_set(payload,'$.{field}','') END,NOT (rank<=?2 OR COALESCE(({protected}),0)),rank FROM ranked JOIN entities ON entities.collection=?1 AND entities.id=ranked.id ORDER BY ranked.position");
     let mut statement=connection.prepare(&sql).map_err(|e|e.to_string())?;
-    let rows=statement.query_map(params![collection,limit as i64],|row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,bool>(3)?))).map_err(|e|e.to_string())?;
-    let mut values=Vec::new(); let mut cold=Vec::new();
-    for row in rows {
-        let (id,position,payload,is_cold)=row.map_err(|e|e.to_string())?;
-        if position!=values.len() as i64 { return Err(format!("SQLite {collection} positions are malformed.")); }
+    let rows = statement.query_map(params![collection, limit as i64], |r| Ok((
+        r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
+        r.get::<_, bool>(3)?, r.get::<_, i64>(4)?,
+    ))).map_err(|e| e.to_string())?;
+    let mut values = Vec::new();
+    let mut cold = Vec::new();
+    let mut omitted = false;
+    for (expected, row) in rows.enumerate() {
+        let (id,position,payload,is_cold,rank)=row.map_err(|e|e.to_string())?;
+        if position!=expected as i64 { return Err(format!("SQLite {collection} positions are malformed.")); }
         let value:T=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
         if HistoryRecord::id(&value)!=id { return Err(format!("SQLite {collection} payload identity mismatch.")); }
+        // Validate every row and position, including diagnostics omitted
+        // from the resident indexes. Only the durable order is contiguous.
+        if rank > crate::resident_history::EVENT_WINDOW as i64 && pageable(&value) {
+            omitted = true;
+            continue;
+        }
         if is_cold { cold.push(values.len()); }
         values.push(value);
     }
     let mut history:History<T>=values.into_iter().collect();
+    history.has_omitted_rows = omitted;
     for index in cold { history.evict_payload(index,history[index].clone()); }
     Ok(history)
 }
@@ -2151,6 +2255,58 @@ mod tests {
         }
         drop(database);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn resident_event_windows_preserve_durable_order_updates_and_task_deletion() {
+        let (directory, path) = temp_path("event-windows");
+        let database = Database::create(&path).unwrap();
+        let mut snapshot = default_snapshot();
+        for name in ["a", "b"] {
+            let agent = &snapshot.agents[0];
+            let mut task = task_from_agent(agent, &CreateTaskInput {
+                agent_id: agent.id.clone(), title: name.into(), native_session_id: None,
+                parent_task_id: None, channel_id: None, project_id: None, cwd: None,
+                model_settings: None, sandbox: None,
+            });
+            task.id = name.into();
+            snapshot.tasks.push(task);
+        }
+        let mut pinned = history_event("pinned", "a", "control");
+        Arc::make_mut(&mut pinned).kind = "progress".into();
+        snapshot.events.push(pinned);
+        for index in 0..700 {
+            for task in ["a", "b"] {
+                snapshot.events.push(history_event(&format!("{task}-{index}"), task, "body"));
+            }
+        }
+        database.replace_all(state(&snapshot), &[], None).unwrap();
+        let (resident, ..) = database.read_resident_snapshot().unwrap();
+        assert!(resident.events.has_omitted_rows);
+        assert_eq!(resident.events.len(), 2 * crate::resident_history::EVENT_WINDOW + 1);
+        assert_eq!(resident.events[0].id, "pinned");
+        let mut after = resident.clone();
+        after.events.update_by_id("a-200", |row| Arc::make_mut(row).title = "changed".into()).unwrap().unwrap();
+        let large = "x".repeat(256 * 1024);
+        after.events.push(history_event("large", "a", &large));
+        database.apply_update(state(&resident), state(&after), &[], &[], None).unwrap();
+        crate::resident_history::evict_after(&mut after, &resident);
+        assert!(after.events.payload_is_cold("large"));
+        assert!(after.events.last().unwrap().detail.len() < large.len());
+        let mut deleted = after.clone();
+        deleted.tasks.retain(|t| t.id != "b");
+        deleted.events.retain(|e| e.task_id != "b");
+        database.apply_update(state(&after), state(&deleted), &[], &[], None).unwrap();
+        let (full, ..) = database.read_snapshot().unwrap();
+        assert_eq!(full.events.len(), 702);
+        assert_eq!(full.events[1].id, "a-0");
+        assert_eq!(full.events[201].title, "changed");
+        assert_eq!(full.events[201].detail.as_ref(), "body");
+        assert_eq!(full.events[701].detail.as_ref(), large);
+        assert_eq!(database.event_page("a", Some(2), Some(1)).unwrap().events[0].id, "a-0");
+        assert!(database.event_page("b", None, None).unwrap().events.is_empty());
+        drop(database);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

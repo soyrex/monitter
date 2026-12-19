@@ -103,6 +103,9 @@ impl Store {
     pub(crate) fn task_events(&self,task_id:&str,before:Option<i64>,limit:Option<u32>)->Result<crate::lan_sync::TaskEventsPage,String>{self.database.event_page(task_id,before,limit)}
     pub(crate) fn voice_queue_linked(&self, task_id: &str, row_id: &str) -> Result<bool, String> { self.database.voice_queue_linked(task_id, row_id) }
     pub(crate) fn voice_admission(&self, id: &str) -> Result<Option<(String, String, Option<(String, String, Option<i64>)>)>, String> { self.database.voice_admission(id) }
+    pub(crate) fn event_by_id(&self, id: &str) -> Result<Option<crate::model::RunEvent>, String> {
+        self.database.event_by_id(id)
+    }
     pub(crate) fn task_event(&self,task_id:&str,event_id:&str)->Result<crate::model::RunEvent,String>{self.database.task_event(task_id,event_id)}
     fn require_writable(&self) -> Result<(), String> {
         if self.poisoned.load(Ordering::Acquire) {
@@ -139,7 +142,7 @@ impl Store {
         records: &[crate::work_log::PendingRecord],
         voice: Option<&crate::VoiceAdmissionRecord>,
     ) -> Result<(), String> {
-        self.save_update_work_log_removing_usage(before, after, records, voice, &[])
+        self.save_update_work_log_removing_usage(before, after, records, voice, &[], None)
     }
 
     /// Commits a state update together with optional task-usage deletions in
@@ -152,6 +155,7 @@ impl Store {
         records: &[crate::work_log::PendingRecord],
         voice: Option<&crate::VoiceAdmissionRecord>,
         remove_usage_task_ids: &[String],
+        archived_update: Option<&crate::model::RunEvent>,
     ) -> Result<(), String> {
         self.require_writable()?;
         let mut usage = self
@@ -188,6 +192,7 @@ impl Store {
             records,
             removed_ref,
             voice,
+            archived_update,
         );
         match result {
             Ok(()) => {
@@ -550,6 +555,7 @@ mod atomic_usage_tests {
                 &[],
                 None,
                 &["task-a".into()],
+                None,
             )
             .unwrap();
         let remaining = store.usage_overview().unwrap().recent_runs;
@@ -565,6 +571,7 @@ mod atomic_usage_tests {
                 &[],
                 None,
                 &["task-b".into()],
+                None,
             )
             .is_err());
         let still_present = store.usage_overview().unwrap().recent_runs;

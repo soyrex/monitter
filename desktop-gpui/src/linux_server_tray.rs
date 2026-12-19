@@ -4,7 +4,7 @@ use std::{io::{BufRead, BufReader, Read, Write}, path::PathBuf, process::{Comman
 
 use crate::coordinated_restart::{self, RestartPlan};
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct State {
     #[serde(rename = "type")]
@@ -62,6 +62,13 @@ fn bounded_labels(agents: &[monitter_lib::experimental_desktop::RestartAgent]) -
 fn labels(status: &monitter_lib::experimental_desktop::RestartStatus) -> Vec<String> {
     bounded_labels(&status.active_agents)
 }
+fn apply_activity(state: &mut State, activity_valid: bool, agents: Vec<String>) -> bool {
+    if !activity_valid || state.busy || state.restart_pending || state.confirmation_id.is_some() || state.active_agents == agents {
+        return false;
+    }
+    state.active_agents = agents;
+    true
+}
 fn serialize_state(state: &State) -> Result<String, serde_json::Error> {
     let mut bounded = state.clone();
     bounded.status = bounded.status.chars().take(1024).collect();
@@ -103,7 +110,9 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
     let mut next_poll = Instant::now();
     let mut next_activity = Instant::now();
     let mut polling = true;
-    let mut last_state = String::new();
+    let mut activity_inflight = false;
+    let mut activity_valid = false;
+    let mut last_state = None;
     #[cfg(target_env = "gnu")]
     let mut last_trim = Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
@@ -114,6 +123,8 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
             last_trim = Instant::now();
         }
         while let Ok(event) = events.try_recv() {
+            // Any intervening user action makes the background snapshot stale.
+            activity_valid = false;
             match event.action.as_str() {
                 "open" if !state.busy => {
                     let result = plan(&server, &gui).and_then(|p| coordinated_restart::matching_gui_pids(&p)).and_then(|pids| {
@@ -168,6 +179,19 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
             }
         }
         while let Ok(result) = rx.try_recv() {
+            let result = match result {
+                ResultMessage::Activity(result) => {
+                    activity_inflight = false;
+                    let agents = match result {
+                        Ok(agents) => bounded_labels(&agents),
+                        Err(e) => vec![format!("Could not check running agents: {e}")],
+                    };
+                    apply_activity(&mut state, activity_valid, agents);
+                    activity_valid = false;
+                    continue;
+                }
+                result => result,
+            };
             state.busy = false;
             match result {
                 ResultMessage::Begun(true, Ok(status)) if !status.ready => {
@@ -194,8 +218,7 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
                 ResultMessage::Polled(Ok(None)) | ResultMessage::Cancelled(Ok(())) => { state.restart_pending = false; state.restart_retryable = false; state.active_agents.clear(); state.status = "Backend running".into(); }
                 ResultMessage::GuiRestarted(Ok(())) => state.status = "Backend running".into(),
                 ResultMessage::Quit(Ok(())) => return,
-                ResultMessage::Activity(Ok(agents)) => { state.active_agents = bounded_labels(&agents); },
-                ResultMessage::Activity(Err(e)) => { state.active_agents = vec![format!("Could not check running agents: {e}")]; },
+                ResultMessage::Activity(_) => unreachable!(),
                 ResultMessage::Replacement(Ok(())) => std::process::exit(0),
                 ResultMessage::Replacement(Err((error, stopped))) => {
                     // Retry the original intent, especially a forced restart
@@ -227,11 +250,18 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
             state.busy = true; next_poll = Instant::now() + Duration::from_secs(2);
             let owner = server.clone(); start_worker(&tx, move || ResultMessage::Polled(owner.poll_restart()));
         }
-        if !state.restart_pending && !state.busy && Instant::now() >= next_activity {
-            state.busy = true; next_activity = Instant::now() + Duration::from_secs(5);
+        if !state.restart_pending && !state.busy && !activity_inflight && Instant::now() >= next_activity {
+            activity_inflight = true; activity_valid = true; next_activity = Instant::now() + Duration::from_secs(5);
             let owner = server.clone(); start_worker(&tx, move || ResultMessage::Activity(owner.active_agents()));
         }
-        if let Ok(line) = serialize_state(&state) { if line != last_state { if state_tx.try_send(line.clone()).is_ok() { last_state = line; } } }
+        // Avoid allocating JSON every 100 ms. Retry on backpressure.
+        if last_state.as_ref() != Some(&state) {
+            if let Ok(line) = serialize_state(&state) {
+                if state_tx.try_send(line).is_ok() {
+                    last_state = Some(state.clone());
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -239,6 +269,28 @@ pub fn run(server: Arc<DesktopServer>, gui: PathBuf, shutdown: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_activity_preserves_user_operation_and_ignores_stale_results() {
+        let mut state = State { kind: "state", status: "Closing".into(), active_agents: vec!["old".into()],
+            restart_pending: false, restart_retryable: false, confirmation_id: None, busy: true };
+        assert!(!apply_activity(&mut state, true, vec!["new".into()]));
+        assert!(state.busy);
+        assert_eq!(state.status, "Closing");
+        state.busy = false;
+        assert!(!apply_activity(&mut state, false, vec!["new".into()]));
+        state.restart_pending = true;
+        assert!(!apply_activity(&mut state, true, vec!["new".into()]));
+        assert_eq!(state.active_agents, vec!["old"]);
+    }
+    #[test]
+    fn unchanged_activity_does_not_change_serialized_state() {
+        let mut state = State { kind: "state", status: "Backend running".into(), active_agents: vec!["agent".into()],
+            restart_pending: false, restart_retryable: false, confirmation_id: None, busy: false };
+        let before = serialize_state(&state).unwrap();
+        assert!(!apply_activity(&mut state, true, vec!["agent".into()]));
+        assert_eq!(serialize_state(&state).unwrap(), before);
+        assert!(apply_activity(&mut state, true, vec!["other".into()]));
+    }
     #[test]
     fn serialized_state_fits_helper_limit_for_escaped_input() {
         let state = State { kind: "state", status: "\u{1}".repeat(10000),

@@ -334,8 +334,22 @@ impl Service {
             // preserving distinct status/exit outcomes for the same item.
             if data.snapshot.events.iter().rev().any(|event| event.task_id == task_id
                 && event.kind == "codexObservation" && event.detail.as_ref() == detail) { return Ok(()); }
+            // The durable primary key also deduplicates items after a long
+            // turn has pushed the original observation out of the live tail.
+            use sha2::{Digest, Sha256};
+            let mut digest = Sha256::new();
+            for part in ["monitter/codex/observation/v1", task_id, detail.as_str()] {
+                digest.update((part.len() as u64).to_be_bytes());
+                digest.update(part.as_bytes());
+            }
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&digest.finalize()[..16]);
+            let event_id = uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string();
+            if data.snapshot.events.has_omitted_rows && self.store.event_by_id(&event_id)?.is_some() {
+                return Ok(());
+            }
             let title = fact.event_type.clone();
-            data.snapshot.events.push(Arc::new(RunEvent { id: id(), task_id: task_id.into(),
+            data.snapshot.events.push(Arc::new(RunEvent { id: event_id, task_id: task_id.into(),
                 kind: "codexObservation".into(), title, detail: detail.into(), created_at: now() }));
             Ok(())
         })

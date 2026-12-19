@@ -456,8 +456,14 @@ mod replacement_tests {
 #[path = "../linux_server_tray.rs"]
 mod linux_server_tray;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "../linux_allocator.rs"]
+mod linux_allocator;
+
 #[cfg(target_os = "linux")]
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_allocator::configure();
     use std::path::PathBuf;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|arg| arg == "--restart-helper") {

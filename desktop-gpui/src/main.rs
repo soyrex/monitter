@@ -7216,7 +7216,12 @@ fn early_bootstrap_allowed() -> bool {
     })
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod linux_allocator;
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    linux_allocator::configure();
     startup_workspace::start();
     let early_bootstrap = early_bootstrap_allowed().then(startup_bootstrap::begin);
     gpui_kit::application()

@@ -291,6 +291,9 @@ struct ServiceData {
     /// Transient task IDs whose usage samples must be deleted atomically
     /// inside the same SQLite transaction that commits this mutation.
     pending_usage_removals: Vec<String>,
+    // A late provider completion can target a row outside the live window.
+    // Commit it in place with this mutation without adding a new live row.
+    archived_tool_update: Option<Arc<RunEvent>>,
     snapshot: Snapshot,
     task_hosts: HashMap<String, Host>,
     attachments: HashMap<String, attachments::StoredAttachment>,
@@ -1064,6 +1067,7 @@ impl Service {
             data: Mutex::new(Arc::new(ServiceData {
                 voice_admission: None,
                 pending_usage_removals: Vec::new(),
+                archived_tool_update: None,
                 snapshot,
                 task_hosts,
                 attachments,
@@ -3770,12 +3774,14 @@ impl Service {
                 &records,
                 candidate.voice_admission.as_ref(),
                 &candidate.pending_usage_removals,
+                candidate.archived_tool_update.as_deref(),
             )?;
             candidate.voice_admission = None;
             candidate.pending_usage_removals.clear();
+            candidate.archived_tool_update = None;
             *lifecycle=next_lifecycle;
             drop(lifecycle);
-            resident_history::evict(&mut candidate.snapshot);
+            resident_history::evict_after(&mut candidate.snapshot, &previous.snapshot);
             candidate.revision = previous.revision.saturating_add(1);
             // Record only durable changes. A poisoned projection cache is not
             // permission to reject an already-committed mutation; readers can
@@ -4463,7 +4469,7 @@ impl Service {
                 (&data.snapshot, &data.task_hosts, &data.attachments),
                 (&candidate.snapshot, &candidate.task_hosts, &candidate.attachments),
             )?;
-            resident_history::evict(&mut candidate.snapshot);
+            resident_history::evict_after(&mut candidate.snapshot, &data.snapshot);
             candidate.revision = data.revision.saturating_add(1);
             runs.tasks.remove(task_id);
             runs.native_sessions.retain(|_, owner| owner != task_id);
@@ -5229,13 +5235,18 @@ impl Service {
                 } else {
                     None
                 };
-                if let Some(index) = existing_index {
-                    let existing = &state.events[index];
-                    let existing = if state.events.payload_is_cold(&event_id) {
-                        Arc::new(self.store.task_event(task_id, &event_id)?)
-                    } else {
-                        existing.clone()
-                    };
+                let existing = match existing_index {
+                    Some(_) if state.events.payload_is_cold(&event_id) =>
+                        Some(Arc::new(self.store.task_event(task_id, &event_id)?)),
+                    Some(index) => Some(state.events[index].clone()),
+                    None if lifecycle.is_some() && state.events.has_omitted_rows =>
+                        self.store.event_by_id(&event_id)?.map(Arc::new),
+                    None => None,
+                };
+                if let Some(existing) = existing {
+                    if existing.task_id != task_id || existing.kind != "tool" {
+                        return Err("Tool event belongs to a different task or activity.".into());
+                    }
                     let terminal = serde_json::from_str::<serde_json::Value>(&existing.detail)
                         .ok().is_some_and(|item| matches!(item["status"].as_str(), Some("completed" | "failed")));
                     // Late started/replayed notifications cannot erase a result.
@@ -5248,7 +5259,11 @@ impl Service {
                             detail: detail.into(),
                             created_at: existing.created_at,
                         });
-                        state.events.replace_full_at(index, updated);
+                        if let Some(index) = existing_index {
+                            state.events.replace_full_at(index, updated);
+                        } else {
+                            data.archived_tool_update = Some(updated);
+                        }
                     }
                 } else {
                     state.events.push(Arc::new(RunEvent {

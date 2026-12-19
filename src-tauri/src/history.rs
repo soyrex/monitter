@@ -125,6 +125,9 @@ pub struct History<T: HistoryRecord> {
     /// Bodies evicted from the resident view remain authoritative in SQLite.
     /// This is private cache state, never serialized as durable history.
     cold_payload_ids: PersistentHashMap<String, ()>,
+    /// SQLite has additional rows between resident positions. The durable
+    /// writer must then resolve positions by ID, never by vector offsets.
+    pub(crate) has_omitted_rows: bool,
     ids: Mutex<IdIndex>,
     scopes: Mutex<PersistentHashMap<String, Vector<usize>>>,
     indexes_dirty: AtomicBool,
@@ -145,6 +148,7 @@ impl<T: HistoryRecord + Clone> Clone for History<T> {
         Self {
             rows: self.rows.clone(),
             cold_payload_ids: self.cold_payload_ids.clone(),
+            has_omitted_rows: self.has_omitted_rows,
             ids: Mutex::new(self.ids.lock().expect("history id index poisoned").clone()),
             scopes: Mutex::new(
                 self.scopes
@@ -174,6 +178,7 @@ impl<T: HistoryRecord> History<T> {
         Self {
             rows,
             cold_payload_ids: PersistentHashMap::new(),
+            has_omitted_rows: false,
             ids: Mutex::new(ids),
             scopes: Mutex::new(scopes),
             indexes_dirty: AtomicBool::new(false),
@@ -194,7 +199,7 @@ impl<T: HistoryRecord> History<T> {
     }
 
     pub(crate) fn has_cold_payloads(&self) -> bool {
-        !self.cold_payload_ids.is_empty()
+        self.has_omitted_rows || !self.cold_payload_ids.is_empty()
     }
 
     /// Eviction changes neither durable identity nor the mutation journal.
@@ -312,7 +317,11 @@ impl<T: HistoryRecord> History<T> {
             return;
         }
         self.mark_full_and_dirty();
-        self.rows.retain(|row| keep(row));
+        self.rows.retain(|row| {
+            if keep(row) { return true; }
+            self.cold_payload_ids.remove(row.id());
+            false
+        });
     }
 
     /// Insertion/removal in the middle shifts subsequent indices, so these

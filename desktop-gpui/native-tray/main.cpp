@@ -90,18 +90,23 @@ public:
     void update(const QJsonObject &state) {
         const QString text = state.value(QStringLiteral("status")).toString(QStringLiteral("Connecting…"));
         status->setText(QStringLiteral("Status: ") + safeLabel(text));
-        icon.setToolTip(QStringLiteral("Monitter — ") + text.left(120));
-        agents->clear();
+        const QString tooltip = QStringLiteral("Monitter — ") + text.left(120);
+        if (icon.toolTip() != tooltip) icon.setToolTip(tooltip);
         const QJsonArray list = state.value(QStringLiteral("activeAgents")).toArray();
-        int count = 0;
-        for (const QJsonValue &value : list) {
-            if (!value.isString()) continue;
-            if (count++ >= kMaxAgents) break;
-            QAction *entry = agents->addAction(safeLabel(value.toString()));
-            entry->setEnabled(false);
+        if (!agentsInitialized || list != lastAgents) {
+            agentsInitialized = true;
+            lastAgents = list;
+            agents->clear();
+            int count = 0;
+            for (const QJsonValue &value : list) {
+                if (!value.isString()) continue;
+                if (count++ >= kMaxAgents) break;
+                QAction *entry = agents->addAction(safeLabel(value.toString()));
+                entry->setEnabled(false);
+            }
+            if (!count) agents->addAction(QStringLiteral("No running agents"))->setEnabled(false);
+            if (list.size() > kMaxAgents) agents->addAction(QStringLiteral("More agents…"))->setEnabled(false);
         }
-        if (!count) agents->addAction(QStringLiteral("No running agents"))->setEnabled(false);
-        if (list.size() > kMaxAgents) agents->addAction(QStringLiteral("More agents…"))->setEnabled(false);
         const bool busy = state.value(QStringLiteral("busy")).toBool(true);
         const bool pending = state.value(QStringLiteral("restartPending")).toBool(false);
         open->setEnabled(!busy);
@@ -135,6 +140,10 @@ public:
 
     bool smokeTest() {
         QStringList emitted;
+        if (agents->actions().size() != 1 || agents->actions().first()->text() != "No running agents") return false;
+        QPointer<QAction> emptyEntry = agents->actions().first();
+        update(QJsonObject());
+        if (!emptyEntry || agents->actions().first() != emptyEntry || icon.toolTip() != QStringLiteral("Monitter — Connecting…")) return false;
         if (open->isEnabled() || restartWindow->isEnabled() || restartIdle->isEnabled() || restartNow->isEnabled() || quit->isEnabled() || cancel->isEnabled()) return false;
         update(QJsonObject{{"busy", false}});
         sink = [&](const char *action, const QString &request) { emitted << QString::fromLatin1(action) + request; };
@@ -155,6 +164,11 @@ public:
         if (open->isEnabled() || restartWindow->isEnabled() || restartIdle->isEnabled() || restartNow->isEnabled() || quit->isEnabled() || cancel->isEnabled()) return false;
         update(QJsonObject{{"type", "state"}, {"busy", false}, {"restartPending", true}, {"activeAgents", QJsonArray{"Agent & one"}}});
         if (restartWindow->isEnabled() || restartIdle->isEnabled() || restartNow->isEnabled() || !cancel->isEnabled() || agents->actions().size() != 1 || agents->actions().first()->text() != "Agent && one") return false;
+        QPointer<QAction> agentEntry = agents->actions().first();
+        update(QJsonObject{{"status", "Changed"}, {"busy", false}, {"restartPending", true}, {"activeAgents", QJsonArray{"Agent & one"}}});
+        if (!agentEntry || agents->actions().first() != agentEntry || icon.toolTip() != QStringLiteral("Monitter — Changed")) return false;
+        update(QJsonObject{{"busy", false}, {"activeAgents", QJsonArray{"Another agent"}}});
+        if (agentEntry || agents->actions().first()->text() != "Another agent") return false;
         if (retry->isVisible() || retry->isEnabled()) return false;
         update(QJsonObject{{"busy", false}, {"restartPending", true}, {"restartRetryable", true}});
         if (!retry->isVisible() || !retry->isEnabled() || !cancel->isEnabled() || restartNow->isEnabled()) return false;
@@ -181,6 +195,8 @@ private:
     QAction *open = nullptr, *status = nullptr, *restartWindow = nullptr, *restartIdle = nullptr, *restartNow = nullptr, *retry = nullptr, *cancel = nullptr, *quit = nullptr;
     QMenu *agents = nullptr;
     bool smokeMode;
+    bool agentsInitialized = false;
+    QJsonArray lastAgents;
     QString confirmationId;
     QPointer<QMessageBox> restartPrompt;
     std::function<void(const char *, const QString &)> sink;

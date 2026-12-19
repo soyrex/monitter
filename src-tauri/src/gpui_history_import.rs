@@ -135,7 +135,7 @@ impl Service {
                 &mut counts.messages,
             );
 
-            let mut event_ids = data
+            let mut event_ids = validation
                 .snapshot
                 .events
                 .iter()
@@ -179,6 +179,12 @@ impl Service {
                 if let Some(index) = validation.snapshot.events.iter().position(|row| row.id == incoming.id) {
                     let task_id = validation.snapshot.events[index].task_id.clone();
                     validation.snapshot.events[index] = Arc::new(self.store.task_event(&task_id, &incoming.id)?);
+                }
+            } else if validation.snapshot.events.has_omitted_rows
+                && validation.snapshot.events.get_by_id(&incoming.id).map_err(|e| e.to_string())?.is_none()
+            {
+                if let Some(saved) = self.store.event_by_id(&incoming.id)? {
+                    validation.snapshot.events.push(Arc::new(saved));
                 }
             }
         }
@@ -1208,8 +1214,9 @@ mod tests {
             row.text = format!("Durable answer {index}"); row
         }).collect();
         let event = input.events[0].clone();
-        input.events = (0..140).map(|index| {
+        input.events = (0..700).map(|index| {
             let mut row = event.clone(); row.id = id(); row.created_at += index;
+            row.kind = "tool".into();
             row.detail = Arc::from("Durable diagnostic body ".repeat(100)); row
         }).collect();
         service.import_gpui_history(input.clone()).unwrap();
@@ -1218,6 +1225,11 @@ mod tests {
         let report = service.import_gpui_history(input.clone()).unwrap();
         assert_eq!(report.messages_added, 0);
         assert_eq!(report.events_added, 0);
+        assert!(service.snapshot().unwrap().events.has_omitted_rows);
+        let mut conflict = input.clone();
+        conflict.events[0].detail = Arc::from("conflicting body");
+        assert!(service.validate_gpui_history(conflict.clone()).is_err());
+        assert!(service.import_gpui_history(conflict).is_err());
         input.messages[0].text.push_str(" conflicting");
         assert!(service.validate_gpui_history(input.clone()).is_err());
         assert!(service.import_gpui_history(input).is_err());

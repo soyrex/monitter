@@ -131,3 +131,27 @@ fn tool_call_lifecycle_command_and_file_updates_replace_their_own_rows() {
         assert_eq!(serde_json::from_str::<serde_json::Value>(&row.detail).unwrap()["status"], "completed");
     }
 }
+
+#[test]
+fn late_completion_updates_a_paged_tool_without_reopening_it() {
+    let f = Fixture::new();
+    f.emit("late", "inProgress");
+    let initial = f.tools()[0].clone();
+    f.service.mutate(None, |snapshot| {
+        for _ in 0..700 {
+            snapshot.events.push(Arc::new(RunEvent {
+                id: id(), task_id: f.task.clone(), kind: "log".into(),
+                title: "intervening".into(), detail: "log".into(), created_at: now(),
+            }));
+        }
+        Ok(())
+    }).unwrap();
+    assert!(f.tools().is_empty());
+    assert!(f.service.committed_data().unwrap().snapshot.events.has_omitted_rows);
+    let completed = f.emit("late", "completed");
+    f.emit("late", "inProgress");
+    assert!(f.tools().is_empty());
+    let saved = f.service.store.task_event(&f.task, &initial.id).unwrap();
+    assert_eq!(saved.detail.as_ref(), completed);
+    assert_eq!(saved.created_at, initial.created_at);
+}

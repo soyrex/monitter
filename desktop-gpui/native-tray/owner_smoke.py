@@ -161,6 +161,13 @@ def main():
             pid = proc.pid
             wait_for('helper startup', lambda: str(pid) in lines(root/'helpers'))
             wait_ready(root, pid)
+            # Initial state, immediate activity poll and next five-second poll.
+            # Idle sampling must never flash busy or publish duplicate frames.
+            time.sleep(5.5)
+            idle = [json.loads(line.split(' ', 1)[1]) for line in lines(root/'states')
+                    if line.startswith(f'{pid} ')]
+            assert len(idle) == 1 and not idle[0]['busy'], idle
+            print('PASS: idle activity polling sends no redundant tray states')
             send(root, pid, 'exit')
             time.sleep(.5)
             assert proc.poll() is None, 'backend exited when helper exited'
