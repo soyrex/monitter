@@ -1338,9 +1338,14 @@ fn run(
             return;
         }
     };
+    let linked = runner::linked_host::acp(&host, launch);
     let mut remote_collaboration = match (host.kind.as_str(), grant.as_ref()) {
         ("ssh", Some(grant)) => {
-            match runner::prepare_remote_collaboration(&host, &grant.endpoint, &control) {
+            let prepared = match &linked {
+                Some(route) => route.endpoint(&grant.endpoint).map(runner::RemoteCollaboration::linked),
+                None => runner::prepare_remote_collaboration(&host, &grant.endpoint, &control),
+            };
+            match prepared {
                 Ok(remote) => Some(remote),
                 Err(error) => {
                     fail(&service, &task_id, &control, error);
@@ -1374,7 +1379,11 @@ fn run(
     if let Some(target) = mcp_servers.as_array_mut() {
         target.extend(managed_mcp);
     }
-    let mut command = match crate::acp_transport::command(&host, launch, &task.cwd) {
+    let transport = match linked {
+        Some(route) => Ok(route.command("hermes-acp", &task.cwd)),
+        None => crate::acp_transport::command(&host, launch, &task.cwd),
+    };
+    let mut command = match transport {
         Ok(command) => command,
         Err(error) => {
             if let Some(remote) = remote_collaboration.take() {

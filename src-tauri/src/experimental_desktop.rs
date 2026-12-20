@@ -1667,7 +1667,7 @@ pub fn shared_desktop_host() -> Option<&'static str> {
 }
 
 pub fn sharing_desktop() -> bool {
-    std::env::var_os(desktop_peer::ENV).is_some()
+    !matches!(desktop_peer::configured(), Ok(None))
 }
 
 /// A linked GUI has its own startup cache, drafts and device preferences.

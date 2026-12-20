@@ -1,3 +1,5 @@
+#[path = "linked_host.rs"]
+pub(crate) mod linked_host;
 use crate::{
     ApprovalDecision, CreateApprovalRequest, Service, adapters,
     collaboration_transport::SessionGrant,
@@ -4394,6 +4396,12 @@ pub(crate) struct RemoteCollaboration {
     tunnel: Option<Child>,
 }
 
+impl RemoteCollaboration {
+    pub(crate) fn linked(endpoint: String) -> Self {
+        Self { endpoint, tunnel: None }
+    }
+}
+
 impl Drop for RemoteCollaboration {
     fn drop(&mut self) {
         if let Some(tunnel) = self.tunnel.as_mut() {
@@ -4753,24 +4761,30 @@ pub(crate) fn spawn_codex_app_server_with_jev_decisions(
         if task.codex_home.is_some() {
             return Err("A selected local Codex account cannot be used on an SSH host.".into());
         }
+        let linked = linked_host::codex(host);
         let (remote_endpoint, token) = if let Some((endpoint, token)) = collaboration {
-            let (tunnel, port) = start_reverse_tunnel(host, endpoint, control)?;
-            control.add_auxiliary(tunnel);
-            let remote_endpoint = format!("http://127.0.0.1:{port}/mcp");
+            let remote_endpoint = match &linked {
+                Some(route) => route.endpoint(endpoint)?,
+                None => {
+                    let (tunnel, port) = start_reverse_tunnel(host, endpoint, control)?;
+                    control.add_auxiliary(tunnel);
+                    format!("http://127.0.0.1:{port}/mcp")
+                }
+            };
             collaboration_endpoint = Some(remote_endpoint.clone());
             (Some(remote_endpoint), Some(token.to_owned()))
         } else {
             (None, None)
         };
-        let mut command = ssh_command(host);
-        add_ssh_options(&mut command, host);
-        command
-            .arg("-T")
-            .arg(ssh_target(host)?)
-            .arg(remote_app_server_runner(
-                remote_cli(host, "codex")?,
-                &task.cwd,
-            ));
+        let command = if let Some(route) = linked {
+            route.command("codex", &task.cwd)
+        } else {
+            let mut command = ssh_command(host);
+            add_ssh_options(&mut command, host);
+            command.arg("-T").arg(ssh_target(host)?)
+                .arg(remote_app_server_runner(remote_cli(host, "codex")?, &task.cwd));
+            command
+        };
         // Bootstrap is written after spawn below. These values never enter the
         // command environment or argv, and are dropped after that write.
         ssh_bootstrap = Some((remote_endpoint, token));
@@ -4846,7 +4860,7 @@ pub(crate) fn spawn_codex_app_server_with_jev_decisions(
     })
 }
 
-fn broker_port(endpoint: &str) -> Result<u16, String> {
+pub(crate) fn broker_port(endpoint: &str) -> Result<u16, String> {
     let address = endpoint
         .strip_prefix("http://127.0.0.1:")
         .ok_or("Collaboration broker must use a loopback endpoint.")?;

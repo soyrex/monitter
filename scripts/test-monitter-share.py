@@ -5,7 +5,8 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
-import shlex
+import json
+import time
 import shutil
 import socket
 import stat
@@ -35,7 +36,7 @@ def smoke():
 AuthorizedKeysFile {directory}/login.pub
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-AllowTcpForwarding local
+AllowTcpForwarding yes
 AllowStreamLocalForwarding yes
 SetEnv MONITTER_GPUI_PROFILE_DIR={profile}
 LogLevel QUIET
@@ -50,10 +51,44 @@ LogLevel QUIET
         if len(sys.argv) > 1:
             # The Rust integration test supplies its isolated owner and an
             # exact child test command in place of a windowed desktop.
-            client = directory / "probe"
-            client.write_text("#!/bin/sh\nexec " + shlex.join(sys.argv[2:]) + "\n")
-            client.chmod(0o700)
-            sys.exit(launcher["run"]("peer", str(client)))
+            # These programs only check transport framing and CLI arguments.
+            # No real model, login or session files are touched.
+            for provider in ("codex", "hermes"):
+                cli = directory / provider
+                cli.write_text(r"""#!/usr/bin/env python3
+import os, sys, socket
+from urllib.parse import urlparse
+if sys.argv[0].endswith("codex"):
+    assert sys.argv[1:] == ["app-server", "--listen", "stdio://"]
+    assert os.environ["MONITTER_TOKEN"] == "transport-test"
+    endpoint = urlparse(os.environ["MONITTER_ENDPOINT"])
+    assert endpoint.hostname == "127.0.0.1"
+    with socket.create_connection((endpoint.hostname, endpoint.port), timeout=3) as sock:
+        sock.sendall(b"GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert sock.recv(32).startswith(b"HTTP/")
+else:
+    assert sys.argv[1:] == ["acp"]
+    assert "MONITTER_TOKEN" not in os.environ
+assert sys.stdin.readline().rstrip() == "ping"
+print(os.getcwd())
+""")
+                cli.chmod(0o700)
+            os.environ["PATH"] = str(directory) + os.pathsep + os.environ["PATH"]
+            found, remote = launcher["discover"]("peer")
+            forward = directory / "owner.sock"
+            control = directory / "master"
+            config = json.dumps(dict(socket=str(forward), host="peer", profile=found))
+            with launcher["tunnel"]("peer", forward, remote, control):
+                with launcher["linked_agents"].execution("peer", found, remote, forward, control):
+                    with launcher["publish"](config):
+                        subprocess.run(sys.argv[2:], check=True, timeout=25)
+                        deadline = time.monotonic() + 15
+                        while not (profile.parent / "probed").exists():
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Provider probe timed out.")
+                            time.sleep(0.05)
+                    assert not (Path(os.environ["MONITTER_GPUI_PROFILE_DIR"]) / "linked-desktop.json").exists()
+            return
         key = hashlib.sha256(os.fsencode(profile)).hexdigest()[:16]
         base = Path("/tmp") / f"monitter-gpui-{os.geteuid()}-{key}"
         base.mkdir(mode=0o700)

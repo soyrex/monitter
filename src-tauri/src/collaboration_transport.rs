@@ -133,6 +133,11 @@ impl Broker {
             wake,
         })
     }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     pub fn session(&self, task: &str, enabled_tools: Vec<String>) -> SessionGrant {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         if let Ok(mut g) = self.grants.lock() {

@@ -3,15 +3,21 @@
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import select
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+sys.dont_write_bytecode = True
+import linked_agents
 
 # Run a fixed read-only lookup in the SSH login account. No user-supplied
 # arguments are evaluated by a remote shell. Match the private Rust IPC path.
@@ -34,7 +40,7 @@ print(json.dumps([str(profile), str(sock)]))
 """
 SSH = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
        "-oConnectTimeout=8", "-oServerAliveInterval=10", "-oServerAliveCountMax=2",
-       "-oControlPath=none", "-oForwardAgent=no", "-oForwardX11=no"]
+       "-oControlPath=none", "-oGatewayPorts=no", "-oForwardAgent=no", "-oForwardX11=no"]
 
 
 def discover(host):
@@ -58,9 +64,12 @@ def stop(process):
 
 
 @contextlib.contextmanager
-def tunnel(host, sock, remote):
+def tunnel(host, sock, remote, control=None):
     sock.unlink(missing_ok=True)
-    process = subprocess.Popen([*SSH, "-N", "-oExitOnForwardFailure=yes",
+    if control is not None:
+        control.unlink(missing_ok=True)
+    ssh = SSH if control is None else [arg for arg in SSH if arg != "-oControlPath=none"] + ["-M", "-S", str(control)]
+    process = subprocess.Popen([*ssh, "-N", "-oExitOnForwardFailure=yes",
                                 "-oStreamLocalBindMask=0177", "-L", f"{sock}:{remote}",
                                 "--", host], stdin=subprocess.DEVNULL)
     try:
@@ -74,36 +83,86 @@ def tunnel(host, sock, remote):
         stop(process)
 
 
-def run(host, desktop):
+@contextlib.contextmanager
+def publish(config):
+    """Select this peer for new desktop processes while the link is running."""
+    base = Path.home() / "Library/Application Support" if sys.platform == "darwin" else Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".local/share"
+    profile = Path(os.environ.get("MONITTER_GPUI_PROFILE_DIR", base / "com.monitter.gpui.experimental"))
+    info = profile.lstat()
+    if (not profile.is_absolute() or profile.name != "com.monitter.gpui.experimental"
+            or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise ValueError("Expected a private local Monitter profile.")
+    target = profile / "linked-desktop.json"
+    with (profile / "linked-desktop.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConnectionError("Another shared desktop link is already running.") from None
+        with tempfile.NamedTemporaryFile(dir=profile, mode="w", delete=False) as tmp:
+            tmp.write(config)
+            identity = os.fstat(tmp.fileno())
+        os.replace(tmp.name, target)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(target.lstat(), identity):
+                    target.unlink()
+
+
+def run(host, desktop, local_agents=False, serve=False):
     profile, remote = discover(host)
     with tempfile.TemporaryDirectory(prefix="monitter-peer-", dir="/tmp") as directory:
         sock = Path(directory).resolve() / "owner.sock"
         config = json.dumps(dict(socket=str(sock), host=host, profile=profile))
+        control = sock.with_name("master") if local_agents else None
         client = None
         delay = 1
+        lifetime = contextlib.ExitStack()
+        started_once = False
         try:
             while client is None or client.poll() is None:
                 try:
-                    with tunnel(host, sock, remote) as ssh:
-                        if client is None:
-                            print(f"Opening Monitter on {host}. Commands run on the owner.", file=sys.stderr)
-                            client = subprocess.Popen([desktop], env={**os.environ, "MONITTER_DESKTOP_PEER": config})
+                    with contextlib.ExitStack() as stack:
+                        ssh = stack.enter_context(tunnel(host, sock, remote, control))
+                        lease = None
+                        if local_agents:
+                            lease = stack.enter_context(linked_agents.execution(host, profile, remote, sock, control))
+                            print("Matched this account. Codex and Hermes ACP can run locally.", file=sys.stderr)
+                        if not started_once:
+                            if serve:
+                                lifetime.enter_context(publish(config))
+                                print(f"New desktops will open {host}. Press Ctrl-C to disconnect.", file=sys.stderr)
+                            else:
+                                print(f"Opening the workspace owned by {host}.", file=sys.stderr)
+                                client = subprocess.Popen([desktop], env={**os.environ, "MONITTER_DESKTOP_PEER": config})
+                            started_once = True
                         started = time.monotonic()
-                        while client.poll() is None and ssh.poll() is None:
-                            time.sleep(0.5)
+                        while (client is None or client.poll() is None) and ssh.poll() is None:
+                            if lease is None:
+                                time.sleep(0.5)
+                            elif select.select([lease], [], [], 0.5)[0]:
+                                raise ConnectionError("Execution host registration closed.")
                         if time.monotonic() - started > 30:
                             delay = 1
-                except ConnectionError:
-                    if client is None:
+                except (OSError, subprocess.SubprocessError):
+                    if not started_once:
                         raise
-                if client.poll() is None:
+                if client is None or client.poll() is None:
                     print(f"SSH to {host} disconnected. Reconnecting…", file=sys.stderr)
                     try:
-                        client.wait(timeout=delay)
+                        if client is None:
+                            time.sleep(delay)
+                        else:
+                            client.wait(timeout=delay)
                     except subprocess.TimeoutExpired:
-                        delay = min(delay * 2, 16)
+                        pass
+                    delay = min(delay * 2, 16)
             return client.returncode
         finally:
+            lifetime.close()
             if client is not None:
                 stop(client)
 
@@ -112,12 +171,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", help="Trusted SSH host or user@host owning the workspace")
     parser.add_argument("--desktop", default="monitter", help="Path to the matching GPUI client")
+    parser.add_argument("--local-agents", action="store_true",
+                        help="Trust this owner to run Codex and Hermes ACP locally for this exact machine and user")
+    parser.add_argument("--serve", action="store_true",
+                        help="Keep the link alive and select it for newly opened desktops")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,254}", args.host):
         parser.error("Use a simple SSH host alias or user@host.")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        return run(args.host, args.desktop)
+        return run(args.host, args.desktop, args.local_agents, args.serve)
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:

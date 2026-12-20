@@ -578,6 +578,63 @@ mod unix {
         Ok(())
     }
 
+    // A worker can only be offered over owner IPC by a trusted desktop.
+    // The control connection is its lease. Do not persist a transient route
+    // or change an existing task or resident process when the link changes.
+    fn link_host(mut stream: UnixStream, state: &ServerState, request: Request) -> Result<(), String> {
+        use crate::runner::linked_host;
+        use std::io::Read;
+        let mut lease = None;
+        let result = (|| -> Result<Value, String> {
+            let machine: String = arg(&request.args, "machine")?;
+            let account: String = arg(&request.args, "account")?;
+            let service = &state.backend.0.service;
+            let data = service.committed_data()?;
+            let mut candidates = data.snapshot.hosts.iter()
+                .filter(|host| linked_host::matches(host, &machine, &account));
+            let host = candidates.next().ok_or("No matching SSH host for this machine and user on port 22.")?;
+            if candidates.next().is_some() {
+                return Err("Multiple SSH host records match this machine and user.".into());
+            }
+            let owner_port = service.collaboration.lock().map_err(|_| "Collaboration unavailable.")?
+                .as_ref().map(|broker| crate::runner::broker_port(broker.endpoint())).transpose()?;
+            if request.method == "linked_host_info" {
+                return Ok(serde_json::json!({"hostId":host.id, "brokerPort":owner_port}));
+            }
+            if request.args["hostId"] != host.id || request.args["instanceId"] != state.instance {
+                return Err("The owner or execution host changed during setup.".into());
+            }
+            let name: String = arg(&request.args, "socketName")?;
+            let key = name.strip_prefix("exec-").and_then(|s| s.strip_suffix(".sock"))
+                .ok_or("Invalid linked socket.")?;
+            if key.len() != 24 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err("Invalid linked socket.".into());
+            }
+            let socket = socket_directory(&state.profile)?.join(name);
+            if !owner_metadata(&socket, false)?.file_type().is_socket() {
+                return Err("Missing private linked socket.".into());
+            }
+            lease = Some(linked_host::register(host.clone(), socket, owner_port,
+                optional(&request.args, "workerPort")?)?);
+            Ok(Value::Null)
+        })();
+        let response = match result {
+            Ok(result) => Response { id: request.id, result, error: None },
+            Err(error) => Response { id: request.id, result: Value::Null, error: Some(error) },
+        };
+        write_frame(&mut stream, &response)?;
+        if let Some(_lease) = lease {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+            while !state.stopping.load(Ordering::Acquire) {
+                match stream.read(&mut [0]) {
+                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => continue,
+                    _ => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn serve(mut stream: UnixStream, state: &Arc<ServerState>) -> Result<(), String> {
         // BSD/macOS accepts inherit listener O_NONBLOCK. Restore blocking I/O
         // before framed reads: a normal gap between hello and request must not
@@ -617,6 +674,9 @@ mod unix {
         }
         if state.stopping.load(Ordering::Acquire) {
             return Err("Experimental server is shutting down.".into());
+        }
+        if matches!(request.method.as_str(), "linked_host_info" | "bind_linked_host") {
+            return link_host(stream, state, request);
         }
         if request.method == "subscribe_changes" {
             let changes = state.backend.subscribe_changes()?;
@@ -1372,14 +1432,68 @@ mod unix {
             }
             let (local_root, local) = fixture();
             let (owner_root, owner) = fixture();
-            let status = std::process::Command::new("python3")
+            let service = &owner.state.backend.0.service;
+            service.initialize_collaboration().unwrap();
+            let identity = std::process::Command::new("python3")
+                .args(["-I", "-c", "import socket,pwd,os;print(socket.gethostname());print(pwd.getpwuid(os.geteuid()).pw_name)"])
+                .output().unwrap();
+            let mut host = crate::model::default_snapshot().hosts.remove(0);
+            let identity = String::from_utf8(identity.stdout).unwrap();
+            let mut lines = identity.lines();
+            host.kind = "ssh".into();
+            host.address = lines.next().unwrap().into();
+            host.user = lines.next().unwrap().into();
+            host.port = 22;
+            service.mutate(None, |snapshot| {
+                snapshot.hosts.push(host.clone());
+                Ok(())
+            }).unwrap();
+            let mut launcher = std::process::Command::new("python3")
                 .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/test-monitter-share.py"))
                 .arg(&owner.state.profile)
                 .arg(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "experimental_desktop::ipc::unix::tests::shared_desktop_opens_over_ssh"])
                 .env("MONITTER_GPUI_PROFILE_DIR", &local.state.profile)
                 .env("MONITTER_TEST_OWNER_INSTANCE", owner.instance_id())
-                .status().unwrap();
+                .spawn().unwrap();
+            use crate::runner::linked_host;
+            use std::io::Write;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let route = loop {
+                if let Some(route) = linked_host::codex(&host) {
+                    break route;
+                }
+                assert!(launcher.try_wait().unwrap().is_none() && Instant::now() < deadline, "Missing execution link");
+                thread::sleep(Duration::from_millis(25));
+            };
+            let broker = service.collaboration.lock().unwrap().as_ref().unwrap().endpoint().to_owned();
+            let config = json!({"endpoint":route.endpoint(&broker).unwrap(),"token":"transport-test"}).to_string();
+            let cwd = owner_root.to_str().unwrap();
+            for provider in ["codex", "hermes-acp"] {
+                let mut child = route.command(provider, cwd).spawn().unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                if provider == "codex" {
+                    write!(stdin,"MONITTER/CODEX-APP-SERVER/1 {}\n{}",config.len(),config).unwrap();
+                }
+                writeln!(stdin, "ping").unwrap();
+                let output = child.wait_with_output().unwrap();
+                let diagnostics = String::from_utf8(output.stderr).unwrap();
+                assert!(output.status.success(), "{provider}: {diagnostics}");
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(stdout.lines().last(), Some(cwd));
+                if provider == "codex" {
+                    assert!(diagnostics.starts_with("__MONITTER_APP_SERVER_CWD__"));
+                } else {
+                    assert!(stdout.contains("_monitter/acp_transport_ready"));
+                }
+            }
+            std::fs::write(owner_root.join("probed"), b"").unwrap();
+            let status = launcher.wait().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while linked_host::codex(&host).is_some() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(linked_host::codex(&host).is_none());
             let direct = Client::connect(&owner.state.profile).unwrap();
             let state: UiDeltaResponse = direct.call("read_ui_changes", json!({"revision": null})).unwrap();
             let name = state.snapshot.unwrap().agents[0].name.clone();

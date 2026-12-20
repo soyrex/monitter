@@ -173,7 +173,17 @@ An opt-in [linked desktop](agent-sync.md) passes a private `peer` object
 checks a same-user private Unix socket, then sends a single ordinary hello
 through the SSH forward. The owner returns the instance ID and handles the
 change feed, agent edits, replay tickets, task commands and workspace writes.
-There is no peer chaining, local execution fallback or added LAN grant.
+There is no peer chaining, offline workspace fallback or added LAN grant.
+A client pins its peer at startup from the launcher environment or the
+private selection file written by `monitter-share --serve`.
+
+With explicit `--local-agents` trust, private owner IPC `linked_host_info`
+and `bind_linked_host` match one SSH host by address, account and port 22.
+The owner verifies its instance, host ID and private forwarded socket. A
+live control connection scopes the provider route. New default Codex and
+Hermes ACP sessions for that host use the link's framed stdio and loopback
+MCP forward. Saved hosts, task pins and existing connections stay unchanged.
+Disconnect removes the route. No additional mobile or LAN method is exposed.
 The linked client keeps its startup cache and native preferences in a
 host/profile-specific local directory. Device preference requests and browser
 open requests stay with the owner device.
