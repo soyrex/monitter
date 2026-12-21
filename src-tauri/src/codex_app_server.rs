@@ -2288,7 +2288,11 @@ fn handle_notification_with_trace(
                     service.record(task_id, "error", "Usage capture warning", error);
                 }
             }
-            service.complete_app_server_turn(task_id, control, Some(turn_id), mapped, error);
+            if mapped == "error" && params.pointer("/turn/error/codexErrorInfo").and_then(Value::as_str) == Some("usageLimitExceeded") {
+                service.complete_codex_quota_failure(task_id, control, turn_id, error);
+            } else {
+                service.complete_app_server_turn(task_id, control, Some(turn_id), mapped, error);
+            }
             let prefix = format!("{turn_id}:");
             message_text.retain(|key, _| !key.starts_with(&prefix));
             if let Ok(mut items) = turn_items.lock() {

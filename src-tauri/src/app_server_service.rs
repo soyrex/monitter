@@ -800,7 +800,18 @@ impl Service {
         status: &str,
         error: Option<String>,
     ) -> bool {
-        self.complete_app_server_turn_inner(task_id, control, turn_id, status, error, false)
+        self.complete_app_server_turn_inner(task_id, control, turn_id, status, error, false, false)
+    }
+
+    pub(crate) fn complete_codex_quota_failure(
+        self: &Arc<Self>,
+        task_id: &str,
+        control: &Arc<RunControl>,
+        turn_id: &str,
+        error: Option<String>,
+    ) -> bool {
+        self.complete_app_server_turn_inner(task_id, control, Some(turn_id), "error",
+            Some(error.unwrap_or_else(|| "Codex usage limit reached.".into())), false, true)
     }
 
     pub(crate) fn fail_app_server_turn_and_retire(
@@ -817,6 +828,7 @@ impl Service {
             "error",
             Some(error),
             true,
+            false,
         )
     }
 
@@ -828,6 +840,7 @@ impl Service {
         status: &str,
         error: Option<String>,
         retire_transport: bool,
+        codex_usage_limit: bool,
     ) -> bool {
         if retire_transport && turn_id.is_none() {
             return false;
@@ -946,7 +959,8 @@ impl Service {
                         id: id(),
                         task_id: task_id.into(),
                         kind: "error".into(),
-                        title: "Resident transport turn failed".into(),
+                        title: if codex_usage_limit { crate::quota_resume::CODEX_LIMIT_TITLE }
+                            else { "Resident transport turn failed" }.into(),
                         detail: detail.into(),
                         created_at: now(),
                     }));

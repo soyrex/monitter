@@ -247,58 +247,81 @@ pub(crate) fn refresh_codex_quota(host: &Host, home: &str, label: &str) -> Subsc
 }
 
 fn refresh_codex(host: &Host, attempted_at: i64, home: Option<&str>) -> SubscriptionUsageSource {
-    let executable = match resolve_local(&host.codex_path) {
-        Ok(path) => path,
-        Err(_) => {
-            return probe_error(
+    refresh_codex_reading(host, attempted_at, home).0
+}
+
+/// Same bounded, read-only usage client as the meters. Recovery consumes the
+/// backend's explicit permission for ordinary included use, never balances,
+/// percentages, purchased credits or reset timestamps as permission.
+pub(crate) fn read_codex_quota_recovery(host: &Host, home: &str) -> Option<bool> {
+    if host.kind != "local" || crate::codex_accounts::validate_explicit_home(Some(home)).ok().flatten().as_deref() != Some(home) {
+        return None;
+    }
+    refresh_codex_reading(host, now(), Some(home)).1
+}
+
+fn refresh_codex_reading(host: &Host, attempted_at: i64, home: Option<&str>) -> (SubscriptionUsageSource, Option<bool>) {
+    let mut permission = None;
+    let source = (|| {
+        let executable = match resolve_local(&host.codex_path) {
+            Ok(path) => path,
+            Err(_) => {
+                return probe_error(
+                    "codex",
+                    host,
+                    "codex app-server",
+                    attempted_at,
+                    "Codex quota probe is unavailable on this host.",
+                )
+            }
+        };
+        let mut command = Command::new(executable);
+        command.arg("app-server");
+        if crate::codex_accounts::configure_command(&mut command, home).is_err() {
+            return probe_error("codex", host, "codex app-server", attempted_at,
+                "Codex account home is unavailable. Check the selected account folder.");
+        }
+        configure(&mut command);
+        command.stdin(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                return probe_error(
+                    "codex",
+                    host,
+                    "codex app-server",
+                    attempted_at,
+                    "Could not start the Codex quota probe.",
+                )
+            }
+        };
+        let result = read_codex_rate_limits(&mut child).and_then(|response| {
+            let permission_field = response.pointer("/result/ordinaryUsageAllowed").and_then(Value::as_bool);
+            let normalized = normalize_codex(response)?;
+            permission = permission_field;
+            Ok(normalized)
+        });
+        stop_child(&mut child);
+        match result {
+            Ok((plan_type, windows, balances)) => success(
                 "codex",
                 host,
-                "codex app-server",
+                "codex app-server account/rateLimits/read",
                 attempted_at,
-                "Codex quota probe is unavailable on this host.",
-            )
-        }
-    };
-    let mut command = Command::new(executable);
-    command.arg("app-server");
-    if crate::codex_accounts::configure_command(&mut command, home).is_err() {
-        return probe_error("codex", host, "codex app-server", attempted_at,
-            "Codex account home is unavailable. Check the selected account folder.");
-    }
-    configure(&mut command);
-    command.stdin(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            return probe_error(
+                plan_type,
+                windows,
+                balances,
+            ),
+            Err(_) => probe_error(
                 "codex",
                 host,
-                "codex app-server",
+                "codex app-server account/rateLimits/read",
                 attempted_at,
-                "Could not start the Codex quota probe.",
-            )
+                "Codex quota probe did not return a supported response.",
+            ),
         }
-    };
-    let result = read_codex_rate_limits(&mut child).and_then(normalize_codex);
-    stop_child(&mut child);
-    match result {
-        Ok((plan_type, windows, balances)) => success(
-            "codex",
-            host,
-            "codex app-server account/rateLimits/read",
-            attempted_at,
-            plan_type,
-            windows,
-            balances,
-        ),
-        Err(_) => probe_error(
-            "codex",
-            host,
-            "codex app-server account/rateLimits/read",
-            attempted_at,
-            "Codex quota probe did not return a supported response.",
-        ),
-    }
+    })();
+    (source, permission)
 }
 
 fn refresh_minimax(host: &Host, attempted_at: i64) -> SubscriptionUsageSource {
@@ -1262,8 +1285,8 @@ IFS= read -r request
 case "$request" in *'"method":"initialized"'*) ;; *) exit 12;; esac
 IFS= read -r request
 case "$request" in *'"method":"account/rateLimits/read"'*) ;; *) exit 13;; esac
-case "$CODEX_HOME" in */personal) used=12;; */work) used=67;; *) exit 14;; esac
-printf '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300}}}}\n' "$used"
+case "$CODEX_HOME" in */personal) used=12; allowed=true;; */work) used=67; allowed=false;; */legacy) used=0; allowed=null;; *) exit 14;; esac
+printf '{"id":2,"result":{"ordinaryUsageAllowed":%s,"rateLimits":{"primary":{"usedPercent":%s,"windowDurationMins":300}}}}\n' "$allowed" "$used"
 "#).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let host: Host = serde_json::from_value(json!({
@@ -1271,6 +1294,12 @@ printf '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":%s,"windowDurat
             "port":22, "identityFile":"", "defaultCwd":"", "codexPath":executable,
             "claudePath":"", "opencodePath":"", "hermesPath":""
         })).unwrap();
+        fs::create_dir(root.join("legacy")).unwrap();
+        for (folder, permission) in [("personal", Some(true)), ("work", Some(false)), ("legacy", None), ("missing", None)] {
+            let home = root.join(folder);
+            let home = home.canonicalize().unwrap_or(home);
+            assert_eq!(read_codex_quota_recovery(&host, home.to_str().unwrap()), permission);
+        }
         let inherited = std::env::var_os("CODEX_HOME");
         for (folder, label, percent) in [("personal", "Personal", 12.0), ("work", "Work", 67.0)] {
             let home = root.join(folder).to_string_lossy().into_owned();

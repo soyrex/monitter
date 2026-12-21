@@ -426,6 +426,14 @@ pub struct QuotaResume {
     pub id: String,
     pub resets_at: Option<i64>,
     pub scheduled: bool,
+    /// A native Codex quota failure on a pinned local account can wait for
+    /// read-only confirmation, even when the error omits a reset time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_quota: bool,
+    /// Require a matched blocked reading before accepting an allowed reading
+    /// early (or without a provider ETA). Never infer this from percentages.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quota_was_blocked: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

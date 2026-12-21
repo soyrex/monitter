@@ -516,12 +516,17 @@ reconnection and a new authoritative snapshot.
   omitting the field on save preserves the current preference. For a resumable, non-channel
   operator chat, a recognized final quota warning or terminal provider error can create
   `Task.quotaResume?: { id, resetsAt: number | null, scheduled: boolean }`. `resetsAt` is
-  Unix milliseconds. No reliable reset means no automatic send. `no` disables the card
-  and clears pending choices; `always` schedules known resets. Changing the policy also
-  applies to pending pauses. Dismissing an individual pause does not change policy.
+  Unix milliseconds. `no` disables the card and clears pending choices. `always` arms timers
+  with known resets and verified recovery. A native Codex `usageLimitExceeded` failure on a
+  pinned local account sets `verifyQuota`. A background, read-only `account/rateLimits/read`
+  probe uses that account and launcher, at most once per minute per account. Only fresh
+  `ordinaryUsageAllowed: true` permits delivery, after a matched blocked reading or the
+  reported reset. A missing signal or stale/unrelated read never permits delivery. Other
+  providers keep the warning-based timer and require a reliable reset time. Changing the
+  policy applies to pending pauses; dismissing one pause does not change policy.
 - `set_quota_resume { taskId, pauseId, enabled: boolean }` -> `{ accepted: true }` (private
   GPUI owner IPC only). Enables one automatic continuation or dismisses/cancels the exact
-  pause. On the first eligible server scheduler tick at or after reset, the backend admits
+  pause. Once the scheduled reset or verified recovery permits delivery, the backend admits
   `Resume where we paused for quota` through ordinary chat send, consuming the pause in
   the same transaction. Another turn, archival or clearing the session supersedes it.
 - `save_agent { agent: Agent }` -> Snapshot (empty id creates; ordinary callers cannot set `internal: true`,

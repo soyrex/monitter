@@ -19,6 +19,7 @@ pub(super) fn render(
     let pause_id = pause["id"].as_str()?.to_owned();
     let task_id = task["id"].as_str()?.to_owned();
     let scheduled = pause["scheduled"] == true;
+    let verified = pause["verifyQuota"] == true;
     let reset = pause["resetsAt"]
         .as_i64()
         .and_then(crate::timestamps::local_datetime);
@@ -50,20 +51,33 @@ pub(super) fn render(
         .gap_2()
         .text_size(px(13.))
         .text_color(rgb(palette.ink))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(if scheduled {
-            "Auto-resume scheduled"
-        } else {
-            "Quota reached"
-        }));
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if scheduled && verified {
+                    "Waiting for quota recovery"
+                } else if scheduled {
+                    "Auto-resume scheduled"
+                } else {
+                    "Quota reached"
+                }),
+        );
     if let Some(reset) = reset {
-        let toggle = decide.clone();
+        let prefix = if verified {
+            "Reported reset"
+        } else {
+            "Quota reset"
+        };
         let time = reset.format("%a, %b %-d at %-I:%M:%S %p");
+        card = card.child(
+            div()
+                .text_color(rgb(palette.muted))
+                .child(format!("{prefix}: {time} · local time")),
+        );
+    }
+    if verified || reset.is_some() {
+        let toggle = decide.clone();
         card = card
-            .child(
-                div()
-                    .text_color(rgb(palette.muted))
-                    .child(format!("Quota reset: {time} · local time")),
-            )
             .child(
                 div()
                     .debug_selector(|| "quota-resume-toggle".into())
@@ -75,7 +89,7 @@ pub(super) fn render(
                             .min_w_0()
                             .with_size(Size::Small)
                             .checked(scheduled)
-                            .label("Resume after reset")
+                            .label(if verified { "Resume when quota returns" } else { "Resume after reset" })
                             .on_change(move |value, _, cx| toggle(*value, cx)),
                     ),
             )
@@ -83,7 +97,11 @@ pub(super) fn render(
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(palette.muted))
-                    .child("Monitter will send “Resume where we paused for quota”."),
+                    .child(if verified {
+                        "Monitter will check this Codex account and only resume after quota recovery is confirmed."
+                    } else {
+                        "Monitter will send “Resume where we paused for quota”."
+                    }),
             );
     } else {
         card = card.child(div().text_color(rgb(palette.muted)).child(
@@ -92,7 +110,7 @@ pub(super) fn render(
     }
     let label = if scheduled {
         "Cancel resume"
-    } else if reset.is_some() {
+    } else if verified || reset.is_some() {
         "Not this time"
     } else {
         "Dismiss"
@@ -149,11 +167,20 @@ mod tests {
         let pane = retained.unwrap();
         v.simulate_resize(size(px(355.), px(840.)));
         draw(v);
-        for scheduled in [false, true] {
-            state["tasks"][0]["quotaResume"]["scheduled"] = json!(scheduled);
+        for (verified, scheduled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let pause = &mut state["tasks"][0]["quotaResume"];
+            pause["scheduled"] = json!(scheduled);
+            pause["verifyQuota"] = json!(verified);
+            if verified {
+                pause["resetsAt"] = json!(null);
+            }
             v.update(|_, cx| {
                 pane.update(cx, |p, c| {
-                    p.sync(Rc::new(state.clone()), Some(scheduled.to_string()), c)
+                    p.sync(
+                        Rc::new(state.clone()),
+                        Some(format!("{verified}-{scheduled}")),
+                        c,
+                    )
                 })
             });
             draw(v);

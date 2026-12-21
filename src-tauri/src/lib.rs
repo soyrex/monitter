@@ -575,6 +575,7 @@ pub(crate) struct Service {
     model_catalogs: Mutex<HashMap<String, (Instant, ModelCatalog)>>,
     quota_cache: Mutex<Option<(Instant, Vec<SubscriptionUsageSource>)>>,
     quota_refresh_lock: Mutex<()>,
+    quota_recovery_probes: Mutex<quota_resume::RecoveryProbes>,
     collaboration_wait: (Mutex<u64>, Condvar),
     #[cfg(feature = "experimental-gpui")]
     sites: sites::Sites,
@@ -1107,6 +1108,7 @@ impl Service {
             model_catalogs: Mutex::new(HashMap::new()),
             quota_cache: Mutex::new(None),
             quota_refresh_lock: Mutex::new(()),
+            quota_recovery_probes: Mutex::new(quota_resume::RecoveryProbes::default()),
             collaboration_wait: (Mutex::new(0), Condvar::new()),
             #[cfg(feature = "experimental-gpui")]
             sites: sites::Sites::new(&dir),
@@ -1609,7 +1611,7 @@ impl Service {
                         if policy == Some(model::QuotaResumePolicy::No) {
                             task.quota_resume = None;
                         } else if let Some(pause) = task.quota_resume.as_mut() {
-                            pause.scheduled = policy == Some(model::QuotaResumePolicy::Always) && pause.resets_at.is_some();
+                            pause.scheduled = policy == Some(model::QuotaResumePolicy::Always) && (pause.verify_quota || pause.resets_at.is_some());
                         }
                     }
                 }
@@ -3760,7 +3762,7 @@ impl Service {
         let previous = self.committed_data()?;
         let mut candidate = previous.as_ref().clone();
         let output = f(&mut candidate)?;
-        quota_resume::observe(&previous.snapshot, &mut candidate.snapshot, task_id.as_deref());
+        quota_resume::observe(&previous.snapshot, &mut candidate, task_id.as_deref());
         // Applies equally to completion, Stop, launch failure and task removal, before
         // queued work can start a different turn under the same task ID.
         candidate.mcp_turn_senders.retain(|id, _| candidate.snapshot.tasks.iter().any(|t| t.id == *id && t.status == "running"));
@@ -6621,7 +6623,7 @@ impl Service {
         voice_identity: Option<(&str, &str, &str, &str)>,
         queued_dispatch: Option<(&str, bool)>,
         source: Option<external_mcp_tasks::ExternalTaskSource>,
-        quota_pause_id: Option<&str>,
+        quota_delivery: Option<quota_resume::Delivery<'_>>,
     ) -> Result<(Option<AcceptedTurn>, &'static str, String), String> {
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return Err("Message cannot be empty.".into());
@@ -6677,10 +6679,10 @@ impl Service {
             if task.archived {
                 return Err("Restore this archived task before sending a message.".into());
             }
-            if let Some(pause_id) = quota_pause_id {
+            if let Some(delivery) = quota_delivery {
                 // Recheck the exact interruption inside the same writer transaction
                 // that admits the turn. Never enqueue or steer an obsolete timer.
-                quota_resume::validate_delivery(&data.snapshot, task, pause_id, now())?;
+                quota_resume::validate_delivery(data, task, delivery, now())?;
             }
             let retry_launch = if slash_command.is_none()
                 && queued_dispatch.is_none()
