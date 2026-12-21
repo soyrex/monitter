@@ -33,15 +33,14 @@
 //!   driven, while metrics uses its own polling tick. A backward-compat
 //!   `set_snapshot_from_value(&snapshot, cx)` is also exposed for callers
 //!   that still want to read `snapshot["revision"]`.
-//! - The retained entity owns a ~1 s clock tick and calls `tick_metrics(cx)`
-//!   every other tick. Clock ticks also check quota-cache expiry.
-//! - `tick_metrics(cx)` schedules a fresh
-//!   `get_process_metrics` read through the same named-std-thread +
-//!   futures-oneshot worker used for the quota refresh; deduplicated by
-//!   the in-flight `metrics_busy` flag so a slow worker cannot pile up
-//!   redundant calls. Local totals include the backend process tree plus the
-//!   independent GUI. CPU percentages use total machine capacity (all online
-//!   logical CPUs); the backend retains cumulative CPU time in milliseconds.
+//! - Process metrics (`get_process_metrics`, 2 s) and quota refreshes
+//!   (`get_usage_overview`, 65 s) run through a single `App`-global
+//!   `SharedUsagePoller` per backend instance rather than once per cached
+//!   workspace. Polling pauses automatically when no widget is visible or
+//!   recently rendered and resumes immediately on reveal. Local totals
+//!   include the backend process tree plus the independent GUI. CPU
+//!   percentages use total machine capacity (all online logical CPUs); the
+//!   backend retains cumulative CPU time in milliseconds.
 //! - `build_widget(Some(palette), window, cx) -> AnyElement` (also
 //!   reachable via the `Render::render(...)` trait impl, which passes
 //!   `None` and falls back to `design::palette(...)`) — produces the
@@ -54,14 +53,16 @@
 //! ## Threading safety
 //!
 //! - Every backend call goes through [`start_quota_worker`] or
-//!   [`start_metrics_worker`], both of which spawn a named `std::thread`
-//!   with an explicit 8 MiB stack (`monitter-sidebar-usage` /
-//!   `monitter-sidebar-metrics`) and return a `futures::channel::oneshot`
-//!   receiver. The actual `service.invoke(...)` call is executed on that
-//!   thread, **never** on the GPUI GCD executor thread.
-//! - The result is awaited from a `cx.background_executor()` future and
-//!   delivered back via `cx.spawn`, so the public fields are only updated
-//!   inside `Entity::update` closures on the GCD thread.
+//!   [`start_metrics_worker`], each backed by a single lazily spawned,
+//!   persistent named `std::thread` with an explicit 8 MiB stack
+//!   (`monitter-sidebar-usage` / `monitter-sidebar-metrics`) and a bounded
+//!   channel, returning a `futures::channel::oneshot` receiver. The actual
+//!   `service.invoke(...)` call runs on that worker thread, **never** on
+//!   the GPUI GCD executor thread, with zero per-tick thread creation churn.
+//! - Results are delivered back on the foreground thread via `cx.spawn`
+//!   into `SharedUsagePoller` and fanned out only to currently visible
+//!   widgets, so public fields are only updated inside `Entity::update`
+//!   closures on the main thread.
 //! - Render-time state projection ([`project_sidebar_usage_map`]) is a
 //!   pure function over the cached snapshot. It does no I/O.
 //! - The `busy` flags prevent re-entrant requests when a worker is already
@@ -124,7 +125,10 @@ use crate::design::ui_scaled_px as px;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use chrono;
-use futures::channel::oneshot;
+use futures::{
+    FutureExt as _, StreamExt as _,
+    channel::{mpsc, oneshot},
+};
 use gpui_kit::{
     Image, ImageFormat,
     assets::__private as icons_assets,
@@ -139,10 +143,11 @@ use gpui_kit::{
 use monitter_lib::experimental_desktop::{DesktopService, NativeTileTheme};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     rc::Rc,
-    sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 // ---------------------------------------------------------------------------
@@ -150,6 +155,16 @@ use std::{
 // ---------------------------------------------------------------------------
 
 const WORKER_STACK: usize = 8 * 1024 * 1024;
+const WORKER_QUEUE_CAPACITY: usize = 4;
+const CLOCK_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const METRICS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Pause polling for a widget automatically if none of its surfaces have
+/// rendered within this window (e.g. parked in `workspace_view_cache` or
+/// collapsed sidebar).
+const RENDER_FRESHNESS_WINDOW: Duration = Duration::from_secs(5);
+/// Header rings only re-render when quota changes or refreshes (~65 s), so
+/// give rings-only visibility a window slightly longer than one refresh cycle.
+const RINGS_RENDER_FRESHNESS_WINDOW: Duration = Duration::from_secs(75);
 
 /// Mirrors the Svelte `radius = 15.5`.
 const RING_OUTER_RADIUS: f32 = 15.5;
@@ -162,7 +177,7 @@ const SPARK_HEIGHT: f32 = 18.0;
 const SPARK_HISTORY: usize = 30;
 const METRICS_HISTORY: usize = 30;
 const QUOTA_REFRESH_INTERVAL_MS: i64 = 65_000;
-const RING_IMAGE_CACHE_LIMIT: usize = 512;
+const RING_IMAGE_CACHE_LIMIT: usize = 128;
 const PROVIDER_RING_COUNT: usize = 5;
 const RING_MAX_DIAMETER: f32 = 64.0;
 // Layout is expressed in design pixels; keep each arrow at least 24 logical
@@ -371,37 +386,115 @@ impl SidebarUsageRing {
 pub type SidebarUsageMap = HashMap<SidebarUsageProvider, SidebarUsageRing>;
 
 // ---------------------------------------------------------------------------
-// Backend workers — never invoked on the GPUI GCD thread.
+// Backend workers — persistent named threads, never on the GPUI GCD thread.
 // ---------------------------------------------------------------------------
+
+struct QuotaJob {
+    service: DesktopService,
+    policy: &'static str,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+
+struct MetricsJob {
+    service: DesktopService,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+
+struct PersistentWorker<J: Send + 'static> {
+    name: &'static str,
+    sender: Mutex<Option<std::sync::mpsc::SyncSender<J>>>,
+    run: fn(J),
+}
+
+impl<J: Send + 'static> PersistentWorker<J> {
+    const fn new(name: &'static str, run: fn(J)) -> Self {
+        Self {
+            name,
+            sender: Mutex::new(None),
+            run,
+        }
+    }
+
+    fn submit(&self, job: J) -> Result<(), String> {
+        let mut guard = self
+            .sender
+            .lock()
+            .map_err(|_| format!("{} worker lock poisoned", self.name))?;
+        if let Some(tx) = guard.as_ref() {
+            match tx.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    return Err(format!("{} worker queue is full", self.name));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(returned)) => {
+                    *guard = None;
+                    return self.spawn_and_send(&mut guard, returned);
+                }
+            }
+        }
+        self.spawn_and_send(&mut guard, job)
+    }
+
+    fn spawn_and_send(
+        &self,
+        guard: &mut Option<std::sync::mpsc::SyncSender<J>>,
+        job: J,
+    ) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<J>(WORKER_QUEUE_CAPACITY);
+        let run = self.run;
+        std::thread::Builder::new()
+            .name(self.name.into())
+            .stack_size(WORKER_STACK)
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    run(job);
+                }
+            })
+            .map_err(|error| format!("Could not start {} worker: {error}", self.name))?;
+        tx.try_send(job)
+            .map_err(|_| format!("Could not enqueue job on {} worker", self.name))?;
+        *guard = Some(tx);
+        Ok(())
+    }
+}
+
+fn run_quota_job(job: QuotaJob) {
+    let _ = job
+        .reply
+        .send(job.service.invoke("get_usage_overview", json!({"policy": job.policy})));
+}
+
+fn run_metrics_job(job: MetricsJob) {
+    let _ = job.reply.send(
+        job.service
+            .invoke("get_process_metrics", json!({}))
+            .and_then(crate::gui_process_metrics::include_gui),
+    );
+}
+
+static QUOTA_WORKER: PersistentWorker<QuotaJob> =
+    PersistentWorker::new("monitter-sidebar-usage", run_quota_job);
+static METRICS_WORKER: PersistentWorker<MetricsJob> =
+    PersistentWorker::new("monitter-sidebar-metrics", run_metrics_job);
 
 fn start_quota_worker(
     service: DesktopService,
     policy: &'static str,
 ) -> Result<oneshot::Receiver<Result<Value, String>>, String> {
-    let (sender, receiver) = oneshot::channel();
-    let worker = std::thread::Builder::new()
-        .name("monitter-sidebar-usage".into())
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            let _ = sender.send(service.invoke("get_usage_overview", json!({"policy": policy})));
-        })
-        .map_err(|error| format!("Could not start sidebar usage worker: {error}"))?;
-    drop(worker);
+    let (reply, receiver) = oneshot::channel();
+    QUOTA_WORKER.submit(QuotaJob {
+        service,
+        policy,
+        reply,
+    })?;
     Ok(receiver)
 }
 
 fn start_metrics_worker(
     service: DesktopService,
 ) -> Result<oneshot::Receiver<Result<Value, String>>, String> {
-    let (sender, receiver) = oneshot::channel();
-    let worker = std::thread::Builder::new()
-        .name("monitter-sidebar-metrics".into())
-        .stack_size(WORKER_STACK)
-        .spawn(move || {
-            let _ = sender.send(service.invoke("get_process_metrics", json!({})).and_then(crate::gui_process_metrics::include_gui));
-        })
-        .map_err(|error| format!("Could not start sidebar metrics worker: {error}"))?;
-    drop(worker);
+    let (reply, receiver) = oneshot::channel();
+    METRICS_WORKER.submit(MetricsJob { service, reply })?;
     Ok(receiver)
 }
 
@@ -865,47 +958,86 @@ fn svg_image(svg: String) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
-type RingImageKey = (i32, u8, u8, u8, bool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RingLayer {
+    Outer,
+    Weekly,
+}
 
-static RING_OUTER_CACHE: LazyLock<Mutex<HashMap<RingImageKey, Arc<Image>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static RING_WEEKLY_CACHE: LazyLock<Mutex<HashMap<RingImageKey, Arc<Image>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type RingImageKey = (RingLayer, i32, u8, u8, u8, bool);
 
-fn cache_ring_image(
-    cache: &LazyLock<Mutex<HashMap<RingImageKey, Arc<Image>>>>,
-    key: RingImageKey,
+struct RingCacheEntry {
     image: Arc<Image>,
-) {
-    if let Ok(mut cache) = cache.lock() {
-        cache.entry(key).or_insert(image);
-        while cache.len() > RING_IMAGE_CACHE_LIMIT {
-            if let Some(oldest) = cache.keys().next().copied() {
-                cache.remove(&oldest);
-            } else {
+    last_used: u64,
+}
+
+/// App-scoped LRU cache for ring SVGs. Evicted entries are dropped from the
+/// GPU sprite atlas and `App::loading_assets` so evicted textures never leak.
+#[derive(Default)]
+struct RingImageCache {
+    entries: HashMap<RingImageKey, RingCacheEntry>,
+    access_clock: u64,
+}
+impl Global for RingImageCache {}
+
+impl RingImageCache {
+    fn get_or_insert(
+        &mut self,
+        key: RingImageKey,
+        limit: usize,
+        build: impl FnOnce() -> Arc<Image>,
+    ) -> (Arc<Image>, Vec<Arc<Image>>) {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let stamp = self.access_clock;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = stamp;
+            return (entry.image.clone(), Vec::new());
+        }
+        let image = build();
+        self.entries.insert(
+            key,
+            RingCacheEntry {
+                image: image.clone(),
+                last_used: stamp,
+            },
+        );
+        let mut evicted = Vec::new();
+        while self.entries.len() > limit {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .filter(|(candidate, _)| **candidate != key)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(candidate, _)| *candidate)
+            else {
                 break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                evicted.push(removed.image);
             }
         }
+        (image, evicted)
     }
+}
+
+fn ring_image_key(layer: RingLayer, remaining: f64, color: Rgb, dim: bool) -> RingImageKey {
+    (
+        layer,
+        remaining.clamp(0.0, 100.0).round() as i32,
+        color.0,
+        color.1,
+        color.2,
+        dim,
+    )
 }
 
 /// The TUI rounds the quota left after subtracting consumption. Both arcs
 /// start at twelve o'clock and sweep clockwise through the remaining share.
-fn ring_svg(remaining: f64, weekly: bool, dim: bool) -> Arc<Image> {
-    let (cache, radius, width) = if weekly {
-        (&RING_WEEKLY_CACHE, RING_INNER_RADIUS, 2.5)
-    } else {
-        (&RING_OUTER_CACHE, RING_OUTER_RADIUS, 3.5)
+fn build_ring_svg(layer: RingLayer, percent: i32, color: Rgb, dim: bool) -> Arc<Image> {
+    let (radius, width) = match layer {
+        RingLayer::Outer => (RING_OUTER_RADIUS, 3.5),
+        RingLayer::Weekly => (RING_INNER_RADIUS, 2.5),
     };
-    let percent = remaining.round() as i32;
-    let color = usage_color(remaining);
-    let key = (percent, color.0, color.1, color.2, dim);
-    if let Ok(cache) = cache.lock() {
-        if let Some(image) = cache.get(&key) {
-            return image.clone();
-        }
-    }
-
     // GPUI's SVG renderer uses user units for dashes. A fixed length of 100
     // would give the smaller weekly ring a disproportionately long arc.
     let arc = if percent == 0 {
@@ -924,11 +1056,49 @@ fn ring_svg(remaining: f64, weekly: bool, dim: bool) -> Arc<Image> {
             r#"<circle cx="20" cy="20" r="{radius}" stroke="{stroke}" stroke-opacity="{opacity}"{dash} transform="rotate(-90 20 20)"/>"#
         )
     };
-    let image = svg_image(format!(
+    svg_image(format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 {RING_VIEWBOX} {RING_VIEWBOX}" fill="none" stroke-width="{width}"><circle cx="20" cy="20" r="{radius}" stroke="#555" stroke-opacity="0.35"/>{arc}</svg>"##
-    ));
-    cache_ring_image(cache, key, image.clone());
+    ))
+}
+
+fn ring_svg_cached(
+    remaining: f64,
+    weekly: bool,
+    dim: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Arc<Image> {
+    let layer = if weekly {
+        RingLayer::Weekly
+    } else {
+        RingLayer::Outer
+    };
+    let color = usage_color(remaining);
+    let key = ring_image_key(layer, remaining, color, dim);
+    let (image, evicted) = cx
+        .default_global::<RingImageCache>()
+        .get_or_insert(key, RING_IMAGE_CACHE_LIMIT, || {
+            build_ring_svg(layer, key.1, color, dim)
+        });
+    for stale in evicted {
+        if let Some(render_image) = stale.clone().get_render_image(window, cx) {
+            cx.drop_image(render_image, Some(window));
+        }
+        stale.remove_asset(cx);
+    }
     image
+}
+
+#[cfg(test)]
+fn ring_svg(remaining: f64, weekly: bool, dim: bool) -> Arc<Image> {
+    let layer = if weekly {
+        RingLayer::Weekly
+    } else {
+        RingLayer::Outer
+    };
+    let color = usage_color(remaining);
+    let key = ring_image_key(layer, remaining, color, dim);
+    build_ring_svg(layer, key.1, color, dim)
 }
 
 /// Paint changing history synchronously with the clock's frame. A fresh Image
@@ -1193,6 +1363,525 @@ fn state_label(ring: &SidebarUsageRing) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Shared App-global poller — one poller per backend instance across all
+// workspaces, gated by explicit visibility and render freshness.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct SharedQuotaState {
+    busy: bool,
+    error: Option<String>,
+    last_refresh_ms: Option<i64>,
+    last_overview_generated_at: Option<i64>,
+    overview: Option<Rc<Value>>,
+    seq: u64,
+}
+
+#[derive(Clone)]
+struct SharedMetricsState {
+    busy: bool,
+    error: Option<String>,
+    metrics: Option<Rc<Value>>,
+    previous_metrics: Option<Rc<Value>>,
+    history: Rc<VecDeque<Value>>,
+    cpu_percent: Option<f64>,
+    cpu_history: VecDeque<f64>,
+    memory_history: VecDeque<f64>,
+    seq: u64,
+}
+
+impl Default for SharedMetricsState {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            error: None,
+            metrics: None,
+            previous_metrics: None,
+            history: Rc::new(VecDeque::with_capacity(METRICS_HISTORY)),
+            cpu_percent: None,
+            cpu_history: VecDeque::with_capacity(SPARK_HISTORY + 2),
+            memory_history: VecDeque::with_capacity(SPARK_HISTORY + 2),
+            seq: 0,
+        }
+    }
+}
+
+impl SharedMetricsState {
+    fn ingest_sample(&mut self, sample: Value) {
+        let now_ms = chrono_now_ms();
+        let sampled_at = sample
+            .get("sampledAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(now_ms);
+        let cpu_time_ms = sample
+            .get("cpuTimeMs")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        let resident_memory_bytes = sample
+            .get("residentMemoryBytes")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        if let Some(prev) = &self.previous_metrics {
+            let prev_at = prev
+                .get("sampledAt")
+                .and_then(Value::as_i64)
+                .unwrap_or(now_ms);
+            let prev_cpu = prev
+                .get("cpuTimeMs")
+                .and_then(Value::as_f64)
+                .unwrap_or_default();
+            let elapsed = (sampled_at - prev_at).max(0) as f64;
+            let cpu_elapsed = (cpu_time_ms - prev_cpu).max(0.0);
+            if let Some(percent) = crate::gui_process_metrics::cpu_percent(cpu_elapsed, elapsed) {
+                self.cpu_percent = Some(percent);
+                push_bounded(&mut self.cpu_history, percent, SPARK_HISTORY);
+            }
+        }
+        let sample_rc = Rc::new(sample.clone());
+        self.previous_metrics = Some(sample_rc.clone());
+        self.metrics = Some(sample_rc);
+        let history = Rc::make_mut(&mut self.history);
+        history.push_back(sample);
+        while history.len() > METRICS_HISTORY {
+            history.pop_front();
+        }
+        let memory_mib = resident_memory_bytes / (1024.0 * 1024.0);
+        push_bounded(&mut self.memory_history, memory_mib, SPARK_HISTORY);
+        self.error = None;
+        self.seq = self.seq.wrapping_add(1);
+    }
+}
+
+struct WidgetVisibilityState {
+    explicit_visible: Cell<bool>,
+    clock_rendered_at: Cell<Option<Instant>>,
+    metrics_rendered_at: Cell<Option<Instant>>,
+    rings_rendered_at: Cell<Option<Instant>>,
+}
+
+impl WidgetVisibilityState {
+    fn new_visible(now: Instant) -> Self {
+        Self {
+            explicit_visible: Cell::new(true),
+            clock_rendered_at: Cell::new(Some(now)),
+            metrics_rendered_at: Cell::new(Some(now)),
+            rings_rendered_at: Cell::new(Some(now)),
+        }
+    }
+
+    fn set_explicit_visible(&self, visible: bool, now: Instant) -> bool {
+        let previous = self.explicit_visible.replace(visible);
+        if visible {
+            self.clock_rendered_at.set(Some(now));
+            self.metrics_rendered_at.set(Some(now));
+            self.rings_rendered_at.set(Some(now));
+        } else {
+            self.clock_rendered_at.set(None);
+            self.metrics_rendered_at.set(None);
+            self.rings_rendered_at.set(None);
+        }
+        previous != visible
+    }
+
+    fn clock_active(&self, now: Instant) -> bool {
+        self.explicit_visible.get()
+            && self
+                .clock_rendered_at
+                .get()
+                .is_some_and(|at| now.saturating_duration_since(at) <= RENDER_FRESHNESS_WINDOW)
+    }
+
+    fn metrics_active(&self, now: Instant) -> bool {
+        self.explicit_visible.get()
+            && self
+                .metrics_rendered_at
+                .get()
+                .is_some_and(|at| now.saturating_duration_since(at) <= RENDER_FRESHNESS_WINDOW)
+    }
+
+    fn rings_active(&self, now: Instant) -> bool {
+        self.explicit_visible.get()
+            && (self.clock_active(now)
+                || self.metrics_active(now)
+                || self.rings_rendered_at.get().is_some_and(|at| {
+                    now.saturating_duration_since(at) <= RINGS_RENDER_FRESHNESS_WINDOW
+                }))
+    }
+}
+
+#[derive(Default)]
+struct SharedUsagePollers(HashMap<String, WeakEntity<SharedUsagePoller>>);
+impl Global for SharedUsagePollers {}
+
+struct RegisteredWidget {
+    widget: WeakEntity<SidebarUsageWidget>,
+    visibility: Rc<WidgetVisibilityState>,
+}
+
+struct SharedUsagePoller {
+    service: DesktopService,
+    widgets: HashMap<EntityId, RegisteredWidget>,
+    quota: Rc<SharedQuotaState>,
+    metrics: Rc<SharedMetricsState>,
+    usage_request_generation: u64,
+    metrics_request_generation: u64,
+    last_metrics_poll_at: Option<Instant>,
+    last_clock_tick_at: Option<Instant>,
+    wake: mpsc::Sender<()>,
+    _task: Task<()>,
+}
+
+impl SharedUsagePoller {
+    fn shared(service: DesktopService, cx: &mut App) -> Entity<Self> {
+        if cx.try_global::<SharedUsagePollers>().is_none() {
+            cx.set_global(SharedUsagePollers::default());
+        }
+        let key = service.server_instance_id().to_owned();
+        if let Some(poller) = cx
+            .global::<SharedUsagePollers>()
+            .0
+            .get(&key)
+            .and_then(WeakEntity::upgrade)
+        {
+            return poller;
+        }
+        let entity = cx.new(|cx: &mut Context<Self>| {
+            let (wake, mut wakes) = mpsc::channel(4);
+            let task = cx.spawn(async move |poller, cx| {
+                enum LoopAction {
+                    Park,
+                    Wait(Duration),
+                    RunAndContinue {
+                        clock_targets: Vec<WeakEntity<SidebarUsageWidget>>,
+                    },
+                }
+
+                loop {
+                    let Ok(action) = poller.update(cx, |poller, cx| {
+                        let now = Instant::now();
+                        let now_ms = chrono_now_ms();
+                        poller.prune_dead_widgets();
+
+                        let any_clock = poller.any_clock_active(now);
+                        let any_metrics = poller.any_metrics_active(now);
+                        let any_rings = poller.any_rings_active(now);
+                        if !any_clock && !any_metrics && !any_rings {
+                            return LoopAction::Park;
+                        }
+
+                        let commands_ready = poller.service.workspace_commands_ready();
+                        let clock_due = any_clock
+                            && poller.last_clock_tick_at.is_none_or(|at| {
+                                now.saturating_duration_since(at) >= CLOCK_TICK_INTERVAL
+                            });
+                        let metrics_due = commands_ready
+                            && any_metrics
+                            && !poller.metrics.busy
+                            && poller.last_metrics_poll_at.is_none_or(|at| {
+                                now.saturating_duration_since(at) >= METRICS_POLL_INTERVAL
+                            });
+                        let quota_due = commands_ready
+                            && any_rings
+                            && !poller.quota.busy
+                            && poller.quota.last_refresh_ms.is_none_or(|last| {
+                                now_ms.saturating_sub(last) >= QUOTA_REFRESH_INTERVAL_MS
+                            });
+
+                        if clock_due || metrics_due || quota_due {
+                            let mut clock_targets = Vec::new();
+                            if clock_due {
+                                poller.last_clock_tick_at = Some(now);
+                                for entry in poller.widgets.values() {
+                                    if entry.visibility.clock_active(now) {
+                                        clock_targets.push(entry.widget.clone());
+                                    }
+                                }
+                            }
+                            if metrics_due {
+                                poller.start_metrics_fetch(None, cx);
+                            }
+                            if quota_due {
+                                poller.start_quota_fetch("if-stale", None, cx);
+                            }
+                            return LoopAction::RunAndContinue { clock_targets };
+                        }
+
+                        let mut wait: Option<Duration> = None;
+                        let mut consider = |duration: Duration| {
+                            wait = Some(match wait {
+                                Some(current) => current.min(duration),
+                                None => duration,
+                            });
+                        };
+                        if any_clock {
+                            let remaining = poller
+                                .last_clock_tick_at
+                                .map(|at| {
+                                    CLOCK_TICK_INTERVAL
+                                        .saturating_sub(now.saturating_duration_since(at))
+                                })
+                                .unwrap_or(CLOCK_TICK_INTERVAL);
+                            consider(remaining);
+                        }
+                        if commands_ready && any_metrics && !poller.metrics.busy {
+                            let remaining = poller
+                                .last_metrics_poll_at
+                                .map(|at| {
+                                    METRICS_POLL_INTERVAL
+                                        .saturating_sub(now.saturating_duration_since(at))
+                                })
+                                .unwrap_or(METRICS_POLL_INTERVAL);
+                            consider(remaining);
+                        }
+                        if commands_ready && any_rings && !poller.quota.busy {
+                            if let Some(last_ms) = poller.quota.last_refresh_ms {
+                                let elapsed_ms = now_ms.saturating_sub(last_ms).max(0);
+                                let rem_ms = QUOTA_REFRESH_INTERVAL_MS
+                                    .saturating_sub(elapsed_ms)
+                                    .max(1) as u64;
+                                consider(Duration::from_millis(rem_ms));
+                            }
+                        }
+
+                        match wait {
+                            Some(duration) if !duration.is_zero() => LoopAction::Wait(duration),
+                            Some(_) => LoopAction::Wait(Duration::from_millis(16)),
+                            None => LoopAction::Park,
+                        }
+                    }) else {
+                        break;
+                    };
+
+                    match action {
+                        LoopAction::Park => {
+                            if wakes.next().await.is_none() {
+                                break;
+                            }
+                        }
+                        LoopAction::Wait(duration) => {
+                            let timer = cx.background_executor().timer(duration).fuse();
+                            let wake = wakes.next().fuse();
+                            futures::pin_mut!(timer, wake);
+                            if let futures::future::Either::Left((signal, _)) =
+                                futures::future::select(wake, timer).await
+                            {
+                                if signal.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        LoopAction::RunAndContinue { clock_targets } => {
+                            for weak in clock_targets {
+                                let _ = weak.update(cx, |widget, cx| {
+                                    widget.apply_shared_clock_tick(cx);
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            Self {
+                service,
+                widgets: HashMap::new(),
+                quota: Rc::new(SharedQuotaState::default()),
+                metrics: Rc::new(SharedMetricsState::default()),
+                usage_request_generation: 0,
+                metrics_request_generation: 0,
+                last_metrics_poll_at: None,
+                last_clock_tick_at: Some(Instant::now()),
+                wake,
+                _task: task,
+            }
+        });
+        let pollers = &mut cx.global_mut::<SharedUsagePollers>().0;
+        pollers.retain(|_, weak| weak.upgrade().is_some());
+        pollers.insert(key, entity.downgrade());
+        entity
+    }
+
+    fn register(
+        &mut self,
+        id: EntityId,
+        widget: WeakEntity<SidebarUsageWidget>,
+        visibility: Rc<WidgetVisibilityState>,
+    ) {
+        self.prune_dead_widgets();
+        self.widgets
+            .insert(id, RegisteredWidget { widget, visibility });
+        let _ = self.wake.try_send(());
+    }
+
+    fn unregister(&mut self, id: EntityId) {
+        if self.widgets.remove(&id).is_some() {
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    fn prune_dead_widgets(&mut self) {
+        self.widgets
+            .retain(|_, entry| entry.widget.upgrade().is_some());
+    }
+
+    fn any_clock_active(&self, now: Instant) -> bool {
+        self.widgets
+            .values()
+            .any(|entry| entry.visibility.clock_active(now))
+    }
+
+    fn any_metrics_active(&self, now: Instant) -> bool {
+        self.widgets
+            .values()
+            .any(|entry| entry.visibility.metrics_active(now))
+    }
+
+    fn any_rings_active(&self, now: Instant) -> bool {
+        self.widgets
+            .values()
+            .any(|entry| entry.visibility.rings_active(now))
+    }
+
+    fn start_quota_fetch(
+        &mut self,
+        policy: &'static str,
+        requester: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quota.busy || !self.service.workspace_commands_ready() {
+            return;
+        }
+        self.usage_request_generation = self.usage_request_generation.wrapping_add(1);
+        let request_generation = self.usage_request_generation;
+        let quota = Rc::make_mut(&mut self.quota);
+        quota.busy = true;
+        quota.error = None;
+        quota.seq = quota.seq.wrapping_add(1);
+        let loading_snapshot = self.quota.clone();
+
+        let now = Instant::now();
+        self.prune_dead_widgets();
+        let loading_targets = self
+            .widgets
+            .iter()
+            .filter(|(id, entry)| {
+                Some(**id) != requester && entry.visibility.rings_active(now)
+            })
+            .map(|(_, entry)| entry.widget.clone())
+            .collect::<Vec<_>>();
+
+        let service = self.service.clone();
+        let receiver = start_quota_worker(service, policy);
+        cx.spawn(async move |poller, cx| {
+            for weak in loading_targets {
+                let _ = weak.update(cx, |widget, cx| {
+                    widget.apply_shared_quota(loading_snapshot.clone(), cx);
+                });
+            }
+            let result = match receiver {
+                Ok(receiver) => receiver.await.unwrap_or_else(|_| {
+                    Err("Sidebar usage worker exited without returning a result.".into())
+                }),
+                Err(error) => Err(error),
+            };
+            let Ok((snapshot, targets)) = poller.update(cx, |poller, _| {
+                if poller.usage_request_generation != request_generation {
+                    return (poller.quota.clone(), Vec::new());
+                }
+                let quota = Rc::make_mut(&mut poller.quota);
+                quota.busy = false;
+                quota.last_refresh_ms = Some(chrono_now_ms());
+                match result {
+                    Ok(value) => {
+                        quota.last_overview_generated_at =
+                            value.get("generatedAt").and_then(Value::as_i64);
+                        quota.overview = Some(Rc::new(value));
+                        quota.error = None;
+                    }
+                    Err(error) => quota.error = Some(error),
+                }
+                quota.seq = quota.seq.wrapping_add(1);
+                let _ = poller.wake.try_send(());
+                let now = Instant::now();
+                poller.prune_dead_widgets();
+                let targets = poller
+                    .widgets
+                    .iter()
+                    .filter(|(id, entry)| {
+                        Some(**id) == requester || entry.visibility.rings_active(now)
+                    })
+                    .map(|(_, entry)| entry.widget.clone())
+                    .collect::<Vec<_>>();
+                (poller.quota.clone(), targets)
+            }) else {
+                return;
+            };
+            for weak in targets {
+                let _ = weak.update(cx, |widget, cx| {
+                    widget.apply_shared_quota(snapshot.clone(), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_metrics_fetch(&mut self, requester: Option<EntityId>, cx: &mut Context<Self>) {
+        if self.metrics.busy || !self.service.workspace_commands_ready() {
+            return;
+        }
+        self.metrics_request_generation = self.metrics_request_generation.wrapping_add(1);
+        let request_generation = self.metrics_request_generation;
+        self.last_metrics_poll_at = Some(Instant::now());
+        let metrics = Rc::make_mut(&mut self.metrics);
+        metrics.busy = true;
+        metrics.seq = metrics.seq.wrapping_add(1);
+
+        let service = self.service.clone();
+        let receiver = start_metrics_worker(service);
+        cx.spawn(async move |poller, cx| {
+            let result = match receiver {
+                Ok(receiver) => receiver.await.unwrap_or_else(|_| {
+                    Err("Sidebar metrics worker exited without returning a result.".into())
+                }),
+                Err(error) => Err(error),
+            };
+            let Ok((snapshot, targets)) = poller.update(cx, |poller, _| {
+                if poller.metrics_request_generation != request_generation {
+                    return (poller.metrics.clone(), Vec::new());
+                }
+                let metrics = Rc::make_mut(&mut poller.metrics);
+                metrics.busy = false;
+                match result {
+                    Ok(value) => metrics.ingest_sample(value),
+                    Err(error) => {
+                        metrics.error = Some(error);
+                        metrics.seq = metrics.seq.wrapping_add(1);
+                    }
+                }
+                let _ = poller.wake.try_send(());
+                let now = Instant::now();
+                poller.prune_dead_widgets();
+                let targets = poller
+                    .widgets
+                    .iter()
+                    .filter(|(id, entry)| {
+                        Some(**id) == requester || entry.visibility.metrics_active(now)
+                    })
+                    .map(|(_, entry)| entry.widget.clone())
+                    .collect::<Vec<_>>();
+                (poller.metrics.clone(), targets)
+            }) else {
+                return;
+            };
+            for weak in targets {
+                let _ = weak.update(cx, |widget, cx| {
+                    widget.apply_shared_metrics(snapshot.clone(), cx);
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Widget
 // ---------------------------------------------------------------------------
 
@@ -1203,7 +1892,9 @@ pub(crate) enum ResourceUsageEvent { Open }
 impl EventEmitter<ResourceUsageEvent> for SidebarUsageWidget {}
 
 pub struct SidebarUsageWidget {
-    service: DesktopService,
+    poller: Entity<SharedUsagePoller>,
+    poller_wake: mpsc::Sender<()>,
+    visibility: Rc<WidgetVisibilityState>,
     snapshot: Rc<Value>,
     revision: Option<String>,
     composed_palette: Option<crate::design::Palette>,
@@ -1211,28 +1902,19 @@ pub struct SidebarUsageWidget {
     border_opacity: u16,
     sidebar_width: f32,
     retained: RetainedUsage,
-    usage_busy: bool,
-    usage_error: Option<String>,
-    last_quota_refresh_ms: Option<i64>,
-    last_overview_generated_at: Option<i64>,
-    quota_overview: Option<Value>,
+    shared_quota: Rc<SharedQuotaState>,
+    shared_metrics: Rc<SharedMetricsState>,
+    metrics_history: Rc<VecDeque<Value>>,
     account_selection: HashMap<SidebarUsageProvider, String>,
     now_ms: i64,
-    metrics_history: VecDeque<Value>,
-    cpu_percent: Option<f64>,
-    cpu_history: VecDeque<f64>,
-    memory_history: VecDeque<f64>,
-    metrics_busy: bool,
-    metrics_error: Option<String>,
-    usage_request_generation: u64,
-    metrics_request_generation: u64,
     clock_pulse: u64,
     metrics_pulse: u64,
 }
 
 impl SidebarUsageWidget {
-    /// Start the first quota and metrics reads once authorized, each on
-    /// a named `std::thread`. Mirror of `usage::UsagePane::new`.
+    /// Create the widget and attach it to the app-global [`SharedUsagePoller`]
+    /// so quota and process-metrics polling are shared across all cached
+    /// workspaces rather than duplicated per instance.
     pub fn new(
         service: DesktopService,
         snapshot: Rc<Value>,
@@ -1240,60 +1922,143 @@ impl SidebarUsageWidget {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let now = chrono_now_ms();
+        let now_ms = chrono_now_ms();
+        let now = Instant::now();
+        let visibility = Rc::new(WidgetVisibilityState::new_visible(now));
+        let poller = SharedUsagePoller::shared(service, cx);
+        let entity_id = cx.entity_id();
+        let weak = cx.weak_entity();
+        let (shared_quota, shared_metrics, poller_wake) = poller.update(cx, |poller, _| {
+            poller.register(entity_id, weak, visibility.clone());
+            (
+                poller.quota.clone(),
+                poller.metrics.clone(),
+                poller.wake.clone(),
+            )
+        });
+        cx.on_release(move |widget, cx| {
+            widget.poller.update(cx, |poller, _| {
+                poller.unregister(entity_id);
+            });
+        })
+        .detach();
+        let metrics_history = shared_metrics.history.clone();
         let mut widget = Self {
-            service,
+            poller,
+            poller_wake,
+            visibility,
             snapshot,
             revision: revision.map(str::to_owned),
             composed_palette: None,
             tile_theme: crate::design::tile_theme(),
             border_opacity: crate::design::border_opacity(),
             sidebar_width: 252.,
-            retained: RetainedUsage::starting_at(now),
-            usage_busy: false,
-            usage_error: None,
-            last_quota_refresh_ms: None,
-            last_overview_generated_at: None,
-            quota_overview: None,
+            retained: RetainedUsage::starting_at(now_ms),
+            shared_quota,
+            shared_metrics,
+            metrics_history,
             account_selection: HashMap::new(),
-            now_ms: now,
-            metrics_history: VecDeque::with_capacity(METRICS_HISTORY),
-            cpu_percent: None,
-            cpu_history: VecDeque::with_capacity(SPARK_HISTORY + 2),
-            memory_history: VecDeque::with_capacity(SPARK_HISTORY + 2),
-            metrics_busy: false,
-            metrics_error: None,
-            usage_request_generation: 0,
-            metrics_request_generation: 0,
+            now_ms,
             clock_pulse: 0,
             metrics_pulse: 0,
         };
         widget.startup_service_ready(cx);
-        cx.spawn(async move |widget, cx| {
-            let mut seconds = 0_u8;
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                seconds = seconds.wrapping_add(1);
-                let alive = widget
-                    .update(cx, |widget, cx| {
-                        widget.tick_clock(cx);
-                        if seconds % 2 == 0 {
-                            widget.tick_metrics(cx);
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
         widget
     }
 
     pub(super) fn startup_service_ready(&mut self, cx: &mut Context<Self>) {
         self.refresh_quota(cx);
         self.refresh_metrics(cx);
+        let _ = self.poller_wake.try_send(());
+    }
+
+    /// Explicitly pause or resume polling for this workspace's usage widget.
+    /// Hidden workspaces also pause automatically once their surfaces stop
+    /// rendering for longer than `RENDER_FRESHNESS_WINDOW`; calling
+    /// `set_visible(false, cx)` pauses immediately without waiting.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self
+            .visibility
+            .set_explicit_visible(visible, Instant::now());
+        if visible {
+            self.now_ms = chrono_now_ms();
+            if self.sync_from_poller(cx) {
+                cx.notify();
+            }
+        }
+        if changed {
+            let _ = self.poller_wake.try_send(());
+        }
+    }
+
+    fn sync_from_poller(&mut self, cx: &App) -> bool {
+        let poller = self.poller.read(cx);
+        let mut changed = false;
+        if self.shared_quota.seq != poller.quota.seq {
+            self.shared_quota = poller.quota.clone();
+            self.retained.invalidate();
+            changed = true;
+        }
+        if self.shared_metrics.seq != poller.metrics.seq {
+            self.shared_metrics = poller.metrics.clone();
+            self.metrics_history = self.shared_metrics.history.clone();
+            changed = true;
+        }
+        changed
+    }
+
+    fn apply_shared_quota(&mut self, quota: Rc<SharedQuotaState>, cx: &mut Context<Self>) {
+        if self.shared_quota.seq == quota.seq {
+            return;
+        }
+        self.shared_quota = quota;
+        self.retained.invalidate();
+        cx.notify();
+    }
+
+    fn apply_shared_metrics(&mut self, metrics: Rc<SharedMetricsState>, cx: &mut Context<Self>) {
+        if self.shared_metrics.seq == metrics.seq {
+            return;
+        }
+        self.shared_metrics = metrics;
+        self.metrics_history = self.shared_metrics.history.clone();
+        self.metrics_pulse = self.metrics_pulse.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn apply_shared_clock_tick(&mut self, cx: &mut Context<Self>) {
+        self.now_ms = chrono_now_ms();
+        self.clock_pulse = self.clock_pulse.wrapping_add(1);
+        if self.retained.tick(
+            newer_overview(&self.snapshot, self.shared_quota.overview.as_deref()),
+            self.shared_quota.busy,
+            self.shared_quota.error.as_deref().unwrap_or(""),
+            self.now_ms,
+        ) {
+            cx.notify();
+        }
+    }
+
+    fn touch_clock_render(&mut self, _cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let was_inactive = !self.visibility.clock_active(now);
+        self.visibility.explicit_visible.set(true);
+        self.visibility.clock_rendered_at.set(Some(now));
+        self.now_ms = chrono_now_ms();
+        if was_inactive {
+            let _ = self.poller_wake.try_send(());
+        }
+    }
+
+    fn touch_metrics_render(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let was_inactive = !self.visibility.metrics_active(now);
+        self.visibility.explicit_visible.set(true);
+        self.visibility.metrics_rendered_at.set(Some(now));
+        self.sync_from_poller(cx);
+        if was_inactive {
+            let _ = self.poller_wake.try_send(());
+        }
     }
 
     /// Retain the fully composed desktop palette so this widget can be
@@ -1386,16 +2151,18 @@ impl SidebarUsageWidget {
     pub fn tick_clock(&mut self, cx: &mut Context<Self>) {
         self.now_ms = chrono_now_ms();
         self.clock_pulse = self.clock_pulse.wrapping_add(1);
+        self.sync_from_poller(cx);
         if self
-            .last_quota_refresh_ms
+            .shared_quota
+            .last_refresh_ms
             .is_some_and(|last| self.now_ms.saturating_sub(last) >= QUOTA_REFRESH_INTERVAL_MS)
         {
             self.refresh_quota(cx);
         }
         if self.retained.tick(
-            newer_overview(&self.snapshot, self.quota_overview.as_ref()),
-            self.usage_busy,
-            self.usage_error.as_deref().unwrap_or(""),
+            newer_overview(&self.snapshot, self.shared_quota.overview.as_deref()),
+            self.shared_quota.busy,
+            self.shared_quota.error.as_deref().unwrap_or(""),
             self.now_ms,
         ) {
             cx.notify();
@@ -1404,180 +2171,51 @@ impl SidebarUsageWidget {
 
     fn ensure_projected_map(&mut self) {
         self.retained.ensure_projected(
-            newer_overview(&self.snapshot, self.quota_overview.as_ref()),
-            self.usage_busy,
-            self.usage_error.as_deref().unwrap_or(""),
+            newer_overview(&self.snapshot, self.shared_quota.overview.as_deref()),
+            self.shared_quota.busy,
+            self.shared_quota.error.as_deref().unwrap_or(""),
             self.now_ms,
         );
     }
 
-    /// Issue a metrics read through the named-thread worker, deduplicated by
-    /// the `metrics_busy` flag.
+    /// Issue a metrics read through the shared poller, deduplicated by
+    /// the poller's `metrics.busy` flag.
     pub fn tick_metrics(&mut self, cx: &mut Context<Self>) {
         self.metrics_pulse = self.metrics_pulse.wrapping_add(1);
         self.refresh_metrics(cx);
     }
 
-    /// Explicit cache-aware quota refresh. The widget also calls this after
-    /// the backend cache interval expires. Never called from `render`.
+    /// Explicit cache-aware quota refresh. The shared poller also runs this
+    /// after the backend cache interval expires. Never called from `render`.
     pub fn refresh_quota(&mut self, cx: &mut Context<Self>) {
-        if self.usage_busy || !self.service.workspace_commands_ready() {
-            return;
-        }
-        self.usage_request_generation = self.usage_request_generation.wrapping_add(1);
-        let request_generation = self.usage_request_generation;
-        self.usage_busy = true;
-        self.usage_error = None;
-        self.retained.invalidate();
-        let service = self.service.clone();
-        let worker = cx.background_executor().spawn(async move {
-            match start_quota_worker(service, "if-stale") {
-                Ok(receiver) => receiver.await.unwrap_or_else(|_| {
-                    Err("Sidebar usage worker exited without returning a result.".into())
-                }),
-                Err(error) => Err(error),
-            }
+        self.request_quota("if-stale", cx);
+    }
+
+    fn request_quota(&mut self, policy: &'static str, cx: &mut Context<Self>) {
+        let requester = cx.entity_id();
+        self.poller.update(cx, |poller, cx| {
+            poller.start_quota_fetch(policy, Some(requester), cx);
         });
-        cx.spawn(async move |widget, cx| {
-            let result = worker.await;
-            let _ = widget.update(cx, |widget, cx| {
-                if widget.usage_request_generation != request_generation {
-                    return;
-                }
-                widget.usage_busy = false;
-                widget.last_quota_refresh_ms = Some(chrono_now_ms());
-                match result {
-                    Ok(value) => {
-                        widget.last_overview_generated_at =
-                            value.get("generatedAt").and_then(Value::as_i64);
-                        widget.quota_overview = Some(value);
-                    }
-                    Err(error) => widget.usage_error = Some(error),
-                }
-                widget.retained.invalidate();
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        if self.sync_from_poller(cx) {
+            cx.notify();
+        }
     }
 
     fn refresh_metrics(&mut self, cx: &mut Context<Self>) {
-        if self.metrics_busy || !self.service.workspace_commands_ready() {
-            return;
-        }
-        self.metrics_request_generation = self.metrics_request_generation.wrapping_add(1);
-        let request_generation = self.metrics_request_generation;
-        self.metrics_busy = true;
-        let service = self.service.clone();
-        let worker = cx.background_executor().spawn(async move {
-            match start_metrics_worker(service) {
-                Ok(receiver) => receiver.await.unwrap_or_else(|_| {
-                    Err("Sidebar metrics worker exited without returning a result.".into())
-                }),
-                Err(error) => Err(error),
-            }
+        let requester = cx.entity_id();
+        self.poller.update(cx, |poller, cx| {
+            poller.start_metrics_fetch(Some(requester), cx);
         });
-        cx.spawn(async move |widget, cx| {
-            let result = worker.await;
-            let _ = widget.update(cx, |widget, cx| {
-                if widget.metrics_request_generation != request_generation {
-                    return;
-                }
-                widget.metrics_busy = false;
-                match result {
-                    Ok(value) => widget.ingest_metrics_sample(value),
-                    Err(error) => widget.metrics_error = Some(error),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn ingest_metrics_sample(&mut self, sample: Value) {
-        let now_ms = chrono_now_ms();
-        let sampled_at = sample
-            .get("sampledAt")
-            .and_then(Value::as_i64)
-            .unwrap_or(now_ms);
-        let cpu_time_ms = sample
-            .get("cpuTimeMs")
-            .and_then(Value::as_f64)
-            .unwrap_or_default();
-        let resident_memory_bytes = sample
-            .get("residentMemoryBytes")
-            .and_then(Value::as_f64)
-            .unwrap_or_default();
-        if let Some(prev) = self.metrics_history.back() {
-            let prev_at = prev
-                .get("sampledAt")
-                .and_then(Value::as_i64)
-                .unwrap_or(now_ms);
-            let prev_cpu = prev
-                .get("cpuTimeMs")
-                .and_then(Value::as_f64)
-                .unwrap_or_default();
-            let elapsed = (sampled_at - prev_at).max(0) as f64;
-            let cpu_elapsed = (cpu_time_ms - prev_cpu).max(0.0);
-            if let Some(percent) = crate::gui_process_metrics::cpu_percent(cpu_elapsed, elapsed) {
-                self.cpu_percent = Some(percent);
-                push_bounded(&mut self.cpu_history, percent, SPARK_HISTORY);
-            }
+        if self.sync_from_poller(cx) {
+            cx.notify();
         }
-        self.metrics_history.push_back(sample);
-        while self.metrics_history.len() > METRICS_HISTORY {
-            self.metrics_history.pop_front();
-        }
-        let memory_mib = resident_memory_bytes / (1024.0 * 1024.0);
-        push_bounded(&mut self.memory_history, memory_mib, SPARK_HISTORY);
-        self.metrics_error = None;
     }
 
     /// Re-issue a quota refresh with `policy=refresh`, ignoring cache. The
     /// parent can call this after a provider account/configuration change or
     /// from a user refresh affordance. Never invoked from render.
     pub fn refresh_quota_force(&mut self, cx: &mut Context<Self>) {
-        if self.usage_busy || !self.service.workspace_commands_ready() {
-            return;
-        }
-        self.usage_request_generation = self.usage_request_generation.wrapping_add(1);
-        let request_generation = self.usage_request_generation;
-        self.usage_busy = true;
-        self.usage_error = None;
-        self.retained.invalidate();
-        let service = self.service.clone();
-        let worker = cx.background_executor().spawn(async move {
-            match start_quota_worker(service, "refresh") {
-                Ok(receiver) => receiver.await.unwrap_or_else(|_| {
-                    Err("Sidebar usage worker exited without returning a result.".into())
-                }),
-                Err(error) => Err(error),
-            }
-        });
-        cx.spawn(async move |widget, cx| {
-            let result = worker.await;
-            let _ = widget.update(cx, |widget, cx| {
-                if widget.usage_request_generation != request_generation {
-                    return;
-                }
-                widget.usage_busy = false;
-                widget.last_quota_refresh_ms = Some(chrono_now_ms());
-                match result {
-                    Ok(value) => {
-                        widget.last_overview_generated_at =
-                            value.get("generatedAt").and_then(Value::as_i64);
-                        widget.quota_overview = Some(value);
-                    }
-                    Err(error) => widget.usage_error = Some(error),
-                }
-                widget.retained.invalidate();
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.request_quota("refresh", cx);
     }
 
     /// A collapsed Tern sidebar keeps all providers and resource readings
@@ -1606,6 +2244,18 @@ impl SidebarUsageWidget {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let now = Instant::now();
+        let was_inactive =
+            !self.visibility.clock_active(now) || !self.visibility.metrics_active(now);
+        self.visibility.explicit_visible.set(true);
+        self.visibility.clock_rendered_at.set(Some(now));
+        self.visibility.metrics_rendered_at.set(Some(now));
+        self.now_ms = chrono_now_ms();
+        self.sync_from_poller(cx);
+        if was_inactive {
+            let _ = self.poller_wake.try_send(());
+        }
+
         let palette = palette.unwrap_or_else(|| {
             crate::design::palette(&self.snapshot["settings"], window.appearance())
         });
@@ -1637,7 +2287,7 @@ impl SidebarUsageWidget {
 
         // Provider rings live in the workspace bar; resource readings stay here.
         root = root.child(self.render_clock_row(ring_layout.diameter + 4., palette, window, cx));
-        if let Some(error) = &self.usage_error {
+        if let Some(error) = &self.shared_quota.error {
             root = root.child(
                 div()
                     .w_full()
@@ -1649,7 +2299,7 @@ impl SidebarUsageWidget {
                     .child(format!("Allowance refresh failed: {error}")),
             );
         }
-        if let Some(error) = &self.metrics_error {
+        if let Some(error) = &self.shared_metrics.error {
             root = root.child(
                 div()
                     .text_size(px(10.))
@@ -1658,9 +2308,10 @@ impl SidebarUsageWidget {
             );
         }
         // Quiet unused field warnings for fields that exist for future hooks
-        // (`last_quota_refresh_ms`, `clock_pulse`, `metrics_pulse`).
+        // (`last_refresh_ms`, `last_overview_generated_at`, `clock_pulse`, `metrics_pulse`).
         let _ = (
-            self.last_quota_refresh_ms,
+            self.shared_quota.last_refresh_ms,
+            self.shared_quota.last_overview_generated_at,
             self.clock_pulse,
             self.metrics_pulse,
         );
@@ -1668,6 +2319,16 @@ impl SidebarUsageWidget {
     }
 
     fn build_workspace_rings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let now = Instant::now();
+        let was_inactive = !self.visibility.rings_active(now);
+        self.visibility.explicit_visible.set(true);
+        self.visibility.rings_rendered_at.set(Some(now));
+        self.now_ms = chrono_now_ms();
+        self.sync_from_poller(cx);
+        if was_inactive {
+            let _ = self.poller_wake.try_send(());
+        }
+
         let palette = self.composed_palette.unwrap_or_else(|| {
             crate::design::palette(&self.snapshot["settings"], window.appearance())
         });
@@ -1681,7 +2342,7 @@ impl SidebarUsageWidget {
             + if account_controls { 2.0 * account_arrow_width() } else { 0. };
         div().id("workspace-usage-rings").flex_shrink_0()
             .w(px(width))
-            .child(self.render_rings_row(&map, layout, palette, true, cx))
+            .child(self.render_rings_row(&map, layout, palette, true, window, cx))
             .into_any_element()
     }
     fn render_rings_row(
@@ -1690,6 +2351,7 @@ impl SidebarUsageWidget {
         layout: RingRowLayout,
         palette: crate::design::Palette,
         in_header: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Five providers share the available width, including the existing
@@ -1710,7 +2372,7 @@ impl SidebarUsageWidget {
         }
         for provider in SidebarUsageProvider::ALL {
             let ring = map.get(&provider).cloned().unwrap_or_default();
-            strip = strip.child(self.render_ring(provider, &ring, layout.diameter, palette, !in_header && self.compact_tern(), cx));
+            strip = strip.child(self.render_ring(provider, &ring, layout.diameter, palette, !in_header && self.compact_tern(), window, cx));
         }
         strip.into_any_element()
     }
@@ -1722,6 +2384,7 @@ impl SidebarUsageWidget {
         ring_size: f32,
         palette: crate::design::Palette,
         compact: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = selected_ring(ring, self.account_selection.get(&provider).map(String::as_str));
@@ -1734,9 +2397,9 @@ impl SidebarUsageWidget {
                 | SidebarUsageStatus::Unavailable
                 | SidebarUsageStatus::Error
         );
-        let active_image = ring_svg(remaining_percent(active).unwrap_or(0.0), false, active_dim);
+        let active_image = ring_svg_cached(remaining_percent(active).unwrap_or(0.0), false, active_dim, window, cx);
         let weekly_image = remaining_percent(weekly)
-            .map(|remaining| ring_svg(remaining, true, active_dim));
+            .map(|remaining| ring_svg_cached(remaining, true, active_dim, window, cx));
 
         // Match the production icon-only view: provider artwork is centered
         // inside the usage strokes rather than replacing it with a letter.
@@ -1782,7 +2445,7 @@ impl SidebarUsageWidget {
         let menu_ring = ring.clone();
         let menu_provider = provider;
         let retry_owner = cx.weak_entity();
-        let retry_busy = self.usage_busy;
+        let retry_busy = self.shared_quota.busy;
         let face_content = div()
             .w(px(ring_size))
             .h(px(ring_size))
@@ -1905,10 +2568,11 @@ impl SidebarUsageWidget {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cpu = self.cpu_percent;
+        let cpu = self.shared_metrics.cpu_percent;
         let memory_mib = self
-            .metrics_history
-            .back()
+            .shared_metrics
+            .metrics
+            .as_deref()
             .and_then(|sample| sample.get("residentMemoryBytes"))
             .and_then(Value::as_f64)
             .map(|bytes| bytes / (1024.0 * 1024.0));
@@ -1918,7 +2582,7 @@ impl SidebarUsageWidget {
         let compact_memory_text = memory_mib
             .map(compact_memory)
             .unwrap_or_else(|| "···".into());
-        let memory_ceiling = memory_history_ceiling(&self.memory_history);
+        let memory_ceiling = memory_history_ceiling(&self.shared_metrics.memory_history);
         let cpu_ceiling = 100.0_f64;
         let cpu_level = level_for_cpu(cpu);
         let memory_level = level_for_memory(memory_mib);
@@ -1927,12 +2591,12 @@ impl SidebarUsageWidget {
             _ => palette.accent,
         };
         let cpu_spark = native_sparkline(
-            self.cpu_history.iter().copied(),
+            self.shared_metrics.cpu_history.iter().copied(),
             cpu_ceiling,
             trace_color(cpu_level),
         );
         let memory_spark = native_sparkline(
-            self.memory_history.iter().copied(),
+            self.shared_metrics.memory_history.iter().copied(),
             memory_ceiling,
             trace_color(memory_level),
         );
@@ -2011,7 +2675,15 @@ impl SidebarUsageWidget {
     }
 
     fn resource_revision(&self) -> (i64, Option<String>, Option<crate::design::Palette>) {
-        (self.metrics_history.back().and_then(|sample| sample["sampledAt"].as_i64()).unwrap_or_default(), self.metrics_error.clone(), self.composed_palette)
+        (
+            self.shared_metrics
+                .history
+                .back()
+                .and_then(|sample| sample["sampledAt"].as_i64())
+                .unwrap_or_default(),
+            self.shared_metrics.error.clone(),
+            self.composed_palette,
+        )
     }
 
     pub(crate) fn resource_palette(&self, window: &Window) -> crate::design::Palette {
@@ -2147,7 +2819,7 @@ impl SidebarUsageWidget {
     /// Public access for tests and parent queries. Whether the metrics
     /// sample slot is filled.
     pub fn has_metrics(&self) -> bool {
-        !self.metrics_history.is_empty()
+        self.shared_metrics.metrics.is_some()
     }
 }
 
@@ -2352,8 +3024,15 @@ pub struct WorkspaceUsageRings {
 struct GraphRevision(Option<i64>, bool, Option<crate::design::Palette>);
 impl GraphRevision {
     fn read(source: &SidebarUsageWidget) -> Self {
-        Self(source.metrics_history.back().and_then(|m| m["sampledAt"].as_i64()),
-            source.metrics_error.is_some(), source.composed_palette)
+        Self(
+            source
+                .shared_metrics
+                .history
+                .back()
+                .and_then(|m| m["sampledAt"].as_i64()),
+            source.shared_metrics.error.is_some(),
+            source.composed_palette,
+        )
     }
 }
 
@@ -2378,9 +3057,12 @@ impl WorkspaceResourceGraph {
 }
 impl Render for WorkspaceResourceGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.source.update(cx, |source, cx| {
+            source.touch_metrics_render(cx);
+        });
         let source = self.source.read(cx);
         let palette = source.resource_palette(window);
-        let available = source.metrics_error.is_none();
+        let available = source.shared_metrics.error.is_none();
         let action = if self.lines { "Show bar graphs" } else { "Show line graphs" };
         let row = |label: &'static str, history: &VecDeque<f64>, ceiling: f64, color: u32| {
             const SAMPLES: usize = 10;
@@ -2415,8 +3097,8 @@ impl Render for WorkspaceResourceGraph {
         Button::new("workspace-resource-graph-toggle").ghost().compact().p_0()
             .flex_shrink_0().w(px(64.)).h(px(25.)).accessibility_label(format!("CPU and RAM usage. {action}"))
             .child(div().flex().flex_col().gap(px(1.))
-                .child(row("CPU", &source.cpu_history, 100., palette.accent))
-                .child(row("RAM", &source.memory_history, memory_history_ceiling(&source.memory_history), palette.ok())))
+                .child(row("CPU", &source.shared_metrics.cpu_history, 100., palette.accent))
+                .child(row("RAM", &source.shared_metrics.memory_history, memory_history_ceiling(&source.shared_metrics.memory_history), palette.ok())))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, cx.listener(|graph, _, _, cx| {
                 cx.stop_propagation();
@@ -2447,6 +3129,9 @@ impl WorkspaceClock {
 }
 impl Render for WorkspaceClock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.source.update(cx, |source, cx| {
+            source.touch_clock_render(cx);
+        });
         let source = self.source.read(cx);
         let palette = source.resource_palette(window);
         let now_ms = source.now_ms;
@@ -3113,6 +3798,93 @@ mod tests {
         usage.invalidate();
         assert_eq!(usage.rings_revision, rings + 4);
     }
+
+    #[::core::prelude::v1::test]
+    fn ring_image_cache_evicts_least_recently_used_and_returns_evicted_images() {
+        let mut cache = RingImageCache::default();
+        let key_a = ring_image_key(RingLayer::Outer, 10.0, RGB_GREEN, false);
+        let key_b = ring_image_key(RingLayer::Outer, 20.0, RGB_GREEN, false);
+        let key_c = ring_image_key(RingLayer::Outer, 30.0, RGB_GREEN, false);
+
+        let (img_a, evicted) = cache.get_or_insert(key_a, 2, || {
+            build_ring_svg(RingLayer::Outer, key_a.1, RGB_GREEN, false)
+        });
+        assert!(evicted.is_empty());
+        let (img_b, evicted) = cache.get_or_insert(key_b, 2, || {
+            build_ring_svg(RingLayer::Outer, key_b.1, RGB_GREEN, false)
+        });
+        assert!(evicted.is_empty());
+
+        // Touch A so B becomes least recently used.
+        let (img_a_hit, evicted) = cache.get_or_insert(key_a, 2, || panic!("expected cache hit"));
+        assert!(evicted.is_empty());
+        assert!(Arc::ptr_eq(&img_a, &img_a_hit));
+
+        // Inserting C should evict B and return it for GPU/asset cleanup.
+        let (_img_c, evicted) = cache.get_or_insert(key_c, 2, || {
+            build_ring_svg(RingLayer::Outer, key_c.1, RGB_GREEN, false)
+        });
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &img_b));
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&key_a));
+        assert!(cache.entries.contains_key(&key_c));
+        assert!(!cache.entries.contains_key(&key_b));
+    }
+
+    #[::core::prelude::v1::test]
+    fn widget_visibility_pauses_after_freshness_window_and_on_explicit_hide() {
+        let t0 = Instant::now();
+        let vis = WidgetVisibilityState::new_visible(t0);
+        assert!(vis.clock_active(t0));
+        assert!(vis.metrics_active(t0));
+        assert!(vis.rings_active(t0));
+
+        // Collapsed sidebar: header clock keeps rendering, metrics stop rendering.
+        let t_clock = t0 + Duration::from_secs(5);
+        vis.clock_rendered_at.set(Some(t_clock));
+        let t_check = t0 + Duration::from_secs(6);
+        assert!(vis.clock_active(t_check));
+        assert!(vis.rings_active(t_check));
+        assert!(!vis.metrics_active(t_check));
+
+        // Parked workspace: nothing renders beyond freshness windows.
+        let t_idle = t0 + Duration::from_secs(12);
+        assert!(!vis.clock_active(t_idle));
+        assert!(!vis.metrics_active(t_idle));
+        assert!(vis.rings_active(t_idle));
+        let t_rings_idle = t0 + Duration::from_secs(80);
+        assert!(!vis.rings_active(t_rings_idle));
+
+        // Explicit hide pauses all polling immediately without waiting.
+        assert!(vis.set_explicit_visible(false, t0));
+        assert!(!vis.clock_active(t0));
+        assert!(!vis.metrics_active(t0));
+        assert!(!vis.rings_active(t0));
+        assert!(vis.set_explicit_visible(true, t0));
+        assert!(vis.clock_active(t0));
+        assert!(vis.metrics_active(t0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn shared_metrics_state_ingests_samples_and_bounds_history() {
+        let mut state = SharedMetricsState::default();
+        state.error = Some("transient".into());
+        for i in 0..(METRICS_HISTORY + 5) {
+            state.ingest_sample(json!({
+                "sampledAt": (i as i64) * 2_000,
+                "cpuTimeMs": (i as f64) * 100.0,
+                "residentMemoryBytes": 256.0 * 1024.0 * 1024.0
+            }));
+        }
+        assert!(state.error.is_none());
+        assert!(state.metrics.is_some());
+        assert!(state.cpu_percent.is_some());
+        assert_eq!(state.history.len(), METRICS_HISTORY);
+        assert_eq!(state.cpu_history.len(), SPARK_HISTORY);
+        assert_eq!(state.memory_history.len(), SPARK_HISTORY);
+        assert_eq!(state.seq, (METRICS_HISTORY + 5) as u64);
+    }
 }
 
 #[cfg(test)]
@@ -3131,9 +3903,10 @@ mod startup_tests {
             widget.update(cx, |widget, cx| {
                 widget.tick_metrics(cx);
                 widget.refresh_quota_force(cx);
-                assert_eq!(widget.usage_request_generation, 0);
-                assert_eq!(widget.metrics_request_generation, 0);
-                assert!(widget.last_quota_refresh_ms.is_none());
+                let poller = widget.poller.read(cx);
+                assert_eq!(poller.usage_request_generation, 0);
+                assert_eq!(poller.metrics_request_generation, 0);
+                assert!(widget.shared_quota.last_refresh_ms.is_none());
             });
         });
     }

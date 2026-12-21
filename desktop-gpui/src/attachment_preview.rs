@@ -13,7 +13,7 @@ const MAX_SOURCE: usize = 20 * 1024 * 1024;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 gpui_kit::actions!(attachment_image, [ClosePreview]);
 struct DecodedImage {
-    image: Arc<Image>,
+    image: Arc<RenderImage>,
     width: u32,
     height: u32,
     filename: String,
@@ -65,7 +65,9 @@ fn decode_image(value: Value, thumbnail: bool) -> Result<DecodedImage, String> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
-    // Decode one bounded frame, then give GPUI only a known PNG representation.
+    // Decode one bounded frame straight into GPUI's BGRA `RenderImage`. Passing
+    // that to `img(...)` bypasses `App::loading_assets`; the owner releases the
+    // atlas tile with `release_render_images`.
     let image = reader
         .decode()
         .map_err(|error| format!("Cannot decode image: {error}"))?;
@@ -80,18 +82,40 @@ fn decode_image(value: Value, thumbnail: bool) -> Result<DecodedImage, String> {
         image
     };
     let (width, height) = (image.width(), image.height());
-    let mut output = std::io::Cursor::new(Vec::new());
-    image
-        .write_to(&mut output, image::ImageFormat::Png)
-        .map_err(|error| format!("Cannot prepare image: {error}"))?;
     let filename = value["filename"].as_str().unwrap_or("Image").to_owned();
     Ok(DecodedImage {
-        image: Arc::new(Image::from_bytes(ImageFormat::Png, output.into_inner())),
+        image: render_image(image),
         width,
         height,
         filename,
         first_frame: mime == "image/gif",
     })
+}
+/// Convert a decoded raster into GPUI's direct-upload format (BGRA, same
+/// channel order as `Image::to_image_data`) without a PNG round trip.
+pub(super) fn render_image(image: image::DynamicImage) -> Arc<RenderImage> {
+    let mut pixels = image.into_rgba8();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+/// Evict decoded images from every window's GPU atlas. `App::drop_image` skips
+/// a window that is mid-update, so the removal runs at the end of the effect
+/// cycle, once all windows are back in the app.
+pub(super) fn release_render_images(
+    images: impl IntoIterator<Item = Arc<RenderImage>>,
+    cx: &mut App,
+) {
+    let images: Vec<_> = images.into_iter().collect();
+    if images.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    });
 }
 pub(super) fn open(
     service: DesktopService,
@@ -154,7 +178,7 @@ pub(super) fn open_modal(
 pub(super) fn thumbnail(
     service: DesktopService,
     attachment_id: &str,
-) -> Result<(Arc<Image>, u32, u32), String> {
+) -> Result<(Arc<RenderImage>, u32, u32), String> {
     let value = service.invoke(
         "read_attachment_image",
         json!({"attachmentId": attachment_id}),
@@ -178,6 +202,13 @@ impl AttachmentPreview {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // Closing the window or dialog releases the view; free its atlas tile.
+        cx.on_release(|view, cx| {
+            if let Some(decoded) = view.decoded.take() {
+                release_render_images([decoded.image], cx);
+            }
+        })
+        .detach();
         let task = cx.background_executor().spawn(async move {
             decode(service.invoke(
                 "read_attachment_image",
@@ -188,7 +219,11 @@ impl AttachmentPreview {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
                 match result {
-                    Ok(image) => view.decoded = Some(image),
+                    Ok(image) => {
+                        if let Some(old) = view.decoded.replace(image) {
+                            release_render_images([old.image], cx);
+                        }
+                    }
                     Err(error) => view.error = Some(error),
                 }
                 cx.notify();
@@ -214,6 +249,9 @@ impl Render for AttachmentPreview {
             .key_context("MonitterAttachmentImage")
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &ClosePreview, window, cx| {
+                if let Some(decoded) = view.decoded.take() {
+                    cx.drop_image(decoded.image, Some(window));
+                }
                 if view.modal {
                     window.close_dialog(cx);
                 } else {
@@ -276,6 +314,9 @@ impl Render for AttachmentPreview {
                     Button::new("image-close")
                         .label("Close")
                         .on_click(cx.listener(|view, _, window, cx| {
+                            if let Some(decoded) = view.decoded.take() {
+                                cx.drop_image(decoded.image, Some(window));
+                            }
                             if view.modal {
                                 window.close_dialog(cx);
                             } else {

@@ -367,6 +367,11 @@ pub(crate) fn open_markdown_link(owner: Option<WeakEntity<ChatPane>>, link: &str
 }
 
 const FINAL_ANSWER_GREEN: u32 = 0x4f9d69;
+/// Finished plain-text replies keep their retained body only while they are the
+/// newest few; older ones fall back to the ordinary transcript markdown path.
+const MAX_RETAINED_FINISHED_STREAMS: usize = 4;
+/// Upper bound on minimap hover-preview attachment snapshot entities.
+const MAX_PREVIEW_ATTACHMENT_ROWS: usize = 16;
 
 #[derive(Clone)]
 pub enum ChatEvent {
@@ -2373,6 +2378,7 @@ impl ChatPane {
         self.copy_controls.retain(|id, _| message_ids.contains(id));
         self.streaming_bodies
             .retain(|id, _| message_ids.contains(id));
+        self.cycle_summaries.retain(|id, _| message_ids.contains(id));
     }
     fn reconcile_body_patches(&mut self, patches: &[Value], cx: &mut Context<Self>) -> bool {
         self.conversation
@@ -4141,6 +4147,7 @@ impl ChatPane {
                 self.message_action_focus
                     .retain(|id, _| message_ids.contains(id));
                 self.copy_controls.retain(|id, _| message_ids.contains(id));
+                self.cycle_summaries.retain(|id, _| message_ids.contains(id));
                 let cycle_owner = cx.weak_entity();
                 let cycle_summaries = self.cycle_summaries.clone();
                 let copy_owner = cx.weak_entity();
@@ -4228,6 +4235,7 @@ impl ChatPane {
                 // only its virtual row, never the full pane or backend snapshot.
                 self.streaming_bodies
                     .retain(|id, _| message_ids.contains(id));
+                let mut settled_streams: Vec<(usize, String)> = Vec::new();
                 for (index, item) in source_rows.iter().copied() {
                     let transcript::ConversationItem::Message(message) = item else {
                         continue;
@@ -4240,6 +4248,7 @@ impl ChatPane {
                     {
                         continue;
                     }
+                    let id_key = id.clone();
                     let animate = self.streaming_bodies_initialized
                         && self.dock_visible
                         && !self.watcher.enabled;
@@ -4259,6 +4268,25 @@ impl ChatPane {
                         body.set_message(message.clone(), cx);
                         body.set_palette(palette);
                     });
+                    // OpenUI blocks are rendered by the retained body, so they
+                    // never demote; plain finished prose can.
+                    if field(message, "streamStatus") != "streaming"
+                        && body.read(cx).is_settled()
+                        && !crate::openui_output::has_output(message)
+                    {
+                        settled_streams.push((index, id_key));
+                    }
+                }
+                // Finished plain-text bodies render identically through the
+                // transcript's normal markdown path. Keep only the newest few
+                // so a just-completed reply never swaps mid-view; release the
+                // rest (TextViewState, parse tasks, source) instead of pinning
+                // one retained entity per message ever streamed.
+                if settled_streams.len() > MAX_RETAINED_FINISHED_STREAMS {
+                    settled_streams.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
+                    for (_, id) in settled_streams.split_off(MAX_RETAINED_FINISHED_STREAMS) {
+                        self.streaming_bodies.remove(&id);
+                    }
                 }
                 self.streaming_bodies_initialized = true;
                 let streaming_bodies = self.streaming_bodies.clone();
@@ -5279,6 +5307,11 @@ impl ChatPane {
                                                 existing.update(cx, |entity, _| *entity = snapshot);
                                                 existing.clone()
                                             } else {
+                                                // Hover previews can sweep a long history; bound
+                                                // the retained snapshot entities.
+                                                if cache.len() >= MAX_PREVIEW_ATTACHMENT_ROWS {
+                                                    cache.clear();
+                                                }
                                                 let created = cx.new(|_| snapshot);
                                                 cache.insert(key, created.clone());
                                                 created

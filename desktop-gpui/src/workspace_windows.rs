@@ -4,6 +4,9 @@ use crate::workspace_window_state::{WindowId as WorkspaceWindowId, WorkspaceWind
 use crate::*;
 use std::ops::{Deref, DerefMut};
 
+pub(super) const DEFAULT_MAX_CACHED_WORKSPACES: usize = 3;
+const MAX_CACHED_WORKSPACES_LIMIT: usize = 24;
+
 pub(super) struct DesktopWindowView {
     pub(super) active_workspace_id: Option<String>,
     native_host: gpui::WindowId,
@@ -60,7 +63,6 @@ pub(super) struct DesktopWindowView {
     pub(super) sidebar_resize_suppressed: bool,
     pub(super) sidebar_resize_generation: u64,
     pub(super) dock_current: Option<String>,
-    pub(super) wallpaper_backdrop: Entity<wallpaper_backdrop::WallpaperBackdrop>,
     pub(super) lock_previous_focus: Option<FocusHandle>,
     pub(super) selected: Option<String>,
     pub(super) sidebar: Sidebar,
@@ -278,6 +280,298 @@ impl DesktopContextExt for Context<'_, Desktop> {
     }
 }
 impl Desktop {
+    pub(super) fn max_cached_workspaces() -> usize {
+        Self::parse_max_cached_workspaces(
+            std::env::var("MONITTER_GPUI_MAX_CACHED_WORKSPACES").ok().as_deref(),
+        )
+    }
+
+    fn parse_max_cached_workspaces(raw: Option<&str>) -> usize {
+        raw.and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|value| value.min(MAX_CACHED_WORKSPACES_LIMIT))
+            .unwrap_or(DEFAULT_MAX_CACHED_WORKSPACES)
+    }
+
+    fn touch_workspace_lru(&mut self, id: &str) {
+        self.workspace_view_lru.retain(|entry| entry != id);
+        self.workspace_view_lru.push_back(id.to_owned());
+    }
+
+    pub(super) fn take_cached_workspace(&mut self, id: &str) -> Option<DesktopWindowView> {
+        self.workspace_view_lru.retain(|entry| entry != id);
+        self.workspace_view_cache.remove(id)
+    }
+
+    fn insert_cached_workspace(&mut self, id: String, view: DesktopWindowView) {
+        self.touch_workspace_lru(&id);
+        self.workspace_view_cache.insert(id, view);
+    }
+
+    fn sync_workspace_view_lru(&mut self) {
+        self.workspace_view_lru
+            .retain(|id| self.workspace_view_cache.contains_key(id));
+        if self.workspace_view_lru.len() < self.workspace_view_cache.len() {
+            let tracked: HashSet<&str> =
+                self.workspace_view_lru.iter().map(String::as_str).collect();
+            let mut untracked: Vec<String> = self
+                .workspace_view_cache
+                .keys()
+                .filter(|id| !tracked.contains(id.as_str()))
+                .cloned()
+                .collect();
+            untracked.sort();
+            for id in untracked.into_iter().rev() {
+                self.workspace_view_lru.push_front(id);
+            }
+        }
+    }
+
+    fn can_evict_cached_workspace(&self, id: &str) -> bool {
+        if self.window.active_workspace_id.as_deref() == Some(id) {
+            return false;
+        }
+        if self
+            .parked_window_views
+            .values()
+            .any(|view| view.active_workspace_id.as_deref() == Some(id))
+        {
+            return false;
+        }
+        if self
+            .pending_workspace_activation
+            .values()
+            .any(|target| target == id)
+        {
+            return false;
+        }
+        if self.workspace_interface_preload_active.as_deref() == Some(id) {
+            return false;
+        }
+        // Keep the outgoing workspace cached while an uncached switch is restoring
+        // so `fail_workspace_restore` can roll back without recreating it.
+        if self.window.workspace_switch.is_some()
+            && self
+                .workspace_window_assignments
+                .window(&self.current_workspace_window)
+                .and_then(|host| host.active_workspace_id())
+                == Some(id)
+        {
+            return false;
+        }
+        for (host_id, parked) in &self.parked_window_views {
+            if parked.workspace_switch.is_some()
+                && self
+                    .workspace_window_assignments
+                    .window(host_id)
+                    .and_then(|host| host.active_workspace_id())
+                    == Some(id)
+            {
+                return false;
+            }
+        }
+        self.workspace_view_cache.get(id).is_some_and(|view| {
+            !view.preferences_restore
+                && !view.preferences_restoring
+                && !view.preferences_restore_suppressed
+                && view.workspace_switch.is_none()
+        })
+    }
+
+    fn capture_cached_workspace_layout(
+        &mut self,
+        id: &str,
+        cx: &App,
+    ) -> Result<bool, String> {
+        let captured = {
+            let Some(view) = self.workspace_view_cache.get_mut(id) else {
+                return Ok(false);
+            };
+            if !view.layout_dirty || view.preferences_restore || view.preferences_restoring {
+                return Ok(false);
+            }
+            let Some(ws_id) = view.active_workspace_id.clone() else {
+                view.layout_dirty = false;
+                return Ok(false);
+            };
+            let mut layout = view.dock.read(cx).serialize(cx)?;
+            crate::workspace_visibility::remember_focus(
+                &mut layout,
+                view.dock_current.as_deref(),
+            );
+            view.layout_dirty = false;
+            (ws_id, layout)
+        };
+        let (ws_id, mut layout) = captured;
+        let mut updated = false;
+        if let Some(set) = &mut self.named_workspaces {
+            if let Some(item) = set.items.iter_mut().find(|item| item.id == ws_id) {
+                crate::workspace_visibility::preserve_focus_metadata(
+                    &mut layout,
+                    item.layout.as_ref(),
+                );
+                if item.layout.as_ref() != Some(&layout) {
+                    item.layout = Some(layout);
+                    self.workspaces_dirty = true;
+                    updated = true;
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    pub(super) fn prune_orphaned_chat_panes(
+        &mut self,
+        candidate_pane_ids: &HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let candidate_tasks: Vec<(String, String)> = candidate_pane_ids
+            .iter()
+            .filter_map(|pane_id| {
+                pane_id
+                    .strip_prefix("chat:")
+                    .map(|task_id| (pane_id.clone(), task_id.to_owned()))
+            })
+            .collect();
+        if candidate_tasks.is_empty() {
+            return;
+        }
+        let mut live_pane_ids = HashSet::new();
+        for retained in std::iter::once(&self.window)
+            .chain(self.parked_window_views.values())
+            .chain(self.workspace_view_cache.values())
+        {
+            if let Ok(ids) = Self::active_layout_ids(retained, cx) {
+                live_pane_ids.extend(ids);
+            }
+        }
+        let mut trim_tasks = HashSet::new();
+        for (pane_id, task_id) in candidate_tasks {
+            if !live_pane_ids.contains(&pane_id) {
+                let removed_pane = self.chat_panes.borrow_mut().remove(&task_id).is_some();
+                let removed_sub = self.chat_subscriptions.remove(&task_id).is_some();
+                if removed_pane || removed_sub {
+                    trim_tasks.insert(task_id);
+                }
+            }
+        }
+        if !trim_tasks.is_empty() {
+            self.queue_native_publication(
+                PublicationChanges {
+                    trim_tasks,
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn remove_cached_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.workspace_interface_preload_prepared.remove(id);
+        self.workspace_interface_preload_queue
+            .retain(|queued| queued != id);
+        let Some(removed) = self.take_cached_workspace(id) else {
+            return;
+        };
+        let pane_ids = Self::active_layout_ids(&removed, cx).unwrap_or_default();
+        drop(removed);
+        self.prune_orphaned_chat_panes(&pane_ids, cx);
+    }
+
+    fn evict_cached_workspace(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let dirty_captured = match self.capture_cached_workspace_layout(id, cx) {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.preferences_error = Some(error);
+                return false;
+            }
+        };
+        let evicted_pane_ids = self
+            .workspace_view_cache
+            .get(id)
+            .and_then(|view| Self::active_layout_ids(view, cx).ok())
+            .unwrap_or_default();
+        if !evicted_pane_ids.is_empty() {
+            self.capture_native_drafts_for_panes(&evicted_pane_ids, cx);
+        }
+        let Some(evicted) = self.take_cached_workspace(id) else {
+            return false;
+        };
+        self.workspace_interface_preload_prepared.remove(id);
+        self.workspace_interface_preload_queue
+            .retain(|queued| queued != id);
+        drop(evicted);
+        self.prune_orphaned_chat_panes(&evicted_pane_ids, cx);
+        if dirty_captured {
+            self.queue_preferences_save(cx);
+        }
+        true
+    }
+
+    pub(super) fn evict_excess_cached_workspaces(&mut self, cx: &mut Context<Self>) {
+        self.evict_excess_cached_workspaces_with_limit(Self::max_cached_workspaces(), cx);
+    }
+
+    pub(super) fn evict_excess_cached_workspaces_with_limit(
+        &mut self,
+        max_cached: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_workspace_view_lru();
+        let mut evicted_any = false;
+        let mut skipped = HashSet::new();
+        while self.workspace_view_cache.len() > max_cached {
+            let Some(candidate) = self
+                .workspace_view_lru
+                .iter()
+                .find(|id| !skipped.contains(id.as_str()) && self.can_evict_cached_workspace(id))
+                .cloned()
+            else {
+                break;
+            };
+            if self.evict_cached_workspace(&candidate, cx) {
+                evicted_any = true;
+            } else {
+                skipped.insert(candidate);
+            }
+        }
+        if evicted_any {
+            crate::linux_allocator::trim_heap();
+        }
+    }
+
+    fn startup_preload_workspace_ids(
+        ids: &[&str],
+        active_id: Option<&str>,
+        excluded: &HashSet<&str>,
+        limit: usize,
+    ) -> VecDeque<String> {
+        if limit == 0 || ids.is_empty() {
+            return VecDeque::new();
+        }
+        let active_index = active_id.and_then(|id| ids.iter().position(|item| *item == id));
+        let mut ordered = Vec::with_capacity(ids.len());
+        if let Some(index) = active_index {
+            for distance in 1..ids.len() {
+                if let Some(&id) = ids.get(index + distance) {
+                    ordered.push(id);
+                }
+                if let Some(prev) = index.checked_sub(distance) {
+                    if let Some(&id) = ids.get(prev) {
+                        ordered.push(id);
+                    }
+                }
+            }
+        } else {
+            ordered.extend(ids.iter().copied());
+        }
+        ordered
+            .into_iter()
+            .filter(|id| Some(*id) != active_id && !excluded.contains(*id))
+            .take(limit)
+            .map(str::to_owned)
+            .collect()
+    }
+
     // Overview UI belongs to the native host, rather than a parked workspace.
     fn carry_activity_overview_to(&mut self, next: &mut DesktopWindowView) {
         std::mem::swap(&mut next.activity_overview, &mut self.window.activity_overview);
@@ -444,8 +738,6 @@ impl Desktop {
             }
         }
         cx.rehost_entity_window(view.sidebar_resize.entity_id(), window)
-            .map_err(|error| error.to_string())?;
-        cx.rehost_entity_window(view.wallpaper_backdrop.entity_id(), window)
             .map_err(|error| error.to_string())?;
         macro_rules! pin_optional {($($field:ident),* $(,)?)=>{$(if let Some(entity)=&view.$field {
             cx.rehost_entity_window(entity.entity_id(),window).map_err(|error|error.to_string())?;
@@ -760,7 +1052,7 @@ impl Desktop {
         }
         let mut replacement = next
             .as_ref()
-            .and_then(|id| self.workspace_view_cache.remove(id));
+            .and_then(|id| self.take_cached_workspace(id));
         let needs_restore = replacement.is_none() && next.is_some();
         let mut replacement = replacement.take().unwrap_or_else(|| {
             Self::create_workspace_view(
@@ -791,7 +1083,7 @@ impl Desktop {
             let replacement = std::mem::replace(&mut self.window, incoming);
             if !needs_restore {
                 if let Some(id) = next {
-                    self.workspace_view_cache.insert(id, replacement);
+                    self.insert_cached_workspace(id, replacement);
                 }
             }
             self.workspace_window_transfer = false;
@@ -817,7 +1109,7 @@ impl Desktop {
                     .update(cx, |dock, cx| dock.set_shown(false, window, cx))
             });
             if let Some(old_id) = previous.active_workspace_id.clone() {
-                self.workspace_view_cache.insert(old_id, previous);
+                self.insert_cached_workspace(old_id, previous);
             }
         }
         self.parked_window_views.insert(target.clone(), incoming);
@@ -837,6 +1129,7 @@ impl Desktop {
                 self.window.error = Some(error);
             }
         }
+        self.evict_excess_cached_workspaces(cx);
         self.workspaces_dirty = true;
         if let Err(error) = self.persist_workspace_window_assignments(false) {
             self.preferences_error = Some(error);
@@ -1006,8 +1299,7 @@ impl Desktop {
             .dock
             .update(cx, |dock, cx| dock.retain_displayed_panels(cx))?;
         let mut next = self
-            .workspace_view_cache
-            .remove(id)
+            .take_cached_workspace(id)
             .expect("Retained workspace was checked");
         next.transcript_preload_deferred = !content_ready;
         let browser = self.browser.clone();
@@ -1020,7 +1312,7 @@ impl Desktop {
             .dock
             .update(cx, |dock, cx| dock.set_shown(false, window, cx));
         if let Err(error) = Self::rehost_workspace_view(&mut next, browser.as_ref(), window, cx) {
-            self.workspace_view_cache.insert(id.to_owned(), next);
+            self.insert_cached_workspace(id.to_owned(), next);
             self.window.dock.update(cx, |dock, cx| {
                 dock.set_shown(!session_lock::locked(cx), window, cx)
             });
@@ -1038,7 +1330,7 @@ impl Desktop {
         if let Some(id) = old.active_workspace_id.clone() {
             // This outgoing view was already presented. A later selection can
             // mount its retained content without repeating cold preparation.
-            self.workspace_view_cache.insert(id.clone(), old);
+            self.insert_cached_workspace(id.clone(), old);
             if self.retained_workspace_content_ready(&id, window, cx) {
                 self.workspace_interface_preload_prepared.insert(id.clone());
             } else {
@@ -1054,11 +1346,12 @@ impl Desktop {
             self.workspaces_dirty = true;
         }
         if let Some(removal) = removal {
-            self.workspace_view_cache.remove(&removal);
+            self.remove_cached_workspace(&removal, cx);
         }
         self.reconcile_workspace_window_assignments()?;
         self.workspace_window_assignments
             .set_active_workspace(&self.current_workspace_window, id)?;
+        self.evict_excess_cached_workspaces(cx);
         self.window
             .dock
             .update(cx, |dock, cx| dock.set_shown(true, window, cx));
@@ -1172,13 +1465,23 @@ impl Desktop {
         {
             return;
         }
+        let preload_limit = Self::max_cached_workspaces().min(2);
+        if preload_limit == 0 {
+            return;
+        }
         let Some(set) = self.named_workspaces.as_ref() else { return; };
-        let active_id = self.window.active_workspace_id.clone();
-        self.workspace_interface_preload_queue = set.items.iter()
-            .filter(|item| Some(&item.id) != active_id.as_ref())
-            .map(|item| item.id.clone())
+        let active_id = self.window.active_workspace_id.as_deref();
+        let parked_active: HashSet<&str> = self
+            .parked_window_views
+            .values()
+            .filter_map(|view| view.active_workspace_id.as_deref())
             .collect();
-        self.schedule_saved_workspace_interface_tick(window, cx);
+        let ids: Vec<&str> = set.items.iter().map(|item| item.id.as_str()).collect();
+        self.workspace_interface_preload_queue =
+            Self::startup_preload_workspace_ids(&ids, active_id, &parked_active, preload_limit);
+        if !self.workspace_interface_preload_queue.is_empty() {
+            self.schedule_saved_workspace_interface_tick(window, cx);
+        }
     }
 
     pub(super) fn prioritize_workspace_interface(&mut self, target: &str) {
@@ -1269,9 +1572,7 @@ impl Desktop {
             return;
         }
         for id in std::mem::take(&mut self.workspace_interface_preload_failed) {
-            self.workspace_view_cache.remove(&id);
-            self.workspace_interface_preload_prepared.remove(&id);
-            self.workspace_interface_preload_queue.retain(|queued| queued != &id);
+            self.remove_cached_workspace(&id, cx);
             if self.pending_workspace_activation.get(&self.current_workspace_window) == Some(&id) {
                 crate::workspace_timing::failed(window, cx);
             }
@@ -1435,6 +1736,9 @@ impl Desktop {
                 return;
             }
             if self.workspace_view_cache.contains_key(&id) {
+                if self.pending_workspace_activation.values().any(|target| target == &id) {
+                    self.touch_workspace_lru(&id);
+                }
                 if !self.workspace_interface_preload_prepared.contains(&id) {
                     self.workspace_interface_preload_active = Some(id.clone());
                     if self.workspace_view_cache.get(&id).is_some_and(|view| view.preferences_restore) {
@@ -1443,6 +1747,13 @@ impl Desktop {
                     self.schedule_saved_workspace_interface_tick(window, cx);
                     return;
                 }
+                continue;
+            }
+            let requested = self
+                .pending_workspace_activation
+                .values()
+                .any(|target| target == &id);
+            if !requested && self.workspace_view_cache.len() >= Self::max_cached_workspaces() {
                 continue;
             }
             let mut view = Self::create_workspace_view(
@@ -1454,13 +1765,14 @@ impl Desktop {
             );
             view.active_workspace_id = Some(id.clone());
             view.preferences_restore = true;
-            self.workspace_view_cache.insert(id.clone(), view);
+            self.insert_cached_workspace(id.clone(), view);
             self.workspace_interface_preload_active = Some(id.clone());
+            self.evict_excess_cached_workspaces(cx);
             let result = self.with_retained_workspace(Some(&id), window, cx, |desktop, window, cx| {
                 desktop.restore_preferences(window, cx);
             });
             if result.is_err() {
-                self.workspace_view_cache.remove(&id);
+                self.remove_cached_workspace(&id, cx);
                 self.workspace_interface_preload_active = None;
                 continue;
             }
@@ -1910,11 +2222,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.workspace_interface_preload_active.as_deref() == Some(id) {
-            self.workspace_interface_preload_queue.retain(|queued| queued != id);
             self.workspace_interface_preload_failed.remove(id);
-            self.workspace_interface_preload_prepared.remove(id);
             self.workspace_interface_preload_active = None;
-            self.workspace_view_cache.remove(id);
+            self.remove_cached_workspace(id, cx);
         }
         self.capture_window_layouts(cx)?;
         self.window
@@ -1941,7 +2251,7 @@ impl Desktop {
         self.carry_activity_overview_to(&mut next);
         let old = std::mem::replace(&mut self.window, next);
         if let Some(id) = old.active_workspace_id.clone() {
-            self.workspace_view_cache.insert(id, old);
+            self.insert_cached_workspace(id, old);
         }
         Ok(())
     }
@@ -1964,9 +2274,11 @@ impl Desktop {
             .update(cx, |dock, cx| dock.set_shown(false, window, cx));
         self.carry_activity_overview_to(&mut next);
         let old = std::mem::replace(&mut self.window, next);
+        let old_pane_ids = Self::active_layout_ids(&old, cx).unwrap_or_default();
         // Removing a workspace does not terminate its backend sessions.
         drop(old);
-        self.workspace_view_cache.remove(id);
+        self.remove_cached_workspace(id, cx);
+        self.prune_orphaned_chat_panes(&old_pane_ids, cx);
         if let Some(set) = &mut self.named_workspaces {
             monitter_gpui_desktop::workspace_order::remove(set, id);
             set.active_id = String::new();
@@ -2500,9 +2812,6 @@ impl Desktop {
                 }
             });
         Self::install_workspace_vim_bar(window, cx);
-        let wallpaper_backdrop = cx.new(|_| wallpaper_backdrop::WallpaperBackdrop::default());
-        cx.observe(&wallpaper_backdrop, |_, _, cx| cx.notify())
-            .detach();
         let activation_subscription = cx.observe_window_activation(window, |view, window, cx| {
             view.with_workspace_window(window, cx, |view, window, cx| {
                 view.refresh_dock_focus_chrome(window, cx);
@@ -2627,7 +2936,6 @@ impl Desktop {
             sidebar_resize_suppressed: false,
             sidebar_resize_generation: 0,
             dock_current: None,
-            wallpaper_backdrop: wallpaper_backdrop,
             lock_previous_focus: None,
             selected: None,
             sidebar: route,
@@ -2855,5 +3163,41 @@ impl Desktop {
                 eprintln!("[workspace-window] operation=quit-close result=error error={error}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_policy_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn max_cached_workspaces_defaults_and_clamps_to_bounds() {
+        assert_eq!(Desktop::parse_max_cached_workspaces(None), DEFAULT_MAX_CACHED_WORKSPACES);
+        assert_eq!(Desktop::parse_max_cached_workspaces(Some("")), DEFAULT_MAX_CACHED_WORKSPACES);
+        assert_eq!(Desktop::parse_max_cached_workspaces(Some("invalid")), DEFAULT_MAX_CACHED_WORKSPACES);
+        assert_eq!(Desktop::parse_max_cached_workspaces(Some("-1")), DEFAULT_MAX_CACHED_WORKSPACES);
+        assert_eq!(Desktop::parse_max_cached_workspaces(Some("0")), 0);
+        assert_eq!(Desktop::parse_max_cached_workspaces(Some(" 5 ")), 5);
+        assert_eq!(Desktop::parse_max_cached_workspaces(Some("99")), MAX_CACHED_WORKSPACES_LIMIT);
+    }
+
+    #[::core::prelude::v1::test]
+    fn startup_preload_picks_adjacent_workspaces_within_budget() {
+        let ids: Vec<String> = (0..24).map(|i| format!("ws-{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let excluded = HashSet::from(["ws-6"]);
+
+        assert_eq!(
+            Desktop::startup_preload_workspace_ids(&refs, Some("ws-5"), &excluded, 2),
+            VecDeque::from(["ws-4".to_owned(), "ws-7".to_owned()])
+        );
+        assert_eq!(
+            Desktop::startup_preload_workspace_ids(&refs, Some("ws-0"), &HashSet::new(), 2),
+            VecDeque::from(["ws-1".to_owned(), "ws-2".to_owned()])
+        );
+        assert!(
+            Desktop::startup_preload_workspace_ids(&refs, Some("ws-5"), &HashSet::new(), 0)
+                .is_empty()
+        );
     }
 }

@@ -50,7 +50,7 @@ impl TerminalModel {
             parser: vt100::Parser::new_with_callbacks(
                 rows.max(1),
                 cols.max(1),
-                10000,
+                4000,
                 TerminalCallbacks::default(),
             ),
             seq: 0,
@@ -126,7 +126,7 @@ impl TerminalModel {
         if truncated && !bytes.is_empty() {
             let (rows, cols) = self.parser.screen().size();
             self.parser =
-                vt100::Parser::new_with_callbacks(rows, cols, 10000, TerminalCallbacks::default());
+                vt100::Parser::new_with_callbacks(rows, cols, 4000, TerminalCallbacks::default());
             self.truncated = true;
         }
         self.parser.process(&bytes);

@@ -87,6 +87,12 @@ impl StreamingMessage {
     #[cfg(test)]
     pub(crate) fn has_pending_reveal(&self) -> bool { self.reveal.has_pending() }
 
+    /// True once the backend stream ended and no typing reveal is still owed,
+    /// so the plain transcript markdown path renders the identical final text.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.source["streamStatus"] != "streaming" && !self.reveal.has_pending()
+    }
+
     pub fn set_message(&mut self, source: Rc<Value>, cx: &mut Context<Self>) {
         if Rc::ptr_eq(&self.source, &source) {
             return;

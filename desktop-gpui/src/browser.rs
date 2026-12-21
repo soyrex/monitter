@@ -556,6 +556,36 @@ impl BrowserTab {
         self.set_loading(loading, cx);
     }
 
+    fn set_omnibar_snapshot(
+        &mut self,
+        image: Option<std::sync::Arc<RenderImage>>,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if let Some(old) = std::mem::replace(&mut self.omnibar_snapshot, image) {
+            if let Some(window) = window {
+                cx.drop_image(old, Some(window));
+            } else {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+        }
+    }
+
+    fn set_context_snapshot(
+        &mut self,
+        image: Option<std::sync::Arc<RenderImage>>,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        if let Some(old) = std::mem::replace(&mut self.context_snapshot, image) {
+            if let Some(window) = window {
+                cx.drop_image(old, Some(window));
+            } else {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+        }
+    }
+
     fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
         self.loading = loading;
         self._loading_watch.take();
@@ -770,7 +800,7 @@ impl BrowserTab {
     fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.visible { return; }
         self.context_menu = None;
-        self.context_snapshot = None;
+        self.set_context_snapshot(None, Some(window), cx);
         if let Some(cancel) = self.context_capture_cancel.take() { cancel.cancel(); }
         self.context_generation = self.context_generation.wrapping_add(1);
         self.omnibar_generation = self.omnibar_generation.wrapping_add(1);
@@ -799,7 +829,7 @@ impl BrowserTab {
                 }).await;
                 let _ = tab.update(cx, |tab, cx| {
                     if tab.omnibar_generation != generation || !tab.visible || !tab.omnibar_open { return; }
-                    tab.omnibar_snapshot = image;
+                    tab.set_omnibar_snapshot(image, None, cx);
                     cx.notify();
                 });
             }));
@@ -821,7 +851,7 @@ impl BrowserTab {
 
     fn dismiss_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
-        self.context_snapshot = None;
+        self.set_context_snapshot(None, Some(window), cx);
         if let Some(cancel) = self.context_capture_cancel.take() { cancel.cancel(); }
         self.context_generation = self.context_generation.wrapping_add(1);
         self.focus.focus(window, cx);
@@ -839,7 +869,7 @@ impl BrowserTab {
         self.omnibar_open = false;
         self._omnibar_snapshot_task.take();
         self.omnibar_generation = self.omnibar_generation.wrapping_add(1);
-        self.omnibar_snapshot = None;
+        self.set_omnibar_snapshot(None, Some(window), cx);
         self.dirty_address = false;
         self.focus.focus(window, cx);
         if self.visible && !self.unloaded && !crate::session_lock::locked(cx) {
@@ -997,7 +1027,7 @@ impl BrowserTab {
                     };
                     if let Some(controls) = &tab.browser_controls { controls.hide(); }
                     if let Some(view) = &tab.webview { view.update(cx, |view, _| view.hide()); }
-                    tab.context_snapshot = image;
+                    tab.set_context_snapshot(image, Some(window), cx);
                     tab.context_point = (x as f32,y as f32);
                     tab.context_menu = Some(link);
                     tab.focus.focus(window, cx);
@@ -1346,9 +1376,9 @@ impl BrowserTab {
         self.context_generation = self.context_generation.wrapping_add(1);
         if let Some(cancel) = self.context_capture_cancel.take() { cancel.cancel(); }
         self.context_menu = None;
-        self.context_snapshot = None;
+        self.set_context_snapshot(None, None, cx);
         self.omnibar_generation = self.omnibar_generation.wrapping_add(1);
-        self.omnibar_snapshot = None;
+        self.set_omnibar_snapshot(None, None, cx);
         self.omnibar_open = false;
         #[cfg(feature = "performance-profiling")]
         HIDE_REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -1485,6 +1515,8 @@ impl BrowserTab {
             .to_owned();
         self.title = metadata.title.clone();
         self.unloaded = true;
+        self.set_context_snapshot(None, Some(window), cx);
+        self.set_omnibar_snapshot(None, Some(window), cx);
         self.set_loading(false, cx);
         self.pending_address = None;
         let address = self

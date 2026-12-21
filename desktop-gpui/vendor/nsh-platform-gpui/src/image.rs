@@ -75,7 +75,7 @@ use crate::{
 };
 
 /// Decoded images kept in memory, in bytes (4 per pixel).
-const CACHE_BYTES: usize = 128 << 20;
+const CACHE_BYTES: usize = 32 << 20;
 
 /// The largest download or file read.
 const MAX_BYTES: u64 = 64 << 20;
@@ -342,7 +342,7 @@ const MAX_FRAMES: usize = 600;
 
 /// The most bytes one animation's frames take: larger animations show
 /// their first frame.
-const MAX_ANIMATION_BYTES: usize = 48 << 20;
+const MAX_ANIMATION_BYTES: usize = 16 << 20;
 
 /// Swaps the red and blue channels of RGBA pixels in place: GPUI's images
 /// are BGRA (straight alpha).
@@ -1906,21 +1906,21 @@ mod tests {
     #[test]
     fn evicts_the_least_recently_used() {
         let loader = Loader::default();
-        // 16 MB each: eight fill the cache.
+        // 4 MB each: eight fill the cache.
         for i in 0..8 {
-            loader.insert(format!("{i}"), picture(2048, 2048));
+            loader.insert(format!("{i}"), picture(1024, 1024));
         }
         assert_eq!(loader.bytes.get(), CACHE_BYTES);
         assert!(loader.cached("0").is_some());
-        loader.insert("8".into(), picture(2048, 2048));
+        loader.insert("8".into(), picture(1024, 1024));
         // "1" was the oldest once "0" was used.
         assert!(loader.cached("1").is_none());
         assert!(loader.cached("0").is_some());
         assert!(loader.cached("8").is_some());
         assert_eq!(loader.bytes.get(), CACHE_BYTES);
         // Replacing an entry counts it once.
-        loader.insert("8".into(), picture(1024, 1024));
-        assert_eq!(loader.bytes.get(), CACHE_BYTES - (12 << 20));
+        loader.insert("8".into(), picture(512, 512));
+        assert_eq!(loader.bytes.get(), CACHE_BYTES - (3 << 20));
         // Too big to cache.
         loader.insert("big".into(), picture(8192, 4096));
         assert!(loader.cached("big").is_none());

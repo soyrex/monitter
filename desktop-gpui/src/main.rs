@@ -459,6 +459,7 @@ struct Desktop {
     window_hosts: HashMap<workspace_window_state::WindowId, workspace_windows::WorkspaceHost>,
     parked_window_views: HashMap<workspace_window_state::WindowId, workspace_windows::DesktopWindowView>,
     workspace_view_cache: HashMap<String, workspace_windows::DesktopWindowView>,
+    workspace_view_lru: VecDeque<String>,
     pending_workspace_activation: HashMap<workspace_window_state::WindowId, String>,
     workspace_interface_tick_hosts: HashSet<workspace_window_state::WindowId>,
     workspace_interface_preload_queue: VecDeque<String>,
@@ -538,6 +539,7 @@ struct Desktop {
     startup_actions_frame_pending: bool,
     startup_cache_timer: Option<Task<()>>,
     wallpaper_accent: Entity<wallpaper_accent::WallpaperAccent>,
+    wallpaper_backdrop: Entity<wallpaper_backdrop::WallpaperBackdrop>,
     session_lock: Entity<session_lock::SessionLock>,
     lock_close_saving: bool,
     lock_close_confirmed: bool,
@@ -701,6 +703,8 @@ impl Desktop {
         let draft_panes = Rc::new(RefCell::new(HashMap::<String, Entity<draft_creation::DraftCreationPane>>::new()));
         let wallpaper_accent = cx.new(|_| wallpaper_accent::WallpaperAccent::new());
         cx.observe(&wallpaper_accent, |view, _, cx| { view.window.applied_style = None; view.invalidate_surface_blends(cx); }).detach();
+        let wallpaper_backdrop = cx.new(|_| wallpaper_backdrop::WallpaperBackdrop::default());
+        cx.observe(&wallpaper_backdrop, |_, _, cx| cx.notify()).detach();
         if wallpaper_theme::mode().uses_wallpaper() {
             wallpaper_accent.update(cx, |sampler, cx| sampler.refresh(window, cx));
         }
@@ -793,6 +797,7 @@ impl Desktop {
             window_hosts: HashMap::new(),
             parked_window_views: HashMap::new(),
             workspace_view_cache: HashMap::new(),
+            workspace_view_lru: VecDeque::new(),
             pending_workspace_activation: HashMap::new(),
             workspace_interface_tick_hosts: HashSet::new(),
             workspace_interface_preload_queue: VecDeque::new(),
@@ -869,6 +874,7 @@ impl Desktop {
             startup_actions_frame_pending: false,
             startup_cache_timer: None,
             wallpaper_accent: wallpaper_accent,
+            wallpaper_backdrop: wallpaper_backdrop,
             session_lock: session_lock,
             lock_close_saving: false,
             lock_close_confirmed: false,
@@ -2944,6 +2950,7 @@ impl Desktop {
             trim_tasks: HashSet::from([task_id.to_owned()]),
             ..Default::default()
         }, cx);
+        linux_allocator::trim_heap();
     }
     fn accept_history_page(
         &mut self,
@@ -3769,6 +3776,7 @@ impl Desktop {
                             self.workspace_window_assignments = assignments;
                             self.window.active_workspace_id = Some(set.active_id.clone());
                             self.workspace_view_cache.clear();
+                            self.workspace_view_lru.clear();
                             self.workspace_interface_preload_prepared.clear();
                         }
                     }
@@ -4559,7 +4567,7 @@ impl Desktop {
         });
         let outgoing = source
             .as_ref()
-            .and_then(|id| self.workspace_view_cache.remove(id));
+            .and_then(|id| self.take_cached_workspace(id));
         self.window.pending_sidebar_task = None;
         self.window.pending_notification_read = None;
         self.window.pending_pane_focus = None;
@@ -4650,9 +4658,11 @@ impl Desktop {
                     if let Some(set) = &mut self.named_workspaces {
                         monitter_gpui_desktop::workspace_order::remove(set, &id);
                     }
+                    self.remove_cached_workspace(&id, cx);
                     self.workspaces_dirty = true;
                     self.preferences_dirty = true;
                 }
+                self.evict_excess_cached_workspaces(cx);
                 if let Err(error)=self.persist_workspace_window_assignments(false) {self.preferences_error=Some(error);} else {self.preferences_error=None;}
                 self.preferences_blocked = false;
                 self.restore_named_workspace_focus(&restored_layout, window, cx);
@@ -5637,8 +5647,9 @@ impl Desktop {
     }
 
     fn refresh_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let enabled = matches!(self.snapshot["settings"]["windowSurface"].as_str(), Some("glass" | "translucent"));
-        self.window.wallpaper_backdrop.update(cx, |backdrop, cx| backdrop.refresh(window, enabled, cx));
+        let surface = self.snapshot["settings"]["windowSurface"].as_str().unwrap_or("opaque");
+        let enabled = !omarchy_mode::enabled() && wallpaper_backdrop::needed(true, surface);
+        self.wallpaper_backdrop.update(cx, |backdrop, cx| backdrop.refresh(window, enabled, cx));
         if wallpaper_theme::mode().uses_wallpaper() {
             self.wallpaper_accent.update(cx, |sampler, cx| sampler.refresh(window, cx));
         }
@@ -6448,9 +6459,10 @@ impl Render for Desktop {
             session.update(cx, |session, cx| session.set_theme(palette, &self.snapshot["settings"], cx));
         }
         // Synchronize only when the surface setting changes. No wallpaper I/O per frame.
-        let wallpaper_enabled = matches!(self.snapshot["settings"]["windowSurface"].as_str(), Some("glass" | "translucent"));
-        if self.window.wallpaper_backdrop.read(cx).enabled() != wallpaper_enabled {
-            self.window.wallpaper_backdrop.update(cx, |backdrop, cx| backdrop.refresh(window, wallpaper_enabled, cx));
+        let wallpaper_surface = self.snapshot["settings"]["windowSurface"].as_str().unwrap_or("opaque");
+        let wallpaper_enabled = !omarchy_mode::enabled() && wallpaper_backdrop::needed(true, wallpaper_surface);
+        if self.wallpaper_backdrop.read(cx).enabled() != wallpaper_enabled {
+            self.wallpaper_backdrop.update(cx, |backdrop, cx| backdrop.refresh(window, wallpaper_enabled, cx));
         }
         window.set_rem_size(design::ui_scaled_px(16.));
         let new_scale = design::interface_scale();
@@ -6526,7 +6538,7 @@ impl Render for Desktop {
                 }
             });
         if !omarchy_mode::enabled() && wallpaper_backdrop::needed(window.is_fullscreen(), self.snapshot["settings"]["windowSurface"].as_str().unwrap_or("opaque")) {
-            if let Some(image) = self.window.wallpaper_backdrop.read(cx).image() {
+            if let Some(image) = self.wallpaper_backdrop.read(cx).image() {
                 // This image is painted above AppKit's backdrop. Restore the
                 // configured window tint above it across the entire window,
                 // including workspace chrome and the spaces between panes.
@@ -7209,18 +7221,17 @@ fn early_bootstrap_allowed() -> bool {
                 | "MONITTER_GPUI_PERF_OUTPUT" | "MONITTER_GPUI_PERF_WARMUP_SECONDS"
                 | "MONITTER_GPUI_PERF_SECONDS"
                 | "MONITTER_GPUI_PERF_STATIC_WORKING_LOGO"
-                | "MONITTER_GPUI_PERF_SPLICE_CHAT_PANES") {
+                | "MONITTER_GPUI_PERF_SPLICE_CHAT_PANES"
+                | "MONITTER_GPUI_MAX_CACHED_WORKSPACES") {
             return false;
         }
         key.starts_with("MONITTER_GPUI_") || key.starts_with("MONITTER_WORKSPACE_TIMING")
     })
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod linux_allocator;
 
 fn main() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     linux_allocator::configure();
     startup_workspace::start();
     let early_bootstrap = early_bootstrap_allowed().then(startup_bootstrap::begin);

@@ -24,7 +24,9 @@ const LIBRARY: &str = "monitter-openui-v1/monitter-native-v1/lang-core-1.0.1";
 const MAX_MESSAGE: usize = 128 * 1024;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_BLOCKS: usize = 4;
-const MAX_ENGINES: usize = 8;
+const MAX_ENGINES: usize = 4;
+/// An engine that has not painted for this long is stopped on the next reservation.
+const ENGINE_IDLE_STOP: Duration = Duration::from_secs(30);
 const MAX_STATE: usize = 16 * 1024;
 const MAX_DRAFT: usize = 8 * 1024;
 const BRIDGE: &str = "monitter.openui.bridge";
@@ -530,11 +532,24 @@ fn reserve(lease: &Rc<RefCell<Lease>>, cx: &mut App) -> bool {
     ENGINES.with(|engines| {
         let mut engines = engines.borrow_mut();
         engines.retain(|entry| entry.strong_count() > 0);
-        let active: Vec<_> = engines
+        let mut active: Vec<_> = engines
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|entry| entry.borrow().view.is_some())
             .collect();
+        // Mounts that have not painted for a long time are stopped eagerly
+        // (their state is kept and they remount on demand), rather than
+        // holding an engine thread and its memory until the pool is full.
+        active.retain(|entry| {
+            if Rc::ptr_eq(entry, lease)
+                || entry.borrow().last_painted.elapsed() <= ENGINE_IDLE_STOP
+            {
+                return true;
+            }
+            let owner = entry.borrow().owner.clone();
+            let _ = owner.update(cx, |block, cx| block.stop(cx));
+            false
+        });
         if active.len() >= MAX_ENGINES {
             let Some(oldest) = active
                 .into_iter()
@@ -546,6 +561,8 @@ fn reserve(lease: &Rc<RefCell<Lease>>, cx: &mut App) -> bool {
             let owner = oldest.borrow().owner.clone();
             let _ = owner.update(cx, |block, cx| block.stop(cx));
         }
+        // A remounting lease must not look idle from its previous mount.
+        lease.borrow_mut().last_painted = Instant::now();
         if !engines
             .iter()
             .any(|entry| entry.ptr_eq(&Rc::downgrade(lease)))

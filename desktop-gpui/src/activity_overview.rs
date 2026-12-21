@@ -26,9 +26,9 @@ mod communications;
 
 const PROJECT_WASH_PIXELS: u32 = 660;
 const PROJECT_WASH_DIAMETER: f32 = PROJECT_WASH_PIXELS as f32;
-const MAX_PROJECT_WASH_COLORS: usize = 64;
-static PROJECT_WASHES: LazyLock<Mutex<HashMap<u32, Arc<Image>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_PROJECT_WASH_COLORS: usize = 32;
+static PROJECT_WASHES: LazyLock<Mutex<Vec<(u32, Arc<RenderImage>)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn project_wash_alpha(opacity: f32, x: u32, y: u32) -> u8 {
     // Stochastic rounding distributes each fractional alpha level across the
@@ -42,42 +42,64 @@ fn project_wash_alpha(opacity: f32, x: u32, y: u32) -> u8 {
     (opacity * 255. + threshold).floor().clamp(0., 255.) as u8
 }
 
-fn project_wash_png(color: u32) -> Vec<u8> {
+fn project_wash_rgba(color: u32) -> image::RgbaImage {
     let red = (color >> 16) as u8;
     let green = (color >> 8) as u8;
     let blue = color as u8;
     let center = PROJECT_WASH_DIAMETER / 2.;
-    let pixels = image::RgbaImage::from_fn(PROJECT_WASH_PIXELS, PROJECT_WASH_PIXELS, |x, y| {
+    image::RgbaImage::from_fn(PROJECT_WASH_PIXELS, PROJECT_WASH_PIXELS, |x, y| {
         let radius = ((x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center) / center)
             .min(1.);
         let smooth = radius * radius * (3. - 2. * radius);
         let alpha = project_wash_alpha(0.16 * (1. - smooth), x, y);
         image::Rgba([red, green, blue, alpha])
-    });
+    })
+}
+
+fn project_wash_render_image(color: u32) -> Arc<RenderImage> {
+    // GPUI's direct RenderImage upload expects BGRA pixels (same channel order
+    // as `Image::to_image_data`), bypassing PNG encode/decode and `App::loading_assets`.
+    let mut pixels = project_wash_rgba(color);
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+#[cfg(test)]
+fn project_wash_png(color: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
-    image::DynamicImage::ImageRgba8(pixels)
+    image::DynamicImage::ImageRgba8(project_wash_rgba(color))
         .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
         .expect("encoding an in-memory project wash must succeed");
     bytes
 }
 
-fn project_wash(color: u32) -> Arc<Image> {
+fn project_wash(color: u32, window: &mut Window, cx: &mut App) -> Arc<RenderImage> {
     let color = color & 0x00ff_ffff;
-    if let Ok(mut washes) = PROJECT_WASHES.lock() {
-        if let Some(wash) = washes.get(&color) {
-            return wash.clone();
+    let (wash, evicted) = if let Ok(mut washes) = PROJECT_WASHES.lock() {
+        if let Some(index) = washes.iter().position(|(cached, _)| *cached == color) {
+            let entry = washes.remove(index);
+            let wash = entry.1.clone();
+            washes.push(entry);
+            (wash, None)
+        } else {
+            let wash = project_wash_render_image(color);
+            let evicted = if washes.len() >= MAX_PROJECT_WASH_COLORS {
+                Some(washes.remove(0).1)
+            } else {
+                None
+            };
+            washes.push((color, wash.clone()));
+            (wash, evicted)
         }
-        let wash = Arc::new(Image::from_bytes(ImageFormat::Png, project_wash_png(color)));
-        if washes.len() >= MAX_PROJECT_WASH_COLORS {
-            if let Some(oldest) = washes.keys().next().copied() {
-                washes.remove(&oldest);
-            }
-        }
-        washes.insert(color, wash.clone());
-        wash
     } else {
-        Arc::new(Image::from_bytes(ImageFormat::Png, project_wash_png(color)))
+        (project_wash_render_image(color), None)
+    };
+    if let Some(evicted) = evicted {
+        cx.drop_image(evicted, Some(window));
     }
+    wash
 }
 
 fn activity_group_color(
@@ -2542,7 +2564,7 @@ impl Render for ActivityOverview {
                 // Match the same project color used by the hub directly above it.
                 let color = activity_group_color(&self.snapshot, self.grouping, key, p.accent);
                 let diameter = px(PROJECT_WASH_DIAMETER * scale);
-                washes = washes.child(img(project_wash(color))
+                washes = washes.child(img(project_wash(color, window, cx))
                     .absolute()
                     .left(px(center_x) - diameter / 2.)
                     .top(px(center_y) - diameter / 2.)

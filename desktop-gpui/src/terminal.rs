@@ -512,8 +512,17 @@ fn take_exit_notification(mode: &PaneMode, id: &str, reported: &mut bool, queue:
 struct ExitMonitors(HashMap<String, WeakEntity<TerminalExitMonitor>>);
 impl Global for ExitMonitors {}
 struct TerminalSessions(Result<Vec<Value>, String>);
+/// Poll cadence while at least one watching pane is on screen.
+const EXIT_POLL_VISIBLE: Duration = Duration::from_secs(1);
+/// Hidden tabs and cached workspaces only need eventual exit cleanup; a pane
+/// that becomes visible again forces an immediate poll.
+const EXIT_POLL_HIDDEN: Duration = Duration::from_secs(30);
 struct TerminalExitMonitor {
     watchers: std::collections::HashSet<EntityId>,
+    /// Subset of `watchers` whose pane is currently visible.
+    visible_watchers: std::collections::HashSet<EntityId>,
+    /// Set when a watcher is revealed; consumed by one immediate poll.
+    poll_now: bool,
     wake: futures::channel::mpsc::Sender<()>,
     _task: Task<()>,
 }
@@ -536,7 +545,18 @@ impl TerminalExitMonitor {
             let (wake, mut wakes) = futures::channel::mpsc::channel(1);
             let task = cx.spawn(async move |monitor, cx| {
                 loop {
-                    let Ok(active) = monitor.update(cx, |monitor, _| !monitor.watchers.is_empty())
+                    let Ok((active, interval, immediate)) = monitor.update(cx, |monitor, _| {
+                        let interval = if monitor.visible_watchers.is_empty() {
+                            EXIT_POLL_HIDDEN
+                        } else {
+                            EXIT_POLL_VISIBLE
+                        };
+                        (
+                            !monitor.watchers.is_empty(),
+                            interval,
+                            std::mem::take(&mut monitor.poll_now),
+                        )
+                    })
                     else {
                         break;
                     };
@@ -546,7 +566,21 @@ impl TerminalExitMonitor {
                         }
                         continue;
                     }
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if !immediate {
+                        let timer = cx.background_executor().timer(interval).fuse();
+                        let wake = wakes.next().fuse();
+                        futures::pin_mut!(timer, wake);
+                        // A wake means the watcher set or its visibility changed:
+                        // re-evaluate the interval (and any reveal poll) first.
+                        if let futures::future::Either::Left((signal, _)) =
+                            futures::future::select(wake, timer).await
+                        {
+                            if signal.is_none() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     let Ok(active) = monitor.update(cx, |monitor, _| !monitor.watchers.is_empty())
                     else {
                         break;
@@ -575,6 +609,8 @@ impl TerminalExitMonitor {
             });
             Self {
                 watchers: Default::default(),
+                visible_watchers: Default::default(),
+                poll_now: false,
                 wake,
                 _task: task,
             }
@@ -590,6 +626,21 @@ impl TerminalExitMonitor {
             let _ = self.wake.try_send(());
         } else {
             self.watchers.remove(&pane);
+            self.visible_watchers.remove(&pane);
+        }
+    }
+    /// Track whether a registered watcher is on screen. Revealing the first
+    /// visible watcher polls immediately instead of waiting out the slow interval.
+    fn set_watcher_visible(&mut self, pane: EntityId, visible: bool) {
+        if visible && self.watchers.contains(&pane) {
+            if self.visible_watchers.is_empty() {
+                self.poll_now = true;
+            }
+            if self.visible_watchers.insert(pane) {
+                let _ = self.wake.try_send(());
+            }
+        } else if self.visible_watchers.remove(&pane) {
+            let _ = self.wake.try_send(());
         }
     }
 }
@@ -885,7 +936,10 @@ impl TerminalPane {
         let exit_monitor = if matches!(mode, PaneMode::Pinned { .. }) {
             let monitor = TerminalExitMonitor::shared(service.clone(), cx);
             let pane_id = cx.entity_id();
-            monitor.update(cx, |monitor, _| monitor.watch(pane_id, true));
+            monitor.update(cx, |monitor, _| {
+                monitor.watch(pane_id, true);
+                monitor.set_watcher_visible(pane_id, visible);
+            });
             cx.subscribe(
                 &monitor,
                 |pane, _, sessions: &TerminalSessions, cx| match &sessions.0 {
@@ -1010,6 +1064,10 @@ impl TerminalPane {
             return;
         }
         self.visible = visible;
+        if let Some(monitor) = &self.exit_monitor {
+            let pane_id = cx.entity_id();
+            monitor.update(cx, |monitor, _| monitor.set_watcher_visible(pane_id, visible));
+        }
         self.wake_poll();
         if !visible {
             let pinned_id = match &self.mode {
@@ -1078,6 +1136,10 @@ impl TerminalPane {
         self.wake_poll();
     }
     fn select_session(&mut self, id: String) {
+        let (rows, cols) = (self.rows, self.cols);
+        self.models
+            .entry(id.clone())
+            .or_insert_with(|| TerminalModel::new(rows, cols));
         self.selected = Some(id);
         self.selection = None;
         self.selecting = false;
@@ -1229,10 +1291,16 @@ impl TerminalPane {
                     .ok_or("Terminal list response is invalid.")?;
                 self.sessions = merge_adopted_sessions(sessions, &mut self.adopted_during_list);
                 self.list_in_flight = false;
-                for session in &self.sessions {
-                    self.models
-                        .entry(field(session, "id"))
-                        .or_insert_with(|| TerminalModel::new(self.rows, self.cols));
+                // Models are created lazily on selection; drop those whose
+                // session disappeared so closed terminals free their scrollback.
+                let live: std::collections::HashSet<String> =
+                    self.sessions.iter().map(|session| field(session, "id")).collect();
+                self.models.retain(|id, _| live.contains(id));
+                if self.selected.as_ref().is_some_and(|id| !live.contains(id)) {
+                    self.selected = None;
+                    self.selection = None;
+                    self.selecting = false;
+                    self.marked.clear();
                 }
             }
             Operation::Open { cols, rows, .. } => {

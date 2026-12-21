@@ -4,6 +4,11 @@ use std::{path::PathBuf, sync::Arc, time::{Duration, Instant, SystemTime}};
 const MAX_EDGE: u32 = 960;
 #[derive(Clone, PartialEq, Eq)]
 struct Fingerprint { display: u64, path: PathBuf, modified: Option<SystemTime>, bytes: u64 }
+impl Fingerprint {
+    fn same_source(&self, other: &Self) -> bool {
+        self.path == other.path && self.modified == other.modified && self.bytes == other.bytes
+    }
+}
 #[derive(Default)]
 pub struct WallpaperBackdrop {
     enabled: bool,
@@ -25,7 +30,7 @@ impl WallpaperBackdrop {
             self.last_check = None;
             self.checked_display = None;
             self.fingerprint = None;
-            if let Some(old) = self.image.take() { let _ = window.drop_image(old); cx.notify(); }
+            if let Some(old) = self.image.take() { cx.drop_image(old, Some(window)); cx.notify(); }
             return;
         }
         let Some(display) = window.display(cx).map(|d| u64::from(d.id())) else { return };
@@ -35,6 +40,7 @@ impl WallpaperBackdrop {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let previous = self.fingerprint.clone();
+        let has_image = self.image.is_some();
         self.loading = true;
         // AppKit URL lookup must stay on the UI thread. Other platforms resolve on the worker.
         #[cfg(target_os = "macos")]
@@ -53,10 +59,13 @@ impl WallpaperBackdrop {
             let metadata = std::fs::metadata(&path).map_err(|_| "Wallpaper metadata unavailable")?;
             if !metadata.is_file() || metadata.len() > 128 * 1024 * 1024 { return Err("Wallpaper file exceeds budget"); }
             let fingerprint = Fingerprint { display, path, modified: metadata.modified().ok(), bytes: metadata.len() };
-            if previous.as_ref() == Some(&fingerprint) { return Ok((fingerprint, None)); }
+            if has_image && previous.as_ref().is_some_and(|p| p.same_source(&fingerprint)) {
+                return Ok((fingerprint, None));
+            }
             let rgba = decode(&fingerprint.path).map_err(|_| "Wallpaper image unavailable")?;
             let rgba = prepare(rgba).ok_or("Wallpaper bitmap invalid")?;
             let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+            crate::linux_allocator::trim_heap();
             Ok((fingerprint, Some(image)))
         });
         cx.spawn_in(window, async move |entity, cx| {
@@ -68,13 +77,13 @@ impl WallpaperBackdrop {
                     Ok((fingerprint, image)) => {
                         state.fingerprint = Some(fingerprint);
                         if let Some(image) = image {
-                            if let Some(old) = state.image.replace(image) { let _ = window.drop_image(old); }
+                            if let Some(old) = state.image.replace(image) { cx.drop_image(old, Some(window)); }
                             cx.notify();
                         }
                     }
                     Err(_) => {
                         state.fingerprint = None;
-                        if let Some(old) = state.image.take() { let _ = window.drop_image(old); cx.notify(); }
+                        if let Some(old) = state.image.take() { cx.drop_image(old, Some(window)); cx.notify(); }
                     }
                 }
             });
@@ -93,7 +102,12 @@ fn decode(path: &std::path::Path) -> Result<image::RgbaImage, String> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     limits.max_image_width = Some(16384); limits.max_image_height = Some(16384);
     reader.limits(limits);
-    Ok(reader.decode().map_err(|e| e.to_string())?.thumbnail(MAX_EDGE, MAX_EDGE).to_rgba8())
+    let decoded = reader.decode().map_err(|e| e.to_string())?;
+    let thumb = decoded.thumbnail(MAX_EDGE, MAX_EDGE);
+    drop(decoded);
+    let rgba = thumb.to_rgba8();
+    drop(thumb);
+    Ok(rgba)
 }
 fn prepare(mut rgba: image::RgbaImage) -> Option<image::RgbaImage> {
     if rgba.width() == 0 || rgba.height() == 0 { return None; }
@@ -149,5 +163,14 @@ mod tests {
     fn wallpaper_backdrop_transparent_pixels_never_leave_fullscreen_clear() {
         let out = prepare(image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 0]))).unwrap();
         assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    }
+    #[test]
+    fn wallpaper_backdrop_reuses_decode_across_displays_for_identical_source() {
+        let stamp = Some(SystemTime::UNIX_EPOCH);
+        let a = Fingerprint { display: 1, path: PathBuf::from("/tmp/wall.png"), modified: stamp, bytes: 1024 };
+        let b = Fingerprint { display: 2, path: PathBuf::from("/tmp/wall.png"), modified: stamp, bytes: 1024 };
+        let c = Fingerprint { display: 2, path: PathBuf::from("/tmp/wall.png"), modified: stamp, bytes: 2048 };
+        assert!(a.same_source(&b));
+        assert!(!a.same_source(&c));
     }
 }

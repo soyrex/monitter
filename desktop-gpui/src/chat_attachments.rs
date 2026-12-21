@@ -35,8 +35,19 @@ pub(super) fn open_image_modal(
 pub(super) fn image_thumbnail(
     service: DesktopService,
     attachment_id: &str,
-) -> Result<(Arc<Image>, u32, u32), String> {
+) -> Result<(Arc<RenderImage>, u32, u32), String> {
     attachment_preview::thumbnail(service, attachment_id)
+}
+pub(super) fn render_image(image: image::DynamicImage) -> Arc<RenderImage> {
+    attachment_preview::render_image(image)
+}
+/// Decoded `RenderImage`s bypass `App::loading_assets`, so their owner must
+/// evict the GPU atlas tile when replacing, pruning or releasing them.
+pub(super) fn release_render_images(
+    images: impl IntoIterator<Item = Arc<RenderImage>>,
+    cx: &mut App,
+) {
+    attachment_preview::release_render_images(images, cx)
 }
 const MAX_FILE: usize = 20 * 1024 * 1024;
 const MAX_REPLY_TEXT: usize = 8 * 1024 * 1024;
@@ -126,12 +137,12 @@ pub(crate) struct AttachmentDraft {
     pub name: String,
     pub mime_type: String,
     pub size: usize,
-    preview: Option<Arc<Image>>,
+    preview: Option<Arc<RenderImage>>,
 }
 fn field(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
 }
-fn inline_preview(mime: &str, encoded: &str) -> Option<(String, Arc<Image>)> {
+fn inline_preview(mime: &str, encoded: &str) -> Option<(String, Arc<RenderImage>)> {
     let format = match mime {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" => image::ImageFormat::Jpeg,
@@ -171,7 +182,7 @@ fn inline_preview(mime: &str, encoded: &str) -> Option<(String, Arc<Image>)> {
     if url.len() > MAX_PREVIEW {
         return None;
     }
-    Some((url, Arc::new(Image::from_bytes(ImageFormat::Png, bytes))))
+    Some((url, attachment_preview::render_image(thumbnail)))
 }
 fn clipboard_image_file(image: &Image) -> Result<ReadAttachmentFile, String> {
     if image.bytes().len() > MAX_FILE {
@@ -222,7 +233,10 @@ fn clipboard_image_file(image: &Image) -> Result<ReadAttachmentFile, String> {
         data_base64: STANDARD.encode(bytes),
     })
 }
-fn stored_draft(value: Value, preview: Option<Arc<Image>>) -> Result<AttachmentDraft, String> {
+fn stored_draft(
+    value: Value,
+    preview: Option<Arc<RenderImage>>,
+) -> Result<AttachmentDraft, String> {
     let id = field(&value, "id");
     let name = field(&value, "name");
     let size = value["size"]
@@ -307,6 +321,7 @@ pub(crate) struct ChatAttachments {
     notice: Option<String>,
     paste_wait_notice: Option<std::time::Instant>,
     paste_wait_timer: Option<Task<()>>,
+    release_hook: bool,
 }
 impl EventEmitter<AttachmentEvent> for ChatAttachments {}
 impl ChatAttachments {
@@ -337,7 +352,22 @@ impl ChatAttachments {
             notice: None,
             paste_wait_notice: None,
             paste_wait_timer: None,
+            release_hook: false,
         }
+    }
+    /// Draft thumbnails are `RenderImage`s owned by this entity. Register the
+    /// atlas cleanup once the entity is first rendered (the only time a tile
+    /// can exist), since the constructor has no context.
+    fn ensure_release_hook(&mut self, cx: &mut Context<Self>) {
+        if self.release_hook {
+            return;
+        }
+        self.release_hook = true;
+        cx.on_release(|view, cx| {
+            let drafts = std::mem::take(&mut view.drafts);
+            release_render_images(drafts.into_iter().filter_map(|draft| draft.preview), cx);
+        })
+        .detach();
     }
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
@@ -348,6 +378,13 @@ impl ChatAttachments {
             clock.borrow_mut().set_visible(visible);
         }
         cx.notify();
+    }
+    /// Remove drafts matching `remove`, returning their thumbnails for release.
+    fn take_drafts(&mut self, remove: impl Fn(&AttachmentDraft) -> bool) -> Vec<Arc<RenderImage>> {
+        let (removed, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.drafts).into_iter().partition(|draft| remove(draft));
+        self.drafts = kept;
+        removed.into_iter().filter_map(|draft| draft.preview).collect()
     }
     fn push_ready(&mut self, draft: AttachmentDraft) {
         let clock = super::feedback::FeedbackClock::new();
@@ -404,6 +441,8 @@ impl ChatAttachments {
         if !valid_attachment_refs(&saved.attachments) {
             return false;
         }
+        let stale = self.take_drafts(|_| true);
+        release_render_images(stale, cx);
         self.drafts = saved
             .attachments
             .iter()
@@ -434,7 +473,8 @@ impl ChatAttachments {
         }
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
-        self.drafts.clear();
+        let stale = self.take_drafts(|_| true);
+        release_render_images(stale, cx);
         self.entrances.clear();
         self.touched = false;
         self.error = None;
@@ -492,6 +532,7 @@ impl ChatAttachments {
             self.touched = was_touched;
             return None;
         }
+        release_render_images(previous.iter().filter_map(|draft| draft.preview.clone()), cx);
         self.touched = was_touched && !previous.is_empty();
         Some(self.persistence_snapshot())
     }
@@ -533,7 +574,9 @@ impl ChatAttachments {
                 }
                 for (id, image) in thumbnails {
                     if let Some(draft) = view.drafts.iter_mut().find(|draft| draft.id == id) {
-                        draft.preview = Some(image);
+                        if let Some(old) = draft.preview.replace(image) {
+                            release_render_images([old], cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -563,7 +606,8 @@ impl ChatAttachments {
     }
     fn remove(&mut self, id: &str, cx: &mut Context<Self>) {
         let previous_len = self.drafts.len();
-        self.drafts.retain(|draft| draft.id != id);
+        let removed = self.take_drafts(|draft| draft.id == id);
+        release_render_images(removed, cx);
         self.entrances.remove(id);
         if self.drafts.len() != previous_len {
             self.touched = true;
@@ -605,7 +649,8 @@ impl ChatAttachments {
         self.paste_wait_notice = None;
         self.paste_wait_timer = None;
         let had_drafts = !self.drafts.is_empty();
-        self.drafts.clear();
+        let stale = self.take_drafts(|_| true);
+        release_render_images(stale, cx);
         self.entrances.clear();
         self.touched |= had_drafts;
         self.pending = false;
@@ -662,7 +707,8 @@ impl ChatAttachments {
     pub fn acknowledge(&mut self, ids: &[String], cx: &mut Context<Self>) {
         let ids = ids.iter().collect::<HashSet<_>>();
         let previous_len = self.drafts.len();
-        self.drafts.retain(|draft| !ids.contains(&draft.id));
+        let removed = self.take_drafts(|draft| ids.contains(&draft.id));
+        release_render_images(removed, cx);
         self.entrances.retain(|id, _| !ids.contains(id));
         if self.drafts.len() != previous_len {
             self.touched = true;
@@ -1001,6 +1047,7 @@ impl Render for ChatAttachments {
             .palette
             .unwrap_or_else(|| crate::design::palette(&Value::Null, window.appearance()));
         let font_ratio = self.interface_font_ratio;
+        self.ensure_release_hook(cx);
         let mut panel = div().flex().flex_col().gap(px(8.));
         let mut strip = div().flex().flex_wrap().gap(px(8.)).min_w_0().my(px(8.));
         for draft in &self.drafts {
