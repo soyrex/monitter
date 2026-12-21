@@ -838,24 +838,23 @@ fn blend(from: Rgb, to: Rgb, amount: f32) -> Rgb {
     )
 }
 
-fn usage_color(window: Option<&SidebarUsageWindow>) -> Option<Rgb> {
+fn remaining_percent(window: Option<&SidebarUsageWindow>) -> Option<f64> {
     let window = window?;
-    if window.unlimited {
-        return None; // Caller falls back to the accent token.
+    let used = window.used_percent?;
+    if window.unlimited || !used.is_finite() {
+        return None;
     }
-    let used = match window.used_percent {
-        Some(value) if value.is_finite() => value.clamp(0.0, 100.0),
-        _ => return None,
-    };
-    let remaining = 100.0 - used;
-    let rgb = if remaining >= 40.0 {
+    Some((100.0 - used).clamp(0.0, 100.0))
+}
+
+fn usage_color(remaining: f64) -> Rgb {
+    if remaining >= 40.0 {
         RGB_GREEN
     } else if remaining >= 10.0 {
         blend(RGB_ORANGE, RGB_GREEN, ((remaining - 10.0) / 30.0) as f32)
     } else {
         blend(RGB_RED, RGB_ORANGE, (remaining / 10.0) as f32)
-    };
-    Some(rgb)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -866,34 +865,12 @@ fn svg_image(svg: String) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
 }
 
-/// Cache keyed by `percent` (0..=100) so the active and weekly rings reuse
-/// the same compiled texture across renders.
-static RING_TRACK: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 {vb} {vb}"><circle cx="20" cy="20" r="{r}" fill="none" stroke="#555" stroke-opacity="0.35" stroke-width="3.5"/></svg>"##,
-        vb = RING_VIEWBOX,
-        r = RING_OUTER_RADIUS
-    );
-    svg_image(svg)
-});
-static RING_WEEKLY_TRACK: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 {vb} {vb}"><circle cx="20" cy="20" r="{r}" fill="none" stroke="#555" stroke-opacity="0.35" stroke-width="2.5"/></svg>"##,
-        vb = RING_VIEWBOX,
-        r = RING_INNER_RADIUS
-    );
-    svg_image(svg)
-});
 type RingImageKey = (i32, u8, u8, u8, bool);
 
 static RING_OUTER_CACHE: LazyLock<Mutex<HashMap<RingImageKey, Arc<Image>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static RING_WEEKLY_CACHE: LazyLock<Mutex<HashMap<RingImageKey, Arc<Image>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn ring_image_key(percent: f64, color: Rgb, dim: bool) -> RingImageKey {
-    (percent_to_key(percent), color.0, color.1, color.2, dim)
-}
 
 fn cache_ring_image(
     cache: &LazyLock<Mutex<HashMap<RingImageKey, Arc<Image>>>>,
@@ -912,53 +889,45 @@ fn cache_ring_image(
     }
 }
 
-fn percent_to_key(percent: f64) -> i32 {
-    percent.clamp(0.0, 100.0).round() as i32
-}
-
-fn ring_active_svg(percent: f64, color: Rgb, dim: bool) -> Arc<Image> {
-    let key = ring_image_key(percent, color, dim);
-    if let Ok(cache) = RING_OUTER_CACHE.lock() {
+/// The TUI rounds the quota left after subtracting consumption. Both arcs
+/// start at twelve o'clock and sweep clockwise through the remaining share.
+fn ring_svg(remaining: f64, weekly: bool, dim: bool) -> Arc<Image> {
+    let (cache, radius, width) = if weekly {
+        (&RING_WEEKLY_CACHE, RING_INNER_RADIUS, 2.5)
+    } else {
+        (&RING_OUTER_CACHE, RING_OUTER_RADIUS, 3.5)
+    };
+    let percent = remaining.round() as i32;
+    let color = usage_color(remaining);
+    let key = (percent, color.0, color.1, color.2, dim);
+    if let Ok(cache) = cache.lock() {
         if let Some(image) = cache.get(&key) {
             return image.clone();
         }
     }
-    let offset = 100.0 - key.0 as f64;
-    let stroke = format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2);
-    let opacity = if dim { 0.55_f32 } else { 1.0_f32 };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 {vb} {vb}"><circle cx="20" cy="20" r="{r}" fill="none" stroke="{stroke}" stroke-opacity="{opacity}" stroke-width="3.5" pathLength="100" stroke-dasharray="100" stroke-dashoffset="{offset}" transform="rotate(-90 20 20)"/></svg>"##,
-        vb = RING_VIEWBOX,
-        r = RING_OUTER_RADIUS,
-        stroke = stroke,
-        opacity = opacity,
-        offset = offset
-    );
-    let image = svg_image(svg);
-    cache_ring_image(&RING_OUTER_CACHE, key, image.clone());
-    image
-}
 
-fn ring_weekly_svg(percent: f64, color: Rgb, dim: bool) -> Arc<Image> {
-    let key = ring_image_key(percent, color, dim);
-    if let Ok(cache) = RING_WEEKLY_CACHE.lock() {
-        if let Some(image) = cache.get(&key) {
-            return image.clone();
-        }
-    }
-    let offset = 100.0 - key.0 as f64;
-    let stroke = format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2);
-    let opacity = if dim { 0.55_f32 } else { 1.0_f32 };
-    let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 {vb} {vb}"><circle cx="20" cy="20" r="{r}" fill="none" stroke="{stroke}" stroke-opacity="{opacity}" stroke-width="2.5" pathLength="100" stroke-dasharray="100" stroke-dashoffset="{offset}" transform="rotate(-90 20 20)"/></svg>"##,
-        vb = RING_VIEWBOX,
-        r = RING_INNER_RADIUS,
-        stroke = stroke,
-        opacity = opacity,
-        offset = offset
-    );
-    let image = svg_image(svg);
-    cache_ring_image(&RING_WEEKLY_CACHE, key, image.clone());
+    // GPUI's SVG renderer uses user units for dashes. A fixed length of 100
+    // would give the smaller weekly ring a disproportionately long arc.
+    let arc = if percent == 0 {
+        String::new()
+    } else {
+        let dash = if percent == 100 {
+            String::new()
+        } else {
+            let circumference = std::f32::consts::TAU * radius;
+            let length = circumference * percent as f32 / 100.0;
+            format!(r#" stroke-dasharray="{length} {circumference}""#)
+        };
+        let stroke = format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2);
+        let opacity = if dim { 0.55 } else { 1.0 };
+        format!(
+            r#"<circle cx="20" cy="20" r="{radius}" stroke="{stroke}" stroke-opacity="{opacity}"{dash} transform="rotate(-90 20 20)"/>"#
+        )
+    };
+    let image = svg_image(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 {RING_VIEWBOX} {RING_VIEWBOX}" fill="none" stroke-width="{width}"><circle cx="20" cy="20" r="{radius}" stroke="#555" stroke-opacity="0.35"/>{arc}</svg>"##
+    ));
+    cache_ring_image(cache, key, image.clone());
     image
 }
 
@@ -1759,23 +1728,15 @@ impl SidebarUsageWidget {
         let ring = &selected;
         let active = ring.active.as_ref();
         let weekly = ring.weekly.as_ref();
-        let fallback = Rgb(
-            ((palette.ink >> 16) & 0xff) as u8,
-            ((palette.ink >> 8) & 0xff) as u8,
-            (palette.ink & 0xff) as u8,
-        );
-        let active_color = usage_color(active).unwrap_or(fallback);
-        let weekly_color = usage_color(weekly).unwrap_or(fallback);
         let active_dim = matches!(
             ring.status,
             SidebarUsageStatus::Loading
                 | SidebarUsageStatus::Unavailable
                 | SidebarUsageStatus::Error
         );
-        let active_percent = active.and_then(|w| w.used_percent).unwrap_or(0.0);
-        let weekly_percent = weekly.and_then(|w| w.used_percent).unwrap_or(0.0);
-        let active_image = ring_active_svg(active_percent, active_color, active_dim);
-        let weekly_image = ring_weekly_svg(weekly_percent, weekly_color, active_dim);
+        let active_image = ring_svg(remaining_percent(active).unwrap_or(0.0), false, active_dim);
+        let weekly_image = remaining_percent(weekly)
+            .map(|remaining| ring_svg(remaining, true, active_dim));
 
         // Match the production icon-only view: provider artwork is centered
         // inside the usage strokes rather than replacing it with a letter.
@@ -1829,24 +1790,10 @@ impl SidebarUsageWidget {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(RING_TRACK.clone()).size_full()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(active_image).size_full()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(weekly_image).size_full()),
-            )
+            .child(div().absolute().inset_0().child(img(active_image).size_full()))
+            .children(weekly_image.map(|image| {
+                div().absolute().inset_0().child(img(image).size_full())
+            }))
             .child(
                 div()
                     .absolute()
@@ -2597,7 +2544,9 @@ mod tests {
 
         let with_codex_arrows = provider_ring_layout(400.0, true);
         assert_eq!(with_codex_arrows.diameter, 64.0);
-        assert!((with_codex_arrows.gap - 6.5).abs() < 0.01);
+        // Two 24 px account controls leave 22 px for four gaps.
+        assert_eq!(account_arrow_width(), 24.0);
+        assert_eq!(with_codex_arrows.gap, 5.5);
         assert_eq!(with_codex_arrows.edge_padding, crate::design::space::TIGHT);
     }
 
@@ -2968,7 +2917,7 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn usage_color_returns_none_for_unlimited_or_absent_window() {
+    fn missing_and_unlimited_quotas_do_not_display_a_full_ring() {
         let unlimited = SidebarUsageWindow {
             label: "5h (Unlimited)".into(),
             used_percent: None,
@@ -2976,8 +2925,43 @@ mod tests {
             resets_at: None,
             reset_label: None,
         };
-        assert!(usage_color(Some(&unlimited)).is_none());
-        assert!(usage_color(None).is_none());
+        assert_eq!(remaining_percent(Some(&unlimited)), None);
+        assert_eq!(remaining_percent(None), None);
+        let mut unknown = unlimited;
+        unknown.unlimited = false;
+        assert_eq!(remaining_percent(Some(&unknown)), None);
+        unknown.used_percent = Some(f64::NAN);
+        assert_eq!(remaining_percent(Some(&unknown)), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn both_quota_rings_drain_from_full_to_empty() {
+        let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
+        for (weekly, radius) in [(false, RING_OUTER_RADIUS), (true, RING_INNER_RADIUS)] {
+            for (used, left) in [
+                (-1., 100.), (0., 100.), (24.5, 76.), (50., 50.),
+                (75., 25.), (100., 0.), (101., 0.),
+            ] {
+                let window = window_to_sidebar(&json!({"usedPercent":used}), weekly);
+                let remaining = remaining_percent(Some(&window)).unwrap();
+                assert_eq!(remaining.round(), left);
+                let svg = ring_svg(remaining, weekly, false);
+                let image = renderer.render_single_frame(&svg.bytes, 1.0).unwrap();
+                let pixels = image.as_bytes(0).unwrap();
+                let width = image.size(0).width.0 as usize;
+                let center = width as f32 / 2.0;
+                let radius = radius * width as f32 / RING_VIEWBOX;
+                // Sample halfway through each percent clockwise from twelve.
+                // The colored stroke is opaque and the empty track is faint.
+                for i in 0..100 {
+                    let angle = (i as f32 + 0.5) * std::f32::consts::TAU / 100.;
+                    let x = (center + radius * angle.sin()) as usize;
+                    let y = (center - radius * angle.cos()) as usize;
+                    let alpha = pixels[4 * (y * width + x) + 3];
+                    assert_eq!(alpha > 180, f64::from(i) < left, "weekly={weekly}, used={used}, sample={i}");
+                }
+            }
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -3003,9 +2987,9 @@ mod tests {
             resets_at: None,
             reset_label: None,
         };
-        let c_high = usage_color(Some(&high)).unwrap();
-        let c_medium = usage_color(Some(&medium)).unwrap();
-        let c_critical = usage_color(Some(&critical)).unwrap();
+        let c_high = usage_color(remaining_percent(Some(&high)).unwrap());
+        let c_medium = usage_color(remaining_percent(Some(&medium)).unwrap());
+        let c_critical = usage_color(remaining_percent(Some(&critical)).unwrap());
         // Remaining bucket: green > 40%, blended into green from 10-40%,
         // blended into red below 10%.
         assert_eq!(c_high, RGB_GREEN);
