@@ -3205,11 +3205,19 @@ impl Desktop {
             ),
             entry(
                 "toolbar:activity-overview",
-                format!("Toggle: {} Activity Overview", if overview { "Close" } else { "Open" }),
+                format!("Toggle: {} Network Diagram", if overview { "Close" } else { "Open" }),
                 "Workspace bar · All agent tasks",
-                "toolbar activity overview agents tasks",
+                "toolbar network diagram map activity overview agents tasks",
                 unavailable,
                 Some(overview),
+            ),
+            entry(
+                "toolbar:activity-dashboard",
+                "Activity Dashboard".into(),
+                "Workspace bar · Watch active agents",
+                "toolbar activity dashboard watch agents",
+                unavailable,
+                Some(self.window.dashboard.is_some()),
             ),
             entry(
                 "toolbar:resource-usage",
@@ -3342,6 +3350,10 @@ impl Desktop {
                 if let Some(widget) = &self.window.sidebar_usage {
                     sidebar_usage::resource_usage::open(widget.clone(), window, cx);
                 }
+                return;
+            }
+            "toolbar:activity-dashboard" => {
+                self.show_activity_dashboard(window, cx);
                 return;
             }
             "toolbar:activity-overview" => {

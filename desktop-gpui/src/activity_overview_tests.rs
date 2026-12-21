@@ -377,12 +377,11 @@ fn activity_overview_card_opens_live_watch_panel_without_workspace_navigation(
             );
             assert!(!pane.read(cx).can_trim_hidden_history());
         });
-        let steer = visual
-            .debug_bounds("watcher-back")
-            .expect("native Watch steer button");
-        visual.simulate_click(steer.center(), Default::default());
-        draw(visual);
-        assert!(visual.debug_bounds("watcher-interject-menu").is_some());
+        // Watch now embeds the steer composer directly in the panel.
+        let steer = visual.debug_bounds("watcher-interject-composer").expect("Watch steer composer");
+        let panel = visual.debug_bounds("activity-agent-panel").unwrap();
+        assert!(steer.left() >= panel.left() && steer.right() <= panel.right());
+        assert!(steer.top() >= panel.top() && steer.bottom() <= panel.bottom());
         visual.update(|_, cx| {
             pane.update(cx, |pane, cx| {
                 let mut next = (*pane.snapshot).clone();
@@ -398,10 +397,7 @@ fn activity_overview_card_opens_live_watch_panel_without_workspace_navigation(
         );
         assert!(visual.debug_bounds("activity-watch-active-glow").is_none(), "completed task stops pulsing");
         assert!(visual.debug_bounds("activity-watch-sparkles").is_none(), "completed task drops its animation field");
-        // First Escape dismisses the native steer popover; the panel then
-        // supports both keyboard and pointer dismissal.
-        visual.simulate_keystrokes("escape");
-        draw(visual);
+        // The embedded composer leaves the panel dismissible by keyboard or pointer.
         if iteration == 0 {
             visual.simulate_keystrokes("escape");
         } else {
@@ -628,7 +624,9 @@ fn activity_grid_mounts_live_watch_panes_and_restores_workspace(cx: &mut TestApp
     let compact_tab = visual.debug_bounds("workspace-activity").unwrap();
     let controls = visual.debug_bounds("workspace-bar-right-controls").unwrap();
     let metrics = visual.debug_bounds("workspace-resource-graph").unwrap();
-    assert!(compact_tab.top() >= controls.bottom() && compact_tab.top() >= metrics.bottom());
+    let inline = metrics.right() <= compact_tab.left() && compact_tab.right() <= controls.left();
+    let stacked = compact_tab.top() >= controls.bottom().max(metrics.bottom());
+    assert!(inline || stacked, "Activity tab must not overlap the toolbar controls");
     assert!(compact_tab.bottom() <= first.top());
 
     let scroll = desktop.read_with(visual, |desktop, _| {
@@ -657,6 +655,54 @@ fn activity_grid_mounts_live_watch_panes_and_restores_workspace(cx: &mut TestApp
             assert!(!pane.read(cx).persisted_watch_mode());
         }
     });
+}
+
+#[gpui_kit::test]
+fn network_diagram_and_activity_dashboard_have_separate_routes(cx: &mut TestAppContext) {
+    let (desktop, visual) = fixture(cx, "light", NativeTileTheme::Monitter, 14);
+    visual.simulate_resize(size(px(1680.), px(900.)));
+    visual.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        // A missing service skips dashboard creation and would mask a routing regression.
+        desktop.update(cx, |desktop, _| {
+            desktop.service = Some(DesktopService::pending());
+        });
+    });
+    draw(visual);
+    let click = |visual: &mut VisualTestContext, selector: &'static str| {
+        let control = visual.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(control.center(), Default::default());
+        draw(visual);
+    };
+    let assert_screen = |visual: &mut VisualTestContext, diagram: bool| {
+        assert_eq!(visual.debug_bounds("activity-overview-pane").is_some(), diagram);
+        assert_eq!(visual.debug_bounds("activity-hub-overview-project").is_some(), diagram);
+        assert_eq!(visual.debug_bounds("activity-dashboard").is_some(), !diagram);
+        assert!(visual.debug_bounds("activity-grid").is_none());
+        desktop.read_with(visual, |desktop, _| {
+            assert_eq!(desktop.window.activity_overview_open, diagram);
+            assert_eq!(desktop.window.activity_grid.is_some(), !diagram);
+            assert_eq!(desktop.window.dashboard.is_some(), !diagram);
+        });
+    };
+    click(visual, "workspace-activity");
+    assert_screen(visual, false);
+    click(visual, "activity-overview-toggle");
+    assert_screen(visual, true);
+    click(visual, "workspace-activity");
+    assert_screen(visual, false);
+    for (id, diagram) in [("toolbar:activity-overview", true), ("toolbar:activity-dashboard", false)] {
+        visual.update(|window, cx| {
+            desktop.update(cx, |desktop, cx| {
+                let entry = desktop.toolbar_palette_entries(cx).into_iter().find(|e| e.id == id).unwrap();
+                assert_eq!(entry.checked, Some(false));
+                desktop.execute_palette(&entry, window, cx);
+            });
+        });
+        draw(visual);
+        assert_screen(visual, diagram);
+    }
+    visual.update(|window, _| window.remove_window());
 }
 
 #[gpui_kit::test]

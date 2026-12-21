@@ -101,7 +101,7 @@ impl Desktop {
         self.window.activity_overview_open || self.window.activity_grid.is_some()
     }
 
-    fn show_activity_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_activity_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window.activity_grid.is_some() && self.window.dashboard.is_none() && !session_lock::locked(cx) {
             self.close_activity_overview(window, cx);
         }
@@ -153,7 +153,7 @@ impl Desktop {
             .id("workspace-activity")
             .debug_selector(|| "workspace-activity".into())
             .role(Role::Tab)
-            .aria_label("Activity · Watch active agents")
+            .aria_label("Activity dashboard · Watch active agents")
             .aria_selected(active)
             .relative()
             .flex_shrink_0()
@@ -177,14 +177,14 @@ impl Desktop {
                     .text_color(if active { accent } else { rgb(palette.muted) }),
             )
             .tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new("Activity · Watch active agents").build(window, cx)
+                gpui_kit::component::tooltip::Tooltip::new("Activity dashboard · Watch active agents").build(window, cx)
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.workspace_listener(|desktop, _, window, cx| desktop.show_activity_grid(window, cx)))
+            .on_click(cx.workspace_listener(|desktop, _, window, cx| desktop.show_activity_dashboard(window, cx)))
             .on_key_down(
                 cx.workspace_listener(|desktop, event: &KeyDownEvent, window, cx| {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        desktop.show_activity_grid(window, cx);
+                        desktop.show_activity_dashboard(window, cx);
                         cx.stop_propagation();
                     }
                 }),

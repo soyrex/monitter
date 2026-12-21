@@ -1,6 +1,8 @@
 # Activity dashboard on Linux
 
-The Activity tab and Activity overview command open the owner dashboard inside a window-local browser. Watch and All tasks return to the respective original views. Pop out opens the same URL in a separate browser window. Each browser profile signs in independently. Neither action enables network access.
+The Network button and Network Diagram command open the native map of agent tasks and their connections. The map does not require the browser or LAN access.
+
+The Activity tab and Activity Dashboard command open the owner dashboard inside a window-local browser. Watch switches to the native grid of active agents. Pop out opens the same URL in a separate browser window. Each browser profile signs in independently. Neither action enables network access.
 
 The installed profile needs the owner web build published under lan-web and the authenticated listener running on port 19436. If stopped, open Settings → LAN access on a trusted network, then choose Reload. This service also exposes the full owner login to reachable devices. Use the trusted HTTPS address with ?dashboard=1 for the phone.
 

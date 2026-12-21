@@ -366,7 +366,6 @@ impl Desktop {
         let overview = self.ensure_activity_overview(window, cx);
         self.window.activity_overview_previous_focus = window.focused(cx);
         self.window.activity_overview_open = true;
-        self.start_dashboard(window, cx);
         window.focus(&overview.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1779,7 +1778,7 @@ impl Desktop {
                 .child(Button::new("toggle-activity-overview")
                 .ghost().compact().flex_shrink_0().toggled(self.window.activity_overview_open)
                 .icon(Icon::new(IconName::Network).text_color(rgb(if self.window.activity_overview_open { palette.accent } else { palette.ink })))
-                .accessibility_label("Activity overview").tooltip("Activity overview · All agent tasks")
+                .accessibility_label("Network diagram").tooltip("Network diagram · All agent tasks")
                 .disabled(!controls_available)
                 .on_click(cx.workspace_listener(|view, _, window, cx| view.toggle_activity_overview(window, cx))))))
             .when(show_clock, |controls| controls

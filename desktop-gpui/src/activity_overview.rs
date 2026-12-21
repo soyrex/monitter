@@ -2455,7 +2455,7 @@ impl Render for ActivityOverview {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Activity"))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Network diagram"))
                     .child(
                         div()
                             .font_family(design::FONT_MONO)

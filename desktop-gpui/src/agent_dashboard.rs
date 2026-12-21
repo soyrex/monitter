@@ -60,12 +60,12 @@ impl Desktop {
     }
 
     pub(super) fn dashboard_surface(&self, view: Entity<Dashboard>, palette: design::Palette, cx: &mut Context<Self>) -> AnyElement {
-        let legacy = if self.window.activity_grid.is_some() { "Watch" } else { "All tasks" };
-        div().id("activity-dashboard").size_full().min_w_0().min_h_0().flex().flex_col()
+        div().id("activity-dashboard").debug_selector(|| "activity-dashboard".into())
+            .size_full().min_w_0().min_h_0().flex().flex_col()
             .bg(rgb(palette.paper))
             .child(div().flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).flex_shrink_0()
-                .child(div().flex_1().min_w_0().overflow_hidden().child("Activity"))
-                .child(Button::new("activity-classic").ghost().compact().label(legacy)
+                .child(div().flex_1().min_w_0().overflow_hidden().child("Activity dashboard"))
+                .child(Button::new("activity-classic").ghost().compact().label("Watch")
                     .on_click(cx.workspace_listener(|desktop, _, _, cx| {
                         desktop.dismiss_dashboard(cx);
                         cx.notify();
