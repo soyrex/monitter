@@ -1797,9 +1797,16 @@ pub trait AtlasBackend {
     fn remove(&mut self, tile: AtlasTile);
 }
 
+struct CachedAtlasTile {
+    tile: AtlasTile,
+    last_used_frame: u64,
+}
+
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
-    tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    tiles_by_key: FxHashMap<AtlasKey, CachedAtlasTile>,
+    non_image_tile_count: usize,
+    frame_generation: u64,
     pub backend: Backend,
 }
 
@@ -1807,6 +1814,8 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            non_image_tile_count: 0,
+            frame_generation: 0,
             backend,
         }
     }
@@ -1815,8 +1824,19 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
+    /// Returns the current frame generation tracked for tile recency.
+    pub fn frame_generation(&self) -> u64 {
+        self.frame_generation
+    }
+
+    /// Advances the frame generation counter used to age unused atlas tiles.
+    pub fn advance_frame(&mut self) {
+        self.frame_generation = self.frame_generation.saturating_add(1);
+    }
+
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
         self.tiles_by_key.clear();
+        self.non_image_tile_count = 0;
         reset_backend(&mut self.backend);
     }
 }
@@ -1833,26 +1853,67 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
+        let frame_generation = self.frame_generation;
         match self.tiles_by_key.entry(key) {
-            Entry::Occupied(entry) => Ok(Some(*entry.get())),
+            Entry::Occupied(mut entry) => {
+                let cached = entry.get_mut();
+                cached.last_used_frame = frame_generation;
+                Ok(Some(cached.tile))
+            }
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
                 let Some((size, bytes)) = build()? else {
                     return Ok(None);
                 };
+                let is_non_image = !matches!(entry.key(), AtlasKey::Image(_));
                 let tile = self
                     .backend
                     .insert(entry.key().texture_kind(), size, &bytes)?;
-                entry.insert(tile);
+                entry.insert(CachedAtlasTile {
+                    tile,
+                    last_used_frame: frame_generation,
+                });
+                if is_non_image {
+                    self.non_image_tile_count += 1;
+                }
                 Ok(Some(tile))
             }
         }
     }
 
     pub fn remove(&mut self, key: &AtlasKey) {
-        if let Some(tile) = self.tiles_by_key.remove(key) {
-            self.backend.remove(tile);
+        if let Some(cached) = self.tiles_by_key.remove(key) {
+            if !matches!(key, AtlasKey::Image(_)) {
+                self.non_image_tile_count = self.non_image_tile_count.saturating_sub(1);
+            }
+            self.backend.remove(cached.tile);
         }
+    }
+
+    /// Evicts cached `Glyph` and `Svg` tiles that have not been accessed for at
+    /// least `max_idle_frames` frames, invoking [`AtlasBackend::remove`] for
+    /// each evicted tile. `Image` tiles are never evicted here.
+    pub fn evict_unused_non_image_tiles(&mut self, max_idle_frames: u64) -> usize {
+        if self.non_image_tile_count == 0 {
+            return 0;
+        }
+        let current_frame = self.frame_generation;
+        let backend = &mut self.backend;
+        let mut evicted = 0;
+        self.tiles_by_key.retain(|key, cached| {
+            let is_evictable = matches!(key, AtlasKey::Glyph(_) | AtlasKey::Svg(_));
+            if is_evictable
+                && current_frame.saturating_sub(cached.last_used_frame) >= max_idle_frames
+            {
+                backend.remove(cached.tile);
+                evicted += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.non_image_tile_count = self.non_image_tile_count.saturating_sub(evicted);
+        evicted
     }
 }
 

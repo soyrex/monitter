@@ -14,7 +14,7 @@ use gpui::{
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
@@ -46,11 +46,14 @@ struct LoadedFontKey {
     font: FontKey,
 }
 
+const MAX_PENDING_GLYPH_IMAGES: usize = 256;
+
 struct CosmicTextSystemState {
     font_system: FontSystem,
     scratch: ShapeBuffer,
     swash_scale_context: ScaleContext,
     pending_glyph_images: HashMap<RenderGlyphParams, swash::scale::image::Image>,
+    pending_glyph_order: VecDeque<RenderGlyphParams>,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     loaded_fonts: Vec<LoadedFont>,
     loaded_font_ids_by_key: HashMap<LoadedFontKey, FontId>,
@@ -136,6 +139,7 @@ impl CosmicTextSystem {
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: HashMap::default(),
+            pending_glyph_order: VecDeque::new(),
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
@@ -155,6 +159,7 @@ impl CosmicTextSystem {
             scratch: ShapeBuffer::default(),
             swash_scale_context: ScaleContext::new(),
             pending_glyph_images: HashMap::default(),
+            pending_glyph_order: VecDeque::new(),
             loaded_fonts: Vec::new(),
             loaded_font_ids_by_key: HashMap::default(),
             font_ids_by_family_cache: HashMap::default(),
@@ -188,12 +193,20 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
-        let mut state = self.0.write();
         let key = FontKey::new(
             font.family.clone(),
             font.features.clone(),
             font.fallbacks.clone(),
         );
+        {
+            let state = self.0.read();
+            if let Some(candidates) = state.font_ids_by_family_cache.get(&key) {
+                let ix = find_best_match(font, candidates.as_slice(), &state)?;
+                return Ok(candidates[ix]);
+            }
+        }
+
+        let mut state = self.0.write();
         let candidates = if let Some(font_ids) = state.font_ids_by_family_cache.get(&key) {
             font_ids.as_slice()
         } else {
@@ -463,6 +476,48 @@ impl CosmicTextSystemState {
         }
     }
 
+    fn insert_pending_glyph_image(
+        &mut self,
+        params: RenderGlyphParams,
+        image: swash::scale::image::Image,
+    ) {
+        if let Some(slot) = self.pending_glyph_images.get_mut(&params) {
+            *slot = image;
+            return;
+        }
+
+        while self.pending_glyph_images.len() >= MAX_PENDING_GLYPH_IMAGES {
+            let Some(oldest) = self.pending_glyph_order.pop_front() else {
+                self.pending_glyph_images.clear();
+                break;
+            };
+            self.pending_glyph_images.remove(&oldest);
+        }
+
+        if self.pending_glyph_order.len() >= MAX_PENDING_GLYPH_IMAGES * 2 {
+            self.pending_glyph_order
+                .retain(|key| self.pending_glyph_images.contains_key(key));
+        }
+
+        self.pending_glyph_order.push_back(params.clone());
+        self.pending_glyph_images.insert(params, image);
+    }
+
+    fn take_pending_glyph_image(
+        &mut self,
+        params: &RenderGlyphParams,
+    ) -> Option<swash::scale::image::Image> {
+        let image = self.pending_glyph_images.remove(params)?;
+        if self.pending_glyph_images.is_empty() {
+            self.pending_glyph_order.clear();
+        } else if self.pending_glyph_order.back() == Some(params) {
+            self.pending_glyph_order.pop_back();
+        } else if self.pending_glyph_order.front() == Some(params) {
+            self.pending_glyph_order.pop_front();
+        }
+        Some(image)
+    }
+
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let image = self.render_glyph_image(params)?;
         let bounds = Bounds {
@@ -470,7 +525,7 @@ impl CosmicTextSystemState {
             size: size(image.placement.width.into(), image.placement.height.into()),
         };
         if !bounds.is_zero() {
-            self.pending_glyph_images.insert(params.clone(), image);
+            self.insert_pending_glyph_image(params.clone(), image);
         }
         Ok(bounds)
     }
@@ -485,7 +540,7 @@ impl CosmicTextSystemState {
             anyhow::bail!("glyph bounds are empty");
         }
 
-        let mut image = match self.pending_glyph_images.remove(params) {
+        let mut image = match self.take_pending_glyph_image(params) {
             Some(image) => image,
             None => self.render_glyph_image(params)?,
         };
@@ -1801,5 +1856,76 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn cached_font_id_uses_read_lock() -> Result<()> {
+        let text_system = text_system()?;
+        let font = gpui::font("IBM Plex Sans");
+        let expected = text_system.font_id(&font)?;
+
+        // Holding a read lock verifies the cached fast path does not upgrade to a write lock.
+        let _read_guard = text_system.0.read();
+        assert_eq!(text_system.font_id(&font)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_glyph_images_is_bounded_and_rerasterizes_evicted_entries() -> Result<()> {
+        let text_system = text_system()?;
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let glyph_id = text_system
+            .glyph_for_char(font_id, 'A')
+            .context("IBM Plex Sans should contain 'A'")?;
+
+        let total = MAX_PENDING_GLYPH_IMAGES + 44;
+        let mut measured = Vec::with_capacity(total);
+        for index in 0..total {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: gpui::px(10.0 + (index as f32) * 0.25),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = text_system.glyph_raster_bounds(&params)?;
+            assert!(!bounds.is_zero());
+            measured.push((params, bounds));
+        }
+
+        {
+            let state = text_system.0.read();
+            assert_eq!(state.pending_glyph_images.len(), MAX_PENDING_GLYPH_IMAGES);
+            assert!(state.pending_glyph_order.len() <= MAX_PENDING_GLYPH_IMAGES * 2);
+            assert!(!state.pending_glyph_images.contains_key(&measured[0].0));
+            assert!(
+                state
+                    .pending_glyph_images
+                    .contains_key(&measured[total - 1].0)
+            );
+        }
+
+        // Evicted entry must still rasterize cleanly by falling back to swash.
+        let (evicted_size, evicted_bytes) =
+            text_system.rasterize_glyph(&measured[0].0, measured[0].1)?;
+        assert_eq!(evicted_size, measured[0].1.size);
+        assert!(!evicted_bytes.is_empty());
+
+        // Still-pending entry must be consumed from pending_glyph_images.
+        let (cached_size, cached_bytes) =
+            text_system.rasterize_glyph(&measured[total - 1].0, measured[total - 1].1)?;
+        assert_eq!(cached_size, measured[total - 1].1.size);
+        assert!(!cached_bytes.is_empty());
+        assert!(
+            !text_system
+                .0
+                .read()
+                .pending_glyph_images
+                .contains_key(&measured[total - 1].0)
+        );
+        Ok(())
     }
 }

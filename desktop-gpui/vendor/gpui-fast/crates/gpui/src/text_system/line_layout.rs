@@ -732,40 +732,22 @@ impl LineLayoutCache {
         force_width: Option<Pixels>,
     ) -> Option<Arc<LineLayout>> {
         let _font_generation = self.clear_if_font_generation_changed();
-        let key_ref = HashedCacheKeyRef {
+        let key = &HashedCacheKeyRef {
             text_hash,
             text_len,
             font_size,
             runs,
             wrap_width: None,
             force_width,
-        };
+        } as &dyn AsHashedCacheKeyRef;
 
         let current_frame = self.current_frame.read();
-        if let Some((_, layout)) = current_frame.lines_by_hash.iter().find(|(key, _)| {
-            HashedCacheKeyRef {
-                text_hash: key.text_hash,
-                text_len: key.text_len,
-                font_size: key.font_size,
-                runs: key.runs.as_slice(),
-                wrap_width: key.wrap_width,
-                force_width: key.force_width,
-            } == key_ref
-        }) {
+        if let Some(layout) = current_frame.lines_by_hash.get(key) {
             return Some(layout.clone());
         }
 
         let previous_frame = self.previous_frame.lock();
-        if let Some((_, layout)) = previous_frame.lines_by_hash.iter().find(|(key, _)| {
-            HashedCacheKeyRef {
-                text_hash: key.text_hash,
-                text_len: key.text_len,
-                font_size: key.font_size,
-                runs: key.runs.as_slice(),
-                wrap_width: key.wrap_width,
-                force_width: key.force_width,
-            } == key_ref
-        }) {
+        if let Some(layout) = previous_frame.lines_by_hash.get(key) {
             return Some(layout.clone());
         }
 
@@ -790,57 +772,28 @@ impl LineLayoutCache {
         materialize_text: impl FnOnce() -> SharedString,
     ) -> Arc<LineLayout> {
         let _font_generation = self.clear_if_font_generation_changed();
-        let key_ref = HashedCacheKeyRef {
+        let key = &HashedCacheKeyRef {
             text_hash,
             text_len,
             font_size,
             runs,
             wrap_width: None,
             force_width,
-        };
+        } as &dyn AsHashedCacheKeyRef;
 
         // Fast path: already cached (no allocation).
         let current_frame = self.current_frame.upgradable_read();
-        if let Some((_, layout)) = current_frame.lines_by_hash.iter().find(|(key, _)| {
-            HashedCacheKeyRef {
-                text_hash: key.text_hash,
-                text_len: key.text_len,
-                font_size: key.font_size,
-                runs: key.runs.as_slice(),
-                wrap_width: key.wrap_width,
-                force_width: key.force_width,
-            } == key_ref
-        }) {
+        if let Some(layout) = current_frame.lines_by_hash.get(key) {
             return layout.clone();
         }
 
         let mut current_frame = RwLockUpgradableReadGuard::upgrade(current_frame);
-
-        // Try to reuse from previous frame without allocating; do a linear scan to find a matching key.
-        // (We avoid `drain()` here because it would eagerly move all entries.)
-        let mut previous_frame = self.previous_frame.lock();
-        if let Some(existing_key) = previous_frame
-            .used_lines_by_hash
-            .iter()
-            .find(|key| {
-                HashedCacheKeyRef {
-                    text_hash: key.text_hash,
-                    text_len: key.text_len,
-                    font_size: key.font_size,
-                    runs: key.runs.as_slice(),
-                    wrap_width: key.wrap_width,
-                    force_width: key.force_width,
-                } == key_ref
-            })
-            .cloned()
-        {
-            if let Some((key, layout)) = previous_frame.lines_by_hash.remove_entry(&existing_key) {
-                current_frame
-                    .lines_by_hash
-                    .insert(key.clone(), layout.clone());
-                current_frame.used_lines_by_hash.push(key);
-                return layout;
-            }
+        if let Some((key, layout)) = self.previous_frame.lock().lines_by_hash.remove_entry(key) {
+            current_frame
+                .lines_by_hash
+                .insert(key.clone(), layout.clone());
+            current_frame.used_lines_by_hash.push(key);
+            return layout;
         }
 
         let text = materialize_text();
@@ -927,6 +880,10 @@ trait AsCacheKeyRef {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_>;
 }
 
+trait AsHashedCacheKeyRef {
+    fn as_hashed_cache_key_ref(&self) -> HashedCacheKeyRef<'_>;
+}
+
 #[derive(Clone, Debug, Eq)]
 pub(crate) struct CacheKey {
     text: SharedString,
@@ -971,14 +928,37 @@ impl PartialEq for dyn AsCacheKeyRef + '_ {
     }
 }
 
+impl PartialEq for dyn AsHashedCacheKeyRef + '_ {
+    fn eq(&self, other: &dyn AsHashedCacheKeyRef) -> bool {
+        self.as_hashed_cache_key_ref() == other.as_hashed_cache_key_ref()
+    }
+}
+
+impl Eq for dyn AsHashedCacheKeyRef + '_ {}
+
+impl Hash for dyn AsHashedCacheKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_hashed_cache_key_ref().hash(state)
+    }
+}
+
+impl AsHashedCacheKeyRef for HashedCacheKey {
+    fn as_hashed_cache_key_ref(&self) -> HashedCacheKeyRef<'_> {
+        HashedCacheKeyRef {
+            text_hash: self.text_hash,
+            text_len: self.text_len,
+            font_size: self.font_size,
+            runs: self.runs.as_slice(),
+            wrap_width: self.wrap_width,
+            force_width: self.force_width,
+        }
+    }
+}
+
 impl PartialEq for HashedCacheKey {
     fn eq(&self, other: &Self) -> bool {
-        self.text_hash == other.text_hash
-            && self.text_len == other.text_len
-            && self.font_size == other.font_size
-            && self.runs.as_slice() == other.runs.as_slice()
-            && self.wrap_width == other.wrap_width
-            && self.force_width == other.force_width
+        self.as_hashed_cache_key_ref()
+            .eq(&other.as_hashed_cache_key_ref())
     }
 }
 
@@ -986,12 +966,19 @@ impl Eq for HashedCacheKey {}
 
 impl Hash for HashedCacheKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.text_hash.hash(state);
-        self.text_len.hash(state);
-        self.font_size.hash(state);
-        self.runs.as_slice().hash(state);
-        self.wrap_width.hash(state);
-        self.force_width.hash(state);
+        self.as_hashed_cache_key_ref().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn AsHashedCacheKeyRef + 'a> for Arc<HashedCacheKey> {
+    fn borrow(&self) -> &(dyn AsHashedCacheKeyRef + 'a) {
+        self.as_ref() as &dyn AsHashedCacheKeyRef
+    }
+}
+
+impl AsHashedCacheKeyRef for HashedCacheKeyRef<'_> {
+    fn as_hashed_cache_key_ref(&self) -> HashedCacheKeyRef<'_> {
+        *self
     }
 }
 
@@ -1180,5 +1167,70 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_layout_line_by_hash_lookup_and_frame_carry_over() {
+        let cache = LineLayoutCache::new(
+            Arc::new(crate::NoopTextSystem),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let runs = [FontRun {
+            len: 5,
+            font_id: FontId(1),
+        }];
+        let other_runs = [FontRun {
+            len: 5,
+            font_id: FontId(2),
+        }];
+
+        assert!(
+            cache
+                .try_layout_line_by_hash(42, 5, px(14.), &runs, None)
+                .is_none()
+        );
+
+        let inserted = cache.layout_line_by_hash(42, 5, px(14.), &runs, None, || "hello".into());
+
+        // Hit in current_frame.
+        let hit = cache
+            .try_layout_line_by_hash(42, 5, px(14.), &runs, None)
+            .expect("cached line should hit in current frame");
+        assert!(Arc::ptr_eq(&inserted, &hit));
+
+        // Exact key checking: same text_hash with any differing parameter must miss.
+        assert!(
+            cache
+                .try_layout_line_by_hash(42, 6, px(14.), &runs, None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .try_layout_line_by_hash(42, 5, px(16.), &runs, None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .try_layout_line_by_hash(42, 5, px(14.), &other_runs, None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .try_layout_line_by_hash(42, 5, px(14.), &runs, Some(px(8.)))
+                .is_none()
+        );
+
+        // Move to previous_frame: try_layout_line_by_hash still finds it, and
+        // layout_line_by_hash promotes it back without materializing text.
+        cache.finish_frame();
+        let prev_hit = cache
+            .try_layout_line_by_hash(42, 5, px(14.), &runs, None)
+            .expect("cached line should hit in previous frame");
+        assert!(Arc::ptr_eq(&inserted, &prev_hit));
+
+        let promoted = cache.layout_line_by_hash(42, 5, px(14.), &runs, None, || {
+            unreachable!("previous-frame entry should be reused without materializing text")
+        });
+        assert!(Arc::ptr_eq(&inserted, &promoted));
     }
 }

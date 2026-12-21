@@ -64,7 +64,7 @@ pub(crate) struct FrameState {
     pub(crate) globals: UploadedGlobals,
     pub(crate) layers: TileCache,
     #[cfg(target_os = "linux")]
-    backdrop: Option<crate::fast::backdrop_blur::BackdropBlur>,
+    pub(crate) backdrop: crate::fast::backdrop_blur::BackdropBlur,
     vertices: Vec<PathRasterizationVertex>,
     sprites: Vec<PathSprite>,
     path_batches: Vec<PathBatch>,
@@ -108,6 +108,12 @@ pub(crate) trait FrameHost {
     fn instance_data_alignment(&self) -> u64;
     /// Makes the instance buffer hold at least `size` bytes.
     fn reserve_instance_data(&mut self, size: u64) -> Result<()>;
+    /// Reallocates the instance buffer down if it has been oversized and
+    /// underutilized for enough consecutive frames. Returns `true` when the
+    /// backing buffer was replaced and cached bind groups must be cleared.
+    fn maybe_shrink_instance_data(&mut self, _used: u64) -> bool {
+        false
+    }
     fn target(&self) -> Result<FrameTarget<'_>>;
     fn write_instance_texture(&self, _offset: u64, _data: &[u8]) {
         unreachable!("the storage-buffer host does not write an instance texture")
@@ -132,6 +138,10 @@ impl FrameHost for WgpuRendererCore {
             self.grow_instance_data(size)?;
         }
         Ok(())
+    }
+
+    fn maybe_shrink_instance_data(&mut self, used: u64) -> bool {
+        WgpuRendererCore::maybe_shrink_instance_data(self, used)
     }
 
     fn target(&self) -> Result<FrameTarget<'_>> {
@@ -291,7 +301,9 @@ fn record_with(
     let mut sprites = std::mem::take(&mut state.sprites);
     let mut scenes = Vec::with_capacity(rasters.len() + 1);
     let mut raster_indices = Vec::with_capacity(rasters.len());
+    let mut raster_has_paths = Vec::with_capacity(rasters.len());
     for raster in &rasters {
+        let start = scenes.len();
         raster_indices.push(plan_scene(
             &raster.scene,
             &mut scenes,
@@ -299,7 +311,14 @@ fn record_with(
             &mut sprites,
             Vec::new(),
         ));
+        raster_has_paths.push(
+            scenes[start..]
+                .iter()
+                .any(|planned| !planned.path_batches.is_empty()),
+        );
     }
+    #[cfg(target_os = "linux")]
+    let main_start = scenes.len();
     let path_batches = std::mem::take(&mut state.path_batches);
     plan_scene(
         scene,
@@ -309,7 +328,7 @@ fn record_with(
         path_batches,
     );
 
-    let result = upload(host, &state.bind_groups, &scenes, &vertices, &sprites)
+    let result = upload(host, &mut state.bind_groups, &scenes, &vertices, &sprites)
         .with_context(|| {
             format!(
                 "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites, {} layer tiles to rasterize",
@@ -326,18 +345,51 @@ fn record_with(
         .and_then(|(uploads, paths)| {
             let target = host.target()?;
             state.layers.prepare(&target, &scene.layers, &planned);
-            #[cfg(target_os = "linux")]
-            {
-                let needs_blur = scenes.iter().any(|planned| planned.scene.quads.iter().any(|quad| quad.background.backdrop_blur_radius() > 0.));
-                if needs_blur {
-                    let size = frame_view.texture().size();
-                    if state.backdrop.as_ref().is_none_or(|blur| blur.frame.size() != size) {
-                        state.backdrop = Some(crate::fast::backdrop_blur::BackdropBlur::new(&target, size));
-                    }
+            let mut any_tile_paths = false;
+            for (tile, &has_paths) in rasters.iter().zip(&raster_has_paths) {
+                if has_paths {
+                    any_tile_paths = true;
+                    let tile_size = scene.layers.frames[tile.layer].tile_size;
+                    state.layers.ensure_paths(&target, tile_size);
                 }
             }
+            state.layers.tick_path_idle(any_tile_paths);
+            #[cfg(target_os = "linux")]
+            let has_blur = {
+                let blur_quads: usize = scenes[main_start..]
+                    .iter()
+                    .map(|planned| {
+                        planned
+                            .scene
+                            .quads
+                            .iter()
+                            .filter(|quad| quad.background.backdrop_blur_radius() > 0.)
+                            .count()
+                    })
+                    .sum();
+                if blur_quads > 0 {
+                    let size = frame_view.texture().size();
+                    state.backdrop.prepare(&target, size, blur_quads);
+                    true
+                } else {
+                    state.backdrop.on_blur_free_frame();
+                    false
+                }
+            };
             Ok(record(
-                &target, state, scene, frame_view, clear, &rasters, &raster_indices, &scenes, &uploads, &paths,
+                &target,
+                state,
+                scene,
+                frame_view,
+                clear,
+                &rasters,
+                &raster_indices,
+                &raster_has_paths,
+                &scenes,
+                &uploads,
+                &paths,
+                #[cfg(target_os = "linux")]
+                has_blur,
             ))
         });
     if result.is_err() {
@@ -437,7 +489,7 @@ fn close_group(group: &mut [PathBatch]) {
 /// so its shaders can index them absolutely through the instance texture.
 fn upload(
     host: &mut impl FrameHost,
-    bind_groups: &BindGroupCache,
+    bind_groups: &mut BindGroupCache,
     scenes: &[PlannedScene],
     vertices: &[PathRasterizationVertex],
     sprites: &[PathSprite],
@@ -495,6 +547,9 @@ fn upload(
     }
     let end = end.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
     host.reserve_instance_data(end)?;
+    if host.maybe_shrink_instance_data(end) {
+        *bind_groups = BindGroupCache::default();
+    }
 
     let target = host.target()?;
     if let InstanceSource::Storage(buffer) = target.instance_data
@@ -605,9 +660,11 @@ fn record(
     clear: wgpu::Color,
     rasters: &[raster::TileRaster],
     raster_indices: &[usize],
+    raster_has_paths: &[bool],
     scenes: &[PlannedScene],
     uploads: &[SceneUpload],
     paths: &PathUpload,
+    #[cfg(target_os = "linux")] has_blur: bool,
 ) -> wgpu::SubmissionIndex {
     let graph = DrawGraph { scenes, uploads };
     let mut encoder = target
@@ -618,23 +675,60 @@ fn record(
     // Scenes are planned and uploaded tiles first, the frame's own last.
     for (index, tile) in rasters.iter().enumerate() {
         let scene_index = raster_indices[index];
-        raster::rasterize(
-            target,
-            state,
-            &mut encoder,
-            &scene.layers,
-            tile,
-            &uploads[scene_index],
-            paths,
-            &scenes[scene_index].path_batches,
-            &graph,
-        );
+        if raster_has_paths[index] {
+            raster::rasterize(
+                target,
+                state,
+                &mut encoder,
+                &scene.layers,
+                tile,
+                &uploads[scene_index],
+                paths,
+                &scenes[scene_index].path_batches,
+                &graph,
+            );
+        } else {
+            let layer = &scene.layers.frames[tile.layer];
+            let cache = &state.layers;
+            let (Some(view), Some(globals)) = (
+                cache.texture(layer.key, tile.tile),
+                cache.globals(layer.tile_size),
+            ) else {
+                debug_assert!(false, "a planned tile was not prepared");
+                continue;
+            };
+            draw_scene(
+                target,
+                state,
+                &mut encoder,
+                &SceneDraw {
+                    scene: &tile.scene,
+                    upload: &uploads[scene_index],
+                    paths,
+                    path_batches: &scenes[scene_index].path_batches,
+                    view,
+                    #[cfg(target_os = "linux")]
+                    backdrop: None,
+                    clear: Some(raster::clear_color(layer.background)),
+                    label: "layer_tile_pass",
+                    globals: &globals.globals,
+                    path_targets: PathTargets {
+                        globals: &globals.path_globals,
+                        intermediate: None,
+                        msaa: None,
+                    },
+                    graph: &graph,
+                },
+            );
+        }
     }
     let main = scenes.len() - 1;
     #[cfg(target_os = "linux")]
-    let backdrop = if scenes.iter().any(|planned| planned.scene.quads.iter().any(|quad| quad.background.backdrop_blur_radius() > 0.)) { state.backdrop.as_ref() } else { None };
+    let backdrop = has_blur.then_some(&state.backdrop);
     #[cfg(target_os = "linux")]
-    let scene_view = backdrop.map_or(frame_view, |blur| &blur.view);
+    let scene_view = backdrop
+        .and_then(|blur| blur.frame_view())
+        .unwrap_or(frame_view);
     #[cfg(not(target_os = "linux"))]
     let scene_view = frame_view;
     draw_scene(
@@ -661,7 +755,9 @@ fn record(
         },
     );
     #[cfg(target_os = "linux")]
-    if let Some(blur) = backdrop { blur.finish(target, &mut encoder, frame_view); }
+    if let Some(blur) = backdrop {
+        blur.finish(&mut encoder, frame_view);
+    }
     target.queue.submit(std::iter::once(encoder.finish()))
 }
 

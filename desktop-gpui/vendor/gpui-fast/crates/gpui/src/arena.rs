@@ -78,6 +78,11 @@ impl Chunk {
     }
 }
 
+const MAX_RETAINED_CHUNKS: usize = 2;
+const LOW_USAGE_CLEAR_THRESHOLD: u32 = 30;
+const ELEMENTS_SHRINK_MIN_CAPACITY: usize = 4096;
+const ELEMENTS_MIN_RETAINED_CAPACITY: usize = 1024;
+
 pub struct Arena {
     chunks: Vec<Chunk>,
     elements: Vec<ArenaElement>,
@@ -85,6 +90,9 @@ pub struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    low_usage_chunk_clears: u32,
+    low_usage_element_clears: u32,
+    recent_peak_elements: usize,
 }
 
 impl Drop for Arena {
@@ -103,6 +111,9 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            low_usage_chunk_clears: 0,
+            low_usage_element_clears: 0,
+            recent_peak_elements: 0,
         }
     }
 
@@ -150,11 +161,52 @@ impl Arena {
     fn force_clear(&mut self) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
+        let elements_len = self.elements.len();
+        let used_chunk_index = self.current_chunk_index;
+        // All elements must be dropped before resetting or truncating chunks.
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
+        for chunk_index in 0..=used_chunk_index {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+
+        if self.chunks.len() > MAX_RETAINED_CHUNKS {
+            if used_chunk_index < MAX_RETAINED_CHUNKS {
+                self.low_usage_chunk_clears = self.low_usage_chunk_clears.saturating_add(1);
+                if self.low_usage_chunk_clears >= LOW_USAGE_CLEAR_THRESHOLD {
+                    self.chunks.truncate(MAX_RETAINED_CHUNKS);
+                    self.chunks.shrink_to_fit();
+                    self.low_usage_chunk_clears = 0;
+                }
+            } else {
+                self.low_usage_chunk_clears = 0;
+            }
+        } else {
+            self.low_usage_chunk_clears = 0;
+        }
+
+        let elements_cap = self.elements.capacity();
+        if elements_cap > ELEMENTS_SHRINK_MIN_CAPACITY {
+            if elements_len < elements_cap / 4 {
+                self.recent_peak_elements = self.recent_peak_elements.max(elements_len);
+                self.low_usage_element_clears = self.low_usage_element_clears.saturating_add(1);
+                if self.low_usage_element_clears >= LOW_USAGE_CLEAR_THRESHOLD {
+                    let target = self
+                        .recent_peak_elements
+                        .saturating_mul(2)
+                        .max(ELEMENTS_MIN_RETAINED_CAPACITY);
+                    self.elements.shrink_to(target);
+                    self.low_usage_element_clears = 0;
+                    self.recent_peak_elements = 0;
+                }
+            } else {
+                self.low_usage_element_clears = 0;
+                self.recent_peak_elements = 0;
+            }
+        } else {
+            self.low_usage_element_clears = 0;
+            self.recent_peak_elements = 0;
+        }
     }
 
     #[inline(always)]
@@ -397,5 +449,55 @@ mod tests {
         arena.begin_scope();
         arena.end_scope();
         arena.end_scope();
+    }
+
+    #[test]
+    fn test_arena_releases_excess_chunks_after_low_usage_clears() {
+        let mut arena = Arena::new(16);
+        for i in 0..10u64 {
+            arena.alloc(|| i);
+        }
+        assert_eq!(arena.capacity(), 5 * 16);
+
+        // High-usage clear resets the streak and keeps all chunks.
+        arena.clear();
+        assert_eq!(arena.capacity(), 5 * 16);
+
+        // 29 consecutive low-usage clears keep capacity unchanged.
+        for _ in 0..(LOW_USAGE_CLEAR_THRESHOLD - 1) {
+            let v = arena.alloc(|| 42u64);
+            assert_eq!(*v, 42);
+            arena.clear();
+        }
+        assert_eq!(arena.capacity(), 5 * 16);
+
+        // The 30th low-usage clear trims chunks back to MAX_RETAINED_CHUNKS.
+        arena.alloc(|| 99u64);
+        arena.clear();
+        assert_eq!(arena.capacity(), MAX_RETAINED_CHUNKS * 16);
+
+        // Arena remains usable after shrinking.
+        let v = arena.alloc(|| 123u64);
+        assert_eq!(*v, 123);
+        arena.clear();
+    }
+
+    #[test]
+    fn test_arena_shrinks_elements_after_low_usage_clears() {
+        let mut arena = Arena::new(1024);
+        for _ in 0..5000 {
+            arena.alloc(|| ());
+        }
+        let peak_cap = arena.elements.capacity();
+        assert!(peak_cap > ELEMENTS_SHRINK_MIN_CAPACITY);
+        arena.clear();
+
+        // Low-usage clears with tiny element counts eventually shrink `elements`.
+        for _ in 0..LOW_USAGE_CLEAR_THRESHOLD {
+            arena.alloc(|| 1u8);
+            arena.clear();
+        }
+        assert!(arena.elements.capacity() < peak_cap);
+        assert!(arena.elements.capacity() >= ELEMENTS_MIN_RETAINED_CAPACITY);
     }
 }

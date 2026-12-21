@@ -17,14 +17,18 @@ use crate::fast::frame::FrameTarget;
 use crate::wgpu_renderer::{GlobalParams, WgpuRendererCore};
 
 /// How much tile texture memory a window keeps, by default (spec §5.6).
-pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
 
 /// Frames a layer that no frame composites keeps its tiles for; the core
 /// drops such a layer after as many.
-const LAYER_KEEP_FRAMES: u64 = 120;
+const LAYER_KEEP_FRAMES: u64 = 45;
 
 /// Textures of released tiles kept for new tiles to reuse.
-const POOL_LIMIT: usize = 8;
+const POOL_LIMIT: usize = 4;
+
+/// Consecutive frames without tile path rasterization before releasing
+/// cached tile path intermediate/MSAA textures.
+const TILE_PATHS_IDLE_RELEASE_FRAMES: u32 = 60;
 
 /// A window's scroll layer tiles, and what rasterizing them takes.
 pub(crate) struct TileCache {
@@ -37,6 +41,7 @@ pub(crate) struct TileCache {
     globals: FxHashMap<u32, TileGlobals>,
     /// Per tile size: the path intermediate textures of tiles.
     paths: FxHashMap<u32, TilePaths>,
+    paths_idle_frames: u32,
 }
 
 impl Default for TileCache {
@@ -49,6 +54,7 @@ impl Default for TileCache {
             budget_bytes: DEFAULT_BUDGET_BYTES,
             globals: FxHashMap::default(),
             paths: FxHashMap::default(),
+            paths_idle_frames: 0,
         }
     }
 }
@@ -306,11 +312,13 @@ impl TileCache {
         self.pool.clear();
         self.globals.clear();
         self.paths.clear();
+        self.paths_idle_frames = 0;
     }
 
     /// Gives every tile in `planned` a texture, fits the cache in its
-    /// budget, and makes the globals and path textures of the frame's tile
-    /// sizes.
+    /// budget, and makes the globals of the frame's tile sizes. Path
+    /// intermediate textures are allocated lazily via [`Self::ensure_paths`]
+    /// only when a tile actually draws paths.
     pub(crate) fn prepare(
         &mut self,
         target: &FrameTarget,
@@ -340,7 +348,37 @@ impl TileCache {
         for &(index, _) in planned {
             let tile_size = layers.frames[index].tile_size;
             self.ensure_globals(target, tile_size);
-            self.ensure_paths(target, tile_size);
+        }
+    }
+
+    /// Tracks consecutive frames without tile path rasterization and releases
+    /// cached tile path intermediate/MSAA textures once idle.
+    pub(crate) fn tick_path_idle(&mut self, used_paths: bool) {
+        if used_paths {
+            self.paths_idle_frames = 0;
+            return;
+        }
+        if self.paths.is_empty() {
+            self.paths_idle_frames = 0;
+            return;
+        }
+        self.paths_idle_frames = self.paths_idle_frames.saturating_add(1);
+        if self.paths_idle_frames >= TILE_PATHS_IDLE_RELEASE_FRAMES {
+            for (_, tile_paths) in self.paths.drain() {
+                let TilePaths {
+                    _intermediate,
+                    intermediate,
+                    _msaa,
+                    msaa,
+                    ..
+                } = tile_paths;
+                drop((intermediate, msaa));
+                _intermediate.destroy();
+                if let Some(msaa_texture) = _msaa {
+                    msaa_texture.destroy();
+                }
+            }
+            self.paths_idle_frames = 0;
         }
     }
 
@@ -419,7 +457,8 @@ impl TileCache {
         self.globals.insert(tile_size, tile_globals);
     }
 
-    fn ensure_paths(&mut self, target: &FrameTarget, tile_size: u32) {
+    pub(crate) fn ensure_paths(&mut self, target: &FrameTarget, tile_size: u32) {
+        self.paths_idle_frames = 0;
         if self.paths.get(&tile_size).is_some_and(|paths| {
             paths.format == target.format && paths.sample_count == target.path_sample_count
         }) {

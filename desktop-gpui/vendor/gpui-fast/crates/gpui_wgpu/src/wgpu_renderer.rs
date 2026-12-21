@@ -16,7 +16,14 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+const INITIAL_INSTANCE_BUFFER_SIZE: u64 = 2 * 1024 * 1024;
+const INSTANCE_BUFFER_SHRINK_THRESHOLD: u64 = 4 * 1024 * 1024;
+const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 120;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Consecutive frames without any paths before releasing `path_intermediate_texture`
+/// and `path_msaa_texture` to reclaim VRAM.
+const PATH_IDLE_RELEASE_FRAMES: u32 = 60;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -213,6 +220,9 @@ pub(crate) struct WgpuRendererCore {
     pub(crate) instance_data_capacity: u64,
     max_instance_data_size: u64,
     pub(crate) instance_data_alignment: u64,
+    instance_low_usage_frames: u32,
+    instance_recent_peak: u64,
+    path_free_frames: u32,
     pub(crate) uses_webgl_instance_data: bool,
     pub(crate) rendering_params: RenderingParameters,
     is_bgr: bool,
@@ -1021,17 +1031,22 @@ impl WgpuRenderer {
             return;
         };
         crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
-        let resources = &mut core.resources;
 
         // Wait for any in-flight GPU work to complete before destroying textures
-        if let Err(e) = resources.device.poll(wgpu::PollType::Wait {
+        if let Err(e) = core.resources.device.poll(wgpu::PollType::Wait {
             submission_index: None,
             timeout: None,
         }) {
             warn!("Failed to poll device during resize: {e:?}");
         }
 
+        // Drop cached bind groups and backdrop targets before destroying backing textures.
+        core.fast_frame.bind_groups = crate::fast::bind_groups::BindGroupCache::default();
+        #[cfg(target_os = "linux")]
+        core.fast_frame.backdrop.release_targets();
+
         // Destroy old textures before allocating new ones to avoid GPU memory spikes
+        let resources = &mut core.resources;
         if let Some(ref texture) = resources.path_intermediate_texture {
             texture.destroy();
         }
@@ -1043,6 +1058,7 @@ impl WgpuRenderer {
         // in draw() after we confirm the surface is healthy. This avoids
         // panics when the device/surface is in an invalid state during resize.
         resources.invalidate_intermediate_textures();
+        core.path_free_frames = 0;
 
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
@@ -1155,8 +1171,11 @@ impl WgpuRenderer {
                 panic!("Too many consecutive GPU errors. Last error: {error}");
             } else if self.failed_frame_count > 5 {
                 core.resources.invalidate_intermediate_textures();
+                core.path_free_frames = 0;
                 self.atlas.clear();
                 crate::fast::layers::TileCache::clear(&mut core.fast_frame.layers);
+                #[cfg(target_os = "linux")]
+                core.fast_frame.backdrop.drop_targets();
                 self.needs_redraw = true;
                 self.failed_frame_count = 0;
                 return false;
@@ -1263,7 +1282,7 @@ impl WgpuRendererCore {
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_instance_data_size);
+            let initial_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
@@ -1278,7 +1297,7 @@ impl WgpuRendererCore {
                 .max_buffer_size
                 .min(device.limits().max_storage_buffer_binding_size)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
+            let initial_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
                 size: initial_capacity,
@@ -1361,6 +1380,9 @@ impl WgpuRendererCore {
             instance_data_capacity,
             max_instance_data_size,
             instance_data_alignment,
+            instance_low_usage_frames: 0,
+            instance_recent_peak: 0,
+            path_free_frames: 0,
             uses_webgl_instance_data,
             rendering_params,
             is_bgr: false,
@@ -1416,6 +1438,32 @@ impl WgpuRendererCore {
         resources.path_msaa_view = path_msaa_view;
     }
 
+    fn scene_has_paths(scene: &Scene) -> bool {
+        if scene.paths.iter().any(|path| !path.vertices.is_empty()) {
+            return true;
+        }
+        scene.layers.frames.iter().any(|frame| {
+            frame.tile_size == 0
+                && frame
+                    .content
+                    .scene()
+                    .is_some_and(Self::scene_has_paths)
+        })
+    }
+
+    fn release_intermediate_textures(&mut self) {
+        self.fast_frame.bind_groups = crate::fast::bind_groups::BindGroupCache::default();
+        self.resources.path_intermediate_view = None;
+        self.resources.path_msaa_view = None;
+        if let Some(texture) = self.resources.path_intermediate_texture.take() {
+            texture.destroy();
+        }
+        if let Some(texture) = self.resources.path_msaa_texture.take() {
+            texture.destroy();
+        }
+        self.path_free_frames = 0;
+    }
+
     fn render_frame(
         &mut self,
         scene: &Scene,
@@ -1436,7 +1484,19 @@ impl WgpuRendererCore {
         );
 
         self.atlas.before_frame();
-        self.ensure_intermediate_textures(size);
+        if Self::scene_has_paths(scene) {
+            self.path_free_frames = 0;
+            self.ensure_intermediate_textures(size);
+        } else if self.resources.path_intermediate_texture.is_some()
+            || self.resources.path_msaa_texture.is_some()
+        {
+            self.path_free_frames = self.path_free_frames.saturating_add(1);
+            if self.path_free_frames >= PATH_IDLE_RELEASE_FRAMES {
+                self.release_intermediate_textures();
+            }
+        } else {
+            self.path_free_frames = 0;
+        }
 
         let gamma_params = GammaParams {
             gamma_ratios: self.rendering_params.gamma_ratios,
@@ -2099,7 +2159,57 @@ impl WgpuRendererCore {
                 }));
             self.instance_data_capacity = capacity;
         }
+        self.instance_low_usage_frames = 0;
+        self.instance_recent_peak = 0;
         Ok(())
+    }
+
+    pub(crate) fn maybe_shrink_instance_data(&mut self, used: u64) -> bool {
+        if self.uses_webgl_instance_data
+            || self.instance_data_capacity <= INSTANCE_BUFFER_SHRINK_THRESHOLD
+        {
+            self.instance_low_usage_frames = 0;
+            self.instance_recent_peak = 0;
+            return false;
+        }
+        if used >= self.instance_data_capacity / 4 {
+            self.instance_low_usage_frames = 0;
+            self.instance_recent_peak = 0;
+            return false;
+        }
+        self.instance_low_usage_frames = self.instance_low_usage_frames.saturating_add(1);
+        self.instance_recent_peak = self.instance_recent_peak.max(used);
+        if self.instance_low_usage_frames < INSTANCE_BUFFER_SHRINK_FRAMES {
+            return false;
+        }
+        let doubled = self.instance_recent_peak.saturating_mul(2).max(1);
+        let desired = doubled
+            .checked_next_power_of_two()
+            .unwrap_or(self.max_instance_data_size);
+        let min_capacity = INITIAL_INSTANCE_BUFFER_SIZE.min(self.max_instance_data_size);
+        let target_capacity = desired
+            .max(min_capacity)
+            .max(used.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT))
+            .min(self.max_instance_data_size);
+        self.instance_low_usage_frames = 0;
+        self.instance_recent_peak = 0;
+        if target_capacity >= self.instance_data_capacity {
+            return false;
+        }
+        log::debug!(
+            "instance data shrunk from {} to {target_capacity}",
+            self.instance_data_capacity
+        );
+        let resources = self.resources_mut();
+        resources.instance_data =
+            InstanceData::Storage(resources.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("instance_buffer"),
+                size: target_capacity,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        self.instance_data_capacity = target_capacity;
+        true
     }
 }
 
@@ -2122,6 +2232,9 @@ impl WgpuRenderer {
         // Drop intermediate textures since they reference the old surface size.
         if let Some(core) = self.core_mut() {
             core.resources.invalidate_intermediate_textures();
+            core.path_free_frames = 0;
+            #[cfg(target_os = "linux")]
+            core.fast_frame.backdrop.drop_targets();
         }
     }
 
@@ -2177,6 +2290,9 @@ impl WgpuRenderer {
         };
         surface.configure(&core.resources.device, &self.surface_config);
         core.resources.invalidate_intermediate_textures();
+        core.path_free_frames = 0;
+        #[cfg(target_os = "linux")]
+        core.fast_frame.backdrop.drop_targets();
         self.state = RendererState::Ready { surface, core };
 
         Ok(())

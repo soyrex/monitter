@@ -62,19 +62,11 @@ pub struct Scene {
 impl Scene {
     pub fn clear(&mut self) {
         crate::fast::rounded_clip::clear(self);
-        self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
         self.order_barrier = 0;
         self.highest_order = 0;
-        self.paths.clear();
-        self.shadows.clear();
-        self.quads.clear();
-        self.underlines.clear();
-        self.monochrome_sprites.clear();
-        self.subpixel_sprites.clear();
-        self.polychrome_sprites.clear();
-        self.surfaces.clear();
+        crate::fast::scene::clear_primitives_and_shrink(self);
         crate::fast::layers::scene::SceneLayers::clear(&mut self.layers);
     }
 

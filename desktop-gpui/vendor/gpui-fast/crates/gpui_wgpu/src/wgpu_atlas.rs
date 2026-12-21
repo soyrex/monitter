@@ -9,6 +9,11 @@ use std::{borrow::Cow, ops, sync::Arc};
 
 use crate::WgpuContext;
 
+const EVICTION_BYTE_BUDGET: u64 = 32 * 1024 * 1024;
+const EVICTION_PAGE_BUDGET: usize = 8;
+const EVICTION_MAX_IDLE_FRAMES: u64 = 300;
+const EVICTION_CHECK_INTERVAL_FRAMES: u64 = 60;
+
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
     size2(size.width.0, size.height.0)
 }
@@ -36,6 +41,9 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
+    allocated_bytes: u64,
+    allocated_pages: usize,
+    next_eviction_check_frame: u64,
 }
 
 pub struct WgpuTextureInfo {
@@ -59,6 +67,9 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
+            allocated_bytes: 0,
+            allocated_pages: 0,
+            next_eviction_check_frame: 0,
         })))
     }
 
@@ -72,7 +83,17 @@ impl WgpuAtlas {
 
     pub fn before_frame(&self) {
         let mut lock = self.0.lock();
+        if lock.backend.exceeds_eviction_budget()
+            && lock.frame_generation() >= lock.backend.next_eviction_check_frame
+        {
+            lock.evict_unused_non_image_tiles(EVICTION_MAX_IDLE_FRAMES);
+            let next_check = lock
+                .frame_generation()
+                .saturating_add(EVICTION_CHECK_INTERVAL_FRAMES);
+            lock.backend.next_eviction_check_frame = next_check;
+        }
         lock.backend.flush_uploads();
+        lock.advance_frame();
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -92,8 +113,7 @@ impl WgpuAtlas {
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
         self.0.lock().clear(|textures| {
-            textures.storage = WgpuAtlasStorage::default();
-            textures.pending_uploads.clear();
+            textures.reset_storage();
         });
     }
 
@@ -104,8 +124,7 @@ impl WgpuAtlas {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
-            textures.storage = WgpuAtlasStorage::default();
-            textures.pending_uploads.clear();
+            textures.reset_storage();
         });
     }
 }
@@ -146,6 +165,9 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(texture.byte_size);
+                self.allocated_pages = self.allocated_pages.saturating_sub(1);
+                texture.texture.destroy();
                 self.pending_uploads
                     .retain(|upload| upload.id != texture.id);
                 self.storage[id.kind]
@@ -217,11 +239,16 @@ impl WgpuAtlasTextures {
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let byte_size = (size.width.0.max(0) as u64)
+            * (size.height.0.max(0) as u64)
+            * (bytes_per_pixel_for_format(format) as u64);
 
         let texture_list = &mut self.storage[kind];
         let index = texture_list.free_list.pop();
         let generation = self.next_texture_generation;
         self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(byte_size);
+        self.allocated_pages += 1;
 
         let atlas_texture = WgpuAtlasTexture {
             id: AtlasTextureId {
@@ -231,6 +258,7 @@ impl WgpuAtlasTextures {
             generation,
             allocator: BucketedAtlasAllocator::new(device_size_to_etagere(size)),
             format,
+            byte_size,
             texture,
             view,
             live_atlas_keys: 0,
@@ -262,6 +290,27 @@ impl WgpuAtlasTextures {
 
         self.pending_uploads
             .push(PendingUpload { id, bounds, data });
+    }
+
+    fn exceeds_eviction_budget(&self) -> bool {
+        self.allocated_bytes > EVICTION_BYTE_BUDGET
+            || self.allocated_pages > EVICTION_PAGE_BUDGET
+    }
+
+    fn reset_storage(&mut self) {
+        for kind in [
+            AtlasTextureKind::Monochrome,
+            AtlasTextureKind::Subpixel,
+            AtlasTextureKind::Polychrome,
+        ] {
+            for texture in self.storage[kind].drain().flatten() {
+                texture.texture.destroy();
+            }
+        }
+        self.pending_uploads.clear();
+        self.allocated_bytes = 0;
+        self.allocated_pages = 0;
+        self.next_eviction_check_frame = 0;
     }
 
     fn flush_uploads(&mut self) {
@@ -342,6 +391,7 @@ struct WgpuAtlasTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
+    byte_size: u64,
     live_atlas_keys: u32,
 }
 
@@ -362,11 +412,7 @@ impl WgpuAtlasTexture {
     }
 
     fn bytes_per_pixel(&self) -> u8 {
-        match self.format {
-            wgpu::TextureFormat::R8Unorm => 1,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => 4,
-            _ => 4,
-        }
+        bytes_per_pixel_for_format(self.format)
     }
 
     fn decrement_ref_count(&mut self) {
@@ -375,6 +421,14 @@ impl WgpuAtlasTexture {
 
     fn is_unreferenced(&self) -> bool {
         self.live_atlas_keys == 0
+    }
+}
+
+fn bytes_per_pixel_for_format(format: wgpu::TextureFormat) -> u8 {
+    match format {
+        wgpu::TextureFormat::R8Unorm => 1,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => 4,
+        _ => 4,
     }
 }
 
@@ -562,5 +616,207 @@ mod tests {
             swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm),
             vec![0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
         );
+    }
+
+    #[test]
+    fn atlas_state_evicts_only_idle_non_image_tiles() -> anyhow::Result<()> {
+        use gpui::{FontId, GlyphId, RenderGlyphParams, RenderSvgParams, SharedString, TileId, point, px};
+
+        #[derive(Default)]
+        struct RecordingBackend {
+            next_id: u32,
+            removed: Vec<AtlasTile>,
+        }
+
+        impl AtlasBackend for RecordingBackend {
+            fn insert(
+                &mut self,
+                kind: AtlasTextureKind,
+                size: Size<DevicePixels>,
+                _bytes: &[u8],
+            ) -> Result<AtlasTile> {
+                self.next_id += 1;
+                Ok(AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index: self.next_id,
+                        kind,
+                    },
+                    tile_id: TileId(self.next_id),
+                    padding: 0,
+                    bounds: Bounds {
+                        origin: Point::default(),
+                        size,
+                    },
+                })
+            }
+
+            fn remove(&mut self, tile: AtlasTile) {
+                self.removed.push(tile);
+            }
+        }
+
+        let mut state = AtlasState::new(RecordingBackend::default());
+        let tile_size = Size {
+            width: DevicePixels(16),
+            height: DevicePixels(16),
+        };
+        let insert = |state: &mut AtlasState<RecordingBackend>, key: AtlasKey| -> Result<AtlasTile> {
+            state
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((tile_size, Cow::Borrowed(&[0u8; 4]))))
+                })?
+                .context("builder returns Some")
+        };
+
+        let idle_glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: px(14.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let warm_glyph = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(2),
+            font_size: px(14.0),
+            subpixel_variant: point(0, 0),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let idle_svg = AtlasKey::Svg(RenderSvgParams {
+            path: SharedString::from("icons/test.svg"),
+            size: tile_size,
+        });
+        let image = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(42),
+            frame_index: 0,
+        });
+
+        let idle_glyph_tile = insert(&mut state, idle_glyph.clone())?;
+        let warm_glyph_tile = insert(&mut state, warm_glyph.clone())?;
+        let idle_svg_tile = insert(&mut state, idle_svg.clone())?;
+        let _image_tile = insert(&mut state, image.clone())?;
+
+        for _ in 0..150 {
+            state.advance_frame();
+        }
+        // Touch warm_glyph at frame 150 so its last_used_frame refreshes.
+        let refreshed = state
+            .get_or_insert_with(warm_glyph.clone(), &mut || {
+                anyhow::bail!("cache hit must not rebuild")
+            })?
+            .context("warm glyph should hit")?;
+        assert_eq!(refreshed, warm_glyph_tile);
+
+        for _ in 0..150 {
+            state.advance_frame();
+        }
+        assert_eq!(state.frame_generation(), 300);
+
+        let evicted = state.evict_unused_non_image_tiles(300);
+        assert_eq!(evicted, 2);
+        assert!(!state.contains(&idle_glyph));
+        assert!(!state.contains(&idle_svg));
+        assert!(state.contains(&warm_glyph));
+        assert!(state.contains(&image));
+        assert_eq!(state.backend.removed.len(), 2);
+        assert!(state.backend.removed.contains(&idle_glyph_tile));
+        assert!(state.backend.removed.contains(&idle_svg_tile));
+        Ok(())
+    }
+
+    #[test]
+    fn before_frame_evicts_idle_glyphs_when_over_budget() -> anyhow::Result<()> {
+        use gpui::{FontId, GlyphId, RenderGlyphParams, point, px};
+
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        // Each 700x700 subpixel glyph occupies its own 1024x1024 (4 MiB) page,
+        // so 9 glyphs exceed both EVICTION_BYTE_BUDGET (32 MiB) and
+        // EVICTION_PAGE_BUDGET (8 pages).
+        let big = Size {
+            width: DevicePixels(700),
+            height: DevicePixels(700),
+        };
+        let big_bytes = vec![0u8; big.width.0 as usize * big.height.0 as usize * 4];
+        let glyph_key = |id: u32| {
+            AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(id),
+                font_size: px(64.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: true,
+                dilation: 0,
+            })
+        };
+
+        let mut glyph_tiles = Vec::new();
+        for id in 0..9u32 {
+            let tile = atlas
+                .get_or_insert_with(glyph_key(id), &mut || {
+                    Ok(Some((big, Cow::Borrowed(big_bytes.as_slice()))))
+                })?
+                .context("glyph tile should be allocated")?;
+            glyph_tiles.push(tile);
+        }
+
+        let image_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let image_tile = atlas
+            .get_or_insert_with(image_key, &mut || {
+                Ok(Some((
+                    small,
+                    Cow::Owned(vec![0u8; small.width.0 as usize * small.height.0 as usize * 4]),
+                )))
+            })?
+            .context("image tile should be allocated")?;
+
+        {
+            let lock = atlas.0.lock();
+            assert_eq!(lock.backend.allocated_pages, 10);
+            assert!(lock.backend.exceeds_eviction_budget());
+        }
+
+        for frame in 0..=EVICTION_MAX_IDLE_FRAMES {
+            if frame == 150 {
+                // Keep glyph 0 warm so it must not be evicted at frame 300.
+                let hit = atlas
+                    .get_or_insert_with(glyph_key(0), &mut || {
+                        anyhow::bail!("warm glyph must hit cache")
+                    })?
+                    .context("warm glyph should still be cached")?;
+                assert_eq!(hit, glyph_tiles[0]);
+            }
+            atlas.before_frame();
+        }
+
+        assert!(atlas.get_texture_info(glyph_tiles[0].texture_id).is_some());
+        assert!(atlas.get_texture_info(image_tile.texture_id).is_some());
+        for tile in &glyph_tiles[1..] {
+            assert!(
+                atlas.get_texture_info(tile.texture_id).is_none(),
+                "idle glyph texture {:?} should have been evicted and destroyed",
+                tile.texture_id
+            );
+        }
+
+        let lock = atlas.0.lock();
+        assert_eq!(lock.backend.allocated_pages, 2);
+        assert_eq!(lock.backend.allocated_bytes, 8 * 1024 * 1024);
+        Ok(())
     }
 }

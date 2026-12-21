@@ -1,8 +1,17 @@
 //! Snapshot and filter the already-painted frame at backdrop blur barriers.
+use std::cell::Cell;
+
 use crate::fast::frame::FrameTarget;
-use bytemuck::Zeroable;
 use gpui::Quad;
 use wgpu::util::DeviceExt;
+
+/// Consecutive frames without any blurred quad before releasing the three
+/// full-viewport backdrop textures.
+const BLUR_IDLE_RELEASE_FRAMES: u32 = 30;
+
+/// Initial number of `Params` slots in the dynamic uniform buffer (slot 0 is
+/// reserved for the final blit pass; slots 1..N hold per-quad blur params).
+const INITIAL_PARAM_SLOTS: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -15,12 +24,10 @@ struct Params {
     blur: [f32; 4],
 }
 
-pub(crate) struct BackdropBlur {
-    pub(crate) frame: wgpu::Texture,
-    pub(crate) view: wgpu::TextureView,
-    snapshot: wgpu::Texture,
-    snapshot_view: wgpu::TextureView,
-    scratch_view: wgpu::TextureView,
+/// Compiled pipelines and layout kept alive across idle target releases so
+/// reopening a blurred modal/overlay does not recompile WGSL shaders.
+struct BackdropBlurPipelines {
+    format: wgpu::TextureFormat,
     sampler: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -28,38 +35,86 @@ pub(crate) struct BackdropBlur {
     blit: wgpu::RenderPipeline,
 }
 
-impl BackdropBlur {
-    pub(crate) fn new(target: &FrameTarget, size: wgpu::Extent3d) -> Self {
+/// Full-viewport render targets and pooled dynamic-offset uniform buffer /
+/// cached bind groups released once the scene has no blurred quads for
+/// `BLUR_IDLE_RELEASE_FRAMES` consecutive frames.
+struct BackdropBlurTargets {
+    format: wgpu::TextureFormat,
+    frame: wgpu::Texture,
+    view: wgpu::TextureView,
+    snapshot: wgpu::Texture,
+    snapshot_view: wgpu::TextureView,
+    scratch: wgpu::Texture,
+    scratch_view: wgpu::TextureView,
+    params_buffer: wgpu::Buffer,
+    param_stride: u32,
+    slot_capacity: u32,
+    next_slot: Cell<u32>,
+    horizontal_bind_group: wgpu::BindGroup,
+    blur_bind_group: wgpu::BindGroup,
+    blit_bind_group: wgpu::BindGroup,
+}
+
+#[derive(Default)]
+pub(crate) struct BackdropBlur {
+    pipelines: Option<BackdropBlurPipelines>,
+    targets: Option<BackdropBlurTargets>,
+    blur_free_frames: u32,
+}
+
+fn create_params_buffer(
+    device: &wgpu::Device,
+    param_stride: u32,
+    slot_capacity: u32,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("backdrop parameters"),
+        size: u64::from(param_stride) * u64::from(slot_capacity),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    view: &wgpu::TextureView,
+    original: &wgpu::TextureView,
+    params_buffer: &wgpu::Buffer,
+    label: &str,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: params_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(original),
+            },
+        ],
+    })
+}
+
+impl BackdropBlurPipelines {
+    fn new(target: &FrameTarget) -> Self {
         let device = target.device;
-        let make_texture = |label, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: target.format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let frame = make_texture(
-            "backdrop frame",
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let view = frame.create_view(&Default::default());
-        let snapshot = make_texture(
-            "backdrop snapshot",
-            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let snapshot_view = snapshot.create_view(&Default::default());
-        let scratch = make_texture(
-            "backdrop horizontal",
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let scratch_view = scratch.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("backdrop sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -100,8 +155,10 @@ impl BackdropBlur {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<Params>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -166,11 +223,7 @@ impl BackdropBlur {
         );
         let blit = pipeline("backdrop blit", &blit_layout, "vs_blit", "fs_blit");
         Self {
-            frame,
-            view,
-            snapshot,
-            snapshot_view,
-            scratch_view,
+            format: target.format,
             sampler,
             layout,
             pipeline: blur,
@@ -178,43 +231,240 @@ impl BackdropBlur {
             blit,
         }
     }
+}
 
-    fn binding(
-        &self,
+impl BackdropBlurTargets {
+    fn new(
         target: &FrameTarget,
-        view: &wgpu::TextureView,
-        original: &wgpu::TextureView,
-        params: Params,
-    ) -> wgpu::BindGroup {
-        let buffer = target
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("backdrop parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        target.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("backdrop binding"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(original),
-                },
-            ],
-        })
+        pipelines: &BackdropBlurPipelines,
+        size: wgpu::Extent3d,
+        required_slots: u32,
+    ) -> Self {
+        let device = target.device;
+        let make_texture = |label, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target.format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let frame = make_texture(
+            "backdrop frame",
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let view = frame.create_view(&Default::default());
+        let snapshot = make_texture(
+            "backdrop snapshot",
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let snapshot_view = snapshot.create_view(&Default::default());
+        let scratch = make_texture(
+            "backdrop horizontal",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let scratch_view = scratch.create_view(&Default::default());
+
+        let alignment = device.limits().min_uniform_buffer_offset_alignment.max(1);
+        let params_size = std::mem::size_of::<Params>() as u32;
+        let param_stride = params_size.next_multiple_of(alignment);
+        let slot_capacity = required_slots
+            .max(INITIAL_PARAM_SLOTS)
+            .checked_next_power_of_two()
+            .unwrap_or(required_slots.max(INITIAL_PARAM_SLOTS));
+        let params_buffer = create_params_buffer(device, param_stride, slot_capacity);
+        let horizontal_bind_group = create_bind_group(
+            device,
+            &pipelines.layout,
+            &pipelines.sampler,
+            &snapshot_view,
+            &snapshot_view,
+            &params_buffer,
+            "backdrop horizontal binding",
+        );
+        let blur_bind_group = create_bind_group(
+            device,
+            &pipelines.layout,
+            &pipelines.sampler,
+            &scratch_view,
+            &snapshot_view,
+            &params_buffer,
+            "backdrop blur binding",
+        );
+        let blit_bind_group = create_bind_group(
+            device,
+            &pipelines.layout,
+            &pipelines.sampler,
+            &view,
+            &snapshot_view,
+            &params_buffer,
+            "backdrop blit binding",
+        );
+        Self {
+            format: target.format,
+            frame,
+            view,
+            snapshot,
+            snapshot_view,
+            scratch,
+            scratch_view,
+            params_buffer,
+            param_stride,
+            slot_capacity,
+            next_slot: Cell::new(1),
+            horizontal_bind_group,
+            blur_bind_group,
+            blit_bind_group,
+        }
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        pipelines: &BackdropBlurPipelines,
+        required_slots: u32,
+    ) {
+        if required_slots <= self.slot_capacity {
+            return;
+        }
+        self.slot_capacity = required_slots
+            .checked_next_power_of_two()
+            .unwrap_or(required_slots);
+        self.params_buffer = create_params_buffer(device, self.param_stride, self.slot_capacity);
+        self.horizontal_bind_group = create_bind_group(
+            device,
+            &pipelines.layout,
+            &pipelines.sampler,
+            &self.snapshot_view,
+            &self.snapshot_view,
+            &self.params_buffer,
+            "backdrop horizontal binding",
+        );
+        self.blur_bind_group = create_bind_group(
+            device,
+            &pipelines.layout,
+            &pipelines.sampler,
+            &self.scratch_view,
+            &self.snapshot_view,
+            &self.params_buffer,
+            "backdrop blur binding",
+        );
+        self.blit_bind_group = create_bind_group(
+            device,
+            &pipelines.layout,
+            &pipelines.sampler,
+            &self.view,
+            &self.snapshot_view,
+            &self.params_buffer,
+            "backdrop blit binding",
+        );
+    }
+}
+
+impl BackdropBlur {
+    pub(crate) fn prepare(
+        &mut self,
+        target: &FrameTarget,
+        size: wgpu::Extent3d,
+        blur_quads: usize,
+    ) {
+        self.blur_free_frames = 0;
+        if self
+            .pipelines
+            .as_ref()
+            .is_none_or(|pipelines| pipelines.format != target.format)
+        {
+            self.pipelines = Some(BackdropBlurPipelines::new(target));
+            // Existing bind groups were built against the previous layout.
+            self.targets = None;
+        }
+        let pipelines = self.pipelines.as_ref().unwrap();
+        // Slot 0 stays zeroed for the final blit pass; slots 1..=blur_quads hold quad params.
+        let required_slots = u32::try_from(blur_quads)
+            .unwrap_or(u32::MAX - 1)
+            .saturating_add(1);
+        let needs_new_targets = self
+            .targets
+            .as_ref()
+            .is_none_or(|targets| targets.frame.size() != size || targets.format != target.format);
+        if needs_new_targets {
+            self.targets = Some(BackdropBlurTargets::new(
+                target,
+                pipelines,
+                size,
+                required_slots,
+            ));
+        } else if let Some(targets) = self.targets.as_mut() {
+            targets.ensure_capacity(target.device, pipelines, required_slots);
+        }
+        if let Some(targets) = self.targets.as_ref() {
+            targets.next_slot.set(1);
+        }
+    }
+
+    pub(crate) fn on_blur_free_frame(&mut self) {
+        if self.targets.is_some() {
+            self.blur_free_frames = self.blur_free_frames.saturating_add(1);
+            if self.blur_free_frames >= BLUR_IDLE_RELEASE_FRAMES {
+                self.release_targets();
+            }
+        } else {
+            self.blur_free_frames = 0;
+        }
+    }
+
+    /// Destroys and drops the full-viewport backdrop textures while keeping
+    /// compiled pipelines cached for the next blurred overlay.
+    ///
+    /// Call only when the targets are guaranteed idle (after `BLUR_IDLE_RELEASE_FRAMES`
+    /// blur-free frames or after polling the device on resize).
+    pub(crate) fn release_targets(&mut self) {
+        if let Some(targets) = self.targets.take() {
+            let BackdropBlurTargets {
+                frame,
+                view,
+                snapshot,
+                snapshot_view,
+                scratch,
+                scratch_view,
+                params_buffer,
+                horizontal_bind_group,
+                blur_bind_group,
+                blit_bind_group,
+                ..
+            } = targets;
+            drop((
+                horizontal_bind_group,
+                blur_bind_group,
+                blit_bind_group,
+                view,
+                snapshot_view,
+                scratch_view,
+            ));
+            frame.destroy();
+            snapshot.destroy();
+            scratch.destroy();
+            params_buffer.destroy();
+        }
+        self.blur_free_frames = 0;
+    }
+
+    /// Drops the full-viewport backdrop targets without calling `.destroy()`
+    /// eagerly, for recovery/unconfigure paths where prior work may still be
+    /// in flight.
+    pub(crate) fn drop_targets(&mut self) {
+        self.targets = None;
+        self.blur_free_frames = 0;
+    }
+
+    pub(crate) fn frame_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|targets| &targets.view)
     }
 
     pub(crate) fn draw(
@@ -225,7 +475,11 @@ impl BackdropBlur {
         clip: &wgpu::BindGroup,
         clip_offset: u32,
     ) {
-        let size = self.frame.size();
+        let (Some(pipelines), Some(targets)) = (self.pipelines.as_ref(), self.targets.as_ref())
+        else {
+            return;
+        };
+        let size = targets.frame.size();
         let b = quad.bounds;
         let c = quad.content_mask.bounds;
         let mask = quad.content_mask;
@@ -254,9 +508,9 @@ impl BackdropBlur {
             y: top,
             z: 0,
         };
-        let mut from = self.frame.as_image_copy();
+        let mut from = targets.frame.as_image_copy();
         from.origin = origin;
-        let mut to = self.snapshot.as_image_copy();
+        let mut to = targets.snapshot.as_image_copy();
         to.origin = origin;
         encoder.copy_texture_to_texture(
             from,
@@ -290,12 +544,49 @@ impl BackdropBlur {
             ],
             blur: [quad.background.backdrop_blur_radius(), 0., 0., 0.],
         };
-        let horizontal = self.binding(target, &self.snapshot_view, &self.snapshot_view, params);
+        let slot = targets.next_slot.get();
+        targets.next_slot.set(slot.saturating_add(1));
+        let (horizontal_overflow, blur_overflow, dynamic_offset) = if slot < targets.slot_capacity {
+            let offset = slot * targets.param_stride;
+            target.queue.write_buffer(
+                &targets.params_buffer,
+                u64::from(offset),
+                bytemuck::bytes_of(&params),
+            );
+            (None, None, offset)
+        } else {
+            let buffer = target
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("backdrop parameters overflow"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let horizontal = create_bind_group(
+                target.device,
+                &pipelines.layout,
+                &pipelines.sampler,
+                &targets.snapshot_view,
+                &targets.snapshot_view,
+                &buffer,
+                "backdrop horizontal overflow",
+            );
+            let blur = create_bind_group(
+                target.device,
+                &pipelines.layout,
+                &pipelines.sampler,
+                &targets.scratch_view,
+                &targets.snapshot_view,
+                &buffer,
+                "backdrop blur overflow",
+            );
+            (Some(horizontal), Some(blur), 0)
+        };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop horizontal pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scratch_view,
+                    view: &targets.scratch_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -305,15 +596,20 @@ impl BackdropBlur {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.horizontal);
-            pass.set_bind_group(0, &horizontal, &[]);
+            pass.set_pipeline(&pipelines.horizontal);
+            pass.set_bind_group(
+                0,
+                horizontal_overflow
+                    .as_ref()
+                    .unwrap_or(&targets.horizontal_bind_group),
+                &[dynamic_offset],
+            );
             pass.draw(0..4, 0..1);
         }
-        let binding = self.binding(target, &self.scratch_view, &self.snapshot_view, params);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("backdrop blur pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.view,
+                view: &targets.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
@@ -323,19 +619,21 @@ impl BackdropBlur {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &binding, &[]);
+        pass.set_pipeline(&pipelines.pipeline);
+        pass.set_bind_group(
+            0,
+            blur_overflow.as_ref().unwrap_or(&targets.blur_bind_group),
+            &[dynamic_offset],
+        );
         pass.set_bind_group(3, clip, &[clip_offset]);
         pass.draw(0..4, 0..1);
     }
 
-    pub(crate) fn finish(
-        &self,
-        target: &FrameTarget,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-    ) {
-        let binding = self.binding(target, &self.view, &self.snapshot_view, Params::zeroed());
+    pub(crate) fn finish(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let (Some(pipelines), Some(targets)) = (self.pipelines.as_ref(), self.targets.as_ref())
+        else {
+            return;
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("backdrop frame blit"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -349,8 +647,8 @@ impl BackdropBlur {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.blit);
-        pass.set_bind_group(0, &binding, &[]);
+        pass.set_pipeline(&pipelines.blit);
+        pass.set_bind_group(0, &targets.blit_bind_group, &[0]);
         pass.draw(0..4, 0..1);
     }
 }

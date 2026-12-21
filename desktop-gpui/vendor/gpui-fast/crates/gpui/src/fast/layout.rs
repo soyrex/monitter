@@ -95,7 +95,7 @@ pub(crate) struct LayoutRetention {
 
 /// How many frames a node of a list row is kept unclaimed before it is
 /// released. See [`RetainedNode::lingers`].
-const LIST_ROW_NODE_LINGER_FRAMES: u64 = 240;
+const LIST_ROW_NODE_LINGER_FRAMES: u64 = 32;
 
 /// The leaves a layout computation measured, each with the width it was last
 /// measured at: the width it was given, or the definite width it was offered,

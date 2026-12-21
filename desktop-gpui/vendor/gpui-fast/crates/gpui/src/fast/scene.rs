@@ -9,6 +9,146 @@ use crate::{
 };
 use std::mem;
 
+/// Consecutive low-usage [`Scene::clear`] calls required before shrinking
+/// oversized scene or sort-scratch buffers.
+const HIGH_WATER_LOW_USAGE_FRAMES: u32 = 120;
+
+/// Element-count capacity threshold above which a buffer is eligible to shrink
+/// when underutilized.
+const HIGH_WATER_MAX_CAPACITY_ELEMENTS: usize = 4096;
+
+/// Byte-size capacity threshold above which a buffer is eligible to shrink
+/// when underutilized.
+const HIGH_WATER_MAX_CAPACITY_BYTES: usize = 64 * 1024;
+
+/// Lower bound on retained element capacity when shrinking small-element Vecs.
+const HIGH_WATER_MIN_RETAINED_ELEMENTS: usize = 1024;
+
+#[inline]
+const fn shrink_threshold<T>() -> usize {
+    let elem_size = mem::size_of::<T>();
+    if elem_size == 0 {
+        return HIGH_WATER_MAX_CAPACITY_ELEMENTS;
+    }
+    let by_bytes = HIGH_WATER_MAX_CAPACITY_BYTES / elem_size;
+    if by_bytes < HIGH_WATER_MAX_CAPACITY_ELEMENTS {
+        if by_bytes < 256 { 256 } else { by_bytes }
+    } else {
+        HIGH_WATER_MAX_CAPACITY_ELEMENTS
+    }
+}
+
+#[inline]
+const fn min_retained_capacity<T>() -> usize {
+    let threshold = shrink_threshold::<T>();
+    if threshold < HIGH_WATER_MIN_RETAINED_ELEMENTS {
+        threshold
+    } else {
+        HIGH_WATER_MIN_RETAINED_ELEMENTS
+    }
+}
+
+/// High-water decay state for a single buffer or paired (scene, scratch) buffer.
+#[derive(Default)]
+struct HighWater {
+    low_usage_frames: u32,
+    recent_peak: usize,
+}
+
+impl HighWater {
+    #[inline]
+    fn clear_and_maybe_shrink<T>(&mut self, vec: &mut Vec<T>) {
+        let usage = vec.len();
+        self.clear_and_maybe_shrink_with_usage(vec, usage);
+    }
+
+    #[inline]
+    fn clear_and_maybe_shrink_with_usage<T>(&mut self, vec: &mut Vec<T>, usage: usize) {
+        vec.clear();
+        let cap = vec.capacity();
+        if cap <= shrink_threshold::<T>() {
+            self.low_usage_frames = 0;
+            self.recent_peak = 0;
+            return;
+        }
+        if usage < cap / 4 {
+            self.recent_peak = self.recent_peak.max(usage);
+            self.low_usage_frames = self.low_usage_frames.saturating_add(1);
+            if self.low_usage_frames >= HIGH_WATER_LOW_USAGE_FRAMES {
+                let target = self
+                    .recent_peak
+                    .saturating_mul(2)
+                    .max(min_retained_capacity::<T>());
+                vec.shrink_to(target);
+                self.low_usage_frames = 0;
+                self.recent_peak = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.recent_peak = 0;
+        }
+    }
+
+    #[inline]
+    fn clear_pair_and_maybe_shrink<T>(&mut self, primary: &mut Vec<T>, scratch: &mut Vec<T>) {
+        let len = primary.len();
+        primary.clear();
+        scratch.clear();
+        let primary_cap = primary.capacity();
+        let scratch_cap = scratch.capacity();
+        let max_cap = primary_cap.max(scratch_cap);
+        let threshold = shrink_threshold::<T>();
+        if max_cap <= threshold {
+            self.low_usage_frames = 0;
+            self.recent_peak = 0;
+            return;
+        }
+        if len < max_cap / 4 {
+            self.recent_peak = self.recent_peak.max(len);
+            self.low_usage_frames = self.low_usage_frames.saturating_add(1);
+            if self.low_usage_frames >= HIGH_WATER_LOW_USAGE_FRAMES {
+                let target = self
+                    .recent_peak
+                    .saturating_mul(2)
+                    .max(min_retained_capacity::<T>());
+                if primary_cap > threshold && self.recent_peak < primary_cap / 4 {
+                    primary.shrink_to(target);
+                }
+                if scratch_cap > threshold && self.recent_peak < scratch_cap / 4 {
+                    scratch.shrink_to(target);
+                }
+                self.low_usage_frames = 0;
+                self.recent_peak = 0;
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.recent_peak = 0;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PermutationHighWater {
+    order: HighWater,
+    counts: HighWater,
+    keys: HighWater,
+    wide_keys: HighWater,
+}
+
+#[derive(Default)]
+struct SceneHighWater {
+    paint_operations: HighWater,
+    shadows: HighWater,
+    quads: HighWater,
+    paths: HighWater,
+    underlines: HighWater,
+    monochrome_sprites: HighWater,
+    subpixel_sprites: HighWater,
+    polychrome_sprites: HighWater,
+    surfaces: HighWater,
+    permutation: PermutationHighWater,
+}
+
 /// Room to sort a scene's primitives in, kept from one frame to the next so
 /// that a frame does not allocate megabytes to put what it drew in order.
 #[derive(Default)]
@@ -22,6 +162,7 @@ pub(crate) struct SortScratch {
     subpixel_sprites: Vec<SubpixelSprite>,
     polychrome_sprites: Vec<PolychromeSprite>,
     surfaces: Vec<PaintSurface>,
+    high_water: SceneHighWater,
 }
 
 /// The order to gather a kind of primitive in, and what working it out takes.
@@ -36,6 +177,29 @@ struct Permutation {
     keys: Vec<u64>,
     /// Sprites' draw orders, textures and tiles packed with indices.
     wide_keys: Vec<u128>,
+    /// Peak lengths reached during the current frame before [`Scene::clear`].
+    frame_peak_order: usize,
+    frame_peak_counts: usize,
+    frame_peak_keys: usize,
+    frame_peak_wide_keys: usize,
+}
+
+impl Permutation {
+    #[inline]
+    fn clear_and_maybe_shrink(&mut self, hw: &mut PermutationHighWater) {
+        let order_usage = mem::take(&mut self.frame_peak_order).max(self.order.len());
+        let counts_usage = mem::take(&mut self.frame_peak_counts).max(self.counts.len());
+        let keys_usage = mem::take(&mut self.frame_peak_keys).max(self.keys.len());
+        let wide_keys_usage = mem::take(&mut self.frame_peak_wide_keys).max(self.wide_keys.len());
+        hw.order
+            .clear_and_maybe_shrink_with_usage(&mut self.order, order_usage);
+        hw.counts
+            .clear_and_maybe_shrink_with_usage(&mut self.counts, counts_usage);
+        hw.keys
+            .clear_and_maybe_shrink_with_usage(&mut self.keys, keys_usage);
+        hw.wide_keys
+            .clear_and_maybe_shrink_with_usage(&mut self.wide_keys, wide_keys_usage);
+    }
 }
 
 /// How much wider than the number of primitives their draw orders may spread
@@ -78,6 +242,9 @@ fn sort_by_draw_order<T: Clone>(
         order,
         counts,
         keys,
+        frame_peak_order,
+        frame_peak_counts,
+        frame_peak_keys,
         ..
     } = permutation;
     if max as usize > items.len() * MAX_ORDERS_PER_PRIMITIVE {
@@ -88,12 +255,15 @@ fn sort_by_draw_order<T: Clone>(
                 .enumerate()
                 .map(|(index, item)| (u64::from(draw_order(item)) << 32) | index as u64),
         );
+        *frame_peak_keys = (*frame_peak_keys).max(keys.len());
         keys.sort_unstable();
         order.clear();
         order.extend(keys.iter().map(|&key| key as u32));
+        *frame_peak_order = (*frame_peak_order).max(order.len());
     } else {
         counts.clear();
         counts.resize(max as usize + 1, 0);
+        *frame_peak_counts = (*frame_peak_counts).max(counts.len());
         for item in items.iter() {
             counts[draw_order(item) as usize] += 1;
         }
@@ -105,6 +275,7 @@ fn sort_by_draw_order<T: Clone>(
         }
         order.clear();
         order.resize(items.len(), 0);
+        *frame_peak_order = (*frame_peak_order).max(order.len());
         for (index, item) in items.iter().enumerate() {
             let next = &mut counts[draw_order(item) as usize];
             order[*next as usize] = index as u32;
@@ -132,7 +303,11 @@ fn sort_sprites<T: Clone>(
         return;
     }
     let Permutation {
-        order, wide_keys, ..
+        order,
+        wide_keys,
+        frame_peak_order,
+        frame_peak_wide_keys,
+        ..
     } = permutation;
     wide_keys.clear();
     wide_keys.extend(items.iter().enumerate().map(|(index, item)| {
@@ -142,12 +317,14 @@ fn sort_sprites<T: Clone>(
             | (u128::from(tile) << 32)
             | index as u128
     }));
+    *frame_peak_wide_keys = (*frame_peak_wide_keys).max(wide_keys.len());
     if wide_keys.is_sorted() {
         return;
     }
     wide_keys.sort_unstable();
     order.clear();
     order.extend(wide_keys.iter().map(|&key| key as u32));
+    *frame_peak_order = (*frame_peak_order).max(order.len());
     gather(items, order, gathered);
 }
 
@@ -221,6 +398,42 @@ impl Scene {
         );
         lines
     }
+}
+
+/// Clears `scene`'s primitive buffers and [`SortScratch`], shrinking buffers
+/// that have stayed far below their high-water capacity for
+/// [`HIGH_WATER_LOW_USAGE_FRAMES`] consecutive clears.
+#[inline]
+pub(crate) fn clear_primitives_and_shrink(scene: &mut Scene) {
+    let scratch = &mut scene.sort_scratch;
+    let hw = &mut scratch.high_water;
+    hw.paint_operations
+        .clear_and_maybe_shrink(&mut scene.paint_operations);
+    hw.shadows
+        .clear_pair_and_maybe_shrink(&mut scene.shadows, &mut scratch.shadows);
+    hw.quads
+        .clear_pair_and_maybe_shrink(&mut scene.quads, &mut scratch.quads);
+    hw.paths
+        .clear_pair_and_maybe_shrink(&mut scene.paths, &mut scratch.paths);
+    hw.underlines
+        .clear_pair_and_maybe_shrink(&mut scene.underlines, &mut scratch.underlines);
+    hw.monochrome_sprites.clear_pair_and_maybe_shrink(
+        &mut scene.monochrome_sprites,
+        &mut scratch.monochrome_sprites,
+    );
+    hw.subpixel_sprites.clear_pair_and_maybe_shrink(
+        &mut scene.subpixel_sprites,
+        &mut scratch.subpixel_sprites,
+    );
+    hw.polychrome_sprites.clear_pair_and_maybe_shrink(
+        &mut scene.polychrome_sprites,
+        &mut scratch.polychrome_sprites,
+    );
+    hw.surfaces
+        .clear_pair_and_maybe_shrink(&mut scene.surfaces, &mut scratch.surfaces);
+    scratch
+        .permutation
+        .clear_and_maybe_shrink(&mut hw.permutation);
 }
 
 /// What [`Scene::finish`] does: puts every primitive in drawing order.
@@ -431,5 +644,72 @@ mod tests {
         });
         let painted: Vec<usize> = sorted.iter().map(|item| item.painted).collect();
         assert_eq!(painted, [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn scene_and_sort_scratch_shrink_after_low_usage_frames() {
+        use super::HIGH_WATER_LOW_USAGE_FRAMES;
+        use crate::{Bounds, ContentMask, Quad, ScaledPixels, Scene, point, size};
+
+        let make_quad = |x: f32| {
+            let bounds = Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(0.)),
+                size: size(ScaledPixels(10.), ScaledPixels(10.)),
+            };
+            Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                ..Default::default()
+            }
+        };
+
+        let mut scene = Scene::default();
+        // Spike with 5000 unsorted quads (interleaving overlapping + non-overlapping).
+        for i in 0..5000usize {
+            let x = if i % 2 == 0 { 0. } else { (i as f32) * 12. };
+            scene.insert_primitive(make_quad(x));
+        }
+        scene.finish();
+        let peak_quads_cap = scene.quads.capacity();
+        let peak_scratch_quads_cap = scene.sort_scratch.quads.capacity();
+        let min_peak_quads_cap = peak_quads_cap.min(peak_scratch_quads_cap);
+        let peak_ops_cap = scene.paint_operations.capacity();
+        let peak_order_cap = scene.sort_scratch.permutation.order.capacity();
+        assert!(min_peak_quads_cap >= 5000);
+        assert!(peak_ops_cap >= 5000);
+        assert!(peak_order_cap >= 5000);
+        scene.clear();
+
+        // 119 consecutive low-usage frames do not shrink yet.
+        for _ in 0..(HIGH_WATER_LOW_USAGE_FRAMES - 1) {
+            for i in 0..10usize {
+                let x = if i % 2 == 0 { 0. } else { (i as f32) * 12. };
+                scene.insert_primitive(make_quad(x));
+            }
+            scene.finish();
+            scene.clear();
+        }
+        // `gather` swaps `scene.quads` and `sort_scratch.quads` each frame, so
+        // check both stay at or above the smaller peak capacity until frame 120.
+        assert!(scene.quads.capacity() >= min_peak_quads_cap);
+        assert!(scene.sort_scratch.quads.capacity() >= min_peak_quads_cap);
+        assert_eq!(scene.paint_operations.capacity(), peak_ops_cap);
+        assert_eq!(
+            scene.sort_scratch.permutation.order.capacity(),
+            peak_order_cap
+        );
+
+        // The 120th consecutive low-usage clear shrinks scene & scratch buffers.
+        for i in 0..10usize {
+            let x = if i % 2 == 0 { 0. } else { (i as f32) * 12. };
+            scene.insert_primitive(make_quad(x));
+        }
+        scene.finish();
+        scene.clear();
+
+        assert!(scene.quads.capacity() < min_peak_quads_cap);
+        assert!(scene.sort_scratch.quads.capacity() < min_peak_quads_cap);
+        assert!(scene.paint_operations.capacity() < peak_ops_cap);
+        assert!(scene.sort_scratch.permutation.order.capacity() < peak_order_cap);
     }
 }

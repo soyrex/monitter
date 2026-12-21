@@ -42,7 +42,12 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 const PATH_SAMPLE_COUNT: u32 = 4;
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
+const MIN_INSTANCE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+const INSTANCE_BUFFER_SHRINK_MIN_SIZE: usize = 4 * 1024 * 1024;
+const INSTANCE_BUFFER_SHRINK_IDLE_FRAMES: u32 = 120;
+const PATH_INTERMEDIATE_IDLE_FRAMES: u32 = 60;
+const BACKDROP_SNAPSHOT_IDLE_FRAMES: u32 = 30;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -64,13 +69,17 @@ pub fn new_overlay_renderer(context: self::Context, base: &Renderer) -> Renderer
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<metal::Buffer>,
+    low_usage_frames: u32,
+    recent_peak: usize,
 }
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            buffer_size: MIN_INSTANCE_BUFFER_SIZE,
             buffers: Vec::new(),
+            low_usage_frames: 0,
+            recent_peak: 0,
         }
     }
 }
@@ -84,6 +93,44 @@ impl InstanceBufferPool {
     pub(crate) fn reset(&mut self, buffer_size: usize) {
         self.buffer_size = buffer_size;
         self.buffers.clear();
+        self.low_usage_frames = 0;
+        self.recent_peak = 0;
+    }
+
+    pub(crate) fn record_frame_usage(&mut self, used_bytes: usize) {
+        if self.buffer_size <= INSTANCE_BUFFER_SHRINK_MIN_SIZE {
+            self.low_usage_frames = 0;
+            self.recent_peak = 0;
+            return;
+        }
+        if used_bytes < self.buffer_size / 4 {
+            self.low_usage_frames += 1;
+            self.recent_peak = self.recent_peak.max(used_bytes);
+            if self.low_usage_frames >= INSTANCE_BUFFER_SHRINK_IDLE_FRAMES {
+                let target_size = self
+                    .recent_peak
+                    .saturating_mul(2)
+                    .checked_next_power_of_two()
+                    .unwrap_or(MAX_INSTANCE_BUFFER_SIZE)
+                    .clamp(MIN_INSTANCE_BUFFER_SIZE, MAX_INSTANCE_BUFFER_SIZE);
+                if target_size < self.buffer_size {
+                    log::info!(
+                        "shrinking instance buffer size from {} to {} (peak {} over {} frames)",
+                        self.buffer_size,
+                        target_size,
+                        self.recent_peak,
+                        self.low_usage_frames,
+                    );
+                    self.reset(target_size);
+                } else {
+                    self.low_usage_frames = 0;
+                    self.recent_peak = 0;
+                }
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.recent_peak = 0;
+        }
     }
 
     pub(crate) fn acquire(
@@ -131,6 +178,8 @@ pub struct MetalRenderer {
     quads_pipeline_state: metal::RenderPipelineState,
     pub(crate) backdrop_quads_pipeline_state: metal::RenderPipelineState,
     backdrop_snapshot: Option<metal::Texture>,
+    backdrop_idle_frames: u32,
+    frame_used_backdrop_snapshot: bool,
     underlines_pipeline_state: metal::RenderPipelineState,
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     pub(crate) polychrome_sprites_pipeline_state: metal::RenderPipelineState,
@@ -142,6 +191,8 @@ pub struct MetalRenderer {
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     pub(crate) path_intermediate_texture: Option<metal::Texture>,
     pub(crate) path_intermediate_msaa_texture: Option<metal::Texture>,
+    path_idle_frames: u32,
+    frame_used_paths: bool,
     path_sample_count: u32,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
@@ -416,6 +467,8 @@ impl MetalRenderer {
             quads_pipeline_state,
             backdrop_quads_pipeline_state,
             backdrop_snapshot: None,
+            backdrop_idle_frames: 0,
+            frame_used_backdrop_snapshot: false,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -426,6 +479,8 @@ impl MetalRenderer {
             core_video_texture_cache,
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
+            path_idle_frames: 0,
+            frame_used_paths: false,
             path_sample_count: PATH_SAMPLE_COUNT,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
@@ -460,10 +515,51 @@ impl MetalRenderer {
             layer.set_drawable_size(CGSize::new(size.width.0 as f64, size.height.0 as f64));
         }
         self.update_path_intermediate_textures(size);
+        if self.backdrop_snapshot.as_ref().is_some_and(|texture| {
+            size.width.0 <= 0
+                || size.height.0 <= 0
+                || texture.width() != size.width.0 as u64
+                || texture.height() != size.height.0 as u64
+        }) {
+            self.backdrop_snapshot = None;
+            self.backdrop_idle_frames = 0;
+        }
         crate::fast::layers::TileCache::clear(&mut self.fast_layers);
     }
 
+    /// Invalidates cached path intermediate textures if they no longer match `size`.
+    /// Actual GPU allocation happens lazily when a frame draws paths.
     pub(crate) fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
+        if self.path_intermediate_texture.is_none()
+            && self.path_intermediate_msaa_texture.is_none()
+        {
+            return;
+        }
+        let size_matches = size.width.0 > 0
+            && size.height.0 > 0
+            && self
+                .path_intermediate_texture
+                .as_ref()
+                .is_some_and(|texture| {
+                    texture.width() == size.width.0 as u64
+                        && texture.height() == size.height.0 as u64
+                })
+            && (self.path_sample_count <= 1
+                || self
+                    .path_intermediate_msaa_texture
+                    .as_ref()
+                    .is_some_and(|texture| {
+                        texture.width() == size.width.0 as u64
+                            && texture.height() == size.height.0 as u64
+                    }));
+        if !size_matches {
+            self.path_intermediate_texture = None;
+            self.path_intermediate_msaa_texture = None;
+            self.path_idle_frames = 0;
+        }
+    }
+
+    fn ensure_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
@@ -473,9 +569,24 @@ impl MetalRenderer {
             return;
         }
 
+        let width = size.width.0 as u64;
+        let height = size.height.0 as u64;
+        let size_matches = self
+            .path_intermediate_texture
+            .as_ref()
+            .is_some_and(|texture| texture.width() == width && texture.height() == height)
+            && (self.path_sample_count <= 1
+                || self
+                    .path_intermediate_msaa_texture
+                    .as_ref()
+                    .is_some_and(|texture| texture.width() == width && texture.height() == height));
+        if size_matches {
+            return;
+        }
+
         let texture_descriptor = metal::TextureDescriptor::new();
-        texture_descriptor.set_width(size.width.0 as u64);
-        texture_descriptor.set_height(size.height.0 as u64);
+        texture_descriptor.set_width(width);
+        texture_descriptor.set_height(height);
         texture_descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
         texture_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
         texture_descriptor
@@ -588,7 +699,10 @@ impl MetalRenderer {
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
-        let instance_buffer = Cell::new(Some(writer.finish()));
+        let used_bytes = writer.total_written();
+        let instance_buffer = writer.finish();
+        instance_buffer_pool.lock().record_frame_usage(used_bytes);
+        let instance_buffer = Cell::new(Some(instance_buffer));
         let block = RcBlock::new(move |_: ptr::NonNull<AnyObject>| {
             if let Some(instance_buffer) = instance_buffer.take() {
                 instance_buffer_pool.lock().release(instance_buffer);
@@ -741,6 +855,61 @@ impl MetalRenderer {
         texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
+        self.frame_used_paths = false;
+        self.frame_used_backdrop_snapshot = false;
+
+        let command_buffer = self.encode_primitives_to_texture(
+            scene,
+            instance_bindings,
+            writer,
+            texture,
+            viewport_size,
+        )?;
+
+        self.finish_frame_transient_textures();
+        Ok(command_buffer)
+    }
+
+    fn finish_frame_transient_textures(&mut self) {
+        if self.frame_used_paths {
+            self.path_idle_frames = 0;
+        } else if self.path_intermediate_texture.is_some()
+            || self.path_intermediate_msaa_texture.is_some()
+        {
+            self.path_idle_frames += 1;
+            if self.path_idle_frames >= PATH_INTERMEDIATE_IDLE_FRAMES {
+                self.path_intermediate_texture = None;
+                self.path_intermediate_msaa_texture = None;
+                self.path_idle_frames = 0;
+            }
+        }
+
+        if self.frame_used_backdrop_snapshot {
+            self.backdrop_idle_frames = 0;
+        } else if self.backdrop_snapshot.is_some() {
+            self.backdrop_idle_frames += 1;
+            if self.backdrop_idle_frames >= BACKDROP_SNAPSHOT_IDLE_FRAMES {
+                self.backdrop_snapshot = None;
+                self.backdrop_idle_frames = 0;
+            }
+        }
+    }
+
+    fn encode_primitives_to_texture(
+        &mut self,
+        scene: &Scene,
+        instance_bindings: &InstanceBindings,
+        writer: &mut InstanceBufferWriter,
+        texture: &metal::TextureRef,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<metal::CommandBuffer> {
+        if !scene.paths.is_empty()
+            && !crate::fast::rounded_clip::has_groups(scene)
+            && scene.paths.iter().any(|path| !path.vertices.is_empty())
+        {
+            self.ensure_path_intermediate_textures(viewport_size);
+            self.frame_used_paths = true;
+        }
         if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
             self,
             scene,
@@ -839,7 +1008,7 @@ impl MetalRenderer {
     }
 
     pub(crate) fn draw_paths_to_intermediate(
-        &self,
+        &mut self,
         paths: &[Path<ScaledPixels>],
         writer: &mut InstanceBufferWriter,
         viewport_size: Size<DevicePixels>,
@@ -848,10 +1017,6 @@ impl MetalRenderer {
         if paths.is_empty() {
             return Ok(false);
         }
-        let intermediate_texture = self
-            .path_intermediate_texture
-            .as_ref()
-            .context("missing path intermediate texture")?;
 
         let mut vertices = Vec::new();
         for path in paths {
@@ -863,6 +1028,17 @@ impl MetalRenderer {
                 content_mask: path.content_mask,
             }));
         }
+        if vertices.is_empty() {
+            return Ok(false);
+        }
+
+        self.ensure_path_intermediate_textures(viewport_size);
+        self.frame_used_paths = true;
+
+        let intermediate_texture = self
+            .path_intermediate_texture
+            .as_ref()
+            .context("missing path intermediate texture")?;
         let vertex_instance_bindings = writer.write(&vertices)?;
 
         let render_pass_descriptor = metal::RenderPassDescriptor::new();
@@ -956,6 +1132,8 @@ impl MetalRenderer {
         command: &metal::CommandBufferRef,
         source: &metal::TextureRef,
     ) -> metal::Texture {
+        self.frame_used_backdrop_snapshot = true;
+        self.backdrop_idle_frames = 0;
         if self.backdrop_snapshot.as_ref().is_none_or(|texture| {
             texture.width() != source.width() || texture.height() != source.height()
         }) {
@@ -1654,9 +1832,20 @@ impl InstanceBufferWriter {
         Ok(binding)
     }
 
+    pub(crate) fn total_written(&self) -> usize {
+        self.filled
+            .iter()
+            .map(|(_, written)| *written)
+            .sum::<usize>()
+            .saturating_add(self.offset)
+    }
+
     fn grow(&mut self, required: usize) -> Result<()> {
         let mut pool = self.pool.lock();
-        let buffer_size = (pool.buffer_size * 2)
+        let buffer_size = pool
+            .buffer_size
+            .max(self.current.size)
+            .saturating_mul(2)
             .max(required.next_power_of_two())
             .min(MAX_INSTANCE_BUFFER_SIZE);
         anyhow::ensure!(
@@ -1879,6 +2068,47 @@ mod tests {
             assert!(blue.abs_diff(128) <= 2);
             assert_eq!(*alpha, 255);
         }
+    }
+
+    #[test]
+    fn instance_buffer_pool_shrinks_after_idle_frames() {
+        let mut pool = InstanceBufferPool::default();
+        assert_eq!(pool.buffer_size, MIN_INSTANCE_BUFFER_SIZE);
+
+        // Pool at or below 4 MiB never shrinks.
+        pool.reset(INSTANCE_BUFFER_SHRINK_MIN_SIZE);
+        for _ in 0..INSTANCE_BUFFER_SHRINK_IDLE_FRAMES * 2 {
+            pool.record_frame_usage(64 * 1024);
+        }
+        assert_eq!(pool.buffer_size, INSTANCE_BUFFER_SHRINK_MIN_SIZE);
+
+        // Pool above 4 MiB resets its streak on usage >= buffer_size / 4.
+        pool.reset(32 * 1024 * 1024);
+        for _ in 0..INSTANCE_BUFFER_SHRINK_IDLE_FRAMES - 1 {
+            pool.record_frame_usage(1024 * 1024);
+        }
+        assert_eq!(pool.buffer_size, 32 * 1024 * 1024);
+        pool.record_frame_usage(8 * 1024 * 1024);
+        assert_eq!(pool.low_usage_frames, 0);
+        assert_eq!(pool.buffer_size, 32 * 1024 * 1024);
+
+        // After 120 consecutive low-usage frames with peak 1.5 MiB, shrinks to 4 MiB.
+        for frame in 0..INSTANCE_BUFFER_SHRINK_IDLE_FRAMES {
+            let usage = if frame == 10 {
+                1536 * 1024
+            } else {
+                128 * 1024
+            };
+            pool.record_frame_usage(usage);
+        }
+        assert_eq!(pool.buffer_size, 4 * 1024 * 1024);
+
+        // After 120 consecutive zero-usage frames from 16 MiB, shrinks to 2 MiB floor.
+        pool.reset(16 * 1024 * 1024);
+        for _ in 0..INSTANCE_BUFFER_SHRINK_IDLE_FRAMES {
+            pool.record_frame_usage(0);
+        }
+        assert_eq!(pool.buffer_size, MIN_INSTANCE_BUFFER_SIZE);
     }
 }
 
