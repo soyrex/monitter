@@ -263,6 +263,9 @@ pub(crate) fn select(
         ) {
             protected.insert(&task.id, "active_task");
         }
+        if task.quota_resume.as_ref().is_some_and(|pause| pause.scheduled) {
+            protected.insert(&task.id, "quota_resume");
+        }
         if residents.contains(task.id.as_str()) {
             protected.insert(&task.id, "resident_runtime");
         }

@@ -603,6 +603,7 @@ mod tests {
             codex_home: None,
             acp: None,
             model_settings: None,
+            quota_resume: None,
             archived_agent_name: None, agent_worktree: None,
         });
         snap

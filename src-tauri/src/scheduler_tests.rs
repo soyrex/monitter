@@ -273,6 +273,7 @@ fn overlap_decision_picks_queue_for_persistent_with_running_previous() {
             codex_home: None,
             acp: None,
             model_settings: None,
+            quota_resume: None,
             archived_agent_name: None, agent_worktree: None,
         });
         Ok(snap.clone())
@@ -366,6 +367,7 @@ fn add_throwaway_task(service: &Service, status: &str, cwd: &std::path::Path) ->
                 codex_home: None,
                 acp: None,
                 model_settings: None,
+                quota_resume: None,
                 archived_agent_name: None, agent_worktree: None,
             });
             snap.messages.push(crate::model::Message {
@@ -478,6 +480,7 @@ fn save_throwaway_schedule_registers_pending_id_on_fire() {
                 codex_home: None,
                 acp: None,
                 model_settings: None,
+                quota_resume: None,
                 archived_agent_name: None, agent_worktree: None,
             });
             snap.pending_throwaway_task_ids.push(id.clone());
@@ -569,6 +572,7 @@ fn full_throwaway_cycle_produces_succeeded_run_and_report() {
                 codex_home: None,
                 acp: None,
                 model_settings: None,
+                quota_resume: None,
                 archived_agent_name: None, agent_worktree: None,
             });
             snap.messages.push(crate::model::Message {
@@ -684,6 +688,7 @@ fn run_schedule_now_persistent_thread_records_succeeded_when_task_already_comple
                 codex_home: None,
                 acp: None,
                 model_settings: None,
+                quota_resume: None,
                 archived_agent_name: None, agent_worktree: None,
             });
             // And a ScheduleRun row that points at this task so

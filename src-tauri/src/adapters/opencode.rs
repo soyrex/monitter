@@ -175,6 +175,7 @@ mod tests {
             sandbox: "read-only".into(),
             project_id: None,
             acp: None,
+            quota_resume: None,
             archived_agent_name: None, agent_worktree: None,
         }
     }

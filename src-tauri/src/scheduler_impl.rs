@@ -418,6 +418,7 @@ impl Service {
     /// schedule per loop turn so a long downtime does not produce a
     /// flood.
     fn scheduler_tick(self: &Arc<Self>) {
+        self.quota_resume_tick();
         self.project_orchestrator_tick();
         // First, clean up any throwaway tasks that finished since the
         // last tick. Errors here are best-effort: they don't block

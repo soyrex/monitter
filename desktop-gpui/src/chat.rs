@@ -21,6 +21,8 @@ mod message_presentation;
 #[cfg(all(test, feature = "visual-export", feature = "performance-profiling"))]
 #[path = "message_presentation_tests.rs"]
 mod message_presentation_tests;
+#[path = "quota_resume.rs"]
+mod quota_resume;
 #[path = "system_divider.rs"]
 mod system_divider;
 use attachments::{AttachmentScope, ChatAttachments};
@@ -2282,6 +2284,16 @@ impl ChatPane {
             .retain(|(id, _), _| pending.contains(id));
         self.resolved_user_questions
             .retain(|id| pending.contains(id));
+        // A quota choice changes the final virtual row without editing its message.
+        if !transcript_context_unchanged {
+            let id = self.task_id();
+            if quota_resume::pause(&self.snapshot, &id) != quota_resume::pause(&snapshot, &id)
+                && let Some(state) = self.transcripts.get(&id)
+            {
+                let end = state.list.item_count();
+                if end > 0 { state.list.remeasure_items(end - 1..end); }
+            }
+        }
         self.snapshot = snapshot;
         self.revision = revision;
         if transcript_context_unchanged {
@@ -5769,6 +5781,11 @@ impl ChatPane {
                         } else {
                             render_item(projected_row, false, cx)
                         };
+                        let rendered = if !preview && index + 1 == timeline_rows.len()
+                            && let Some(card) = quota_resume::render(&task_snapshot, pane.clone(), palette)
+                        {
+                            div().w_full().min_w_0().flex().flex_col().child(rendered).child(transcript_column(card)).into_any_element()
+                        } else { rendered };
                         if !preview && index == 0 && history_top_reached {
                             let reload_pane = pane.clone();
                             let earlier_pane = pane.clone();

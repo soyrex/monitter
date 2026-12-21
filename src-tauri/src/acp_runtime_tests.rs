@@ -53,6 +53,12 @@ const commandUpdate=()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'sessio
 const routerTrace=()=>console.log(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{sessionUpdate:'router_trace',trace:{traceId:'fixture-route',trigger:'initial_prompt',applied:false,requestedModel:'gpt-6-astra',requestedEffort:'max',newModel:'gpt-5.5',newEffort:'high',applicationError:'model unavailable',confidence:0.9,rationale:'fixture rollback'}}}}));
 readline.createInterface({input:process.stdin}).on('line', line=>{
  const frame=JSON.parse(line);
+ if(process.argv[2]==='quota-resume' && frame.method==='session/prompt') {
+   turns++;
+   const text=frame.params.prompt[0].text;
+   update(turns===1 ? '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 24m4s.' : `received:${text}`);
+   return reply(frame.id,{stopReason:'end_turn'});
+ }
  if(frame.method==='initialize' && process.argv[2]==='acp') {
    // Native Hermes launch. Continue with the same two-turn SSH scenario below.
    process.argv[2]='mcp-hold-second';
@@ -1629,4 +1635,35 @@ fn check_ssh_collaboration(hermes: bool) {
         .is_ok_and(|grants| !grants.contains_key(&task.id)));
     let _ = fs::remove_file(&capture);
     let _ = fs::remove_file(&shim);
+}
+
+#[test]
+fn quota_resume_reaches_same_acp_session_once() {
+    let fixture = fixture_with_args("quota-resume", vec!["quota-resume".into()]);
+    let task = fixture.create_task(CreateTaskInput {
+        agent_id: fixture.snapshot().unwrap().agents[0].id.clone(),
+        title: "Quota".into(), native_session_id: None, parent_task_id: None,
+        channel_id: None, project_id: None, cwd: None, model_settings: None, sandbox: None,
+    }).unwrap();
+    fixture.send_fast(task.id.clone(), "start".into(), vec![]).unwrap();
+    wait_for(&fixture, &task.id, |s| s.tasks.iter().any(|t| t.id == task.id && t.status == "completed"));
+    let state = fixture.snapshot().unwrap();
+    let pause = state.tasks.iter().find(|t| t.id == task.id).unwrap().quota_resume.as_ref().unwrap();
+    assert!(!pause.scheduled);
+    fixture.set_quota_resume(&task.id, &pause.id, true).unwrap();
+    fixture.quota_resume_tick();
+    assert_eq!(fixture.snapshot().unwrap().messages.iter().filter(|m| m.task_id == task.id && m.role == "user").count(), 1);
+    fixture.mutate(Some(task.id.clone()), |s| {
+        let t = s.tasks.iter_mut().find(|t| t.id == task.id).unwrap();
+        t.quota_resume.as_mut().unwrap().resets_at = Some(crate::model::now() - 1);
+        Ok(())
+    }).unwrap();
+    fixture.quota_resume_tick();
+    fixture.quota_resume_tick();
+    wait_for(&fixture, &task.id, |s| s.tasks.iter().any(|t| t.id == task.id && t.status != "running"));
+    let state = fixture.snapshot().unwrap();
+    assert!(state.messages.iter().any(|m| m.task_id == task.id && m.text == "received:Resume where we paused for quota"));
+    assert_eq!(state.messages.iter().filter(|m| m.task_id == task.id && m.role == "user").count(), 2);
+    assert!(state.queued_messages.is_empty());
+    assert!(state.tasks.iter().find(|t| t.id == task.id).unwrap().quota_resume.is_none());
 }

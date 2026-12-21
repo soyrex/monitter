@@ -181,6 +181,9 @@ pub struct Agent {
     /// Every command still needs native approval; read-only tasks cannot use it.
     #[serde(default)]
     pub terminal_execution_enabled: bool,
+    /// Omitted by legacy clients: preserve on edits and ask by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume_after_quota_exhaustions: Option<QuotaResumePolicy>,
     /// Explicitly opt-in per harness. Older saved agents remain off.
     #[serde(default)]
     pub jev_routing: JevRoutingMode,
@@ -403,6 +406,26 @@ pub struct Task {
     pub archived_agent_name: Option<String>,
     #[serde(default)]
     pub agent_worktree: Option<crate::agent_worktree::AgentWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_resume: Option<Box<QuotaResume>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuotaResumePolicy {
+    No,
+    #[default]
+    Ask,
+    Always,
+}
+
+/// One interruption only. Neither prompt text nor a deadline comes from the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaResume {
+    pub id: String,
+    pub resets_at: Option<i64>,
+    pub scheduled: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -2153,6 +2176,7 @@ pub fn default_snapshot() -> Snapshot {
             skills: vec![],
             collaboration_enabled: true,
             terminal_execution_enabled: false,
+            auto_resume_after_quota_exhaustions: None,
             jev_routing: JevRoutingMode::Inherit,
             jev_model_tiers: JevModelTiers::default(),
             jev_decisions_enabled: false,
@@ -2897,6 +2921,7 @@ pub fn task_from_agent(agent: &Agent, input: &CreateTaskInput) -> Task {
         acp: (agent.provider == "acp")
             .then(|| agent.acp.clone())
             .flatten(),
+        quota_resume: None,
         archived_agent_name: None,
         agent_worktree: None,
     }

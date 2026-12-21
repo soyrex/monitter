@@ -1106,6 +1106,24 @@ impl Render for AgentHostPane {
                 form = form.child("Gemini's lowest supported permission level allows edits.");
             }
             form = form.child(ui::hint("The harness and backend enforce permissions. Routing never grants additional access.", palette));
+            if !internal {
+                let title = "Auto resume after quota exhaustions";
+                let policy = draft["autoResumeAfterQuotaExhaustions"].as_str().unwrap_or("ask");
+                let mut control = ui::segments(title, palette).flex_shrink_0();
+                for (value, label) in [("no", "No"), ("ask", "Ask each time"), ("always", "Always")] {
+                    control = control.child(
+                        ui::segment(SharedString::from(format!("quota-policy-{value}")), label, policy == value, palette)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |pane, _, _, cx| {
+                                pane.agent["autoResumeAfterQuotaExhaustions"] = json!(value);
+                                cx.notify();
+                            })),
+                    );
+                }
+                form = form.child(ui::divider(palette)).child(ui::label(title, palette))
+                    .child(control)
+                    .child(ui::hint("Applies to this agent’s existing and new chats. Monitter can send a continuation when the reported quota resets, even with the chat closed.", palette));
+            }
             for (key, label) in [
                 ("collaborationEnabled", "Allow collaboration"),
                 ("terminalExecutionEnabled", "Allow native terminal requests"),

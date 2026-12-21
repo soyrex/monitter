@@ -512,6 +512,18 @@ reconnection and a new authoritative snapshot.
   session, prompts a model, or services filesystem/terminal callbacks. Returns
   negotiated version, safe agent name/version and advertised recovery/content
   capabilities; it does not prove login or model-turn functionality.
+- `Agent.autoResumeAfterQuotaExhaustions?: "no" | "ask" | "always"` defaults to `ask`;
+  omitting the field on save preserves the current preference. For a resumable, non-channel
+  operator chat, a recognized final quota warning or terminal provider error can create
+  `Task.quotaResume?: { id, resetsAt: number | null, scheduled: boolean }`. `resetsAt` is
+  Unix milliseconds. No reliable reset means no automatic send. `no` disables the card
+  and clears pending choices; `always` schedules known resets. Changing the policy also
+  applies to pending pauses. Dismissing an individual pause does not change policy.
+- `set_quota_resume { taskId, pauseId, enabled: boolean }` -> `{ accepted: true }` (private
+  GPUI owner IPC only). Enables one automatic continuation or dismisses/cancels the exact
+  pause. On the first eligible server scheduler tick at or after reset, the backend admits
+  `Resume where we paused for quota` through ordinary chat send, consuming the pause in
+  the same transaction. Another turn, archival or clearing the session supersedes it.
 - `save_agent { agent: Agent }` -> Snapshot (empty id creates; ordinary callers cannot set `internal: true`,
   cannot clear an existing internal flag, and cannot rename or re-enable collaboration on the resident
   Monitter Admin record. Editing the existing admin preserves `internal: true`, the canonical "Monitter

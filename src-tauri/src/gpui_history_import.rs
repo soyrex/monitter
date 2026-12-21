@@ -1124,6 +1124,7 @@ mod tests {
             sandbox: agent.sandbox.clone(),
             project_id: None,
             acp: agent.acp.clone(),
+            quota_resume: None,
             archived_agent_name: None, agent_worktree: None,
         };
         let mut imported_agent = agent;

@@ -151,6 +151,8 @@ export interface Agent {
   collaborationEnabled: boolean;
   /** Separate host-shell capability. Each command needs native approval; unavailable in read-only tasks. */
   terminalExecutionEnabled?: boolean;
+  /** Defaults to ask; omitting the field on edits preserves the saved policy. */
+  autoResumeAfterQuotaExhaustions?: 'no' | 'ask' | 'always';
   jevRouting?: JevRoutingMode | 'inherit';
   jevModelTiers?: JevModelTiers;
   /** Adds Jev's separate decision MCP tools to supported local harness launches. */
@@ -164,6 +166,7 @@ export interface Agent {
 }
 export interface AgentWorktree { root: string; path: string; branch: string; baseCommit: string; targetBranch: string; }
 export interface Task {
+  quotaResume?: { id: string; resetsAt: number | null; scheduled: boolean };
   agentWorktree?: AgentWorktree | null;
   id: string; agentId: string; title: string; nativeSessionId: string | null;
   archived: boolean; pinned: boolean; status: TaskStatus; createdAt: number; updatedAt: number;

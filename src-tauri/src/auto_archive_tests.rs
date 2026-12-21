@@ -51,6 +51,7 @@ fn task(service: &Service, id: &str, project_id: Option<&str>) -> Task {
         sandbox: "workspace-write".into(),
         project_id: project_id.map(str::to_owned),
         acp: None,
+        quota_resume: None,
         archived_agent_name: None, agent_worktree: None,
     }
 }

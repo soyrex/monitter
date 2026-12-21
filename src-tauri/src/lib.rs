@@ -183,6 +183,7 @@ mod subagent_reconciliation;
 mod auto_archive;
 mod orchestrator_tasks;
 pub mod server_restart;
+mod quota_resume;
 mod scheduler;
 mod project_orchestrator;
 mod chat_provider;
@@ -874,6 +875,7 @@ fn ensure_internal_admin(snapshot: &mut Snapshot) -> InternalAdminState {
             skills: vec![],
             collaboration_enabled: false,
             terminal_execution_enabled: false,
+            auto_resume_after_quota_exhaustions: None,
             jev_routing: model::JevRoutingMode::Off,
             jev_model_tiers: model::JevModelTiers::default(),
             jev_decisions_enabled: false,
@@ -1244,6 +1246,7 @@ impl Service {
                 acp: (admin.provider == "acp")
                     .then(|| admin.acp.clone())
                     .flatten(),
+                quota_resume: None,
                 archived_agent_name: None, agent_worktree: None,
                 codex_home: admin.codex_home.clone(),
             };
@@ -1599,6 +1602,18 @@ impl Service {
                 .iter_mut()
                 .find(|current| current.id == agent.id)
             {
+                let policy = agent.auto_resume_after_quota_exhaustions
+                    .or(current.auto_resume_after_quota_exhaustions);
+                if current.auto_resume_after_quota_exhaustions.unwrap_or_default() != policy.unwrap_or_default() {
+                    for task in snapshot.tasks.iter_mut().filter(|task| task.agent_id == agent.id) {
+                        if policy == Some(model::QuotaResumePolicy::No) {
+                            task.quota_resume = None;
+                        } else if let Some(pause) = task.quota_resume.as_mut() {
+                            pause.scheduled = policy == Some(model::QuotaResumePolicy::Always) && pause.resets_at.is_some();
+                        }
+                    }
+                }
+                agent.auto_resume_after_quota_exhaustions = policy;
                 restart_admin = current.internal && (
                     current.provider != agent.provider || current.model != agent.model
                     || current.host_id != agent.host_id || current.cwd != agent.cwd
@@ -3745,6 +3760,7 @@ impl Service {
         let previous = self.committed_data()?;
         let mut candidate = previous.as_ref().clone();
         let output = f(&mut candidate)?;
+        quota_resume::observe(&previous.snapshot, &mut candidate.snapshot, task_id.as_deref());
         // Applies equally to completion, Stop, launch failure and task removal, before
         // queued work can start a different turn under the same task ID.
         candidate.mcp_turn_senders.retain(|id, _| candidate.snapshot.tasks.iter().any(|t| t.id == *id && t.status == "running"));
@@ -6591,6 +6607,22 @@ impl Service {
         queued_dispatch: Option<(&str, bool)>,
         source: Option<external_mcp_tasks::ExternalTaskSource>,
     ) -> Result<(Option<AcceptedTurn>, &'static str, String), String> {
+        self.accept_guarded_send(task_id, text, attachment_ids, slash_command, delivery_mode,
+            voice_identity, queued_dispatch, source, None)
+    }
+
+    fn accept_guarded_send(
+        self: &Arc<Self>,
+        task_id: String,
+        text: String,
+        attachment_ids: Vec<String>,
+        slash_command: Option<String>,
+        delivery_mode: Option<&str>,
+        voice_identity: Option<(&str, &str, &str, &str)>,
+        queued_dispatch: Option<(&str, bool)>,
+        source: Option<external_mcp_tasks::ExternalTaskSource>,
+        quota_pause_id: Option<&str>,
+    ) -> Result<(Option<AcceptedTurn>, &'static str, String), String> {
         if text.trim().is_empty() && attachment_ids.is_empty() {
             return Err("Message cannot be empty.".into());
         }
@@ -6644,6 +6676,11 @@ impl Service {
             let task = &data.snapshot.tasks[ix];
             if task.archived {
                 return Err("Restore this archived task before sending a message.".into());
+            }
+            if let Some(pause_id) = quota_pause_id {
+                // Recheck the exact interruption inside the same writer transaction
+                // that admits the turn. Never enqueue or steer an obsolete timer.
+                quota_resume::validate_delivery(&data.snapshot, task, pause_id, now())?;
             }
             let retry_launch = if slash_command.is_none()
                 && queued_dispatch.is_none()
@@ -14120,6 +14157,7 @@ readline.createInterface({input: process.stdin}).on('line', line => {
                     sandbox: "read-only".into(),
                     project_id: None,
                     acp: None,
+                    quota_resume: None,
                     archived_agent_name: None, agent_worktree: None,
                 });
                 data.snapshot.projects.push(Project { ideas: vec![], ideas_revision: 0, build_management_enabled: false, agent_worktrees_enabled: false,

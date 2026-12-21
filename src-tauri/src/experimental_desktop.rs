@@ -824,6 +824,7 @@ fn native_preferences_write(_: &std::path::Path, _: &[u8]) -> Result<(), String>
 }
 
 const LOCAL: &[&str] = &[
+    "set_quota_resume",
     "change_task_provider",
     "get_task_captured_events",
     "summarize_notification", "summarize_archived_task", "summarize_orchestrator_cycle", "rename_all", "read_admin_activity",
@@ -1503,6 +1504,14 @@ impl BackendService {
                 service.external_mcp_mode_c.augment_config(service, config)?;
                 service.external_mcp_local.augment_config(config);
                 Ok(result)
+            }
+            "set_quota_resume" => {
+                service.set_quota_resume(
+                    args["taskId"].as_str().ok_or("taskId is required.")?,
+                    args["pauseId"].as_str().ok_or("pauseId is required.")?,
+                    args["enabled"].as_bool().ok_or("enabled is required.")?,
+                )?;
+                Ok(serde_json::json!({"accepted": true}))
             }
             "change_task_provider" => serde_json::to_value(service.change_task_provider(
                 args["taskId"].as_str().ok_or("taskId is required.")?,
