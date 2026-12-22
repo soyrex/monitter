@@ -6,9 +6,14 @@ Status legend: `[x]` Complete · `[ ]` Pending
 
 ---
 
-## 0. Current State (Phase 1 + Phase 3C Complete)
+## 0. Current State (Phase 1 + Phase 2 + Phase 3C Complete)
 
-Phase 1 and Phase 3C are complete. Phase 1 passed `npm run check:gpui`, `cargo build --manifest-path desktop-gpui/Cargo.toml --locked --bin monitter-gpui-desktop`, and 132 focused unit tests (`--features visual-export,performance-profiling`). Phase 3C landed in commit `d7f3e8d` on `linux-port`, with live verification showing `RssShmem` down `271 → 181 MiB` (`-33%`) and GUI `VmRSS` down `549 → 444 MiB`.
+Phase 1, Phase 2, and Phase 3C are complete, merged onto `linux-port`, built in release mode, and installed live:
+- **Phase 1** (`7a42b3c`): passed `npm run check:gpui`, release build, and 132 focused unit tests.
+- **Phase 3C** (`d7f3e8d`): passed `npm run check:gpui`, 11/11 GPU `backdrop_blur`/`alpha_fade` tests, 20/20 backdrop/dialog/popup/wallpaper tests, and 34/34 regression tests; live verification after ~3 h uptime showed `RssShmem` down `271 → 181 MiB` (`-33%`) and GUI `VmRSS` down `549 → 444 MiB` (`-105 MiB`).
+- **Phase 2** (`80039cf`): passed `npm run check:gpui`, 92/92 core Phase 2 unit tests, 54/54 non-pre-existing chat/markdown/transcript/Neovim integration tests, and release build (`21ab7046…`, live on GUI).
+
+Next up: **Phase 3A** (pooled IPC + typed `MetadataPatch::apply` + single background state actor), **Phase 3B** (`Desktop.snapshot` off `Rc<Value>` to `Arc<Snapshot>`), and **Phase 3D** (idle browser tab suspension, `gpui-wry` buffer pool, allocator upgrade).
 
 ### Completed in Phase 1
 - [x] **Image & GPU atlas leak fixes** (`attachment_preview.rs`, `message_attachments.rs`, `chat_attachments.rs`, `activity_overview.rs`, `browser.rs`):
@@ -32,26 +37,40 @@ Phase 1 and Phase 3C are complete. Phase 1 passed `npm run check:gpui`, `cargo b
 
 ### Completed in Phase 3C (commit `d7f3e8d` on `linux-port`)
 - [x] **Vendored `gpui-fast` core RAM, text system & GPU renderer optimizations**:
-  - Landed in commit `d7f3e8d` on `linux-port`; live verification confirmed `RssShmem` reduced `271 → 181 MiB` (`-33%`) and GUI `VmRSS` reduced `549 → 444 MiB`.
+  - Lazy alloc + idle `.destroy()` for `wgpu` & Metal path/4× MSAA/backdrop-blur textures, dynamic uniform buffer + cached bind groups, `TileCache` budget `64 → 24 MiB`, X11 `PresentMode::Mailbox`, `CosmicTextSystem` `.read()` fast-path + capped `pending_glyph_images`, `WgpuAtlas` budget eviction, `Arena`/`Scene`/`SortScratch` shrink, `LIST_ROW_NODE_LINGER_FRAMES` `240 → 32`, O(1) `try_layout_line_by_hash`.
+  - Live verification confirmed `RssShmem` reduced `271 → 181 MiB` (`-33%`) and GUI `VmRSS` reduced `549 → 444 MiB`.
+
+### Completed in Phase 2 (commit `80039cf` on `linux-port`)
+- [x] **2A — Streaming reveal & Markdown O(1) incremental append** (`streaming_reveal.rs`, `streaming_message.rs`, `vendor/gpui-base/src/text/{document,state}.rs`):
+  - Amortized O(1) `DocumentSource` shared prefix buffer + in-place `ParsedPayload::Append` block updates; eliminated duplicate `<= 4 KiB` background parse via `BaselineSync`; virtualized scrollable docs >64 blocks; inline 0/1-ID `RevealState::sync`, zero-alloc `Cow` literal escaping, and skipped no-op literal→markdown re-parse.
+- [x] **2B — Publication serialization trim, fast-path append & typed notifications** (`native_state.rs`, `native_publication.rs`, `notification_model.rs`, `publication_scope.rs`):
+  - `O(k log M)` tail-append + point-update fast path (`apply_history_delta`); `mem::take` + incremental `History::delta_since` serialization caching for `events`, `subagent_transcripts`, and `channel.messages` (and omitted channel messages before `metadata["channels"]` build); typed `prepare_notifications` with zero JSON serialization; compact `Arc`-cached typed `ShellInputs`.
+- [x] **2C — Neovim row-shaping cache, in-place scroll & hidden poll backoff** (`neovim_model.rs`, `neovim.rs`):
+  - In-place vertical/horizontal `on_grid_scroll` with per-row `row_generations` + `hl_generation`; O(1) `cell_at` without `render_frame`; per-grid `RowShapeCache` + ASCII run-batching + merged background spans; `1 s → 10 s` hidden poll backoff with immediate reveal wake.
+- [x] **2D — Desktop & Terminal per-frame gating + immediate `sidebar_usage` visibility** (`main.rs`, `terminal.rs`, `workspace_windows.rs`):
+  - ABA-safe `SnapshotToken(Weak<Value>)` + entity-keyed sync signatures gating `markdown_pane::sync_typography`, `neovim_sessions` theme sync, `dock.set_empty_*`, `browser.set_appearance`, and `overview.set_snapshot`/`set_visible`; immediate `sidebar_usage.set_visible(false/true, cx)` on workspace park/unpark; `RowFrameKey` + cached row backgrounds in `TerminalGrid::paint`.
 
 ### Known Pre-existing `linux-port` Caveats (Do Not Confuse With Regressions)
 - `main.rs` and `include!`d files (`workspace_windows.rs`, etc.) glob-import `gpui_kit::*`, which shadows Rust's `#[test]`. Standard unit tests in those files MUST use `#[::core::prelude::v1::test]` (GPUI async tests use `#[gpui_kit::test]`).
-- Running `monitter-gpui-desktop` bin tests requires `--features visual-export,performance-profiling` (for `gpui-kit/test-support`, `gpui-ui-fixtures`, and `ChatPane::performance_fixture`).
-- Three pre-existing `linux-port` test failures were observed outside Phase 1 files:
+- Running `monitter-gpui-desktop` bin tests requires `--features visual-export,performance-profiling` (for `gpui-kit/test-support`, `gpui-ui-fixtures`, and `ChatPane::performance_fixture`). Pass `--test-threads=1` when running UI suites together to avoid global `UI_FONT_SCALE` and `hidden_publication_tests` counter races.
+- Pre-existing `linux-port` test failures confirmed outside optimization changes:
   1. `workspace_restore_regression_tests::desktop_workspace_restore_explicit_failure_preserves_active_workspace_and_allows_next_switch` (`workspace_tabs.rs` `begin_named_workspace_switch` queues async preload instead of setting `workspace_switch` synchronously).
   2. `command_palette::tests::browser_snapshots_are_scoped_to_opening_and_survive_catalog_refresh`.
   3. `browser::tests::browser_pane_uses_a_slide_down_dock_drag_topbar` (drag width bounds assertion).
+  4. `chat::transcript_view::pane_selection_tests::pane_selection_stays_in_cached_transcript_and_changes_owner_on_new_gesture` (confirmed failing on baseline `f44f67d` on Linux headless font metrics).
+  5. `chat::transcript_view::tests::streaming_bodies_reuse_preparation_and_remount_current_text` (confirmed failing on baseline `f44f67d` — row 9980 falls inside viewport on Linux font metrics).
 - Running `openui_runtime_tests` alongside other GPUI tests in headless Linux can abort the test binary at teardown in `nsh-settings-portal` (`TestScheduler` drop race); run `openui_runtime_tests` separately if needed.
-- `desktop-gpui/vendor/nsh-platform-gpui/` has no standalone `Cargo.lock`; test via the parent crate or pass `--offline` if testing it directly.
+- `desktop-gpui/vendor/nsh-platform-gpui/` has no standalone `Cargo.lock`, and `desktop-gpui/vendor/gpui-base/` has dev-dependencies not vendored in `desktop-gpui/Cargo.lock`; test via the parent `monitter-gpui-desktop` crate.
+- On Omarchy hosts, `design::palette` returns the live Omarchy theme regardless of dark/light; tests asserting dark != light palette must override or disable Omarchy theme.
 - Build management: always check for active builds / honor build reservations before invoking `cargo`, and keep `desktop-gpui/Cargo.lock` compatible with `npm run check:gpui` (`--locked`) unless explicitly authorized to update lockfiles.
 
 ---
 
-## 1. Phase 2 — Streaming & Render Throughput (Next Up)
+## 1. [x] Phase 2 — Streaming & Render Throughput (Complete — commit `80039cf`)
 
-Phase 2 targets the highest-ROI CPU, allocation, and frame-time bottlenecks during active multi-pane streaming, scrolling, and Neovim usage. Each workstream below has **strictly disjoint file ownership** so it can be implemented in parallel by a swarm.
+All four Phase 2 workstreams (`2A`–`2D`) landed in commit `80039cf` on `linux-port` (92/92 core Phase 2 tests passed).
 
-### 2A. Streaming Reveal & Markdown O(1) Incremental Append
+### [x] 2A. Streaming Reveal & Markdown O(1) Incremental Append
 - **Owned files**:
   - `desktop-gpui/src/streaming_reveal.rs`
   - `desktop-gpui/src/streaming_message.rs`
@@ -76,7 +95,7 @@ Phase 2 targets the highest-ROI CPU, allocation, and frame-time bottlenecks duri
   - Prefix-append grapheme boundary test in `streaming_reveal.rs` (including multi-byte UTF-8, emoji ZWJ sequences, combining marks, and non-prefix reset).
   - Streaming append & small-doc single-parse tests in `gpui-base/src/text/state.rs` + `chat::hidden_publication_tests` + `chat::transcript_view` tests.
 
-### 2B. Publication Serialization Trim, Fast-Path Message Append & Typed Notifications
+### [x] 2B. Publication Serialization Trim, Fast-Path Message Append & Typed Notifications
 - **Owned files**:
   - `desktop-gpui/src/native_state.rs`
   - `desktop-gpui/src/native_publication.rs`
@@ -99,7 +118,7 @@ Phase 2 targets the highest-ROI CPU, allocation, and frame-time bottlenecks duri
 - **Tests to add/verify**:
   - `native_state::tests`, `native_publication::tests`, `notification_model::tests`, `chat::hidden_publication_tests`.
 
-### 2C. Neovim Row-Shaping Cache, In-Place Scroll & Hidden Poll Gating
+### [x] 2C. Neovim Row-Shaping Cache, In-Place Scroll & Hidden Poll Gating
 - **Owned files**:
   - `desktop-gpui/src/neovim.rs`
   - `desktop-gpui/src/neovim_model.rs`
@@ -118,7 +137,7 @@ Phase 2 targets the highest-ROI CPU, allocation, and frame-time bottlenecks duri
   - `neovim_model` scroll tests (up/down/sub-region scroll preserving exact grid content & bumping dirty row generations).
   - `neovim` row-batching & `cell_at` geometry tests + `workspace_restore_regression_tests::*neovim*`.
 
-### 2D. Gate `Desktop::render_surface` & `Desktop::render` Per-Frame Redundant Syncs
+### [x] 2D. Gate `Desktop::render_surface` & `Desktop::render` Per-Frame Redundant Syncs
 - **Owned files**:
   - `desktop-gpui/src/main.rs`
   - `desktop-gpui/src/terminal.rs` (optional: add dirty-row generation from `vt100` / seq to skip `row_render_plan` allocations on unchanged frames)
@@ -133,11 +152,11 @@ Phase 2 targets the highest-ROI CPU, allocation, and frame-time bottlenecks duri
 
 ---
 
-## 2. Phase 3 — Core Pipeline, Typed State & GPUI Engine / GPU Optimizations
+## 2. Phase 3 — Core Pipeline, Typed State & GPUI Engine / GPU Optimizations (Next Up: 3A, 3B, 3D)
 
-Larger architectural and vendored-engine wins. Best tackled as focused PRs/waves after Phase 2 is measured.
+Larger architectural and browser/allocator wins remaining after Phase 1 + Phase 2 + Phase 3C.
 
-### 3A. Single Background State Actor + Typed `MetadataPatch::apply` + Pooled IPC
+### [ ] 3A. Single Background State Actor + Typed `MetadataPatch::apply` + Pooled IPC
 - **Files**: `src-tauri/src/experimental_desktop_ipc.rs`, `src-tauri/src/ui_sync.rs`, `desktop-gpui/src/main.rs`, `desktop-gpui/src/native_state.rs`, `desktop-gpui/src/native_publication.rs`
 - **Current bottlenecks**:
   1. `experimental_desktop_ipc.rs:727-765`: `Client::call()` opens a **brand-new `UnixStream::connect` + reads token file + welcome handshake + server thread spawn** on every RPC (twice for mutations: `reserve_replay` + `execute_replay`), and double-serializes/deserializes through `Response { result: serde_json::Value }`.
@@ -148,7 +167,7 @@ Larger architectural and vendored-engine wins. Best tackled as focused PRs/waves
   2. Rewrite `MetadataPatch::apply` to patch typed collections in-place by ID (`Vec<Task>`, `History<Arc<RunEvent>>`, `Vec<Channel>`, etc.), deserializing only the `upserts` entries in the patch rather than round-tripping the entire collection through JSON.
   3. Move `NativeState` + `PublicationIndex` ownership into a **single persistent background worker actor** that consumes subscription wakes, reads deltas, applies patches, and emits prepared `Arc` updates to `Desktop` — eliminating all `Snapshot` clones on the UI thread and collapsing the two-stage `refresh -> start_native_publication` round-trip into one.
 
-### 3B. Migrate `Desktop.snapshot` Off `Rc<serde_json::Value>` to `Arc<Snapshot>`
+### [ ] 3B. Migrate `Desktop.snapshot` Off `Rc<serde_json::Value>` to `Arc<Snapshot>`
 - **Files**: `desktop-gpui/src/main.rs` and consumers (`chat.rs`, `shell.rs`, `collaboration.rs`, `activity_overview.rs`, `sidebar_usage.rs`, `channels.rs`, `plans.rs`, `schedules.rs`, etc.)
 - **Impact**: Eliminates the entire `serde_json::Value` DOM copy of workspace state (typically 5–10× larger in RAM than typed Rust structs because every field name is a heap-allocated `String` in a `BTreeMap`) and removes `serde_json::to_value(snapshot)` from every 100 ms publication tick.
 - **Approach**: Incremental migration — expose `Arc<Snapshot>` alongside `Rc<Value>` first, migrate high-churn readers (`chat.rs`, `shell.rs`, `sidebar_list.rs`, `collaboration.rs`, `activity_overview.rs`, `notification_model.rs`) one module at a time, then remove `Rc<Value>` once the last consumer is migrated.
@@ -180,9 +199,9 @@ Larger architectural and vendored-engine wins. Best tackled as focused PRs/waves
      - `tile_cache.rs:20`: lower `DEFAULT_BUDGET_BYTES` from `64 MiB/window` to `16–32 MiB/window` (or scale with window count).
      - `x11/window.rs:778`: prefer `PresentMode::Mailbox` when supported (matching Wayland) to avoid VSync FIFO CPU stalls in `get_current_texture()`.
   6. **macOS Metal** (`metal_renderer.rs:199-203, 466-551`): Lazily allocate `path_intermediate_texture` + 4× MSAA texture only when a frame actually submits paths, and only disable `framebuffer_only` when backdrop blur is active.
-  7. **Working-logo `.cached()` splice bypass**: See `docs/UI-SPEED-AUDIT-2026-10-25.md:512` — isolate the 30 fps `WorkingLogo` outside `ChatPane`'s `.cached()` boundary (or use the uncached splice path once validated) so 30 fps logo ticks don't re-render `ChatPane` chrome.
+  7. `[ ]` *(Optional follow-up, not in `d7f3e8d`)* **Working-logo `.cached()` splice bypass**: See `docs/UI-SPEED-AUDIT-2026-10-25.md:512` — isolate the 30 fps `WorkingLogo` outside `ChatPane`'s `.cached()` boundary (or use the uncached splice path once validated) so 30 fps logo ticks don't re-render `ChatPane` chrome.
 
-### 3D. Browser Idle Tab Suspension, Linux `gpui-wry` Frame Reuse & Allocator Upgrade
+### [ ] 3D. Browser Idle Tab Suspension, Linux `gpui-wry` Frame Reuse & Allocator Upgrade
 - **Files**: `desktop-gpui/src/browser.rs`, `desktop-gpui/vendor/gpui-wry/src/linux.rs`, `desktop-gpui/Cargo.toml`
 - **Concrete targets**:
   1. **Hidden browser tab discard/freeze** (`browser.rs:1323-1349`): Suspend/unload background `BrowserTab` WebViews after an idle TTL (e.g., 10–15 min hidden, keeping URL, title, and a small thumbnail), preventing up to 64 live WebKit/Qt WebEngine processes from pinning gigabytes of RAM.
