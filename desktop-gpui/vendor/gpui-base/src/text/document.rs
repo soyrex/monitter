@@ -1,10 +1,12 @@
 use gpui::{
-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
+    App, IntoElement, ListState, ParentElement as _, Pixels, SharedString, Styled as _, Window,
+    div, px,
 };
 
 use std::{
+    fmt,
     ops::{Range, RangeInclusive},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use crate::text::{
@@ -12,10 +14,266 @@ use crate::text::{
     node::{BlockNode, NodeContext, SourceRangeSelection},
 };
 
+/// Maximum block count for eager `ListState::measure_all` layout in scrollable
+/// views. Longer documents virtualize with an estimated block height so
+/// off-screen blocks are not laid out up front.
+pub(crate) const MAX_MEASURE_ALL_BLOCKS: usize = 64;
+const ESTIMATED_VIRTUAL_BLOCK_HEIGHT: Pixels = px(28.);
+
+/// Document source text supporting amortized O(1) incremental appends while
+/// keeping every cloned snapshot immutable and `Send + Sync`.
+#[derive(Clone)]
+pub(crate) struct DocumentSource {
+    inner: DocumentSourceInner,
+}
+
+#[derive(Clone)]
+enum DocumentSourceInner {
+    /// Immutable flat source for non-streamed / full-replace documents.
+    Flat(SharedString),
+    /// Immutable prefix `0..len` of a shared append-only `String` buffer.
+    /// Readers only access bytes in `0..len`; writers append in-place when
+    /// `buf.len() == len` and fork if an earlier snapshot is extended out-of-line.
+    SharedPrefix {
+        buf: Arc<Mutex<String>>,
+        len: usize,
+    },
+}
+
+pub(crate) enum DocumentSourceBytes<'a> {
+    Flat(std::str::Bytes<'a>),
+    Owned(std::vec::IntoIter<u8>),
+}
+
+impl Iterator for DocumentSourceBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Flat(iter) => iter.next(),
+            Self::Owned(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Flat(iter) => iter.size_hint(),
+            Self::Owned(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for DocumentSourceBytes<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Flat(iter) => iter.next_back(),
+            Self::Owned(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for DocumentSourceBytes<'_> {}
+
+impl Default for DocumentSource {
+    fn default() -> Self {
+        Self {
+            inner: DocumentSourceInner::Flat(SharedString::default()),
+        }
+    }
+}
+
+impl From<String> for DocumentSource {
+    fn from(value: String) -> Self {
+        Self {
+            inner: DocumentSourceInner::Flat(SharedString::from(value)),
+        }
+    }
+}
+
+impl From<&'static str> for DocumentSource {
+    fn from(value: &'static str) -> Self {
+        Self {
+            inner: DocumentSourceInner::Flat(SharedString::new_static(value)),
+        }
+    }
+}
+
+impl From<SharedString> for DocumentSource {
+    fn from(value: SharedString) -> Self {
+        Self {
+            inner: DocumentSourceInner::Flat(value),
+        }
+    }
+}
+
+impl DocumentSource {
+    pub(crate) fn len(&self) -> usize {
+        match &self.inner {
+            DocumentSourceInner::Flat(s) => s.len(),
+            DocumentSourceInner::SharedPrefix { len, .. } => *len,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Append `suffix` in amortized O(1) without cloning the existing prefix.
+    pub(crate) fn push_str(&mut self, suffix: &str) {
+        if suffix.is_empty() {
+            return;
+        }
+        match &mut self.inner {
+            DocumentSourceInner::Flat(s) => {
+                let mut buf =
+                    String::with_capacity(s.len().saturating_add(suffix.len()).max(256));
+                buf.push_str(s.as_str());
+                buf.push_str(suffix);
+                let len = buf.len();
+                self.inner = DocumentSourceInner::SharedPrefix {
+                    buf: Arc::new(Mutex::new(buf)),
+                    len,
+                };
+            }
+            DocumentSourceInner::SharedPrefix { buf, len } => {
+                let forked = {
+                    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() == *len {
+                        guard.push_str(suffix);
+                        *len = guard.len();
+                        None
+                    } else {
+                        let mut next =
+                            String::with_capacity((*len).saturating_add(suffix.len()));
+                        next.push_str(&guard[..*len]);
+                        next.push_str(suffix);
+                        Some(next)
+                    }
+                };
+                if let Some(next) = forked {
+                    let next_len = next.len();
+                    *buf = Arc::new(Mutex::new(next));
+                    *len = next_len;
+                }
+            }
+        }
+    }
+
+    /// Append `self[start..]` into `out`.
+    pub(crate) fn push_tail_to(&self, start: usize, out: &mut String) {
+        match &self.inner {
+            DocumentSourceInner::Flat(s) => out.push_str(&s[start..]),
+            DocumentSourceInner::SharedPrefix { buf, len } => {
+                let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                out.push_str(&guard[start..*len]);
+            }
+        }
+    }
+
+    /// Copy `self[range]` into a `String`, or `None` if `range` is invalid.
+    pub(crate) fn slice_to_string(&self, range: Range<usize>) -> Option<String> {
+        match &self.inner {
+            DocumentSourceInner::Flat(s) => s.get(range).map(str::to_owned),
+            DocumentSourceInner::SharedPrefix { buf, len } => {
+                let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                guard[..*len].get(range).map(str::to_owned)
+            }
+        }
+    }
+
+    /// Materialize a `SharedString` snapshot of this source.
+    pub(crate) fn to_shared_string(&self) -> SharedString {
+        match &self.inner {
+            DocumentSourceInner::Flat(s) => s.clone(),
+            DocumentSourceInner::SharedPrefix { buf, len } => {
+                let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                SharedString::from(guard[..*len].to_owned())
+            }
+        }
+    }
+
+    /// Iterate over UTF-8 bytes from either end without holding any lock across
+    /// iteration.
+    pub(crate) fn bytes(&self) -> DocumentSourceBytes<'_> {
+        match &self.inner {
+            DocumentSourceInner::Flat(s) => DocumentSourceBytes::Flat(s.bytes()),
+            DocumentSourceInner::SharedPrefix { buf, len } => {
+                let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                DocumentSourceBytes::Owned(guard.as_bytes()[..*len].to_vec().into_iter())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_append_buffer(&self, other: &Self) -> bool {
+        matches!(
+            (&self.inner, &other.inner),
+            (
+                DocumentSourceInner::SharedPrefix { buf: a, .. },
+                DocumentSourceInner::SharedPrefix { buf: b, .. }
+            ) if Arc::ptr_eq(a, b)
+        )
+    }
+}
+
+impl PartialEq for DocumentSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (DocumentSourceInner::Flat(a), DocumentSourceInner::Flat(b)) => a == b,
+            (
+                DocumentSourceInner::SharedPrefix { buf: a, len: al },
+                DocumentSourceInner::SharedPrefix { buf: b, len: bl },
+            ) => {
+                if al != bl {
+                    return false;
+                }
+                if Arc::ptr_eq(a, b) {
+                    return true;
+                }
+                let (first, second) =
+                    if (Arc::as_ptr(a) as usize) < (Arc::as_ptr(b) as usize) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                let g1 = first.lock().unwrap_or_else(|e| e.into_inner());
+                let g2 = second.lock().unwrap_or_else(|e| e.into_inner());
+                g1.as_bytes()[..*al] == g2.as_bytes()[..*al]
+            }
+            (DocumentSourceInner::Flat(a), DocumentSourceInner::SharedPrefix { buf: b, len: bl })
+            | (
+                DocumentSourceInner::SharedPrefix { buf: b, len: bl },
+                DocumentSourceInner::Flat(a),
+            ) => {
+                if a.len() != *bl {
+                    return false;
+                }
+                let gb = b.lock().unwrap_or_else(|e| e.into_inner());
+                a.as_bytes() == &gb.as_bytes()[..*bl]
+            }
+        }
+    }
+}
+
+impl Eq for DocumentSource {}
+
+impl fmt::Debug for DocumentSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            DocumentSourceInner::Flat(s) => fmt::Debug::fmt(s.as_str(), f),
+            DocumentSourceInner::SharedPrefix { buf, len } => {
+                let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                fmt::Debug::fmt(&guard[..*len], f)
+            }
+        }
+    }
+}
+
 /// The parsed document AST.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ParsedDocument {
-    pub(crate) source: SharedString,
+    pub(crate) source: DocumentSource,
     pub(crate) blocks: Arc<Vec<BlockNode>>,
 }
 
@@ -146,9 +404,9 @@ impl ParsedDocument {
     /// Blocks the parser could not locate fall back to reconstruction.
     fn whole_source(&self, block: &BlockNode) -> String {
         if let Some(span) = block.span()
-            && let Some(source) = self.source.get(span.start..span.end)
+            && let Some(source) = self.source.slice_to_string(span.start..span.end)
         {
-            return source.to_string();
+            return source;
         }
 
         block.selected_text(SelectionFormat::Source)
@@ -217,7 +475,11 @@ impl ParsedDocument {
 
         let blocks = &self.blocks;
         if list_state.item_count() != blocks.len() {
-            list_state.reset(blocks.len());
+            if blocks.len() > MAX_MEASURE_ALL_BLOCKS {
+                list_state.reset_with_uniform_height(blocks.len(), ESTIMATED_VIRTUAL_BLOCK_HEIGHT);
+            } else {
+                list_state.reset(blocks.len());
+            }
         }
 
         div().size_full().child(
@@ -242,5 +504,56 @@ impl ParsedDocument {
             })
             .size_full(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DocumentSource;
+
+    #[test]
+    fn shared_prefix_appends_in_place_and_keeps_older_snapshots_immutable() {
+        let mut live = DocumentSource::from("hello");
+        live.push_str(" world");
+        let snap1 = live.clone();
+        live.push_str(" — 中文 👋");
+        let snap2 = live.clone();
+
+        assert!(snap1.shares_append_buffer(&snap2));
+        assert_eq!(snap1.to_shared_string().as_str(), "hello world");
+        assert_eq!(snap2.to_shared_string().as_str(), "hello world — 中文 👋");
+        assert_eq!(snap1.len(), "hello world".len());
+        assert_eq!(snap2.len(), "hello world — 中文 👋".len());
+
+        // Extending an older snapshot forks rather than overwriting newer snapshots.
+        let mut forked = snap1.clone();
+        forked.push_str("!");
+        assert!(!forked.shares_append_buffer(&snap2));
+        assert_eq!(forked.to_shared_string().as_str(), "hello world!");
+        assert_eq!(snap1.to_shared_string().as_str(), "hello world");
+        assert_eq!(snap2.to_shared_string().as_str(), "hello world — 中文 👋");
+
+        // Bytes (forward and reverse) work across shared-buffer snapshots without deadlock.
+        let common_prefix = snap1
+            .bytes()
+            .zip(snap2.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert_eq!(common_prefix, snap1.len());
+        assert_eq!(
+            snap2.bytes().rev().collect::<Vec<_>>(),
+            "hello world — 中文 👋".bytes().rev().collect::<Vec<_>>()
+        );
+
+        // Equality across flat and shared representations.
+        assert_eq!(snap2, DocumentSource::from("hello world — 中文 👋"));
+        assert_ne!(snap1, snap2);
+        let mut other = DocumentSource::from("hello");
+        other.push_str(" world — 中文 👋");
+        assert_eq!(snap2, other);
+        assert_eq!(
+            snap2.slice_to_string(6.."hello world".len()).as_deref(),
+            Some("world")
+        );
     }
 }

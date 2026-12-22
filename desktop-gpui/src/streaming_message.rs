@@ -6,7 +6,14 @@ use crate::{
 use gpui_kit::{component::text::{TextView, TextViewState}, prelude::*, *};
 use monitter_gpui_desktop::streaming_reveal::{RevealMessage, RevealState};
 use serde_json::Value;
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodySync {
+    None,
+    Literal(usize),
+    Markdown,
+}
 
 pub struct StreamingMessage {
     #[cfg(test)]
@@ -15,7 +22,7 @@ pub struct StreamingMessage {
     pub(crate) literal_escaped_bytes: usize,
     source: Rc<Value>,
     text_view: Option<Entity<TextViewState>>,
-    literal_bytes: Option<usize>,
+    body_sync: BodySync,
     reveal: RevealState,
     options: Options,
     visible: bool,
@@ -68,7 +75,7 @@ impl StreamingMessage {
             literal_escaped_bytes: 0,
             source,
             text_view: None,
-            literal_bytes: None,
+            body_sync: BodySync::None,
             reveal,
             options,
             visible: true,
@@ -103,10 +110,12 @@ impl StreamingMessage {
             self.source = source;
             return;
         }
-        if !source["text"].as_str().unwrap_or_default().starts_with(
-            self.source["text"].as_str().unwrap_or_default(),
-        ) {
-            self.literal_bytes = None;
+        let old_text = self.source["text"].as_str().unwrap_or_default();
+        let new_text = source["text"].as_str().unwrap_or_default();
+        if old_text != new_text
+            && (!new_text.starts_with(old_text) || matches!(self.body_sync, BodySync::Markdown))
+        {
+            self.body_sync = BodySync::None;
         }
         self.source = source;
         if self.visible && self.options.mode == Mode::Typing {
@@ -214,24 +223,54 @@ impl Render for StreamingMessage {
         // Keep the selectable TextView entity across reveal ticks. Only escape
         // and append newly revealed bytes; the cursor is separate presentation,
         // so moving it never replaces the body or resets its native selection.
-        let append_from = self.literal_bytes.filter(|previous| literal && *previous <= visible_bytes);
-        #[cfg(test)]
-        if literal { self.literal_escaped_bytes += visible_bytes - append_from.unwrap_or(0); }
-        let update = if let Some(previous) = append_from {
-            escape_literal_suffix(&visible_text[previous..])
-        } else if literal {
-            escape_literal_suffix(visible_text)
+        let text_view = if let Some(text_view) = self.text_view.clone() {
+            if literal {
+                let append_from = match self.body_sync {
+                    BodySync::Literal(previous) if previous <= visible_bytes => Some(previous),
+                    _ => None,
+                };
+                if append_from != Some(visible_bytes) {
+                    #[cfg(test)]
+                    {
+                        self.literal_escaped_bytes += visible_bytes - append_from.unwrap_or(0);
+                    }
+                    if let Some(previous) = append_from {
+                        let suffix = escape_literal_suffix(&visible_text[previous..]);
+                        text_view.update(cx, |view, cx| view.push_str(&suffix, cx));
+                    } else {
+                        let escaped = escape_literal_suffix(visible_text);
+                        text_view.update(cx, |view, cx| view.set_text(&escaped, cx));
+                    }
+                    self.body_sync = BodySync::Literal(visible_bytes);
+                }
+            } else if self.body_sync != BodySync::Markdown {
+                // Skip the literal -> markdown re-parse only when every byte
+                // was already pushed literally and required no escaping, so
+                // the Markdown source in `TextViewState` is already identical.
+                let already_identical =
+                    self.body_sync == BodySync::Literal(text.len()) && !needs_literal_escaping(text);
+                if !already_identical {
+                    text_view.update(cx, |view, cx| view.set_text(text, cx));
+                }
+                self.body_sync = BodySync::Markdown;
+            }
+            text_view
         } else {
-            text.to_owned()
+            let initial: Cow<'_, str> = if literal {
+                #[cfg(test)]
+                {
+                    self.literal_escaped_bytes += visible_bytes;
+                }
+                self.body_sync = BodySync::Literal(visible_bytes);
+                escape_literal_suffix(visible_text)
+            } else {
+                self.body_sync = BodySync::Markdown;
+                Cow::Borrowed(text)
+            };
+            let text_view = cx.new(|cx| TextViewState::markdown(&initial, cx));
+            self.text_view = Some(text_view.clone());
+            text_view
         };
-        let text_view = self.text_view.get_or_insert_with(|| {
-            cx.new(|cx| TextViewState::markdown("", cx))
-        }).clone();
-        text_view.update(cx, |view, cx| {
-            if append_from.is_some() { view.push_str(&update, cx); }
-            else { view.set_text(&update, cx); }
-        });
-        self.literal_bytes = literal.then_some(visible_bytes);
         let status = if typing && self.source["streamStatus"] != "streaming" {
             Some("Typing…")
         } else {
@@ -282,20 +321,29 @@ impl Render for StreamingMessage {
     }
 }
 
+fn needs_literal_escaping(text: &str) -> bool {
+    text.bytes()
+        .any(|byte| byte == b'\n' || byte.is_ascii_punctuation())
+}
+
 /// Literal streaming content uses Markdown's native selectable view, but only
 /// the newly exposed suffix passes through punctuation escaping.
-fn escape_literal_suffix(text: &str) -> String {
+fn escape_literal_suffix(text: &str) -> Cow<'_, str> {
+    if !needs_literal_escaping(text) {
+        return Cow::Borrowed(text);
+    }
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         if character == '\n' || character.is_ascii_punctuation() { escaped.push('\\'); }
         escaped.push(character);
     }
-    escaped
+    Cow::Owned(escaped)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::escape_literal_suffix;
+    use super::{escape_literal_suffix, needs_literal_escaping};
+    use std::borrow::Cow;
 
     #[::core::prelude::v1::test]
     fn incremental_literal_reveal_matches_full_escaping_at_unicode_boundaries() {
@@ -307,8 +355,26 @@ mod tests {
             appended.push_str(&escape_literal_suffix(&text[previous..end]));
             previous = end;
         }
-        assert_eq!(appended, expected);
-        assert_eq!(escape_literal_suffix(""), "");
+        assert_eq!(appended.as_str(), expected.as_ref());
+        assert_eq!(escape_literal_suffix("").as_ref(), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn plain_prose_borrows_without_allocating_and_markdown_triggers_escaping() {
+        assert!(matches!(escape_literal_suffix("Hello κόσμος 👋"), Cow::Borrowed(_)));
+        assert!(!needs_literal_escaping("Hello κόσμος 👋"));
+        for markdown in [
+            "**bold**",
+            "# Heading",
+            "- item",
+            "1. ordered",
+            "`code`",
+            "[link](https://example.com)",
+            "line1\nline2",
+        ] {
+            assert!(needs_literal_escaping(markdown), "{markdown:?}");
+            assert!(matches!(escape_literal_suffix(markdown), Cow::Owned(_)));
+        }
     }
 }
 

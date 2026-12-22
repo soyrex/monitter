@@ -26,6 +26,15 @@
 //! `MAX_*` constants. The model never panics on hostile or oversized input.
 use serde_json::Value;
 use std::collections::HashMap;
+use std::ops::Range;
+
+fn bump_generation(counter: &mut u64) -> u64 {
+    *counter = counter.wrapping_add(1);
+    if *counter == 0 {
+        *counter = 1;
+    }
+    *counter
+}
 
 /// Maximum columns a single grid may declare.
 pub const MAX_GRID_COLS: usize = 1024;
@@ -119,6 +128,28 @@ pub struct Grid {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
+    /// Monotonic per-row dirty generation counters (length `rows` for live
+    /// grids, empty for budget tombstones). Bumped whenever a row's cells
+    /// change via `grid_line`, `grid_scroll`, `grid_clear`, or `grid_resize`.
+    pub row_generations: Vec<u64>,
+}
+
+impl Grid {
+    /// Return the dirty generation for `row`, or `0` if out of bounds / tombstone.
+    pub fn row_generation(&self, row: usize) -> u64 {
+        self.row_generations.get(row).copied().unwrap_or(0)
+    }
+
+    /// Borrow the cell slice for `row`, or `None` if out of bounds / tombstone.
+    pub fn row_cells(&self, row: usize) -> Option<&[Cell]> {
+        let cols = usize::from(self.cols);
+        let rows = usize::from(self.rows);
+        if row >= rows || self.cells.len() != cols * rows {
+            return None;
+        }
+        let start = row * cols;
+        Some(&self.cells[start..start + cols])
+    }
 }
 
 /// Position/size information for a window.
@@ -236,6 +267,12 @@ pub struct NeovimModel {
     pub default_fg: Option<i64>,
     pub default_bg: Option<i64>,
     pub default_sp: Option<i64>,
+    /// Monotonic generation bumped whenever highlight definitions or default
+    /// colors change (or on `reset`). Renderers key row-shaping caches on this
+    /// so colorscheme changes invalidate cached rows automatically.
+    pub hl_generation: u64,
+    /// Monotonic source for per-row dirty generations across all grids.
+    next_row_generation: u64,
     /// Last cursor seen via `grid_cursor_goto`.
     pub cursor: Option<Cursor>,
     /// Mode name from `mode_change` (`"normal"`, `"insert"`, …).
@@ -276,6 +313,7 @@ impl NeovimModel {
         self.default_fg = None;
         self.default_bg = None;
         self.default_sp = None;
+        self.hl_generation = self.hl_generation.wrapping_add(1);
         self.cursor = None;
         self.mode.clear();
         self.mode_idx = 0;
@@ -430,8 +468,18 @@ impl NeovimModel {
             .map_or(false, |sum| sum <= MAX_TOTAL_GRID_CELLS)
         {
             let cells = vec![Cell::default(); needed];
+            let generation = bump_generation(&mut self.next_row_generation);
+            let row_generations = vec![generation; rows as usize];
             self.grid_cell_total += needed;
-            self.grids.insert(id, Grid { cols, rows, cells });
+            self.grids.insert(
+                id,
+                Grid {
+                    cols,
+                    rows,
+                    cells,
+                    row_generations,
+                },
+            );
         } else {
             // Track the grid as a tombstone (no cells) so subsequent
             // grid_line / grid_scroll events can detect "no buffer" and
@@ -442,15 +490,16 @@ impl NeovimModel {
                     cols,
                     rows,
                     cells: Vec::new(),
+                    row_generations: Vec::new(),
                 },
             );
         }
     }
 
     fn resize_grid_in_place(&mut self, id: i64, cols: u16, rows: u16) {
-        // Preserve as much existing content as the new shape permits: copy
+        // Preserve as much existing content as the new shape permits: move
         // the minimum overlapping rectangle, fill the rest with default cells.
-        let old = match self.grids.remove(&id) {
+        let mut old = match self.grids.remove(&id) {
             Some(g) => g,
             None => return,
         };
@@ -468,17 +517,33 @@ impl NeovimModel {
         let mut cells = vec![Cell::default(); if needed <= room { needed } else { 0 }];
         if !cells.is_empty() && old_total == old_cols * old.rows as usize {
             for r in 0..copy_rows {
-                let src = &old.cells[r * old_cols..r * old_cols + copy_cols];
+                let src = &mut old.cells[r * old_cols..r * old_cols + copy_cols];
                 let dst = &mut cells[r * new_cols..r * new_cols + copy_cols];
-                dst.clone_from_slice(src);
+                for (d, s) in dst.iter_mut().zip(src.iter_mut()) {
+                    *d = std::mem::take(s);
+                }
             }
         }
+        let row_generations = if cells.is_empty() {
+            Vec::new()
+        } else {
+            let generation = bump_generation(&mut self.next_row_generation);
+            vec![generation; new_rows]
+        };
         // Update running total: subtract old cells, add new cells.
         self.grid_cell_total = self
             .grid_cell_total
             .saturating_sub(old_total)
             .saturating_add(cells.len());
-        self.grids.insert(id, Grid { cols, rows, cells });
+        self.grids.insert(
+            id,
+            Grid {
+                cols,
+                rows,
+                cells,
+                row_generations,
+            },
+        );
     }
 
     fn on_grid_resize(&mut self, args: &[Value]) {
@@ -506,6 +571,10 @@ impl NeovimModel {
             for c in &mut g.cells {
                 c.text.clear();
                 c.hl_id = 0;
+            }
+            if !g.row_generations.is_empty() {
+                let generation = bump_generation(&mut self.next_row_generation);
+                g.row_generations.fill(generation);
             }
         }
     }
@@ -540,22 +609,25 @@ impl NeovimModel {
             Some(a) => a,
             None => return,
         };
-        if !self.grids.contains_key(&grid_id) {
+        let Some(grid) = self.grids.get_mut(&grid_id) else {
             return;
-        }
-        let cols = self.grids[&grid_id].cols;
-        let rows = self.grids[&grid_id].rows;
+        };
+        let cols = grid.cols;
+        let rows = grid.rows;
         // A grid kept as a tombstone (no cells) due to the aggregate
         // cap cannot store anything; skip the row write silently.
-        if self.grids[&grid_id].cells.is_empty() {
+        if grid.cells.len() != usize::from(cols) * usize::from(rows) {
             return;
         }
         if row < 0 || row >= i64::from(rows) || col_start < 0 || col_start >= i64::from(cols) {
             return;
         }
+        let row_idx = row as usize;
+        let row_offset = row_idx * usize::from(cols);
         let mut current_hl: u64 = 0;
         let mut col = col_start as usize;
         let mut count = 0usize;
+        let mut touched = false;
         for entry in cells_arr {
             if count >= MAX_CELLS_PER_LINE {
                 break;
@@ -568,7 +640,7 @@ impl NeovimModel {
             if entry.is_empty() {
                 continue;
             }
-            let text = entry[0].as_str().unwrap_or("").to_owned();
+            let text = entry[0].as_str().unwrap_or("");
             let hl = if let Some(h) = entry.get(1).and_then(Value::as_u64) {
                 if h <= MAX_HL_ID {
                     current_hl = h;
@@ -581,23 +653,27 @@ impl NeovimModel {
             if hl > MAX_HL_ID {
                 continue;
             }
+            let clamped_hl = hl.min(MAX_HL_ID);
             // Advance past any out-of-bounds columns by clamping the
             // first write position; subsequent repeats are clipped too.
             for step in 0..repeat {
                 let target_col = col.saturating_add(step);
-                if target_col >= cols as usize {
+                if target_col >= usize::from(cols) {
                     break;
                 }
-                let idx = (row as usize) * (cols as usize) + target_col;
-                let cell = &mut self.grids.get_mut(&grid_id).unwrap().cells[idx];
+                let cell = &mut grid.cells[row_offset + target_col];
                 cell.text.clear();
-                cell.text.push_str(&text);
-                cell.hl_id = hl.min(MAX_HL_ID);
+                cell.text.push_str(text);
+                cell.hl_id = clamped_hl;
+                touched = true;
             }
             // A double-width char's empty trailing cell is represented
             // here by `text == ""`; the renderer treats `text.is_empty()`
             // after a wide char as a half-cell. We simply record it.
             col = col.saturating_add(repeat);
+        }
+        if touched && row_idx < grid.row_generations.len() {
+            grid.row_generations[row_idx] = bump_generation(&mut self.next_row_generation);
         }
     }
 
@@ -621,13 +697,11 @@ impl NeovimModel {
         ) else {
             return;
         };
-        let grid = match self.grids.get(&grid_id) {
-            Some(g) => g.clone(),
-            None => return,
+        let Some(grid) = self.grids.get_mut(&grid_id) else {
+            return;
         };
-        let mut new_cells = grid.cells.clone();
-        Self::scroll_region(
-            &mut new_cells,
+        if let Some(dirty_rows) = Self::scroll_region(
+            &mut grid.cells,
             grid.cols,
             grid.rows,
             top,
@@ -636,14 +710,19 @@ impl NeovimModel {
             right,
             rows,
             cols,
-        );
-        if let Some(g) = self.grids.get_mut(&grid_id) {
-            g.cells = new_cells;
+        ) {
+            let generation = bump_generation(&mut self.next_row_generation);
+            let end = dirty_rows.end.min(grid.row_generations.len());
+            let start = dirty_rows.start.min(end);
+            grid.row_generations[start..end].fill(generation);
         }
     }
 
-    /// Apply a `grid_scroll` rectangle copy in place. Ranges are half-open
-    /// (top/bot/right exclusive), consistent with `api-ui-events.txt`.
+    /// Apply a `grid_scroll` rectangle copy in place without cloning the grid.
+    /// Ranges are half-open (`top..bot`, `left..right`), consistent with
+    /// `api-ui-events.txt`, and clamped to grid bounds. Vacated cells are
+    /// cleared to the default empty cell. Returns the modified row range when
+    /// any cell changed.
     fn scroll_region(
         cells: &mut [Cell],
         cols: u16,
@@ -654,61 +733,92 @@ impl NeovimModel {
         right: i64,
         scroll_rows: i64,
         scroll_cols: i64,
-    ) {
-        let cols = cols as usize;
-        let rows = rows as usize;
-        let top = top.max(0) as usize;
-        let bot = bot.max(0) as usize;
-        let left = left.max(0) as usize;
-        let right = right.max(0) as usize;
-        if top >= bot || left >= right || top >= rows || bot > rows || left >= cols || right > cols
-        {
-            return;
+    ) -> Option<Range<usize>> {
+        let cols = usize::from(cols);
+        let rows = usize::from(rows);
+        if cells.len() != cols * rows {
+            return None;
         }
-        let sr = scroll_rows;
-        let sc = scroll_cols;
-        if sr == 0 && sc == 0 {
-            return;
+        let top = top.clamp(0, rows as i64) as usize;
+        let bot = bot.clamp(0, rows as i64) as usize;
+        let left = left.clamp(0, cols as i64) as usize;
+        let right = right.clamp(0, cols as i64) as usize;
+        if top >= bot || left >= right {
+            return None;
+        }
+        if scroll_rows == 0 && scroll_cols == 0 {
+            return None;
         }
         let height = bot - top;
         let width = right - left;
-        // For each cell in the dst rectangle, take from src (dst - sr).
-        // `cols == 0` is reserved for the future; only `rows` is in use.
-        if sr != 0 {
-            let n = sr.unsigned_abs() as usize;
-            if n >= height {
-                // Whole region is overwritten — leave it for the
-                // immediately-following grid_line events that fill the
-                // newly exposed rows.
-                return;
-            }
-            // `copy_within` handles overlapping regions in either direction
-            // because the destination range is always strictly above (sr>0)
-            // or strictly below (sr<0) the source range.
-            if sr > 0 {
-                // Move up: dst rows [top, bot-n) <- src rows [top+n, bot).
-                // dst row r receives src row r+n. Read and write row sets are
-                // disjoint, so a forward clone copy is safe in place.
-                for r in top..(bot - n) {
-                    let src_row_start = (r + n) * cols + left;
-                    let dst_row_start = r * cols + left;
-                    for i in 0..width {
-                        cells[dst_row_start + i] = cells[src_row_start + i].clone();
-                    }
+        let clear_rect = |cells: &mut [Cell], row_range: Range<usize>, col_range: Range<usize>| {
+            for r in row_range {
+                let row_start = r * cols;
+                for cell in &mut cells[row_start + col_range.start..row_start + col_range.end] {
+                    cell.text.clear();
+                    cell.hl_id = 0;
                 }
+            }
+        };
+
+        if scroll_rows != 0 {
+            let n = usize::try_from(scroll_rows.unsigned_abs()).unwrap_or(usize::MAX);
+            if n >= height {
+                clear_rect(cells, top..bot, left..right);
+                return Some(top..bot);
+            }
+            if scroll_rows > 0 {
+                // Move up: dst rows [top, bot-n) <- src rows [top+n, bot).
+                // Swapping row slices forward preserves each unread source row
+                // and keeps String capacities warm for the vacated rows below.
+                for r in top..(bot - n) {
+                    let split = (r + n) * cols;
+                    let (upper, lower) = cells.split_at_mut(split);
+                    let dst = &mut upper[r * cols + left..r * cols + right];
+                    let src = &mut lower[left..right];
+                    dst.swap_with_slice(src);
+                }
+                clear_rect(cells, (bot - n)..bot, left..right);
             } else {
                 // Move down: dst rows [top+n, bot) <- src rows [top, bot-n).
-                // dst row r receives src row r-n. Reading a source that was not
-                // yet overwritten requires descending destination order.
+                // Swapping descending preserves each unread source row above.
                 for r in ((top + n)..bot).rev() {
-                    let src_row_start = (r - n) * cols + left;
-                    let dst_row_start = r * cols + left;
-                    for i in 0..width {
-                        cells[dst_row_start + i] = cells[src_row_start + i].clone();
+                    let split = r * cols;
+                    let (upper, lower) = cells.split_at_mut(split);
+                    let src = &mut upper[(r - n) * cols + left..(r - n) * cols + right];
+                    let dst = &mut lower[left..right];
+                    dst.swap_with_slice(src);
+                }
+                clear_rect(cells, top..(top + n), left..right);
+            }
+        }
+
+        if scroll_cols != 0 {
+            let m = usize::try_from(scroll_cols.unsigned_abs()).unwrap_or(usize::MAX);
+            if m >= width {
+                clear_rect(cells, top..bot, left..right);
+                return Some(top..bot);
+            }
+            for r in top..bot {
+                let row_start = r * cols;
+                let slice = &mut cells[row_start + left..row_start + right];
+                if scroll_cols > 0 {
+                    slice.rotate_left(m);
+                    for cell in &mut slice[(width - m)..width] {
+                        cell.text.clear();
+                        cell.hl_id = 0;
+                    }
+                } else {
+                    slice.rotate_right(m);
+                    for cell in &mut slice[0..m] {
+                        cell.text.clear();
+                        cell.hl_id = 0;
                     }
                 }
             }
         }
+
+        Some(top..bot)
     }
 
     fn on_grid_cursor_goto(&mut self, args: &[Value]) {
@@ -812,7 +922,7 @@ impl NeovimModel {
 
     fn on_default_colors_set(&mut self, args: &[Value]) {
         // `-1` is the sentinel for "unset" when `ext_termcolors` is enabled.
-
+        let prev = (self.default_fg, self.default_bg, self.default_sp);
         if let Some(fg) = args.first().and_then(Value::as_i64) {
             self.default_fg = if fg >= 0 { Some(fg) } else { None };
         }
@@ -821,6 +931,9 @@ impl NeovimModel {
         }
         if let Some(sp) = args.get(2).and_then(Value::as_i64) {
             self.default_sp = if sp >= 0 { Some(sp) } else { None };
+        }
+        if (self.default_fg, self.default_bg, self.default_sp) != prev {
+            self.hl_generation = self.hl_generation.wrapping_add(1);
         }
     }
 
@@ -851,7 +964,10 @@ impl NeovimModel {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         };
-        self.highlights.insert(id, hl);
+        if self.highlights.get(&id) != Some(&hl) {
+            self.highlights.insert(id, hl);
+            self.hl_generation = self.hl_generation.wrapping_add(1);
+        }
     }
 
     fn on_hl_group_set(&mut self, _args: &[Value]) {
@@ -1172,10 +1288,14 @@ mod tests {
                 cols: 20,
                 rows: 10,
                 cells: Vec::new(),
+                row_generations: Vec::new(),
             },
         );
         m.resize_grid_in_place(2, 4, 3);
-        assert_eq!(m.grid(2).unwrap().cells.len(), 12);
+        let grid = m.grid(2).unwrap();
+        assert_eq!(grid.cells.len(), 12);
+        assert_eq!(grid.row_generations.len(), 3);
+        assert!(grid.row_generations.iter().all(|&g| g > 0));
         assert_eq!(m.grid_cell_total, 12);
     }
 
@@ -1527,5 +1647,200 @@ mod tests {
         assert_eq!(g.cells[5].text, "E");
         assert_eq!(g.cells[8].text, "G");
         assert_eq!(g.cells[9].text, "H");
+    }
+
+    fn row_texts(grid: &Grid, row: usize) -> Vec<&str> {
+        grid.row_cells(row)
+            .unwrap()
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn grid_scroll_clears_vacated_cells_and_preserves_subregion_border() {
+        let mut m = NeovimModel::new();
+        m.apply_redraw(&batch(vec![ev("grid_resize", vec![json!([1, 4, 5])])]));
+        // Fill a 4x5 grid with distinct coordinates and highlight ids.
+        let rows = [
+            ["0", "1", "2", "3"],
+            ["4", "5", "6", "7"],
+            ["8", "9", "A", "B"],
+            ["C", "D", "E", "F"],
+            ["G", "H", "I", "J"],
+        ];
+        for (r, row) in rows.iter().enumerate() {
+            let cells: Vec<Value> = row.iter().map(|ch| json!([ch, (r + 1) as u64])).collect();
+            m.apply_redraw(&batch(vec![ev("grid_line", vec![json!([1, r, 0, cells, false])])]));
+        }
+        let before_gens = m.grid(1).unwrap().row_generations.clone();
+
+        // Scroll up by 1 within interior sub-region [1..4, 1..3).
+        m.apply_redraw(&batch(vec![ev(
+            "grid_scroll",
+            vec![json!([1, 1, 4, 1, 3, 1, 0])],
+        )]));
+        let g = m.grid(1).unwrap();
+        // Border rows 0 and 4 are untouched (content + generation).
+        assert_eq!(row_texts(g, 0), ["0", "1", "2", "3"]);
+        assert_eq!(row_texts(g, 4), ["G", "H", "I", "J"]);
+        assert_eq!(g.row_generation(0), before_gens[0]);
+        assert_eq!(g.row_generation(4), before_gens[4]);
+        // Rows 1..4 shifted up in cols 1..3, cols 0 and 3 untouched, row 3 vacated.
+        assert_eq!(row_texts(g, 1), ["4", "9", "A", "7"]);
+        assert_eq!(row_texts(g, 2), ["8", "D", "E", "B"]);
+        assert_eq!(row_texts(g, 3), ["C", "", "", "F"]);
+        assert_eq!(g.row_cells(3).unwrap()[1].hl_id, 0);
+        assert_eq!(g.row_cells(3).unwrap()[2].hl_id, 0);
+        assert_eq!(g.row_cells(1).unwrap()[1].hl_id, 3);
+        for r in 1..4 {
+            assert_ne!(g.row_generation(r), before_gens[r]);
+        }
+
+        // Scroll down by 2 within [1..4, 1..3): row 1 moves to row 3; rows 1..3 cleared.
+        let mid_gens = g.row_generations.clone();
+        m.apply_redraw(&batch(vec![ev(
+            "grid_scroll",
+            vec![json!([1, 1, 4, 1, 3, -2, 0])],
+        )]));
+        let g = m.grid(1).unwrap();
+        assert_eq!(row_texts(g, 0), ["0", "1", "2", "3"]);
+        assert_eq!(row_texts(g, 1), ["4", "", "", "7"]);
+        assert_eq!(row_texts(g, 2), ["8", "", "", "B"]);
+        assert_eq!(row_texts(g, 3), ["C", "9", "A", "F"]);
+        assert_eq!(row_texts(g, 4), ["G", "H", "I", "J"]);
+        assert_eq!(g.row_generation(0), mid_gens[0]);
+        assert_eq!(g.row_generation(4), mid_gens[4]);
+        for r in 1..4 {
+            assert_ne!(g.row_generation(r), mid_gens[r]);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn grid_scroll_exceeding_region_height_clears_entire_region_and_bumps_rows() {
+        let mut m = NeovimModel::new();
+        m.apply_redraw(&batch(vec![ev("grid_resize", vec![json!([1, 3, 4])])]));
+        for r in 0..4 {
+            m.apply_redraw(&batch(vec![ev(
+                "grid_line",
+                vec![json!([1, r, 0, [["X", 5], ["Y", 5], ["Z", 5]], false])],
+            )]));
+        }
+        let before = m.grid(1).unwrap().row_generations.clone();
+        // Scroll rows 1..3 by +2 (== height) clears cols 0..2 in rows 1..3 only.
+        m.apply_redraw(&batch(vec![ev(
+            "grid_scroll",
+            vec![json!([1, 1, 3, 0, 2, 2, 0])],
+        )]));
+        let g = m.grid(1).unwrap();
+        assert_eq!(row_texts(g, 0), ["X", "Y", "Z"]);
+        assert_eq!(row_texts(g, 1), ["", "", "Z"]);
+        assert_eq!(row_texts(g, 2), ["", "", "Z"]);
+        assert_eq!(row_texts(g, 3), ["X", "Y", "Z"]);
+        assert_eq!(g.row_cells(1).unwrap()[0].hl_id, 0);
+        assert_eq!(g.row_cells(1).unwrap()[2].hl_id, 5);
+        assert_eq!(g.row_generation(0), before[0]);
+        assert_ne!(g.row_generation(1), before[1]);
+        assert_ne!(g.row_generation(2), before[2]);
+        assert_eq!(g.row_generation(3), before[3]);
+
+        // Scroll by negative magnitude > height also clears the target region.
+        m.apply_redraw(&batch(vec![ev(
+            "grid_scroll",
+            vec![json!([1, 0, 4, 2, 3, -99, 0])],
+        )]));
+        let g = m.grid(1).unwrap();
+        for r in 0..4 {
+            assert_eq!(g.row_cells(r).unwrap()[2].text, "");
+            assert_eq!(g.row_cells(r).unwrap()[2].hl_id, 0);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn grid_scroll_horizontal_shifts_in_place() {
+        let mut m = NeovimModel::new();
+        m.apply_redraw(&batch(vec![ev("grid_resize", vec![json!([1, 4, 2])])]));
+        m.apply_redraw(&batch(vec![
+            ev("grid_line", vec![json!([1, 0, 0, [["a"], ["b"], ["c"], ["d"]], false])]),
+            ev("grid_line", vec![json!([1, 1, 0, [["1"], ["2"], ["3"], ["4"]], false])]),
+        ]));
+        // Shift left by 1 in row 0, cols 1..4: [a, c, d, ""].
+        m.apply_redraw(&batch(vec![ev("grid_scroll", vec![json!([1, 0, 1, 1, 4, 0, 1])])]));
+        let g = m.grid(1).unwrap();
+        assert_eq!(row_texts(g, 0), ["a", "c", "d", ""]);
+        assert_eq!(row_texts(g, 1), ["1", "2", "3", "4"]);
+        // Shift right by 2 in row 1, cols 0..4: ["", "", 1, 2].
+        m.apply_redraw(&batch(vec![ev("grid_scroll", vec![json!([1, 1, 2, 0, 4, 0, -2])])]));
+        let g = m.grid(1).unwrap();
+        assert_eq!(row_texts(g, 1), ["", "", "1", "2"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn row_and_highlight_generations_track_every_mutation() {
+        let mut m = NeovimModel::new();
+        let initial_hl = m.hl_generation;
+        m.apply_redraw(&batch(vec![ev("grid_resize", vec![json!([1, 3, 3])])]));
+        let g0 = m.grid(1).unwrap().row_generations.clone();
+        assert!(g0.iter().all(|&generation| generation > 0));
+
+        // Updating row 1 only bumps row 1.
+        m.apply_redraw(&batch(vec![ev(
+            "grid_line",
+            vec![json!([1, 1, 0, [["a"], ["b"]], false])],
+        )]));
+        let g1 = m.grid(1).unwrap().row_generations.clone();
+        assert_eq!(g1[0], g0[0]);
+        assert!(g1[1] > g0[1]);
+        assert_eq!(g1[2], g0[2]);
+
+        // grid_clear bumps all rows.
+        m.apply_redraw(&batch(vec![ev("grid_clear", vec![json!([1])])]));
+        let g2 = m.grid(1).unwrap().row_generations.clone();
+        assert!(g2.iter().zip(&g1).all(|(after, before)| after > before));
+
+        // grid_resize bumps all rows.
+        m.apply_redraw(&batch(vec![ev("grid_resize", vec![json!([1, 4, 2])])]));
+        let g3 = m.grid(1).unwrap().row_generations.clone();
+        assert_eq!(g3.len(), 2);
+        assert!(g3.iter().all(|&generation| generation > g2[0]));
+
+        // default_colors_set bumps hl_generation when values change, not on repeat.
+        m.apply_redraw(&batch(vec![ev(
+            "default_colors_set",
+            vec![json!([0xeeeeee, 0x111111, -1])],
+        )]));
+        assert!(m.hl_generation > initial_hl);
+        let after_defaults = m.hl_generation;
+        m.apply_redraw(&batch(vec![ev(
+            "default_colors_set",
+            vec![json!([0xeeeeee, 0x111111, -1])],
+        )]));
+        assert_eq!(m.hl_generation, after_defaults);
+
+        // hl_attr_define bumps hl_generation on new/changed attr, not on identical repeat.
+        m.apply_redraw(&batch(vec![ev(
+            "hl_attr_define",
+            vec![json!([3, {"foreground": 0xff0000, "bold": true}])],
+        )]));
+        assert!(m.hl_generation > after_defaults);
+        let after_hl = m.hl_generation;
+        m.apply_redraw(&batch(vec![ev(
+            "hl_attr_define",
+            vec![json!([3, {"foreground": 0xff0000, "bold": true}])],
+        )]));
+        assert_eq!(m.hl_generation, after_hl);
+        m.apply_redraw(&batch(vec![ev(
+            "hl_attr_define",
+            vec![json!([3, {"foreground": 0x00ff00, "bold": true}])],
+        )]));
+        assert!(m.hl_generation > after_hl);
+
+        // reset advances hl_generation and subsequent grids do not reuse old row generations.
+        let before_reset_hl = m.hl_generation;
+        let max_old_row_gen = *g3.iter().max().unwrap();
+        m.reset();
+        assert!(m.hl_generation > before_reset_hl);
+        m.apply_redraw(&batch(vec![ev("grid_resize", vec![json!([1, 4, 2])])]));
+        assert!(m.grid(1).unwrap().row_generation(0) > max_old_row_gen);
     }
 }

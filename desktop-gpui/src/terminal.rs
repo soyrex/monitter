@@ -671,6 +671,7 @@ pub struct TerminalPane {
     appearance: Appearance,
     palette: usize,
     row_cache: RowShapeCache,
+    screen_generation: u64,
     selection: Option<Selection>,
     selecting: bool,
     protocol_button: Option<MouseButton>,
@@ -1002,6 +1003,7 @@ impl TerminalPane {
             appearance: Appearance::from_snapshot(snapshot),
             palette: crate::terminal_theme::current().palette_index,
             row_cache: RowShapeCache::default(),
+            screen_generation: 0,
             selection: None,
             selecting: false,
             protocol_button: None,
@@ -1128,6 +1130,7 @@ impl TerminalPane {
             .and_then(|code| i32::try_from(code).ok());
         self.sessions.push(session);
         self.models.insert(id.clone(), model);
+        self.screen_generation = self.screen_generation.wrapping_add(1);
         self.selected = Some(id);
         self.selection = None;
         self.selecting = false;
@@ -1140,6 +1143,7 @@ impl TerminalPane {
         self.models
             .entry(id.clone())
             .or_insert_with(|| TerminalModel::new(rows, cols));
+        self.screen_generation = self.screen_generation.wrapping_add(1);
         self.selected = Some(id);
         self.selection = None;
         self.selecting = false;
@@ -1315,6 +1319,9 @@ impl TerminalPane {
                     .get_mut(&id)
                     .ok_or("Terminal screen model is missing.")?;
                 changed = model.apply_read(&value)?;
+                if changed {
+                    self.screen_generation = self.screen_generation.wrapping_add(1);
+                }
                 let response = model.take_responses();
                 if !response.is_empty() {
                     self.queue.push_back(Operation::Write {
@@ -1336,12 +1343,14 @@ impl TerminalPane {
             Operation::Resize { id, cols, rows } => {
                 if let Some(model) = self.models.get_mut(&id) {
                     model.resize(rows, cols);
+                    self.screen_generation = self.screen_generation.wrapping_add(1);
                 }
             }
             Operation::Close { id } => {
                 self.adopted_during_list.remove(&id);
                 self.sessions.retain(|session| field(session, "id") != id);
                 self.models.remove(&id);
+                self.screen_generation = self.screen_generation.wrapping_add(1);
                 if self.selected.as_ref() == Some(&id) {
                     self.selected = None;
                     self.marked.clear();
@@ -2037,6 +2046,14 @@ struct RowShapeKey {
 }
 
 impl RowShapeKey {
+    fn appearance_bits(appearance: &Appearance) -> [u32; 3] {
+        [
+            appearance.size.to_bits(),
+            appearance.weight.to_bits(),
+            appearance.line_ratio.to_bits(),
+        ]
+    }
+
     fn new(
         session_id: &str,
         appearance: &Appearance,
@@ -2048,17 +2065,56 @@ impl RowShapeKey {
         Self {
             session_id: session_id.to_owned(),
             family: appearance.family.clone(),
-            appearance_bits: [
-                appearance.size.to_bits(),
-                appearance.weight.to_bits(),
-                appearance.line_ratio.to_bits(),
-            ],
+            appearance_bits: Self::appearance_bits(appearance),
             palette,
             font_size,
             cell_width,
             underline_thickness: ui_scaled_px(1.),
             rows,
             cols,
+        }
+    }
+
+    fn matches(
+        &self,
+        session_id: &str,
+        appearance: &Appearance,
+        palette: Palette,
+        font_size: Pixels,
+        cell_width: Pixels,
+        underline_thickness: Pixels,
+        (rows, cols): (u16, u16),
+    ) -> bool {
+        self.session_id == session_id
+            && self.family == appearance.family
+            && self.appearance_bits == Self::appearance_bits(appearance)
+            && self.palette == palette
+            && self.font_size == font_size
+            && self.cell_width == cell_width
+            && self.underline_thickness == underline_thickness
+            && self.rows == rows
+            && self.cols == cols
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowFrameKey {
+    model_seq: u64,
+    screen_generation: u64,
+    scrollback: usize,
+    alternate_screen: bool,
+    truncated: bool,
+}
+
+impl RowFrameKey {
+    fn for_model(model: &TerminalModel, screen_generation: u64) -> Self {
+        let screen = model.parser.screen();
+        Self {
+            model_seq: model.seq,
+            screen_generation,
+            scrollback: screen.scrollback(),
+            alternate_screen: screen.alternate_screen(),
+            truncated: model.truncated,
         }
     }
 }
@@ -2071,12 +2127,14 @@ struct ShapedSegment {
 #[derive(Default)]
 struct CachedRow {
     specs: Vec<RowSegmentSpec>,
+    backgrounds: Vec<CellBackground>,
     shaped: Vec<ShapedSegment>,
 }
 
 #[derive(Default)]
 struct RowShapeCache {
     key: Option<RowShapeKey>,
+    frame_key: Option<RowFrameKey>,
     rows: Vec<CachedRow>,
 }
 
@@ -2086,7 +2144,47 @@ impl RowShapeCache {
             self.rows.clear();
             self.rows.resize_with(usize::from(key.rows), CachedRow::default);
             self.key = Some(key);
+            self.frame_key = None;
         }
+    }
+
+    /// Returns `true` when visible rows must be re-planned from `vt100::Screen`.
+    /// When `false`, cached backgrounds and shaped lines are exact and
+    /// `TerminalGrid::paint` can reuse them without allocating row plans.
+    fn prepare_frame(
+        &mut self,
+        session_id: &str,
+        appearance: &Appearance,
+        palette: Palette,
+        font_size: Pixels,
+        cell_width: Pixels,
+        size: (u16, u16),
+        frame_key: RowFrameKey,
+    ) -> bool {
+        let underline_thickness = ui_scaled_px(1.);
+        let shape_matches = self.key.as_ref().is_some_and(|key| {
+            key.matches(
+                session_id,
+                appearance,
+                palette,
+                font_size,
+                cell_width,
+                underline_thickness,
+                size,
+            )
+        });
+        if !shape_matches {
+            let mut key = RowShapeKey::new(session_id, appearance, palette, font_size, cell_width, size);
+            key.underline_thickness = underline_thickness;
+            self.prepare(key);
+            self.frame_key = Some(frame_key);
+            return true;
+        }
+        if self.frame_key == Some(frame_key) {
+            return false;
+        }
+        self.frame_key = Some(frame_key);
+        true
     }
 }
 
@@ -2251,14 +2349,38 @@ impl Element for TerminalGrid {
                     let screen = model.parser.screen();
                     let (rows, cols) = screen.size();
                     let font_size = ui_scaled_px(appearance.size);
-                    pane.row_cache.prepare(RowShapeKey::new(
-                        id, appearance, palette, font_size, *width, (rows, cols),
-                    ));
+                    let frame_key = RowFrameKey::for_model(model, pane.screen_generation);
+                    // Cursor, selection, and IME marked text are painted as overlays
+                    // below and do not mutate row plans; skip per-row allocation on
+                    // unchanged frames (such as cursor blinks or unrelated redraws).
+                    let rows_dirty = pane.row_cache.prepare_frame(
+                        id,
+                        appearance,
+                        palette,
+                        font_size,
+                        *width,
+                        (rows, cols),
+                        frame_key,
+                    );
                     for row in 0..rows {
-                        let plan = row_render_plan(screen, row, cols, &palette);
                         let y = bounds.origin.y + px(cell_height * f32::from(row));
                         let origin_at = |col| point(bounds.origin.x + *width * f32::from(col), y);
-                        for background in plan.backgrounds {
+                        let cached = &mut pane.row_cache.rows[usize::from(row)];
+                        if rows_dirty {
+                            let plan = row_render_plan(screen, row, cols, &palette);
+                            cached.backgrounds = plan.backgrounds;
+                            if cached.specs != plan.segments {
+                                cached.shaped.clear();
+                                for segment in &plan.segments {
+                                    shape_row_segment(
+                                        segment, appearance, font_size, *width,
+                                        window.text_system(), &mut cached.shaped,
+                                    );
+                                }
+                                cached.specs = plan.segments;
+                            }
+                        }
+                        for background in &cached.backgrounds {
                             window.paint_quad(fill(
                                 Bounds {
                                     origin: origin_at(background.col),
@@ -2266,19 +2388,6 @@ impl Element for TerminalGrid {
                                 },
                                 rgb(background.color),
                             ));
-                        }
-                        // Compare the visible row itself so scrollback and parser
-                        // edits are reflected even when the read sequence is unchanged.
-                        let cached = &mut pane.row_cache.rows[usize::from(row)];
-                        if cached.specs != plan.segments {
-                            cached.shaped.clear();
-                            for segment in &plan.segments {
-                                shape_row_segment(
-                                    segment, appearance, font_size, *width,
-                                    window.text_system(), &mut cached.shaped,
-                                );
-                            }
-                            cached.specs = plan.segments;
                         }
                         for segment in &cached.shaped {
                             let _ = segment.line.paint(
@@ -2861,6 +2970,69 @@ mod native_terminal_tests {
         }
         cache.prepare(RowShapeKey::new("session", &appearance, palette, px(14.), px(8.), (1, 16)));
         assert_eq!(cache.rows.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn terminal_row_frame_cache_skips_replan_on_unchanged_frames_and_invalidates_on_dirty_state() {
+        let palette = PALETTES[0];
+        let appearance = Appearance::from_snapshot(&json!({}));
+        let mut model = TerminalModel::new(2, 16);
+        model.parser.process(b"\x1b[44mfirst\r\nsecond\r\nthird");
+        model.seq = 1;
+        let mut generation = 1_u64;
+        let mut cache = RowShapeCache::default();
+
+        // Initial paint marks rows dirty and populates cached specs + backgrounds.
+        let frame = RowFrameKey::for_model(&model, generation);
+        assert!(cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), frame));
+        let plan = row_render_plan(model.parser.screen(), 0, 16, &palette);
+        cache.rows[0].specs = plan.segments;
+        cache.rows[0].backgrounds = plan.backgrounds;
+
+        // Identical frame (e.g., cursor blink, focus toggle, selection overlay) skips re-plan.
+        assert!(!cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), frame));
+        assert!(!cache.rows[0].specs.is_empty());
+
+        // Scrollback offset change marks rows dirty without discarding shape cache rows.
+        model.parser.screen_mut().set_scrollback(1);
+        let scrolled = RowFrameKey::for_model(&model, generation);
+        assert!(cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), scrolled));
+        assert!(!cache.rows[0].specs.is_empty());
+        assert!(!cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), scrolled));
+
+        // Screen generation / seq bump marks rows dirty without discarding unchanged row specs.
+        model.seq = 2;
+        generation += 1;
+        let updated = RowFrameKey::for_model(&model, generation);
+        assert!(cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), updated));
+        assert!(!cache.rows[0].specs.is_empty());
+        assert!(!cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), updated));
+
+        // Alternate screen switch marks rows dirty.
+        model.parser.process(b"\x1b[?1049h");
+        let alt = RowFrameKey::for_model(&model, generation);
+        assert!(cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), alt));
+        assert!(!cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), alt));
+
+        // Truncation flag change marks rows dirty.
+        model.truncated = true;
+        let truncated = RowFrameKey::for_model(&model, generation);
+        assert!(cache.prepare_frame("s1", &appearance, palette, px(14.), px(8.), (2, 16), truncated));
+
+        // Palette / shape input change clears cached rows and marks dirty.
+        let mut other_palette = palette;
+        other_palette.foreground ^= 1;
+        assert!(cache.prepare_frame(
+            "s1",
+            &appearance,
+            other_palette,
+            px(14.),
+            px(8.),
+            (2, 16),
+            truncated,
+        ));
+        assert!(cache.rows[0].specs.is_empty());
+        assert!(cache.rows[0].backgrounds.is_empty());
     }
 
     #[::core::prelude::v1::test]

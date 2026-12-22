@@ -454,6 +454,24 @@ impl Render for PaneFocusFrame {
     }
 }
 
+struct MarkdownTypographySync {
+    snapshot: workspace_windows::SnapshotToken,
+    font_catalog_revision: u64,
+}
+
+impl MarkdownTypographySync {
+    fn matches(&self, snapshot: &Rc<Value>, font_catalog_revision: u64) -> bool {
+        self.font_catalog_revision == font_catalog_revision && self.snapshot.matches(snapshot)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BrowserAppearanceSync {
+    browser_id: EntityId,
+    palette: design::Palette,
+    font_ratio_bits: u32,
+}
+
 struct Desktop {
     window: workspace_windows::DesktopWindowView,
     window_hosts: HashMap<workspace_window_state::WindowId, workspace_windows::WorkspaceHost>,
@@ -527,6 +545,9 @@ struct Desktop {
     publication_error: Option<String>,
     notification_projection: Option<Arc<notification_model::NotificationProjection>>,
     empty_sessions: monitter_gpui_desktop::session_picker::PickerGroups,
+    empty_sessions_generation: u64,
+    markdown_typography_sync: Option<MarkdownTypographySync>,
+    browser_appearance_sync: Option<BrowserAppearanceSync>,
     collaboration_records: HashMap<String, Arc<Vec<Value>>>,
     collaboration_transcripts: HashMap<String, native_publication::PreparedChildTranscripts>,
     full_reset_requested: bool,
@@ -862,6 +883,9 @@ impl Desktop {
             publication_error: None,
             notification_projection: None,
             empty_sessions: Default::default(),
+            empty_sessions_generation: 0,
+            markdown_typography_sync: None,
+            browser_appearance_sync: None,
             collaboration_records: HashMap::new(),
             collaboration_transcripts: HashMap::new(),
             full_reset_requested: false,
@@ -1207,6 +1231,8 @@ impl Desktop {
                 dock.set_auto_size_panes(false, window, cx);
                 dock.restore_retaining(layout.clone(), window, cx)
             })?;
+            self.window.dock_layout_generation =
+                self.window.dock_layout_generation.wrapping_add(1);
             self.restore_named_workspace_focus(&layout, window, cx);
             self.window.dock_current = self.window.dock.read(cx).focused_pane_id(window, cx);
             // Hidden windows have no display link to deliver the dock's later
@@ -2723,7 +2749,10 @@ impl Desktop {
         self.revision = revision;
         self.notification_model.sync_prepared(&self.snapshot, &notifications);
         self.notification_projection = Some(notifications.projection);
-        if let Some(sessions) = sessions { self.empty_sessions = sessions; }
+        if let Some(sessions) = sessions {
+            self.empty_sessions = sessions;
+            self.empty_sessions_generation = self.empty_sessions_generation.wrapping_add(1);
+        }
         self.sync_notification_bell(cx);
         for pane in self.window.terminal_panes.values() {
             pane.update(cx, |pane, cx| pane.set_context(&self.snapshot, None, cx));
@@ -4611,6 +4640,7 @@ impl Desktop {
             self.window.dock.update(cx, |dock, cx| {
                 dock.set_shown(!session_lock::locked(cx), window, cx)
             });
+            Self::set_sidebar_usage_visible(&self.window, true, cx);
             if let Ok(layout) = self.window.dock.read(cx).serialize(cx) {
                 self.restore_named_workspace_focus(&layout, window, cx);
             }
@@ -4659,6 +4689,8 @@ impl Desktop {
             .and_then(|()| self.window.dock.update(cx, |dock, cx| dock.restore_retaining(layout, window, cx)));
         match result {
             Ok(()) => {
+                self.window.dock_layout_generation =
+                    self.window.dock_layout_generation.wrapping_add(1);
                 if let Some(id) = self.window.workspace_switch.take() {
                     self.window.active_workspace_id=Some(id.clone());
                     if let Some(set) = &mut self.named_workspaces { set.active_id = id.clone(); }
@@ -5152,7 +5184,11 @@ impl Desktop {
                         let group = view.window.dock.read(cx).group_for_pane("route:ideas", cx);
                         if let Some(group) = group {
                             match view.window.dock.update(cx, |dock, cx| dock.add_empty_split(group, *vertical, window, cx)) {
-                                Ok(_) => view.queue_preferences_save(cx),
+                                Ok(_) => {
+                                    view.window.dock_layout_generation =
+                                        view.window.dock_layout_generation.wrapping_add(1);
+                                    view.queue_preferences_save(cx);
+                                }
                                 Err(error) => { view.window.error = Some(error); cx.notify(); }
                             }
                         }
@@ -5721,21 +5757,44 @@ impl Desktop {
             .unwrap_or(14.)
             .clamp(8., 32.) as f32
             / 14.;
+        let font_ratio_bits = font_ratio.to_bits();
         let ready = self.service.is_some()
             && self.preferences.is_some()
             && !self.window.preferences_restore
             && !self.window.preferences_restoring
             && !self.closing;
-        self.window.dock.update(cx, |dock, cx| {
-            dock.set_empty_presentation(
-                palette,
-                font_ratio,
-                self.window.busy || self.window.empty_terminal_pending || !ready,
-                ready,
-                cx,
-            )
-        });
-        self.window.dock.update(cx, |dock, cx| dock.set_empty_sessions(&self.empty_sessions, cx));
+        let empty_busy = self.window.busy || self.window.empty_terminal_pending || !ready;
+        let dock_id = self.window.dock.entity_id();
+        let dock_layout_generation = self.window.dock_layout_generation;
+        let empty_presentation_sync = workspace_windows::DockEmptyPresentationSync {
+            dock_id,
+            layout_generation: dock_layout_generation,
+            palette,
+            font_ratio_bits,
+            busy: empty_busy,
+            ready,
+        };
+        if self.window.dock_empty_presentation_sync != Some(empty_presentation_sync) {
+            self.window.dock.update(cx, |dock, cx| {
+                dock.set_empty_presentation(
+                    palette,
+                    font_ratio,
+                    empty_busy,
+                    ready,
+                    cx,
+                )
+            });
+            self.window.dock_empty_presentation_sync = Some(empty_presentation_sync);
+        }
+        let empty_sessions_sync = workspace_windows::DockEmptySessionsSync {
+            dock_id,
+            layout_generation: dock_layout_generation,
+            sessions_generation: self.empty_sessions_generation,
+        };
+        if self.window.dock_empty_sessions_sync != Some(empty_sessions_sync) {
+            self.window.dock.update(cx, |dock, cx| dock.set_empty_sessions(&self.empty_sessions, cx));
+            self.window.dock_empty_sessions_sync = Some(empty_sessions_sync);
+        }
         if self.closing {
             return div()
                 .size_full()
@@ -5743,14 +5802,17 @@ impl Desktop {
                 .child("Closing native surfaces…");
         }
         if let Some(browser) = &self.browser {
-            let font_ratio = self.snapshot["settings"]["interfaceFontSize"]
-                .as_f64()
-                .unwrap_or(14.)
-                .clamp(8., 32.) as f32
-                / 14.;
-            browser.update(cx, |browser, cx| {
-                browser.set_appearance(palette, font_ratio, cx);
-            });
+            let browser_sync = BrowserAppearanceSync {
+                browser_id: browser.entity_id(),
+                palette,
+                font_ratio_bits,
+            };
+            if self.browser_appearance_sync != Some(browser_sync) {
+                browser.update(cx, |browser, cx| {
+                    browser.set_appearance(palette, font_ratio, cx);
+                });
+                self.browser_appearance_sync = Some(browser_sync);
+            }
         }
         if self.window.mail.is_some() && self.window.mail_context_task != self.window.selected {
             let selected = self.window.selected.clone();
@@ -5838,10 +5900,31 @@ impl Desktop {
         // Observe communications from the first snapshot, even before Activity opens.
         // Its viewing clock advances only when endpoints paint in the foreground.
         let overview = self.ensure_activity_overview(window, cx);
-        overview.update(cx, |overview, cx| {
-            overview.set_snapshot(self.snapshot.clone(), palette, cx);
-            overview.set_visible(self.window.activity_overview_open, window, cx);
-        });
+        let overview_id = overview.entity_id();
+        let overview_visible = self.window.activity_overview_open;
+        let overview_plan = workspace_windows::ActivityOverviewSync::plan(
+            self.window.activity_overview_sync.as_ref(),
+            overview_id,
+            &self.snapshot,
+            palette,
+            overview_visible,
+        );
+        if overview_plan.sync_snapshot || overview_plan.sync_visible {
+            overview.update(cx, |overview, cx| {
+                if overview_plan.sync_snapshot {
+                    overview.set_snapshot(self.snapshot.clone(), palette, cx);
+                }
+                if overview_plan.sync_visible {
+                    overview.set_visible(overview_visible, window, cx);
+                }
+            });
+            self.window.activity_overview_sync = Some(workspace_windows::ActivityOverviewSync::new(
+                overview_id,
+                &self.snapshot,
+                palette,
+                overview_visible,
+            ));
+        }
         let sidebar_snapshot_changed = self.window.sidebar_usage_snapshot
             .as_ref()
             .is_none_or(|snapshot| !Rc::ptr_eq(snapshot, &self.snapshot))
@@ -5907,8 +5990,6 @@ impl Desktop {
         }
         if self.window.activity_overview_open {
             shell::set_task_markers_visible(false, self.window.sidebar_view, cx);
-            let overview = self.ensure_activity_overview(window, cx);
-            overview.update(cx, |overview, cx| overview.set_snapshot(self.snapshot.clone(), palette, cx));
             let spacing = design::tern_spacing(&self.snapshot["settings"]);
             let tern = design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern;
             let inset = px(spacing.gutter + if tern { spacing.outer_padding() } else { 0. });
@@ -6466,9 +6547,33 @@ impl Render for Desktop {
         }
         let palette = self.apply_native_theme(window, cx);
         agent_dashboard::publish(palette, cx);
-        markdown_pane::sync_typography(&self.snapshot["settings"], cx);
-        for session in self.window.neovim_sessions.values() {
-            session.update(cx, |session, cx| session.set_theme(palette, &self.snapshot["settings"], cx));
+        let font_catalog_revision = monitter_gpui_desktop::fonts::catalog_revision(cx);
+        if self.markdown_typography_sync.as_ref().is_none_or(|synced| {
+            !synced.matches(&self.snapshot, font_catalog_revision)
+        }) {
+            markdown_pane::sync_typography(&self.snapshot["settings"], cx);
+            self.markdown_typography_sync = Some(MarkdownTypographySync {
+                snapshot: workspace_windows::SnapshotToken::from_rc(&self.snapshot),
+                font_catalog_revision,
+            });
+        }
+        if self.window.neovim_sessions.is_empty() {
+            self.window.neovim_theme_sync = None;
+        } else if self.window.neovim_theme_sync.as_ref().is_none_or(|synced| {
+            !synced.matches(
+                &self.snapshot,
+                palette,
+                self.window.neovim_sessions.values().map(|session| session.entity_id()),
+            )
+        }) {
+            for session in self.window.neovim_sessions.values() {
+                session.update(cx, |session, cx| session.set_theme(palette, &self.snapshot["settings"], cx));
+            }
+            self.window.neovim_theme_sync = Some(workspace_windows::NeovimThemeSync::from_ids(
+                &self.snapshot,
+                palette,
+                self.window.neovim_sessions.values().map(|session| session.entity_id()),
+            ));
         }
         // Synchronize only when the surface setting changes. No wallpaper I/O per frame.
         let wallpaper_surface = self.snapshot["settings"]["windowSurface"].as_str().unwrap_or("opaque");
@@ -6891,9 +6996,14 @@ impl Desktop {
             let id = self.create_browser_tab(window, cx)?;
             return self.open_browser_tab(id, window, cx);
         }
-        self.window.dock.update(cx, |dock, cx| {
+        let result = self.window.dock.update(cx, |dock, cx| {
             dock.add_focused_empty_tab(window, cx).map(|_| ())
-        })
+        });
+        if result.is_ok() {
+            self.window.dock_layout_generation =
+                self.window.dock_layout_generation.wrapping_add(1);
+        }
+        result
     }
 
     /// Split beside the focused pane with a blank surface, without starting work.
@@ -6921,6 +7031,8 @@ impl Desktop {
                 dock.add_focused_empty_split(vertical, window, cx)
             }
         })?;
+        self.window.dock_layout_generation =
+            self.window.dock_layout_generation.wrapping_add(1);
         self.window.dock_current = Some(id);
         Ok(())
     }
@@ -7585,3 +7697,186 @@ mod message_action_hover_tests;
 
 #[cfg(test)]
 mod control_hover_tests;
+
+#[cfg(test)]
+mod render_sync_tests {
+    use super::*;
+    use workspace_windows::{
+        ActivityOverviewSync, ActivityOverviewSyncPlan, DockEmptyPresentationSync,
+        DockEmptySessionsSync, NeovimThemeSync, SnapshotToken,
+    };
+
+    fn test_palette(dark: bool) -> design::Palette {
+        let mut p = design::palette(
+            &json!({"theme": if dark { "dark" } else { "light" }}),
+            if dark { WindowAppearance::Dark } else { WindowAppearance::Light },
+        );
+        // On Omarchy hosts, `design::palette` returns the active Omarchy theme
+        // regardless of dark/light; ensure the two fixture palettes always differ.
+        p.dark = dark;
+        p.paper = if dark { 0x111214 } else { 0xf5f5f5 };
+        p
+    }
+
+    #[::core::prelude::v1::test]
+    fn snapshot_token_detects_replacement_and_make_mut() {
+        let mut snapshot = Rc::new(json!({"settings": {"theme": "dark"}}));
+        let token = SnapshotToken::from_rc(&snapshot);
+        assert!(token.matches(&snapshot));
+
+        // Even with strong_count == 1, holding a Weak in SnapshotToken forces
+        // Rc::make_mut to move into a fresh allocation and invalidate the token.
+        Rc::make_mut(&mut snapshot)["settings"]["theme"] = json!("light");
+        assert!(!token.matches(&snapshot));
+
+        let updated_token = SnapshotToken::from_rc(&snapshot);
+        assert!(updated_token.matches(&snapshot));
+
+        // Dropping the old Rc and allocating a new one cannot reuse the pinned
+        // RcBox address while `updated_token` is still alive.
+        drop(snapshot);
+        let fresh = Rc::new(json!({"settings": {"theme": "light"}}));
+        assert!(!updated_token.matches(&fresh));
+    }
+
+    #[::core::prelude::v1::test]
+    fn markdown_typography_sync_tracks_snapshot_and_font_catalog_revision() {
+        let snapshot = Rc::new(json!({"settings": {"chatFontSize": 14}}));
+        let synced = MarkdownTypographySync {
+            snapshot: SnapshotToken::from_rc(&snapshot),
+            font_catalog_revision: 3,
+        };
+        assert!(synced.matches(&snapshot, 3));
+        assert!(!synced.matches(&snapshot, 4));
+        let next = Rc::new(json!({"settings": {"chatFontSize": 15}}));
+        assert!(!synced.matches(&next, 3));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dock_and_browser_sync_signatures_invalidate_on_entity_or_input_change() {
+        let dark = test_palette(true);
+        let light = test_palette(false);
+        let dock_a = EntityId::from(1_u64);
+        let dock_b = EntityId::from(2_u64);
+
+        let pres = DockEmptyPresentationSync {
+            dock_id: dock_a,
+            layout_generation: 0,
+            palette: dark,
+            font_ratio_bits: 1.0_f32.to_bits(),
+            busy: false,
+            ready: true,
+        };
+        assert!(pres != DockEmptyPresentationSync { dock_id: dock_b, ..pres });
+        assert!(pres != DockEmptyPresentationSync { layout_generation: 1, ..pres });
+        assert!(pres != DockEmptyPresentationSync { palette: light, ..pres });
+        assert!(
+            pres != DockEmptyPresentationSync { font_ratio_bits: 1.25_f32.to_bits(), ..pres }
+        );
+        assert!(pres != DockEmptyPresentationSync { busy: true, ..pres });
+        assert!(pres != DockEmptyPresentationSync { ready: false, ..pres });
+
+        let sessions = DockEmptySessionsSync {
+            dock_id: dock_a,
+            layout_generation: 0,
+            sessions_generation: 5,
+        };
+        assert_ne!(sessions, DockEmptySessionsSync { dock_id: dock_b, ..sessions });
+        assert_ne!(sessions, DockEmptySessionsSync { layout_generation: 1, ..sessions });
+        assert_ne!(sessions, DockEmptySessionsSync { sessions_generation: 6, ..sessions });
+
+        let browser = BrowserAppearanceSync {
+            browser_id: EntityId::from(10_u64),
+            palette: dark,
+            font_ratio_bits: 1.0_f32.to_bits(),
+        };
+        assert!(browser != BrowserAppearanceSync { browser_id: EntityId::from(11_u64), ..browser });
+        assert!(browser != BrowserAppearanceSync { palette: light, ..browser });
+        assert!(
+            browser != BrowserAppearanceSync { font_ratio_bits: 1.1_f32.to_bits(), ..browser }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn neovim_theme_sync_invalidates_on_session_swap_snapshot_or_palette_change() {
+        let snapshot = Rc::new(json!({"settings": {"theme": "dark"}}));
+        let dark = test_palette(true);
+        let light = test_palette(false);
+        let s1 = EntityId::from(101_u64);
+        let s2 = EntityId::from(202_u64);
+        let s3 = EntityId::from(303_u64);
+
+        let synced = NeovimThemeSync::from_ids(&snapshot, dark, [s2, s1]);
+        // Order-independent exact match.
+        assert!(synced.matches(&snapshot, dark, [s1, s2].into_iter()));
+        assert!(synced.matches(&snapshot, dark, [s2, s1].into_iter()));
+        // Session added, removed, or swapped (same length, different entity).
+        assert!(!synced.matches(&snapshot, dark, [s1].into_iter()));
+        assert!(!synced.matches(&snapshot, dark, [s1, s2, s3].into_iter()));
+        assert!(!synced.matches(&snapshot, dark, [s1, s3].into_iter()));
+        // Palette or snapshot change.
+        assert!(!synced.matches(&snapshot, light, [s1, s2].into_iter()));
+        let next_snapshot = Rc::new(json!({"settings": {"theme": "dark"}}));
+        assert!(!synced.matches(&next_snapshot, dark, [s1, s2].into_iter()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn activity_overview_sync_plan_handles_initial_swap_visibility_and_snapshots() {
+        let snap1 = Rc::new(json!({"tasks": []}));
+        let snap2 = Rc::new(json!({"tasks": [{"id": "t1"}]}));
+        let dark = test_palette(true);
+        let light = test_palette(false);
+        let ov1 = EntityId::from(10_u64);
+        let ov2 = EntityId::from(20_u64);
+
+        // Initial render syncs both snapshot and visibility.
+        assert_eq!(
+            ActivityOverviewSync::plan(None, ov1, &snap1, dark, false),
+            ActivityOverviewSyncPlan { sync_snapshot: true, sync_visible: true }
+        );
+
+        let closed = ActivityOverviewSync::new(ov1, &snap1, dark, false);
+        // Unchanged closed frame skips both.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&closed), ov1, &snap1, dark, false),
+            ActivityOverviewSyncPlan { sync_snapshot: false, sync_visible: false }
+        );
+        // Snapshot change while closed still observes collaborations, without re-toggling visibility.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&closed), ov1, &snap2, dark, false),
+            ActivityOverviewSyncPlan { sync_snapshot: true, sync_visible: false }
+        );
+        // Opening with unchanged snapshot only toggles visibility.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&closed), ov1, &snap1, dark, true),
+            ActivityOverviewSyncPlan { sync_snapshot: false, sync_visible: true }
+        );
+        // Swapping to a new overview entity forces full resync.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&closed), ov2, &snap1, dark, false),
+            ActivityOverviewSyncPlan { sync_snapshot: true, sync_visible: true }
+        );
+
+        let open = ActivityOverviewSync::new(ov1, &snap1, dark, true);
+        // Unchanged open frame skips both.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&open), ov1, &snap1, dark, true),
+            ActivityOverviewSyncPlan { sync_snapshot: false, sync_visible: false }
+        );
+        // Palette-only change while open updates snapshot without re-running set_visible.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&open), ov1, &snap1, light, true),
+            ActivityOverviewSyncPlan { sync_snapshot: true, sync_visible: false }
+        );
+        // Snapshot change while open refreshes both snapshot and visibility (to start comm clock).
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&open), ov1, &snap2, dark, true),
+            ActivityOverviewSyncPlan { sync_snapshot: true, sync_visible: true }
+        );
+        // Closing with unchanged snapshot only updates visibility.
+        assert_eq!(
+            ActivityOverviewSync::plan(Some(&open), ov1, &snap1, dark, false),
+            ActivityOverviewSyncPlan { sync_snapshot: false, sync_visible: true }
+        );
+    }
+}

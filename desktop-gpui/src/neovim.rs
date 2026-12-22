@@ -27,10 +27,14 @@ fn session_is_missing(error: &str) -> bool {
     error == "Neovim session no longer exists."
 }
 
+/// Poll backoff while all panes for a session are hidden (background tab or
+/// parked workspace). Becoming visible or enqueueing input wakes immediately.
+const HIDDEN_POLL_DELAY: Duration = Duration::from_secs(10);
+
 // Keep animated editors responsive, but bound idle RPC and hidden lifecycle work.
 fn neovim_poll_delay(visible: bool, idle_reads: u32) -> Duration {
     if !visible {
-        return Duration::from_secs(1);
+        return HIDDEN_POLL_DELAY;
     }
     Duration::from_millis((20u64 << idle_reads.min(4)).min(250))
 }
@@ -44,7 +48,7 @@ fn to_rgb(v: i64) -> u32 {
     (v as u32) & 0x00FF_FFFF
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Appearance {
     family: String,
     size: f32,
@@ -182,7 +186,7 @@ impl NeovimSession {
                     idle_reads.saturating_add(1)
                 };
                 let Ok((has_panes, visible)) = this.update(cx, |s, _| {
-                    (has_gui_panes(s.gui_panes.len()), !s.visible_panes.is_empty())
+                    (has_gui_panes(s.gui_panes.len()), s.has_visible_pane())
                 }) else {
                     break;
                 };
@@ -231,13 +235,19 @@ impl NeovimSession {
             _poll: poll,
         }
     }
+    fn has_visible_pane(&self) -> bool {
+        !self.visible_panes.is_empty()
+    }
     fn set_pane_visible(&mut self, pane: EntityId, visible: bool) {
+        let was_visible = self.has_visible_pane();
         let changed = if visible {
             self.visible_panes.insert(pane)
         } else {
             self.visible_panes.remove(&pane)
         };
-        if changed {
+        // Wake immediately when the first pane becomes visible so the poll loop
+        // exits the hidden backoff without waiting out the timer.
+        if changed && visible && !was_visible {
             let _ = self.wake.try_send(());
         }
     }
@@ -449,55 +459,97 @@ pub struct NeovimPane {
     appearance: Appearance,
     grid_bounds: Option<Bounds<Pixels>>,
     cell_width: Pixels,
+    row_caches: std::collections::HashMap<i64, RowShapeCache>,
     files: Entity<crate::neovim_files::NeovimFilesPane>,
     files_visible: bool,
 }
 
-/// An owned, renderable copy of one window's grid frame, decoupled from the
-/// session borrow so painting never needs a mutable `cx` while reading.
-struct RenderFrame {
-    cols: u16,
-    rows: u16,
-    cells: Vec<RenderCell>,
-    cursor: Option<(i64, i64)>,
-    default_bg: u32,
-}
-struct RenderCell {
-    text: String,
-    fg: u32,
-    bg: u32,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-}
-
-fn render_frame(model: &NeovimModel, win: i64) -> Option<RenderFrame> {
+fn grid_dimensions(model: &NeovimModel, win: i64) -> Option<(u16, u16)> {
     let grid_id = model.windows.get(&win)?.grid;
     let grid = model.grid(grid_id)?;
     if grid.cells.len() != usize::from(grid.cols) * usize::from(grid.rows) {
         return None;
     }
-    let default_fg = model.default_fg.map(to_rgb).unwrap_or(0xdddddd);
-    let default_bg = model.default_bg.map(to_rgb).unwrap_or(0x0a0a0a);
-    let cursor = model
-        .cursor
-        .as_ref()
-        .filter(|c| c.grid == grid_id)
-        .map(|c| (c.row, c.col));
-    let mut cells = Vec::with_capacity(grid.cells.len());
-    for cell in &grid.cells {
-        cells.push(resolve_cell(cell, model, default_fg, default_bg));
-    }
-    Some(RenderFrame {
-        cols: grid.cols,
-        rows: grid.rows,
-        cells,
-        cursor,
-        default_bg,
-    })
+    Some((grid.cols, grid.rows))
 }
 
-fn resolve_cell(cell: &Cell, model: &NeovimModel, default_fg: u32, default_bg: u32) -> RenderCell {
+fn cell_point_for_position(
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+    cell_width: Pixels,
+    cell_height: f32,
+    cols: u16,
+    rows: u16,
+) -> Option<CellPoint> {
+    if !bounds.contains(&position) || cols == 0 || rows == 0 {
+        return None;
+    }
+    let x: f32 = (position.x - bounds.origin.x).into();
+    let y: f32 = (position.y - bounds.origin.y).into();
+    let cell_w: f32 = cell_width.into();
+    let col = (x / cell_w.max(1.))
+        .floor()
+        .clamp(0., f32::from(cols.saturating_sub(1))) as u16;
+    let row = (y / cell_height.max(1.))
+        .floor()
+        .clamp(0., f32::from(rows.saturating_sub(1))) as u16;
+    Some(CellPoint { row, col })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellTextStyle {
+    fg: u32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+impl CellTextStyle {
+    fn text_run(self, appearance: &Appearance, len: usize) -> TextRun {
+        neovim_run(
+            appearance,
+            len,
+            self.fg,
+            self.bold,
+            self.italic,
+            self.underline,
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CellTextRun {
+    len: usize,
+    style: CellTextStyle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RowSegmentSpec {
+    start_col: u16,
+    text: String,
+    runs: Vec<CellTextRun>,
+    ascii_cells: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CellBackground {
+    col: u16,
+    columns: u16,
+    color: u32,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct RowRenderPlan {
+    segments: Vec<RowSegmentSpec>,
+    backgrounds: Vec<CellBackground>,
+}
+
+fn resolve_cell_style(
+    cell: &Cell,
+    model: &NeovimModel,
+    default_fg: u32,
+    default_bg: u32,
+) -> (CellTextStyle, u32) {
     let mut fg = default_fg;
     let mut bg = default_bg;
     let mut bold = false;
@@ -517,14 +569,283 @@ fn resolve_cell(cell: &Cell, model: &NeovimModel, default_fg: u32, default_bg: u
             std::mem::swap(&mut fg, &mut bg);
         }
     }
-    RenderCell {
-        text: cell.text.clone(),
-        fg,
+    (
+        CellTextStyle {
+            fg,
+            bold,
+            italic,
+            underline,
+        },
         bg,
-        bold,
-        italic,
-        underline,
+    )
+}
+
+fn trim_trailing_plain_spaces(segments: &mut Vec<RowSegmentSpec>) {
+    let Some(segment) = segments.last_mut() else {
+        return;
+    };
+    if !segment.ascii_cells {
+        return;
     }
+    while segment.text.ends_with(' ') {
+        let Some(last_run) = segment.runs.last_mut() else {
+            break;
+        };
+        if last_run.style.underline {
+            break;
+        }
+        segment.text.pop();
+        last_run.len -= 1;
+        if last_run.len == 0 {
+            segment.runs.pop();
+        }
+    }
+    if segment.text.is_empty() {
+        segments.pop();
+    }
+}
+
+fn row_render_plan(
+    cells: &[Cell],
+    model: &NeovimModel,
+    default_fg: u32,
+    default_bg: u32,
+) -> RowRenderPlan {
+    let mut plan = RowRenderPlan::default();
+    for (col_idx, cell) in cells.iter().enumerate() {
+        let col = col_idx as u16;
+        if cell.text.is_empty() {
+            continue;
+        }
+        let (style, bg) = resolve_cell_style(cell, model, default_fg, default_bg);
+        let text = cell.text.as_str();
+        let is_ascii_cell = text.len() == 1 && matches!(text.as_bytes()[0], 0x20..=0x7e);
+        let cols_span: u16 = if is_ascii_cell {
+            1
+        } else if text_width(text) == 2 {
+            2
+        } else {
+            1
+        };
+        if bg != default_bg {
+            if let Some(last) = plan.backgrounds.last_mut()
+                && last.color == bg
+                && last.col.saturating_add(last.columns) == col
+            {
+                last.columns = last.columns.saturating_add(cols_span);
+            } else {
+                plan.backgrounds.push(CellBackground {
+                    col,
+                    columns: cols_span,
+                    color: bg,
+                });
+            }
+        }
+        if is_ascii_cell {
+            let can_extend = plan.segments.last().is_some_and(|segment| {
+                segment.ascii_cells
+                    && usize::from(segment.start_col) + segment.text.len() == usize::from(col)
+            });
+            if can_extend {
+                let segment = plan.segments.last_mut().unwrap();
+                segment.text.push_str(text);
+                if let Some(run) = segment.runs.last_mut().filter(|run| run.style == style) {
+                    run.len += 1;
+                } else {
+                    segment.runs.push(CellTextRun { len: 1, style });
+                }
+            } else if text != " " || style.underline {
+                trim_trailing_plain_spaces(&mut plan.segments);
+                plan.segments.push(RowSegmentSpec {
+                    start_col: col,
+                    text: text.to_owned(),
+                    runs: vec![CellTextRun { len: 1, style }],
+                    ascii_cells: true,
+                });
+            }
+        } else {
+            trim_trailing_plain_spaces(&mut plan.segments);
+            plan.segments.push(RowSegmentSpec {
+                start_col: col,
+                text: text.to_owned(),
+                runs: vec![CellTextRun {
+                    len: text.len(),
+                    style,
+                }],
+                ascii_cells: false,
+            });
+        }
+    }
+    trim_trailing_plain_spaces(&mut plan.segments);
+    plan
+}
+
+#[derive(Debug, PartialEq)]
+struct RowShapeKey {
+    grid_id: i64,
+    family: String,
+    appearance_bits: [u32; 3],
+    hl_generation: u64,
+    default_fg: u32,
+    default_bg: u32,
+    font_size: Pixels,
+    cell_width: Pixels,
+    underline_thickness: Pixels,
+    rows: u16,
+    cols: u16,
+}
+
+impl RowShapeKey {
+    fn new(
+        grid_id: i64,
+        appearance: &Appearance,
+        hl_generation: u64,
+        default_fg: u32,
+        default_bg: u32,
+        font_size: Pixels,
+        cell_width: Pixels,
+        (rows, cols): (u16, u16),
+    ) -> Self {
+        Self {
+            grid_id,
+            family: appearance.family.clone(),
+            appearance_bits: [
+                appearance.size.to_bits(),
+                appearance.weight.to_bits(),
+                appearance.line_ratio.to_bits(),
+            ],
+            hl_generation,
+            default_fg,
+            default_bg,
+            font_size,
+            cell_width,
+            underline_thickness: ui_scaled_px(1.),
+            rows,
+            cols,
+        }
+    }
+}
+
+struct ShapedSegment {
+    start_col: u16,
+    line: ShapedLine,
+}
+
+#[derive(Default)]
+struct CachedRow {
+    generation: Option<u64>,
+    backgrounds: Vec<CellBackground>,
+    shaped: Vec<ShapedSegment>,
+}
+
+impl CachedRow {
+    fn is_fresh(&self, generation: u64) -> bool {
+        self.generation == Some(generation)
+    }
+}
+
+#[derive(Default)]
+struct RowShapeCache {
+    key: Option<RowShapeKey>,
+    rows: Vec<CachedRow>,
+}
+
+impl RowShapeCache {
+    fn prepare(&mut self, key: RowShapeKey) {
+        if self.key.as_ref() != Some(&key) {
+            self.rows.clear();
+            self.rows
+                .resize_with(usize::from(key.rows), CachedRow::default);
+            self.key = Some(key);
+        }
+    }
+}
+
+fn shape_row_segment(
+    segment: &RowSegmentSpec,
+    appearance: &Appearance,
+    font_size: Pixels,
+    cell_width: Pixels,
+    text_system: &WindowTextSystem,
+    shaped: &mut Vec<ShapedSegment>,
+) {
+    let mut runs: Vec<TextRun> = segment
+        .runs
+        .iter()
+        .map(|run| run.style.text_run(appearance, run.len))
+        .collect();
+    let batch = segment.ascii_cells && segment.text.len() > 1;
+    if batch {
+        let features = FontFeatures::disable_ligatures();
+        for run in &mut runs {
+            run.font.features = features.clone();
+        }
+    }
+    let line = text_system.shape_line(segment.text.clone().into(), font_size, &runs, None);
+    if !batch || fits_cell_grid(&line, segment.text.len(), cell_width, text_system) {
+        shaped.push(ShapedSegment {
+            start_col: segment.start_col,
+            line,
+        });
+        return;
+    }
+    // GPUI's force_width only adjusts some glyph origins and leaves the line
+    // advance unchanged. Keep each cell at its grid origin when shaping drifts.
+    let mut offset = 0;
+    for mut run in runs {
+        let end = offset + run.len;
+        run.len = 1;
+        run.font.features = FontFeatures::default();
+        for index in offset..end {
+            let line = text_system.shape_line(
+                segment.text[index..index + 1].to_owned().into(),
+                font_size,
+                std::slice::from_ref(&run),
+                None,
+            );
+            shaped.push(ShapedSegment {
+                start_col: segment.start_col + index as u16,
+                line,
+            });
+        }
+        offset = end;
+    }
+}
+
+fn fits_cell_grid(
+    line: &ShapedLine,
+    columns: usize,
+    cell_width: Pixels,
+    text_system: &WindowTextSystem,
+) -> bool {
+    // Allow for floating-point accumulation of the same monospace advance.
+    const EPSILON: f32 = 0.01;
+    let mut glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+    if (line.width() - cell_width * columns).abs() > px(EPSILON)
+        || !(0..columns).all(|index| {
+            glyphs.next().is_some_and(|glyph| {
+                glyph.index == index
+                    && (glyph.position.x - cell_width * index).abs() <= px(EPSILON)
+            })
+        })
+        || glyphs.next().is_some()
+    {
+        return false;
+    }
+    // ShapedLine uses one baseline and underline height for the entire line.
+    let metrics = |font| {
+        (
+            text_system.ascent(font, line.font_size),
+            text_system.descent(font, line.font_size),
+        )
+    };
+    let Some(first_run) = line.runs.first() else {
+        return false;
+    };
+    let first_font = first_run.font_id;
+    line.runs.iter().skip(1).all(|run| {
+        run.font_id == first_font || metrics(run.font_id) == metrics(first_font)
+    })
 }
 
 impl NeovimPane {
@@ -579,6 +900,7 @@ impl NeovimPane {
             appearance,
             grid_bounds: None,
             cell_width: ui_scaled_px(8.4),
+            row_caches: Default::default(),
             files,
             files_visible: true,
         }
@@ -592,6 +914,7 @@ impl NeovimPane {
         cx.rehost_entity_window(pane_id, window).map_err(|error| error.to_string())?;
         cx.rehost_entity_window(self.files.entity_id(), window).map_err(|error| error.to_string())?;
         self.grid_bounds = None;
+        self.row_caches.clear();
         // Focus listeners are native-window scoped, unlike _in callbacks.
         // Replacing the subscription removes the source window's listener.
         self.focus_subscription = Some(cx.on_focus(&self.focus, window, |pane, _, cx| pane.did_focus(cx)));
@@ -706,20 +1029,15 @@ impl NeovimPane {
 
     fn cell_at(&self, position: Point<Pixels>, cx: &App) -> Option<CellPoint> {
         let bounds = self.grid_bounds?;
-        if !bounds.contains(&position) {
-            return None;
-        }
-        let grid = render_frame(self.session.read(cx).model(), self.win)?;
-        let x: f32 = (position.x - bounds.origin.x).into();
-        let y: f32 = (position.y - bounds.origin.y).into();
-        let cell: f32 = self.cell_width.into();
-        let col = (x / cell.max(1.))
-            .floor()
-            .clamp(0., f32::from(grid.cols.saturating_sub(1))) as u16;
-        let row = (y / self.appearance.cell_height())
-            .floor()
-            .clamp(0., f32::from(grid.rows.saturating_sub(1))) as u16;
-        Some(CellPoint { row, col })
+        let (cols, rows) = grid_dimensions(self.session.read(cx).model(), self.win)?;
+        cell_point_for_position(
+            bounds,
+            position,
+            self.cell_width,
+            self.appearance.cell_height(),
+            cols,
+            rows,
+        )
     }
 }
 
@@ -770,7 +1088,7 @@ impl Element for NeovimGrid {
         cx: &mut App,
     ) -> Pixels {
         let appearance = self.pane.read(cx).appearance.clone();
-        let run = neovim_run(&appearance, "M", 0xdddddd, false, false, false);
+        let run = neovim_run(&appearance, 1, 0xdddddd, false, false, false);
         let measure = window.text_system().shape_line(
             "M".into(),
             ui_scaled_px(appearance.size),
@@ -797,86 +1115,140 @@ impl Element for NeovimGrid {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Copy the frame out of the session first so no immutable session
-        // borrow is held while painting with a mutable `cx`.
-        let (frame, appearance) = self.pane.update(cx, |pane, cx| {
-            (
-                render_frame(pane.session.read(cx).model(), self.win.unwrap_or(pane.win)),
-                pane.appearance.clone(),
-            )
-        });
-        let Some(frame) = frame else { return };
-        let focus = self.pane.read(cx).focus_handle(cx);
-        let cell_height = appearance.cell_height();
-        if self.win.is_none() {
-            window.handle_input(
-                &focus,
-                ElementInputHandler::new(bounds, self.pane.clone()),
-                cx,
-            );
-        }
-        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
-            // The dock paints the shared translucent pane surface once. Leave
-            // the editor's normal background clear so its padding and grid
-            // meet seamlessly. Floating windows still need their own backing.
-            if self.win.is_some() {
-                window.paint_quad(fill(bounds, rgb(frame.default_bg)));
-            }
-            for row in 0..frame.rows {
-                for col in 0..frame.cols {
-                    let cell = &frame.cells[row as usize * frame.cols as usize + col as usize];
-                    if cell.text.is_empty() {
-                        continue;
-                    }
-                    let origin = point(
-                        bounds.origin.x + *width * col as f32,
-                        bounds.origin.y + px(cell_height * row as f32),
-                    );
-                    let is_wide = text_width(&cell.text) == 2;
-                    if cell.bg != frame.default_bg {
-                        let w = *width * if is_wide { 2. } else { 1. };
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin,
-                                size: size(w, px(cell_height)),
-                            },
-                            rgb(cell.bg),
-                        ));
-                    }
-                    let run = neovim_run(
-                        &appearance,
-                        &cell.text,
-                        cell.fg,
-                        cell.bold,
-                        cell.italic,
-                        cell.underline,
-                    );
-                    let line = window.text_system().shape_line(
-                        cell.text.clone().into(),
-                        ui_scaled_px(appearance.size),
-                        &[run],
-                        None,
-                    );
-                    let _ = line.paint(origin, px(cell_height), TextAlign::Left, None, window, cx);
+        let is_float = self.win.is_some();
+        let target_win_override = self.win;
+        let pane_entity = self.pane.clone();
+        self.pane.update(cx, |pane, cx| {
+            let target_win = target_win_override.unwrap_or(pane.win);
+            let font_size = ui_scaled_px(pane.appearance.size);
+            let cell_height = pane.appearance.cell_height();
+            let focus = pane.focus.clone();
+
+            // Borrow the session model only while refreshing dirty rows in the
+            // per-grid shape cache, then drop the immutable `cx` borrow before
+            // painting with `&mut Context`.
+            let painted = {
+                let session = pane.session.read(cx);
+                let model = session.model();
+                if pane.row_caches.len() > model.grids.len() {
+                    pane.row_caches.retain(|id, _| model.grids.contains_key(id));
                 }
+                if let Some(grid_id) = model.windows.get(&target_win).map(|w| w.grid)
+                    && let Some(grid) = model.grid(grid_id)
+                    && grid.cells.len() == usize::from(grid.cols) * usize::from(grid.rows)
+                {
+                    let default_fg = model.default_fg.map(to_rgb).unwrap_or(0xdddddd);
+                    let default_bg = model.default_bg.map(to_rgb).unwrap_or(0x0a0a0a);
+                    let cursor = model
+                        .cursor
+                        .as_ref()
+                        .filter(|c| c.grid == grid_id)
+                        .map(|c| (c.row, c.col));
+
+                    let cache = pane.row_caches.entry(grid_id).or_default();
+                    cache.prepare(RowShapeKey::new(
+                        grid_id,
+                        &pane.appearance,
+                        model.hl_generation,
+                        default_fg,
+                        default_bg,
+                        font_size,
+                        *width,
+                        (grid.rows, grid.cols),
+                    ));
+
+                    for row in 0..usize::from(grid.rows) {
+                        let row_generation = grid.row_generation(row);
+                        let cached = &mut cache.rows[row];
+                        if cached.is_fresh(row_generation) {
+                            continue;
+                        }
+                        let Some(cells) = grid.row_cells(row) else {
+                            continue;
+                        };
+                        let plan = row_render_plan(cells, model, default_fg, default_bg);
+                        cached.backgrounds = plan.backgrounds;
+                        cached.shaped.clear();
+                        for segment in &plan.segments {
+                            shape_row_segment(
+                                segment,
+                                &pane.appearance,
+                                font_size,
+                                *width,
+                                window.text_system(),
+                                &mut cached.shaped,
+                            );
+                        }
+                        cached.generation = Some(row_generation);
+                    }
+                    Some((grid_id, grid.cols, grid.rows, default_bg, cursor))
+                } else {
+                    None
+                }
+            };
+            let Some((grid_id, cols, rows, default_bg, cursor)) = painted else {
+                return;
+            };
+            if !is_float {
+                window.handle_input(
+                    &focus,
+                    ElementInputHandler::new(bounds, pane_entity.clone()),
+                    cx,
+                );
             }
-            if let Some((crow, ccol)) = frame.cursor {
-                if crow >= 0 && ccol >= 0 && crow < frame.rows as i64 && ccol < frame.cols as i64 {
-                    let origin = point(
-                        bounds.origin.x + *width * ccol as f32,
-                        bounds.origin.y + px(cell_height * crow as f32),
-                    );
-                    if focus.is_focused(window) {
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin,
-                                size: size(*width, px(cell_height)),
-                            },
-                            rgba((0xdddddd << 8) | 0x55),
-                        ));
+            window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
+                // The dock paints the shared translucent pane surface once. Leave
+                // the editor's normal background clear so its padding and grid
+                // meet seamlessly. Floating windows still need their own backing.
+                if is_float {
+                    window.paint_quad(fill(bounds, rgb(default_bg)));
+                }
+                if let Some(cache) = pane.row_caches.get(&grid_id) {
+                    for (row, cached) in cache.rows.iter().enumerate() {
+                        let y = bounds.origin.y + px(cell_height * row as f32);
+                        let origin_at = |col| point(bounds.origin.x + *width * f32::from(col), y);
+                        for background in &cached.backgrounds {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: origin_at(background.col),
+                                    size: size(
+                                        *width * f32::from(background.columns),
+                                        px(cell_height),
+                                    ),
+                                },
+                                rgb(background.color),
+                            ));
+                        }
+                        for segment in &cached.shaped {
+                            let _ = segment.line.paint(
+                                origin_at(segment.start_col),
+                                px(cell_height),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
-            }
+                if let Some((crow, ccol)) = cursor {
+                    if crow >= 0 && ccol >= 0 && crow < rows as i64 && ccol < cols as i64 {
+                        let origin = point(
+                            bounds.origin.x + *width * ccol as f32,
+                            bounds.origin.y + px(cell_height * crow as f32),
+                        );
+                        if focus.is_focused(window) {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin,
+                                    size: size(*width, px(cell_height)),
+                                },
+                                rgba((0xdddddd << 8) | 0x55),
+                            ));
+                        }
+                    }
+                }
+            });
         });
     }
 }
@@ -939,7 +1311,7 @@ fn nvim_key(keystroke: &Keystroke) -> Option<String> {
 
 fn neovim_run(
     appearance: &Appearance,
-    text: &str,
+    len: usize,
     fg: u32,
     bold: bool,
     italic: bool,
@@ -955,7 +1327,7 @@ fn neovim_run(
         font.style = FontStyle::Italic;
     }
     TextRun {
-        len: text.len(),
+        len,
         font,
         color: rgb(fg).into(),
         background_color: None,
@@ -988,6 +1360,10 @@ impl Render for NeovimPane {
             )
         });
         let snapshot = self.session.read(cx).snapshot.clone();
+        let appearance = Appearance::from_snapshot(&snapshot);
+        if self.appearance != appearance {
+            self.appearance = appearance;
+        }
         self.files.update(cx, |files, cx| {
             files.set_theme(snapshot["settings"].clone(), palette, cx)
         });
@@ -1468,7 +1844,9 @@ mod tests {
 
     #[test]
     fn idle_editor_polling_is_bounded_and_resets_after_activity() {
-        assert_eq!(neovim_poll_delay(false, 0), Duration::from_secs(1));
+        assert_eq!(neovim_poll_delay(false, 0), HIDDEN_POLL_DELAY);
+        assert_eq!(neovim_poll_delay(false, u32::MAX), HIDDEN_POLL_DELAY);
+        assert_eq!(HIDDEN_POLL_DELAY, Duration::from_secs(10));
         assert_eq!(neovim_poll_delay(true, 0), Duration::from_millis(20));
         assert_eq!(
             neovim_poll_delay(true, u32::MAX),
@@ -1476,6 +1854,201 @@ mod tests {
         );
         assert!(!has_gui_panes(0));
         assert!(has_gui_panes(1));
+    }
+
+    #[test]
+    fn cell_at_geometry_computes_coordinates_without_cloning_grid() {
+        let mut model = NeovimModel::new();
+        model.apply_redraw(&json!([
+            ["grid_resize", [2, 10, 5]],
+            ["win_pos", [2, 1001, 0, 0, 10, 5]],
+        ]));
+        assert_eq!(grid_dimensions(&model, 1001), Some((10, 5)));
+        assert_eq!(grid_dimensions(&model, 9999), None);
+
+        let bounds = Bounds {
+            origin: point(px(100.), px(50.)),
+            size: size(px(100.), px(100.)),
+        };
+        // Exact cell boundaries (10px wide, 20px tall).
+        assert_eq!(
+            cell_point_for_position(bounds, point(px(100.), px(50.)), px(10.), 20., 10, 5),
+            Some(CellPoint { row: 0, col: 0 })
+        );
+        assert_eq!(
+            cell_point_for_position(bounds, point(px(135.), px(95.)), px(10.), 20., 10, 5),
+            Some(CellPoint { row: 2, col: 3 })
+        );
+        // Near far edge clamps to max row/col.
+        assert_eq!(
+            cell_point_for_position(bounds, point(px(199.9), px(149.9)), px(10.), 20., 10, 5),
+            Some(CellPoint { row: 4, col: 9 })
+        );
+        // Outside bounds returns None.
+        assert_eq!(
+            cell_point_for_position(bounds, point(px(99.9), px(50.)), px(10.), 20., 10, 5),
+            None
+        );
+        assert_eq!(
+            cell_point_for_position(bounds, point(px(200.), px(50.)), px(10.), 20., 10, 5),
+            None
+        );
+        // Zero-sized grid returns None.
+        assert_eq!(
+            cell_point_for_position(bounds, point(px(110.), px(60.)), px(10.), 20., 0, 5),
+            None
+        );
+    }
+
+    #[test]
+    fn neovim_row_plan_batches_ascii_runs_merges_backgrounds_and_keeps_wide_origins() {
+        let mut model = NeovimModel::new();
+        model.apply_redraw(&json!([
+            ["default_colors_set", [0xeeeeee, 0x101010, -1]],
+            ["hl_attr_define", [1, {"foreground": 0xff0000, "bold": true}]],
+            ["hl_attr_define", [2, {"background": 0x224466}]],
+            ["hl_attr_define", [3, {"foreground": 0x00ff00, "background": 0x224466, "underline": true}]],
+            ["hl_attr_define", [4, {"reverse": true}]],
+            ["grid_resize", [1, 14, 2]],
+            // Row 0: leading spaces, styled ASCII run with internal space, trailing spaces
+            [
+                "grid_line",
+                [1, 0, 0, [
+                    [" ", 0], [" ", 2], ["a", 1], [" ", 2], ["b", 3], [" ", 3], [" ", 2], [" ", 0, 7]
+                ], false]
+            ],
+            // Row 1: narrow + wide CJK + empty continuation + ASCII + combining + non-ASCII + reverse
+            [
+                "grid_line",
+                [1, 1, 0, [
+                    ["A", 0], ["中", 2], ["", 2], ["B", 2], ["C", 0], ["e\u{0301}", 0], ["é", 0], ["Z", 4]
+                ], false]
+            ]
+        ]));
+        let grid = model.grid(1).unwrap();
+        let default_fg = to_rgb(model.default_fg.unwrap());
+        let default_bg = to_rgb(model.default_bg.unwrap());
+
+        let plan0 = row_render_plan(grid.row_cells(0).unwrap(), &model, default_fg, default_bg);
+        // Contiguous non-default bg spans: col 1 (len 1), then cols 3..7 (len 4, merged across hl 2 & 3).
+        assert_eq!(
+            plan0.backgrounds,
+            vec![
+                CellBackground { col: 1, columns: 1, color: 0x224466 },
+                CellBackground { col: 3, columns: 4, color: 0x224466 },
+            ]
+        );
+        // Leading plain spaces skipped, trailing plain spaces trimmed, underlined trailing space kept,
+        // whole ASCII sequence "a b " shaped as a single multi-run segment.
+        assert_eq!(plan0.segments.len(), 1);
+        assert_eq!(plan0.segments[0].start_col, 2);
+        assert_eq!(plan0.segments[0].text, "a b ");
+        assert!(plan0.segments[0].ascii_cells);
+        assert_eq!(plan0.segments[0].runs.len(), 3);
+        assert_eq!(plan0.segments[0].runs[0].len, 1);
+        assert!(plan0.segments[0].runs[0].style.bold);
+        assert_eq!(plan0.segments[0].runs[1].len, 1);
+        assert_eq!(plan0.segments[0].runs[2].len, 2);
+        assert!(plan0.segments[0].runs[2].style.underline);
+
+        let plan1 = row_render_plan(grid.row_cells(1).unwrap(), &model, default_fg, default_bg);
+        let segments: Vec<_> = plan1
+            .segments
+            .iter()
+            .map(|s| (s.start_col, s.text.as_str(), s.ascii_cells))
+            .collect();
+        assert_eq!(
+            segments,
+            vec![
+                (0, "A", true),
+                (1, "中", false),
+                (3, "BC", true),
+                (5, "e\u{0301}", false),
+                (6, "é", false),
+                (7, "Z", true),
+            ]
+        );
+        // Wide char (cols 1..3) + narrow 'B' (col 3) share bg 0x224466 -> merged into 3 columns;
+        // reverse-video 'Z' at col 7 swaps default_fg into bg.
+        assert_eq!(
+            plan1.backgrounds,
+            vec![
+                CellBackground { col: 1, columns: 3, color: 0x224466 },
+                CellBackground { col: 7, columns: 1, color: default_fg },
+            ]
+        );
+        assert_eq!(plan1.segments.last().unwrap().runs[0].style.fg, default_bg);
+    }
+
+    #[test]
+    fn neovim_row_cache_hits_on_unchanged_rows_and_invalidates_on_dirty_or_theme_change() {
+        let appearance = Appearance::from_snapshot(&json!({}));
+        let mut model = NeovimModel::new();
+        model.apply_redraw(&json!([
+            ["grid_resize", [1, 8, 3]],
+            ["grid_line", [1, 0, 0, [["a"], ["b"]], false]],
+            ["grid_line", [1, 1, 0, [["c"], ["d"]], false]],
+            ["grid_line", [1, 2, 0, [["e"], ["f"]], false]],
+        ]));
+        let make_key = |model: &NeovimModel, appearance: &Appearance, font_size: Pixels, cell_width: Pixels| {
+            let grid = model.grid(1).unwrap();
+            let default_fg = model.default_fg.map(to_rgb).unwrap_or(0xdddddd);
+            let default_bg = model.default_bg.map(to_rgb).unwrap_or(0x0a0a0a);
+            RowShapeKey::new(
+                1,
+                appearance,
+                model.hl_generation,
+                default_fg,
+                default_bg,
+                font_size,
+                cell_width,
+                (grid.rows, grid.cols),
+            )
+        };
+
+        let mut cache = RowShapeCache::default();
+        cache.prepare(make_key(&model, &appearance, px(14.), px(8.)));
+        for row in 0..3 {
+            let generation = model.grid(1).unwrap().row_generation(row);
+            assert!(!cache.rows[row].is_fresh(generation));
+            cache.rows[row].generation = Some(generation);
+        }
+        // Subsequent frame without edits: all 3 rows are cache hits.
+        cache.prepare(make_key(&model, &appearance, px(14.), px(8.)));
+        for row in 0..3 {
+            assert!(cache.rows[row].is_fresh(model.grid(1).unwrap().row_generation(row)));
+        }
+
+        // Editing row 1 invalidates ONLY row 1; rows 0 and 2 remain fresh.
+        model.apply_redraw(&json!([
+            ["grid_line", [1, 1, 0, [["x"]], false]],
+        ]));
+        cache.prepare(make_key(&model, &appearance, px(14.), px(8.)));
+        assert!(cache.rows[0].is_fresh(model.grid(1).unwrap().row_generation(0)));
+        assert!(!cache.rows[1].is_fresh(model.grid(1).unwrap().row_generation(1)));
+        assert!(cache.rows[2].is_fresh(model.grid(1).unwrap().row_generation(2)));
+        cache.rows[1].generation = Some(model.grid(1).unwrap().row_generation(1));
+
+        // Highlight change bumps hl_generation and invalidates all cached rows.
+        model.apply_redraw(&json!([
+            ["hl_attr_define", [5, {"foreground": 0x123456}]],
+        ]));
+        cache.prepare(make_key(&model, &appearance, px(14.), px(8.)));
+        assert!(cache.rows.iter().all(|row| row.generation.is_none()));
+
+        // Font / metric / resize changes invalidate the cache cleanly.
+        for row in 0..3 {
+            cache.rows[row].generation = Some(model.grid(1).unwrap().row_generation(row));
+        }
+        let mut wider_font = appearance.clone();
+        wider_font.size = 16.;
+        cache.prepare(make_key(&model, &wider_font, px(16.), px(9.)));
+        assert!(cache.rows.iter().all(|row| row.generation.is_none()));
+
+        model.apply_redraw(&json!([["grid_resize", [1, 8, 2]]]));
+        cache.prepare(make_key(&model, &wider_font, px(16.), px(9.)));
+        assert_eq!(cache.rows.len(), 2);
+        assert!(cache.rows.iter().all(|row| row.generation.is_none()));
     }
 
     #[cfg(feature = "visual-export")]
@@ -1497,12 +2070,14 @@ mod tests {
             session.wake = sender;
             assert!(receiver.next().now_or_never().is_none());
             assert_eq!(
-                neovim_poll_delay(!session.visible_panes.is_empty(), 0),
-                Duration::from_secs(1)
+                neovim_poll_delay(session.has_visible_pane(), 0),
+                HIDDEN_POLL_DELAY
             );
             session.input(1, "x", cx);
             // The waiting future becomes ready without advancing a timer.
             assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+            // `input` enqueues both focus + input; drain any second coalesced wake token.
+            while receiver.next().now_or_never().is_some() {}
             assert_eq!(
                 session
                     .queue
@@ -1511,12 +2086,23 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["neovim_focus", "neovim_input"]
             );
+            // Revealing the first pane wakes immediately out of hidden backoff.
             session.set_pane_visible(first, true);
+            assert_eq!(receiver.next().now_or_never(), Some(Some(())));
+            // Additional visible pane or hiding while still visible does not spuriously wake.
             session.set_pane_visible(second, true);
+            assert!(receiver.next().now_or_never().is_none());
             session.set_pane_visible(first, false);
             assert_eq!(session.visible_panes.len(), 1);
+            assert!(receiver.next().now_or_never().is_none());
+            // Hiding the last pane transitions cleanly to hidden without extra RPC wake.
             session.set_pane_visible(second, false);
-            assert!(session.visible_panes.is_empty());
+            assert!(!session.has_visible_pane());
+            assert!(receiver.next().now_or_never().is_none());
+            // Becoming visible again wakes immediately.
+            session.set_pane_visible(first, true);
+            assert!(session.has_visible_pane());
+            assert_eq!(receiver.next().now_or_never(), Some(Some(())));
         });
     }
 

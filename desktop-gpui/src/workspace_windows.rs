@@ -7,6 +7,145 @@ use std::ops::{Deref, DerefMut};
 pub(super) const DEFAULT_MAX_CACHED_WORKSPACES: usize = 3;
 const MAX_CACHED_WORKSPACES_LIMIT: usize = 24;
 
+/// Non-owning identity token for an `Rc<Value>` snapshot.
+///
+/// Holding a `Weak<Value>` drops the snapshot's heap payload as soon as the
+/// last strong `Rc` is dropped, while keeping the `RcBox` header allocated so
+/// no freshly allocated `Rc<Value>` can reuse the same pointer address (and
+/// `Rc::make_mut` is guaranteed to move/clone into a new allocation).
+#[derive(Clone)]
+pub(super) struct SnapshotToken(std::rc::Weak<Value>);
+
+impl SnapshotToken {
+    pub(super) fn from_rc(snapshot: &Rc<Value>) -> Self {
+        Self(Rc::downgrade(snapshot))
+    }
+
+    pub(super) fn matches(&self, snapshot: &Rc<Value>) -> bool {
+        self.0.as_ptr() == Rc::as_ptr(snapshot)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DockEmptyPresentationSync {
+    pub(super) dock_id: EntityId,
+    pub(super) layout_generation: u64,
+    pub(super) palette: design::Palette,
+    pub(super) font_ratio_bits: u32,
+    pub(super) busy: bool,
+    pub(super) ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DockEmptySessionsSync {
+    pub(super) dock_id: EntityId,
+    pub(super) layout_generation: u64,
+    pub(super) sessions_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ActivityOverviewSyncPlan {
+    pub(super) sync_snapshot: bool,
+    pub(super) sync_visible: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct ActivityOverviewSync {
+    overview_id: EntityId,
+    snapshot: SnapshotToken,
+    palette: design::Palette,
+    visible: bool,
+}
+
+impl ActivityOverviewSync {
+    pub(super) fn plan(
+        previous: Option<&Self>,
+        overview_id: EntityId,
+        snapshot: &Rc<Value>,
+        palette: design::Palette,
+        visible: bool,
+    ) -> ActivityOverviewSyncPlan {
+        let Some(prev) = previous else {
+            return ActivityOverviewSyncPlan {
+                sync_snapshot: true,
+                sync_visible: true,
+            };
+        };
+        if prev.overview_id != overview_id {
+            return ActivityOverviewSyncPlan {
+                sync_snapshot: true,
+                sync_visible: true,
+            };
+        }
+        let snapshot_changed = !prev.snapshot.matches(snapshot);
+        let palette_changed = prev.palette != palette;
+        let visible_changed = prev.visible != visible;
+        ActivityOverviewSyncPlan {
+            sync_snapshot: snapshot_changed || palette_changed,
+            // While visible, a new snapshot may add collaboration links that
+            // need `set_visible(true, window, cx)` to start the viewing clock.
+            sync_visible: visible_changed || (visible && snapshot_changed),
+        }
+    }
+
+    pub(super) fn new(
+        overview_id: EntityId,
+        snapshot: &Rc<Value>,
+        palette: design::Palette,
+        visible: bool,
+    ) -> Self {
+        Self {
+            overview_id,
+            snapshot: SnapshotToken::from_rc(snapshot),
+            palette,
+            visible,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct NeovimThemeSync {
+    snapshot: SnapshotToken,
+    palette: design::Palette,
+    session_ids: Vec<EntityId>,
+}
+
+impl NeovimThemeSync {
+    pub(super) fn matches(
+        &self,
+        snapshot: &Rc<Value>,
+        palette: design::Palette,
+        session_ids: impl ExactSizeIterator<Item = EntityId>,
+    ) -> bool {
+        if self.palette != palette
+            || self.session_ids.len() != session_ids.len()
+            || !self.snapshot.matches(snapshot)
+        {
+            return false;
+        }
+        for id in session_ids {
+            if self.session_ids.binary_search(&id).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn from_ids(
+        snapshot: &Rc<Value>,
+        palette: design::Palette,
+        session_ids: impl IntoIterator<Item = EntityId>,
+    ) -> Self {
+        let mut session_ids: Vec<EntityId> = session_ids.into_iter().collect();
+        session_ids.sort_unstable();
+        Self {
+            snapshot: SnapshotToken::from_rc(snapshot),
+            palette,
+            session_ids,
+        }
+    }
+}
+
 pub(super) struct DesktopWindowView {
     pub(super) active_workspace_id: Option<String>,
     native_host: gpui::WindowId,
@@ -20,6 +159,9 @@ pub(super) struct DesktopWindowView {
     pub(super) pending_pane_focus: Option<(String, String)>,
     pending_workspace_transfer: Option<(String, WorkspaceWindowId, Option<String>)>,
     pub(super) dock: Entity<docking::DockWorkspace>,
+    pub(super) dock_layout_generation: u64,
+    pub(super) dock_empty_presentation_sync: Option<DockEmptyPresentationSync>,
+    pub(super) dock_empty_sessions_sync: Option<DockEmptySessionsSync>,
     pub(super) palette: Option<Entity<command_palette::CommandPalette>>,
     pub(super) palette_subscription: Option<Subscription>,
     pub(super) palette_terminal_sessions: Vec<Value>,
@@ -40,6 +182,7 @@ pub(super) struct DesktopWindowView {
     pub(super) activity_overview: Option<Entity<activity_overview::ActivityOverview>>,
     pub(super) activity_overview_subscription: Option<Subscription>,
     pub(super) activity_overview_open: bool,
+    pub(super) activity_overview_sync: Option<ActivityOverviewSync>,
     pub(super) activity_grid: Option<activity_grid::ActivityGrid>,
     pub(super) dashboard: Option<Entity<agent_dashboard::Dashboard>>,
     pub(super) activity_overview_previous_focus: Option<FocusHandle>,
@@ -94,6 +237,7 @@ pub(super) struct DesktopWindowView {
     pub(super) terminal_context: Option<(Option<String>, Option<String>)>,
     pub(super) terminal_panes: HashMap<String, Entity<terminal::TerminalPane>>,
     pub(super) neovim_sessions: HashMap<String, Entity<neovim::NeovimSession>>,
+    pub(super) neovim_theme_sync: Option<NeovimThemeSync>,
     pub(super) neovim_panes: HashMap<String, Entity<neovim::NeovimPane>>,
     pub(super) neovim_layouts: HashMap<String, Value>,
     pub(super) neovim_origins: HashMap<String, String>,
@@ -297,12 +441,28 @@ impl Desktop {
         self.workspace_view_lru.push_back(id.to_owned());
     }
 
+    pub(super) fn set_sidebar_usage_visible(
+        view: &DesktopWindowView,
+        visible: bool,
+        cx: &mut App,
+    ) {
+        if let Some(widget) = &view.sidebar_usage {
+            widget.update(cx, |widget, cx| widget.set_visible(visible, cx));
+        }
+    }
+
     pub(super) fn take_cached_workspace(&mut self, id: &str) -> Option<DesktopWindowView> {
         self.workspace_view_lru.retain(|entry| entry != id);
         self.workspace_view_cache.remove(id)
     }
 
-    fn insert_cached_workspace(&mut self, id: String, view: DesktopWindowView) {
+    fn insert_cached_workspace(
+        &mut self,
+        id: String,
+        view: DesktopWindowView,
+        cx: &mut Context<Self>,
+    ) {
+        Self::set_sidebar_usage_visible(&view, false, cx);
         self.touch_workspace_lru(&id);
         self.workspace_view_cache.insert(id, view);
     }
@@ -579,6 +739,7 @@ impl Desktop {
         std::mem::swap(&mut next.activity_grid, &mut self.window.activity_grid);
         std::mem::swap(&mut next.dashboard, &mut self.window.dashboard);
         std::mem::swap(&mut next.activity_overview_open, &mut self.window.activity_overview_open);
+        std::mem::swap(&mut next.activity_overview_sync, &mut self.window.activity_overview_sync);
         std::mem::swap(&mut next.activity_overview_previous_focus, &mut self.window.activity_overview_previous_focus);
     }
 
@@ -1083,7 +1244,7 @@ impl Desktop {
             let replacement = std::mem::replace(&mut self.window, incoming);
             if !needs_restore {
                 if let Some(id) = next {
-                    self.insert_cached_workspace(id, replacement);
+                    self.insert_cached_workspace(id, replacement, cx);
                 }
             }
             self.workspace_window_transfer = false;
@@ -1102,6 +1263,7 @@ impl Desktop {
             incoming.activity_grid = previous.activity_grid.take();
             incoming.dashboard = previous.dashboard.take();
             incoming.activity_overview_open = std::mem::take(&mut previous.activity_overview_open);
+            incoming.activity_overview_sync = previous.activity_overview_sync.take();
             incoming.activity_overview_previous_focus = previous.activity_overview_previous_focus.take();
             let _ = handle.update(cx, |_, window, cx| {
                 previous
@@ -1109,7 +1271,7 @@ impl Desktop {
                     .update(cx, |dock, cx| dock.set_shown(false, window, cx))
             });
             if let Some(old_id) = previous.active_workspace_id.clone() {
-                self.insert_cached_workspace(old_id, previous);
+                self.insert_cached_workspace(old_id, previous, cx);
             }
         }
         self.parked_window_views.insert(target.clone(), incoming);
@@ -1123,10 +1285,13 @@ impl Desktop {
                 self.window.workspace_switch = Some(next);
                 self.window.preferences_restore = true;
                 self.restore_preferences(source_window, cx);
-            } else if let Err(error) =
-                Self::rehost_workspace_view(&mut self.window, browser.as_ref(), source_window, cx)
-            {
-                self.window.error = Some(error);
+            } else {
+                if let Err(error) =
+                    Self::rehost_workspace_view(&mut self.window, browser.as_ref(), source_window, cx)
+                {
+                    self.window.error = Some(error);
+                }
+                Self::set_sidebar_usage_visible(&self.window, true, cx);
             }
         }
         self.evict_excess_cached_workspaces(cx);
@@ -1312,7 +1477,7 @@ impl Desktop {
             .dock
             .update(cx, |dock, cx| dock.set_shown(false, window, cx));
         if let Err(error) = Self::rehost_workspace_view(&mut next, browser.as_ref(), window, cx) {
-            self.insert_cached_workspace(id.to_owned(), next);
+            self.insert_cached_workspace(id.to_owned(), next, cx);
             self.window.dock.update(cx, |dock, cx| {
                 dock.set_shown(!session_lock::locked(cx), window, cx)
             });
@@ -1330,7 +1495,7 @@ impl Desktop {
         if let Some(id) = old.active_workspace_id.clone() {
             // This outgoing view was already presented. A later selection can
             // mount its retained content without repeating cold preparation.
-            self.insert_cached_workspace(id.clone(), old);
+            self.insert_cached_workspace(id.clone(), old, cx);
             if self.retained_workspace_content_ready(&id, window, cx) {
                 self.workspace_interface_preload_prepared.insert(id.clone());
             } else {
@@ -1355,6 +1520,7 @@ impl Desktop {
         self.window
             .dock
             .update(cx, |dock, cx| dock.set_shown(true, window, cx));
+        Self::set_sidebar_usage_visible(&self.window, true, cx);
         if self.window.pending_sidebar_task.is_none() {
             if let Some(focus) = &self.window.retained_focus {
                 window.focus(focus, cx);
@@ -1765,7 +1931,7 @@ impl Desktop {
             );
             view.active_workspace_id = Some(id.clone());
             view.preferences_restore = true;
-            self.insert_cached_workspace(id.clone(), view);
+            self.insert_cached_workspace(id.clone(), view, cx);
             self.workspace_interface_preload_active = Some(id.clone());
             self.evict_excess_cached_workspaces(cx);
             let result = self.with_retained_workspace(Some(&id), window, cx, |desktop, window, cx| {
@@ -2251,7 +2417,7 @@ impl Desktop {
         self.carry_activity_overview_to(&mut next);
         let old = std::mem::replace(&mut self.window, next);
         if let Some(id) = old.active_workspace_id.clone() {
-            self.insert_cached_workspace(id, old);
+            self.insert_cached_workspace(id, old, cx);
         }
         Ok(())
     }
@@ -2274,6 +2440,7 @@ impl Desktop {
             .update(cx, |dock, cx| dock.set_shown(false, window, cx));
         self.carry_activity_overview_to(&mut next);
         let old = std::mem::replace(&mut self.window, next);
+        Self::set_sidebar_usage_visible(&old, false, cx);
         let old_pane_ids = Self::active_layout_ids(&old, cx).unwrap_or_default();
         // Removing a workspace does not terminate its backend sessions.
         drop(old);
@@ -2756,7 +2923,11 @@ impl Desktop {
                         .window
                         .dock
                         .update(cx, |dock, cx| dock.add_focused_empty_tab(window, cx))
-                        .and_then(|id| view.empty_pane_action(&id, *action, window, cx));
+                        .and_then(|id| {
+                            view.window.dock_layout_generation =
+                                view.window.dock_layout_generation.wrapping_add(1);
+                            view.empty_pane_action(&id, *action, window, cx)
+                        });
                     if let Err(error) = result {
                         view.window.error = Some(error);
                         cx.notify();
@@ -2790,15 +2961,18 @@ impl Desktop {
                     }
                     return;
                 }
-                if matches!(event, docking::WorkspaceEvent::LayoutChanged)
-                    && !view.closing
-                    && view.preferences.is_some()
-                    && !view.window.preferences_restore
-                    && !view.window.preferences_restore_suppressed
-                {
-                    view.window.layout_dirty = true;
-                    view.workspaces_dirty = true;
-                    view.queue_preferences_save(cx);
+                if matches!(event, docking::WorkspaceEvent::LayoutChanged) {
+                    view.window.dock_layout_generation =
+                        view.window.dock_layout_generation.wrapping_add(1);
+                    if !view.closing
+                        && view.preferences.is_some()
+                        && !view.window.preferences_restore
+                        && !view.window.preferences_restore_suppressed
+                    {
+                        view.window.layout_dirty = true;
+                        view.workspaces_dirty = true;
+                        view.queue_preferences_save(cx);
+                    }
                 }
                 if let docking::WorkspaceEvent::AutoSizePanesChanged(_) = event {
                     cx.notify();
@@ -2893,6 +3067,9 @@ impl Desktop {
             pending_workspace_transfer: None,
             pending_pane_focus: None,
             dock: dock,
+            dock_layout_generation: 0,
+            dock_empty_presentation_sync: None,
+            dock_empty_sessions_sync: None,
             palette: None,
             palette_subscription: None,
             palette_terminal_sessions: vec![],
@@ -2913,6 +3090,7 @@ impl Desktop {
             activity_overview: None,
             activity_overview_subscription: None,
             activity_overview_open: false,
+            activity_overview_sync: None,
             activity_grid: None,
             dashboard: None,
             activity_overview_previous_focus: None,
@@ -2967,6 +3145,7 @@ impl Desktop {
             terminal_context: None,
             terminal_panes: HashMap::new(),
             neovim_sessions: HashMap::new(),
+            neovim_theme_sync: None,
             neovim_panes: HashMap::new(),
             neovim_layouts: HashMap::new(),
             neovim_origins: HashMap::new(),

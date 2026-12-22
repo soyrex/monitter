@@ -80,9 +80,23 @@ impl RevealState {
 
     /// Reconcile an authoritative snapshot and prune messages no longer present.
     pub fn sync<'a>(&mut self, messages: impl IntoIterator<Item = RevealMessage<'a>>) {
-        let mut present = HashSet::new();
+        // Most callers sync a single live body per update; track 0 or 1 ID
+        // inline and spill to a HashSet only when multiple IDs are present.
+        let mut first_id: Option<&'a str> = None;
+        let mut present: Option<HashSet<&'a str>> = None;
         for message in messages {
-            present.insert(message.id);
+            if let Some(set) = &mut present {
+                set.insert(message.id);
+            } else if let Some(first) = first_id {
+                if first != message.id {
+                    let mut set = HashSet::new();
+                    set.insert(first);
+                    set.insert(message.id);
+                    present = Some(set);
+                }
+            } else {
+                first_id = Some(message.id);
+            }
             let Some(state) = self.messages.get_mut(message.id) else {
                 self.messages.insert(
                     message.id.to_owned(),
@@ -91,12 +105,14 @@ impl RevealState {
                 continue;
             };
             if state.source != message.text {
-                if let Some(suffix) = message.text.strip_prefix(&state.source)
-                    .filter(|_| !message.is_interrupted)
+                if !message.is_interrupted
+                    && let Some(suffix) = message.text.strip_prefix(&state.source)
                 {
                     state.append(suffix);
                 } else {
-                    *state = MessageReveal::new(message, true);
+                    state.source.clear();
+                    state.source.push_str(message.text);
+                    state.visible = state.source.len();
                 }
             }
             if message.is_interrupted {
@@ -104,7 +120,11 @@ impl RevealState {
             }
             state.streaming = message.is_streaming && !message.is_interrupted;
         }
-        self.messages.retain(|id, _| present.contains(id.as_str()));
+        match (present, first_id) {
+            (Some(present), _) => self.messages.retain(|id, _| present.contains(id.as_str())),
+            (None, Some(only)) => self.messages.retain(|id, _| id == only),
+            (None, None) => self.messages.clear(),
+        }
     }
 
     /// Advance exactly one extended Unicode grapheme per pending message.
@@ -327,6 +347,72 @@ mod tests {
         assert_eq!(state.visible_bytes("m"), Some("e\u{301}".len()));
         state.tick();
         assert_eq!(state.visible_bytes("m"), Some("e\u{301}!".len()));
+    }
+
+    #[test]
+    fn incremental_append_handles_empty_crlf_zwj_flags_and_shrink_reset() {
+        // Empty initial source starts revealing from 0 when text arrives.
+        let mut state = RevealState::default();
+        state.sync([message("", true)]);
+        assert_eq!(state.visible_bytes("m"), Some(0));
+        state.sync([message("a\r", true)]);
+        assert_eq!(state.visible_bytes("m"), Some(0));
+        assert!(state.advance(2));
+        assert_eq!(state.visible_bytes("m"), Some("a\r".len()));
+
+        // CRLF split across chunks extends the already-visible \r into \r\n.
+        state.sync([message("a\r\n", true)]);
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n".len()));
+
+        // ZWJ emoji split across chunks extends the already-visible base emoji.
+        state.sync([message("a\r\n👩", true)]);
+        assert!(state.tick());
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n👩".len()));
+        state.sync([message("a\r\n👩‍💻", true)]);
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n👩‍💻".len()));
+
+        // Regional indicator flags: incomplete pair merges on 2nd RI, complete pair stays split.
+        state.sync([message("a\r\n👩‍💻🇺", true)]);
+        assert!(state.tick());
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n👩‍💻🇺".len()));
+        state.sync([message("a\r\n👩‍💻🇺🇸", true)]);
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n👩‍💻🇺🇸".len()));
+        state.sync([message("a\r\n👩‍💻🇺🇸🇨🇦", true)]);
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n👩‍💻🇺🇸".len()));
+        assert!(state.tick());
+        assert_eq!(state.visible_bytes("m"), Some("a\r\n👩‍💻🇺🇸🇨🇦".len()));
+
+        // Non-prefix shrink resets to fully visible without panicking.
+        state.sync([message("short", true)]);
+        assert_eq!(state.visible_bytes("m"), Some("short".len()));
+        assert!(!state.has_pending());
+    }
+
+    #[test]
+    fn multi_message_sync_tracks_and_prunes_independently() {
+        let mut state = RevealState::default();
+        let a = RevealMessage { id: "a", text: "alpha", is_streaming: true, is_interrupted: false };
+        let b = RevealMessage { id: "b", text: "beta", is_streaming: true, is_interrupted: false };
+        let c = RevealMessage { id: "c", text: "gamma", is_streaming: true, is_interrupted: false };
+        state.sync([a, b, c]);
+        assert!(state.tick());
+        assert_eq!(state.visible_bytes("a"), Some(1));
+        assert_eq!(state.visible_bytes("b"), Some(1));
+        assert_eq!(state.visible_bytes("c"), Some(1));
+
+        // Prune to two messages, then to one message, then to zero.
+        state.sync([a, c]);
+        assert_eq!(state.visible_bytes("b"), None);
+        assert_eq!(state.visible_bytes("a"), Some(1));
+        assert_eq!(state.visible_bytes("c"), Some(1));
+
+        state.sync([c]);
+        assert_eq!(state.visible_bytes("a"), None);
+        assert_eq!(state.visible_bytes("c"), Some(1));
+
+        state.sync([]);
+        assert_eq!(state.visible_bytes("c"), None);
+        assert!(!state.is_active());
     }
 }
 

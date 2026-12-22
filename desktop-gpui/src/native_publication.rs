@@ -1,9 +1,10 @@
 //! Background preparation and bounded publication bookkeeping. No GPUI access.
 use crate::native_state::ChangeSet;
 use monitter_lib::{
-    history::History,
-    model::{Message, Snapshot},
+    history::{History, HistoryChange, HistoryDelta, HistoryRecord},
+    model::{ChannelMessage, Message, RunEvent, Snapshot, SubagentTranscriptEntry},
 };
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -244,8 +245,9 @@ pub fn rebase_history_once(
 #[derive(Default)]
 pub struct PublicationIndex {
     pub messages: History<Message>,
-    message_context: HashMap<String, Value>,
-    metadata: Value,
+    message_context: Arc<HashMap<String, Value>>,
+    serialized_message_context: Arc<Value>,
+    metadata: Arc<Value>,
     /// Build queue and opt-in state are footer inputs scoped to a project.
     /// Keeping them out of global metadata prevents one project's queue from
     /// invalidating every open chat pane.
@@ -253,13 +255,17 @@ pub struct PublicationIndex {
     task_projects: HashMap<String, String>,
     task_activity: HashMap<String, Value>,
     task_statuses: Arc<HashMap<String, String>>,
-    events: HashMap<String, Vec<Value>>,
+    raw_events: History<Arc<RunEvent>>,
+    serialized_events: Arc<Vec<Value>>,
+    subagent_transcripts: HashMap<String, (History<SubagentTranscriptEntry>, Arc<Vec<Value>>)>,
+    channel_messages: HashMap<String, (History<ChannelMessage>, Arc<Vec<Value>>)>,
 }
 impl PublicationIndex {
     pub fn picker_inputs_unchanged(&self, previous: &Self) -> bool {
-        ["tasks", "agents", "projects"]
-            .into_iter()
-            .all(|key| self.metadata[key] == previous.metadata[key])
+        (Arc::ptr_eq(&self.metadata, &previous.metadata)
+            || ["tasks", "agents", "projects"]
+                .into_iter()
+                .all(|key| self.metadata[key] == previous.metadata[key]))
             && self.task_activity == previous.task_activity
     }
     pub fn task_history(&self, id: &str) -> Vec<Value> {
@@ -323,6 +329,198 @@ fn transcript_metadata_equal(previous: &Value, next: &Value) -> bool {
 fn task_id(row: &Value) -> &str {
     row["taskId"].as_str().unwrap_or_default()
 }
+enum EventChangeScope {
+    None,
+    Tasks(HashSet<String>),
+    All,
+}
+fn task_events_equal(
+    old: &History<Arc<RunEvent>>,
+    next: &History<Arc<RunEvent>>,
+    task_id: &str,
+) -> bool {
+    let old_idx = old.scope_indices(task_id);
+    let next_idx = next.scope_indices(task_id);
+    if old_idx.len() != next_idx.len() {
+        return false;
+    }
+    old_idx
+        .iter()
+        .zip(next_idx.iter())
+        .all(|(&a, &b)| match (old.get(a), next.get(b)) {
+            (Some(lhs), Some(rhs)) => Arc::ptr_eq(lhs, rhs) || lhs == rhs,
+            (None, None) => true,
+            _ => false,
+        })
+}
+fn prepare_events(
+    raw_events: &History<Arc<RunEvent>>,
+    previous: Option<&PublicationIndex>,
+) -> Result<(Arc<Vec<Value>>, EventChangeScope), String> {
+    let Some(old) = previous.filter(|old| old.raw_events.len() == old.serialized_events.len())
+    else {
+        let mut out = Vec::with_capacity(raw_events.len());
+        for event in raw_events.iter() {
+            out.push(serde_json::to_value(event).map_err(|e| e.to_string())?);
+        }
+        return Ok((Arc::new(out), EventChangeScope::All));
+    };
+    match raw_events.delta_since(&old.raw_events) {
+        HistoryDelta::Incremental { changes, .. } if changes.is_empty() => {
+            Ok((old.serialized_events.clone(), EventChangeScope::None))
+        }
+        HistoryDelta::Incremental { changes, .. } => {
+            let mut kept_len = old.raw_events.len().min(raw_events.len());
+            for change in &changes {
+                if let HistoryChange::TruncateFrom { new_len } = *change {
+                    kept_len = kept_len.min(new_len);
+                }
+            }
+            let mut updated = HashSet::new();
+            for change in &changes {
+                if let HistoryChange::Update { index } = *change {
+                    if index < kept_len {
+                        updated.insert(index);
+                    }
+                }
+            }
+            let mut touched_tasks = HashSet::new();
+            for &index in &updated {
+                if let Some(ev) = old.raw_events.get(index) {
+                    touched_tasks.insert(ev.task_id.clone());
+                }
+                if let Some(ev) = raw_events.get(index) {
+                    touched_tasks.insert(ev.task_id.clone());
+                }
+            }
+            for index in kept_len..old.raw_events.len() {
+                if let Some(ev) = old.raw_events.get(index) {
+                    touched_tasks.insert(ev.task_id.clone());
+                }
+            }
+            for index in kept_len..raw_events.len() {
+                if let Some(ev) = raw_events.get(index) {
+                    touched_tasks.insert(ev.task_id.clone());
+                }
+            }
+            let mut out = Vec::with_capacity(raw_events.len());
+            for index in 0..kept_len {
+                if !updated.contains(&index) {
+                    out.push(old.serialized_events[index].clone());
+                } else {
+                    out.push(serde_json::to_value(&raw_events[index]).map_err(|e| e.to_string())?);
+                }
+            }
+            for index in kept_len..raw_events.len() {
+                out.push(serde_json::to_value(&raw_events[index]).map_err(|e| e.to_string())?);
+            }
+            Ok((Arc::new(out), EventChangeScope::Tasks(touched_tasks)))
+        }
+        HistoryDelta::Full => {
+            if raw_events.len() == old.raw_events.len()
+                && raw_events
+                    .iter()
+                    .zip(old.raw_events.iter())
+                    .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+            {
+                return Ok((old.serialized_events.clone(), EventChangeScope::None));
+            }
+            let mut out = Vec::with_capacity(raw_events.len());
+            for event in raw_events.iter() {
+                let reused = old
+                    .raw_events
+                    .index_of_id(&event.id)
+                    .ok()
+                    .flatten()
+                    .filter(|&old_idx| {
+                        old.raw_events
+                            .get(old_idx)
+                            .is_some_and(|prev| Arc::ptr_eq(prev, event) || prev == event)
+                    })
+                    .and_then(|old_idx| old.serialized_events.get(old_idx))
+                    .cloned();
+                match reused {
+                    Some(cached) => out.push(cached),
+                    None => out.push(serde_json::to_value(event).map_err(|e| e.to_string())?),
+                }
+            }
+            Ok((Arc::new(out), EventChangeScope::All))
+        }
+    }
+}
+fn serialize_history_cached<T>(
+    current: &History<T>,
+    previous: Option<&(History<T>, Arc<Vec<Value>>)>,
+) -> Result<(Arc<Vec<Value>>, bool), String>
+where
+    T: HistoryRecord + Serialize + PartialEq,
+{
+    let Some((old_history, old_serialized)) =
+        previous.filter(|(old_history, old_serialized)| old_history.len() == old_serialized.len())
+    else {
+        let mut out = Vec::with_capacity(current.len());
+        for item in current.iter() {
+            out.push(serde_json::to_value(item).map_err(|e| e.to_string())?);
+        }
+        return Ok((Arc::new(out), false));
+    };
+    match current.delta_since(old_history) {
+        HistoryDelta::Incremental { changes, .. } if changes.is_empty() => {
+            Ok((old_serialized.clone(), true))
+        }
+        HistoryDelta::Incremental { changes, .. } => {
+            if current == old_history {
+                return Ok((old_serialized.clone(), true));
+            }
+            let mut kept_len = old_history.len().min(current.len());
+            for change in &changes {
+                if let HistoryChange::TruncateFrom { new_len } = *change {
+                    kept_len = kept_len.min(new_len);
+                }
+            }
+            let mut updated = HashSet::new();
+            for change in &changes {
+                if let HistoryChange::Update { index } = *change {
+                    if index < kept_len {
+                        updated.insert(index);
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(current.len());
+            for index in 0..kept_len {
+                if !updated.contains(&index) {
+                    out.push(old_serialized[index].clone());
+                } else {
+                    out.push(serde_json::to_value(&current[index]).map_err(|e| e.to_string())?);
+                }
+            }
+            for index in kept_len..current.len() {
+                out.push(serde_json::to_value(&current[index]).map_err(|e| e.to_string())?);
+            }
+            Ok((Arc::new(out), false))
+        }
+        HistoryDelta::Full => {
+            if current == old_history {
+                return Ok((old_serialized.clone(), true));
+            }
+            let mut out = Vec::with_capacity(current.len());
+            for item in current.iter() {
+                let reused = old_history
+                    .index_of_id(item.id())
+                    .ok()
+                    .flatten()
+                    .filter(|&old_idx| old_history.get(old_idx) == Some(item))
+                    .and_then(|old_idx| old_serialized.get(old_idx))
+                    .cloned();
+                match reused {
+                    Some(cached) => out.push(cached),
+                    None => out.push(serde_json::to_value(item).map_err(|e| e.to_string())?),
+                }
+            }
+            Ok((Arc::new(out), false))
+        }
+    }
+}
 /// Conservative metadata dependencies retain correctness for cross-task fork
 /// discovery, palettes, tracked labels, approvals, and nested collaborations.
 /// Histories/events are scoped, avoiding unrelated transcript reconciliation.
@@ -346,6 +544,15 @@ pub fn prepare_visible(
     previous: Option<Arc<PublicationIndex>>,
 ) -> Result<PreparedPublication, String> {
     let messages = std::mem::take(&mut snapshot.messages);
+    let raw_events = std::mem::take(&mut snapshot.events);
+    let raw_subagent_transcripts = std::mem::take(&mut snapshot.subagent_transcripts);
+    // Strip channel message histories before serializing metadata so unchanged
+    // channel transcripts are never re-serialized or cloned into `metadata`.
+    let raw_channel_messages: Vec<(String, History<ChannelMessage>)> = snapshot
+        .channels
+        .iter_mut()
+        .map(|channel| (channel.id.clone(), std::mem::take(&mut channel.messages)))
+        .collect();
     let mut message_updates: HashMap<String, Vec<Value>> = HashMap::new();
     let mut body_only_tasks = changes.message_tasks.clone();
     if changes.reset
@@ -391,13 +598,8 @@ pub fn prepare_visible(
     }
     body_only_tasks.retain(|id| message_updates.contains_key(id));
     let mut value = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
-    let mut message_context = previous
-        .as_ref()
-        .filter(|_| !changes.reset)
-        .map(|index| index.message_context.clone())
-        .unwrap_or_default();
     let context_tasks: HashSet<String> = if previous.is_none() || changes.reset {
-        messages.iter().map(|row| row.task_id.clone()).collect()
+        messages.scope_ids().into_iter().collect()
     } else {
         changes
             .message_tasks
@@ -406,45 +608,67 @@ pub fn prepare_visible(
             .cloned()
             .collect()
     };
-    for id in context_tasks {
-        let mut user = None;
-        let mut cleared = None;
-        let mut reported_model: Option<(i64, String)> = None;
-        for index in messages.scope_indices(&id).iter() {
-            if let Some(row) = messages.get(*index) {
-                if row.role == "assistant" {
-                    if let Some(response) = row
-                        .response_metadata
-                        .as_ref()
-                        .filter(|response| !response.model.trim().is_empty())
-                    {
-                        if reported_model
+    let (message_context, serialized_message_context) = if let Some(old) =
+        previous.as_ref().filter(|old| {
+            !changes.reset
+                && context_tasks.is_empty()
+                && !changes
+                    .removed_tasks
+                    .iter()
+                    .any(|id| old.message_context.contains_key(id))
+                && old.serialized_message_context.is_object()
+        }) {
+        (
+            old.message_context.clone(),
+            old.serialized_message_context.clone(),
+        )
+    } else {
+        let mut next = previous
+            .as_ref()
+            .filter(|_| !changes.reset)
+            .map(|index| (*index.message_context).clone())
+            .unwrap_or_default();
+        for id in context_tasks {
+            let mut user = None;
+            let mut cleared = None;
+            let mut reported_model: Option<(i64, String)> = None;
+            for index in messages.scope_indices(&id).iter() {
+                if let Some(row) = messages.get(*index) {
+                    if row.role == "assistant" {
+                        if let Some(response) = row
+                            .response_metadata
                             .as_ref()
-                            .is_none_or(|(time, _)| *time <= row.created_at)
+                            .filter(|response| !response.model.trim().is_empty())
                         {
-                            reported_model = Some((row.created_at, response.model.clone()));
+                            if reported_model
+                                .as_ref()
+                                .is_none_or(|(time, _)| *time <= row.created_at)
+                            {
+                                reported_model = Some((row.created_at, response.model.clone()));
+                            }
                         }
                     }
-                }
-                if row.role == "user" {
-                    user = Some(user.map_or(row.created_at, |old: i64| old.max(row.created_at)));
-                }
-                if row.role == "system" && row.text == "Context Cleared" {
-                    cleared =
-                        Some(cleared.map_or(row.created_at, |old: i64| old.max(row.created_at)));
+                    if row.role == "user" {
+                        user = Some(user.map_or(row.created_at, |old: i64| old.max(row.created_at)));
+                    }
+                    if row.role == "system" && row.text == "Context Cleared" {
+                        cleared =
+                            Some(cleared.map_or(row.created_at, |old: i64| old.max(row.created_at)));
+                    }
                 }
             }
+            next.insert(
+                id,
+                serde_json::json!({"latestUserAt": user, "contextClearedAt": cleared, "latestReportedModel": reported_model.map(|(_, model)| model)}),
+            );
         }
-        message_context.insert(
-            id,
-            serde_json::json!({"latestUserAt": user, "contextClearedAt": cleared, "latestReportedModel": reported_model.map(|(_, model)| model)}),
-        );
-    }
-    for id in &changes.removed_tasks {
-        message_context.remove(id);
-    }
-    value["nativeMessageContext"] =
-        serde_json::to_value(&message_context).map_err(|e| e.to_string())?;
+        for id in &changes.removed_tasks {
+            next.remove(id);
+        }
+        let serialized = serde_json::to_value(&next).map_err(|e| e.to_string())?;
+        (Arc::new(next), Arc::new(serialized))
+    };
+    value["nativeMessageContext"] = (*serialized_message_context).clone();
     let internal_agents: HashSet<_> = rows(&value, "agents")
         .filter(|row| row["internal"].as_bool() == Some(true))
         .filter_map(|row| row["id"].as_str())
@@ -466,6 +690,8 @@ pub fn prepare_visible(
                 .is_some_and(|id| internal_agents.contains(id))
         });
     }
+    // Message payloads, events, and subagent transcripts are tracked via typed
+    // History caches; channel messages are excluded before copying channel metadata.
     let mut metadata = Value::Object(
         value
             .as_object()
@@ -474,21 +700,51 @@ pub fn prepare_visible(
             .filter(|(key, _)| {
                 !matches!(
                     key.as_str(),
-                    "messages" | "events" | "buildRequests" | "buildRuns" | "nativeMessageContext"
+                    "messages"
+                        | "events"
+                        | "subagentTranscripts"
+                        | "buildRequests"
+                        | "buildRuns"
+                        | "nativeMessageContext"
                 )
             })
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| {
+                if key == "channels" {
+                    let stripped = value
+                        .as_array()
+                        .map(|channels| {
+                            Value::Array(
+                                channels
+                                    .iter()
+                                    .map(|channel| {
+                                        channel.as_object().map_or_else(
+                                            || channel.clone(),
+                                            |object| {
+                                                Value::Object(
+                                                    object
+                                                        .iter()
+                                                        .filter(|(field, _)| {
+                                                            field.as_str() != "messages"
+                                                        })
+                                                        .map(|(field, val)| {
+                                                            (field.clone(), val.clone())
+                                                        })
+                                                        .collect(),
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .unwrap_or_else(|| value.clone());
+                    (key.clone(), stripped)
+                } else {
+                    (key.clone(), value.clone())
+                }
+            })
             .collect(),
     );
-    // Message payloads are independently journaled; channel transcript bodies
-    // must not invalidate every task's metadata context.
-    if let Some(channels) = metadata["channels"].as_array_mut() {
-        for channel in channels {
-            if let Some(object) = channel.as_object_mut() {
-                object.remove("messages");
-            }
-        }
-    }
     let mut build_management: HashMap<String, Value> = HashMap::new();
     if let Some(projects) = metadata["projects"].as_array_mut() {
         for project in projects {
@@ -549,6 +805,38 @@ pub fn prepare_visible(
         .filter(|index| index.task_statuses.as_ref() == &task_statuses)
         .map(|index| index.task_statuses.clone())
         .unwrap_or_else(|| Arc::new(task_statuses));
+    let mut next_channel_messages = HashMap::with_capacity(raw_channel_messages.len());
+    if let Some(channels) = value["channels"].as_array_mut() {
+        for (channel_val, (channel_id, history)) in channels.iter_mut().zip(raw_channel_messages) {
+            let prev_entry = previous
+                .as_ref()
+                .and_then(|old| old.channel_messages.get(&channel_id));
+            let (serialized, _) = serialize_history_cached(&history, prev_entry)?;
+            if let Some(object) = channel_val.as_object_mut() {
+                object.insert("messages".into(), Value::Array((*serialized).clone()));
+            }
+            next_channel_messages.insert(channel_id, (history, serialized));
+        }
+    }
+    let mut subagent_transcripts_changed = previous
+        .as_ref()
+        .is_none_or(|old| old.subagent_transcripts.len() != raw_subagent_transcripts.len());
+    let mut next_subagent_transcripts = HashMap::with_capacity(raw_subagent_transcripts.len());
+    let mut subagent_map = serde_json::Map::new();
+    for (id, history) in raw_subagent_transcripts {
+        let prev_entry = previous
+            .as_ref()
+            .and_then(|old| old.subagent_transcripts.get(&id));
+        let (serialized, unchanged) = serialize_history_cached(&history, prev_entry)?;
+        if !unchanged {
+            subagent_transcripts_changed = true;
+        }
+        subagent_map.insert(id.clone(), Value::Array((*serialized).clone()));
+        next_subagent_transcripts.insert(id, (history, serialized));
+    }
+    value["subagentTranscripts"] = Value::Object(subagent_map);
+    let (serialized_events, event_change_scope) = prepare_events(&raw_events, previous.as_deref())?;
+    value["events"] = Value::Array((*serialized_events).clone());
     let dependencies: HashMap<String, HashSet<String>> = panes
         .iter()
         .map(|id| {
@@ -572,33 +860,43 @@ pub fn prepare_visible(
             (id.clone(), tasks)
         })
         .collect();
-    let relevant_tasks: HashSet<_> = dependencies.values().flatten().cloned().collect();
-    let mut events: HashMap<String, Vec<Value>> = HashMap::new();
-    for row in rows(&value, "events") {
-        if relevant_tasks.contains(task_id(row)) {
-            events
-                .entry(task_id(row).to_owned())
-                .or_default()
-                .push(row.clone());
-        }
-    }
-    let metadata_changed = previous.as_ref().is_none_or(|old| old.metadata != metadata);
+    let json_metadata_changed = previous
+        .as_ref()
+        .is_none_or(|old| old.metadata.as_ref() != &metadata);
+    let metadata_changed = subagent_transcripts_changed || json_metadata_changed;
     // Full pane sync still observes channels/projects. If transcript
     // preparation gains dependencies on either, include them in this check.
-    let transcript_metadata_changed = metadata_changed
-        && previous
+    let transcript_metadata_changed = subagent_transcripts_changed
+        || (json_metadata_changed
+            && previous
+                .as_ref()
+                .is_none_or(|old| !transcript_metadata_equal(old.metadata.as_ref(), &metadata)));
+    let settings_changed = previous.as_ref().is_none_or(|old| {
+        json_metadata_changed && old.metadata["settings"] != metadata["settings"]
+    });
+    let metadata = previous
         .as_ref()
-        .is_none_or(|old| !transcript_metadata_equal(&old.metadata, &metadata));
-    let settings_changed = previous
-        .as_ref()
-        .is_none_or(|old| old.metadata["settings"] != metadata["settings"]);
+        .filter(|_| !json_metadata_changed)
+        .map(|old| old.metadata.clone())
+        .unwrap_or_else(|| Arc::new(metadata));
+    let task_events_changed = |task_id: &str| -> bool {
+        let Some(old) = previous.as_deref() else {
+            return true;
+        };
+        match &event_change_scope {
+            EventChangeScope::None => false,
+            EventChangeScope::Tasks(touched) => {
+                touched.contains(task_id)
+                    && !task_events_equal(&old.raw_events, &raw_events, task_id)
+            }
+            EventChangeScope::All => !task_events_equal(&old.raw_events, &raw_events, task_id),
+        }
+    };
     let mut sync_tasks = HashSet::new();
     let mut transcript_context_unchanged_tasks = HashSet::new();
     let mut history_tasks = HashSet::new();
     for id in &panes {
-        let events_changed = previous
-            .as_ref()
-            .is_none_or(|old| old.events.get(id) != events.get(id));
+        let events_changed = task_events_changed(id);
         let messages_changed = changes.message_tasks.contains(id);
         let build_management_changed = previous.as_ref().is_some_and(|old| {
             let project_id = task_projects.get(id).or_else(|| old.task_projects.get(id));
@@ -615,10 +913,7 @@ pub fn prepare_visible(
         // no child pane is open. The cycle-safe closure retains those inputs.
         let child_changed = dependencies[id].iter().any(|child| {
             child != id
-                && (changes.message_tasks.contains(child)
-                    || previous
-                        .as_ref()
-                        .is_none_or(|old| old.events.get(child) != events.get(child)))
+                && (changes.message_tasks.contains(child) || task_events_changed(child))
         });
         let descendant_activity_changed = previous.as_ref().is_none_or(|old| {
             dependencies[id].iter().any(|child| {
@@ -681,12 +976,16 @@ pub fn prepare_visible(
         index: Arc::new(PublicationIndex {
             messages,
             message_context,
+            serialized_message_context,
             metadata,
             build_management,
             task_projects,
             task_activity,
             task_statuses,
-            events,
+            raw_events,
+            serialized_events,
+            subagent_transcripts: next_subagent_transcripts,
+            channel_messages: next_channel_messages,
         }),
         sync_tasks,
         transcript_context_unchanged_tasks,
@@ -1483,5 +1782,251 @@ mod tests {
         assert!(new_generation > generation);
         assert!(changed.reset);
         assert!(changed.message_tasks.contains("new-output"));
+    }
+    #[test]
+    fn channel_messages_do_not_leak_into_metadata_and_reuse_cached_serialization() {
+        use monitter_lib::model::{Channel, ChannelMessage};
+        let mut snapshot = default_snapshot();
+        snapshot.channels.push(Channel {
+            id: "chan-1".into(),
+            name: "General".into(),
+            description: String::new(),
+            agent_ids: vec![],
+            messages: vec![ChannelMessage {
+                id: "cm-1".into(),
+                role: "assistant".into(),
+                agent_id: None,
+                text: "first channel message".into(),
+                created_at: 10,
+                task_id: None,
+                attachments: Vec::new(),
+            }]
+            .into(),
+            agent_conversation_enabled: false,
+            agent_conversation_turn_limit: 6,
+            agent_conversation_turns_used: 0,
+            agent_conversation_paused: false,
+        });
+        let panes = HashSet::from(["task-a".into()]);
+        let first = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges {
+                reset: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(first.index.metadata["channels"][0].get("messages").is_none());
+        assert_eq!(
+            first.snapshot["channels"][0]["messages"][0]["text"],
+            "first channel message"
+        );
+        // Unchanged channel messages reuse both metadata and serialized messages Arcs.
+        let unchanged = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges::default(),
+            Some(first.index.clone()),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&first.index.metadata, &unchanged.index.metadata));
+        assert!(Arc::ptr_eq(
+            &first.index.channel_messages["chan-1"].1,
+            &unchanged.index.channel_messages["chan-1"].1,
+        ));
+        assert!(unchanged.sync_tasks.is_empty());
+        // Appending a channel message updates snapshot["channels"][0]["messages"]
+        // without mutating metadata or invalidating unrelated chat panes.
+        snapshot.channels[0].messages.push(ChannelMessage {
+            id: "cm-2".into(),
+            role: "user".into(),
+            agent_id: None,
+            text: "second channel message".into(),
+            created_at: 20,
+            task_id: None,
+            attachments: Vec::new(),
+        });
+        let updated = prepare(
+            snapshot,
+            panes,
+            &PublicationChanges {
+                changed_channels: HashSet::from(["chan-1".into()]),
+                ..Default::default()
+            },
+            Some(unchanged.index.clone()),
+        )
+        .unwrap();
+        assert!(updated.index.metadata["channels"][0].get("messages").is_none());
+        assert!(Arc::ptr_eq(&unchanged.index.metadata, &updated.index.metadata));
+        assert!(updated.sync_tasks.is_empty());
+        assert_eq!(updated.snapshot["channels"][0]["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            updated.snapshot["channels"][0]["messages"][1]["text"],
+            "second channel message"
+        );
+    }
+    #[test]
+    fn cached_events_reuse_when_unchanged_and_reflect_updates_immediately() {
+        let mut snapshot = default_snapshot();
+        snapshot.events.push(Arc::new(RunEvent {
+            id: "e1".into(),
+            task_id: "a".into(),
+            kind: "tool".into(),
+            title: "Read".into(),
+            detail: Arc::<str>::from("file.rs"),
+            created_at: 10,
+        }));
+        let panes = HashSet::from(["a".into(), "b".into()]);
+        let first = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges {
+                reset: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.snapshot["events"].as_array().unwrap().len(), 1);
+        assert_eq!(first.snapshot["events"][0]["title"], "Read");
+        // Unchanged events reuse the serialized Arc without re-serializing.
+        let second = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges::default(),
+            Some(first.index.clone()),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &first.index.serialized_events,
+            &second.index.serialized_events
+        ));
+        assert!(second.sync_tasks.is_empty());
+        assert_eq!(second.transcript_context_unchanged_tasks, panes);
+        // Appending an event for task "a" updates snapshot["events"] and invalidates
+        // only task "a", leaving task "b" unchanged.
+        snapshot.events.push(Arc::new(RunEvent {
+            id: "e2".into(),
+            task_id: "a".into(),
+            kind: "tool".into(),
+            title: "Edit".into(),
+            detail: Arc::<str>::from("file.rs"),
+            created_at: 20,
+        }));
+        let third = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges::default(),
+            Some(second.index.clone()),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(
+            &second.index.serialized_events,
+            &third.index.serialized_events
+        ));
+        assert_eq!(third.snapshot["events"].as_array().unwrap().len(), 2);
+        assert_eq!(third.snapshot["events"][1]["title"], "Edit");
+        assert_eq!(third.sync_tasks, HashSet::from(["a".into()]));
+        assert!(!third.transcript_context_unchanged_tasks.contains("a"));
+        assert!(third.transcript_context_unchanged_tasks.contains("b"));
+        // Replacing an event in place also updates snapshot["events"] immediately.
+        snapshot
+            .events
+            .update_by_id("e2", |row| {
+                *row = Arc::new(RunEvent {
+                    id: "e2".into(),
+                    task_id: "a".into(),
+                    kind: "tool".into(),
+                    title: "Edit Complete".into(),
+                    detail: Arc::<str>::from("file.rs"),
+                    created_at: 20,
+                });
+            })
+            .unwrap();
+        let fourth = prepare(
+            snapshot,
+            panes,
+            &PublicationChanges::default(),
+            Some(third.index),
+        )
+        .unwrap();
+        assert_eq!(fourth.snapshot["events"][1]["title"], "Edit Complete");
+        assert_eq!(fourth.sync_tasks, HashSet::from(["a".into()]));
+        assert!(fourth.transcript_context_unchanged_tasks.contains("b"));
+    }
+    #[test]
+    fn subagent_transcripts_reuse_cache_when_unchanged_and_invalidate_on_change() {
+        let mut snapshot = default_snapshot();
+        snapshot.subagent_transcripts.insert(
+            "sub-1".into(),
+            vec![SubagentTranscriptEntry {
+                id: "entry-1".into(),
+                role: "assistant".into(),
+                text: "working".into(),
+                created_at: 10,
+            }]
+            .into(),
+        );
+        let panes = HashSet::from(["a".into()]);
+        let first = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges {
+                reset: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(first.index.metadata.get("subagentTranscripts").is_none());
+        assert_eq!(
+            first.snapshot["subagentTranscripts"]["sub-1"][0]["text"],
+            "working"
+        );
+        let unchanged = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges::default(),
+            Some(first.index.clone()),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &first.index.subagent_transcripts["sub-1"].1,
+            &unchanged.index.subagent_transcripts["sub-1"].1
+        ));
+        assert!(unchanged.sync_tasks.is_empty());
+        assert!(unchanged.transcript_context_unchanged_tasks.contains("a"));
+        snapshot
+            .subagent_transcripts
+            .get_mut("sub-1")
+            .unwrap()
+            .push(SubagentTranscriptEntry {
+                id: "entry-2".into(),
+                role: "assistant".into(),
+                text: "done".into(),
+                created_at: 20,
+            });
+        let updated = prepare(
+            snapshot,
+            panes,
+            &PublicationChanges::default(),
+            Some(unchanged.index),
+        )
+        .unwrap();
+        assert_eq!(
+            updated.snapshot["subagentTranscripts"]["sub-1"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            updated.snapshot["subagentTranscripts"]["sub-1"][1]["text"],
+            "done"
+        );
+        assert!(updated.sync_tasks.contains("a"));
+        assert!(updated.transcript_context_unchanged_tasks.is_empty());
     }
 }

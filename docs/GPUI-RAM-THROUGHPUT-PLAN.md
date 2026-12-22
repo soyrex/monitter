@@ -6,9 +6,9 @@ Status legend: `[x]` Complete · `[ ]` Pending
 
 ---
 
-## 0. Current State (Phase 1 Complete)
+## 0. Current State (Phase 1 + Phase 3C Complete)
 
-Phase 1 implemented and passed `npm run check:gpui`, `cargo build --manifest-path desktop-gpui/Cargo.toml --locked --bin monitter-gpui-desktop`, and 132 focused unit tests (`--features visual-export,performance-profiling`).
+Phase 1 and Phase 3C are complete. Phase 1 passed `npm run check:gpui`, `cargo build --manifest-path desktop-gpui/Cargo.toml --locked --bin monitter-gpui-desktop`, and 132 focused unit tests (`--features visual-export,performance-profiling`). Phase 3C landed in commit `d7f3e8d` on `linux-port`, with live verification showing `RssShmem` down `271 → 181 MiB` (`-33%`) and GUI `VmRSS` down `549 → 444 MiB`.
 
 ### Completed in Phase 1
 - [x] **Image & GPU atlas leak fixes** (`attachment_preview.rs`, `message_attachments.rs`, `chat_attachments.rs`, `activity_overview.rs`, `browser.rs`):
@@ -29,6 +29,10 @@ Phase 1 implemented and passed `npm run check:gpui`, `cargo build --manifest-pat
 - [x] **Terminal & OpenUI memory caps** (`terminal.rs`, `terminal_model.rs`, `openui_output.rs`, `vendor/nsh-platform-gpui/src/image.rs`):
   - Reduced `vt100::Parser` scrollback `10000 -> 4000`, removed eager `TerminalModel` creation in `Operation::List`, pruned closed sessions, and slowed `TerminalExitMonitor` from 1 s to 30 s when all watchers are hidden (waking immediately on reveal).
   - Reduced OpenUI `MAX_ENGINES` `8 -> 4` with 30 s idle stop on reservation; reduced `nsh` `CACHE_BYTES` `128 -> 32 MiB` and `MAX_ANIMATION_BYTES` `48 -> 16 MiB`.
+
+### Completed in Phase 3C (commit `d7f3e8d` on `linux-port`)
+- [x] **Vendored `gpui-fast` core RAM, text system & GPU renderer optimizations**:
+  - Landed in commit `d7f3e8d` on `linux-port`; live verification confirmed `RssShmem` reduced `271 → 181 MiB` (`-33%`) and GUI `VmRSS` reduced `549 → 444 MiB`.
 
 ### Known Pre-existing `linux-port` Caveats (Do Not Confuse With Regressions)
 - `main.rs` and `include!`d files (`workspace_windows.rs`, etc.) glob-import `gpui_kit::*`, which shadows Rust's `#[test]`. Standard unit tests in those files MUST use `#[::core::prelude::v1::test]` (GPUI async tests use `#[gpui_kit::test]`).
@@ -149,7 +153,8 @@ Larger architectural and vendored-engine wins. Best tackled as focused PRs/waves
 - **Impact**: Eliminates the entire `serde_json::Value` DOM copy of workspace state (typically 5–10× larger in RAM than typed Rust structs because every field name is a heap-allocated `String` in a `BTreeMap`) and removes `serde_json::to_value(snapshot)` from every 100 ms publication tick.
 - **Approach**: Incremental migration — expose `Arc<Snapshot>` alongside `Rc<Value>` first, migrate high-churn readers (`chat.rs`, `shell.rs`, `sidebar_list.rs`, `collaboration.rs`, `activity_overview.rs`, `notification_model.rs`) one module at a time, then remove `Rc<Value>` once the last consumer is migrated.
 
-### 3C. Vendored `gpui-fast` Core RAM, Text System & GPU Renderer Optimizations
+### [x] 3C. Vendored `gpui-fast` Core RAM, Text System & GPU Renderer Optimizations
+- **Status**: `[x]` Complete — commit `d7f3e8d` on `linux-port`. Live verification: `RssShmem` `271 → 181 MiB` (`-33%`), GUI `VmRSS` `549 → 444 MiB`.
 - **Files**:
   - `desktop-gpui/vendor/gpui-fast/crates/gpui/src/arena.rs` (`Arena::force_clear`)
   - `desktop-gpui/vendor/gpui-fast/crates/gpui/src/window.rs` & `fast/scene.rs` (`Frame` / `Scene` / `SortScratch` high-water retention)

@@ -1,6 +1,7 @@
 //! Session-local unread state. No backend decisions, I/O, or preference writes.
 //! A first authoritative snapshot is a baseline, not a historical unread inbox.
 use crate::notifications::{NotificationEntry, NotificationKind, NotificationTone};
+use monitter_lib::{history::History, model::Message};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -15,10 +16,6 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 fn rows<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     value[key].as_array().into_iter().flatten()
-}
-fn nonempty(value: &Value, key: &str) -> Option<String> {
-    let value = text(value, key);
-    (!value.is_empty()).then(|| value.to_owned())
 }
 fn retained_detail(value: &str) -> String {
     let mut chars = value.chars();
@@ -67,18 +64,116 @@ fn visible_tasks<'a>(snapshot: &'a Value) -> HashMap<String, &'a Value> {
         .map(|task| (text(task, "id").to_owned(), task))
         .collect()
 }
-fn message_key(message: &Value) -> Option<MessageKey> {
-    let id = nonempty(message, "id")?;
-    Some((message["createdAt"].as_i64().unwrap_or(0), id))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessagePhase {
+    Empty,
+    FinalAnswer,
+    Other,
 }
-fn final_assistant(message: &Value, running: bool) -> bool {
-    text(message, "role") == "assistant"
-        && !text(message, "text").trim().is_empty()
-        && matches!(text(message, "phase"), "" | "final_answer")
-        && matches!(text(message, "streamStatus"), "" | "complete")
-        && (!running
-            || (text(message, "phase") == "final_answer"
-                && text(message, "streamStatus") == "complete"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageStreamStatus {
+    Empty,
+    Complete,
+    Other,
+}
+fn classify_phase(phase: &str) -> MessagePhase {
+    match phase {
+        "" => MessagePhase::Empty,
+        "final_answer" => MessagePhase::FinalAnswer,
+        _ => MessagePhase::Other,
+    }
+}
+fn classify_stream_status(status: &str) -> MessageStreamStatus {
+    match status {
+        "" => MessageStreamStatus::Empty,
+        "complete" => MessageStreamStatus::Complete,
+        _ => MessageStreamStatus::Other,
+    }
+}
+fn hash_text(value: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+struct PreparedMessage {
+    id: String,
+    created_at: i64,
+    is_assistant: bool,
+    text_nonempty: bool,
+    phase: MessagePhase,
+    stream_status: MessageStreamStatus,
+    fingerprint: u64,
+    /// Inline text for JSON-backed callers; typed History rows resolve text
+    /// lazily via `history_index` only when an alert is actually emitted.
+    text: Option<String>,
+    history_index: Option<usize>,
+}
+impl PreparedMessage {
+    fn from_typed(message: &Message, history_index: usize) -> Self {
+        Self {
+            id: message.id.clone(),
+            created_at: message.created_at,
+            is_assistant: message.role == "assistant",
+            text_nonempty: !message.text.trim().is_empty(),
+            phase: classify_phase(message.phase.as_deref().unwrap_or("")),
+            stream_status: classify_stream_status(message.stream_status.as_deref().unwrap_or("")),
+            fingerprint: hash_text(&message.text),
+            text: None,
+            history_index: Some(history_index),
+        }
+    }
+    fn from_value(message: &Value) -> Self {
+        let body = text(message, "text");
+        let phase = classify_phase(text(message, "phase"));
+        let stream_status = classify_stream_status(text(message, "streamStatus"));
+        let is_assistant = text(message, "role") == "assistant";
+        let text_nonempty = !body.trim().is_empty();
+        let can_notify = is_assistant
+            && text_nonempty
+            && matches!(phase, MessagePhase::Empty | MessagePhase::FinalAnswer)
+            && matches!(
+                stream_status,
+                MessageStreamStatus::Empty | MessageStreamStatus::Complete
+            );
+        Self {
+            id: text(message, "id").to_owned(),
+            created_at: message["createdAt"].as_i64().unwrap_or(0),
+            is_assistant,
+            text_nonempty,
+            phase,
+            stream_status,
+            fingerprint: hash_text(body),
+            text: can_notify.then(|| body.to_owned()),
+            history_index: None,
+        }
+    }
+    fn key(&self) -> Option<MessageKey> {
+        (!self.id.is_empty()).then(|| (self.created_at, self.id.clone()))
+    }
+    fn is_final_assistant(&self, running: bool) -> bool {
+        self.is_assistant
+            && self.text_nonempty
+            && matches!(self.phase, MessagePhase::Empty | MessagePhase::FinalAnswer)
+            && matches!(
+                self.stream_status,
+                MessageStreamStatus::Empty | MessageStreamStatus::Complete
+            )
+            && (!running
+                || (self.phase == MessagePhase::FinalAnswer
+                    && self.stream_status == MessageStreamStatus::Complete))
+    }
+    fn is_legacy(&self) -> bool {
+        self.phase == MessagePhase::Empty && self.stream_status == MessageStreamStatus::Empty
+    }
+    fn resolve_text(&self, history: Option<&History<Message>>) -> String {
+        if let Some(text) = &self.text {
+            return text.clone();
+        }
+        self.history_index
+            .and_then(|index| history.and_then(|history| history.get(index)))
+            .map(|row| row.text.clone())
+            .unwrap_or_default()
+    }
 }
 #[derive(Clone, Copy)]
 struct SeenMessage {
@@ -98,44 +193,39 @@ impl Cursor {
     /// if its timestamp predates the initial baseline.
     fn observe(
         &mut self,
-        messages: &[&Value],
+        messages: &[PreparedMessage],
+        history: Option<&History<Message>>,
         baseline: bool,
         running: bool,
     ) -> Option<(String, String)> {
         let mut messages: Vec<_> = messages
             .iter()
-            .filter_map(|message| message_key(message).map(|key| (key, *message)))
+            .filter_map(|message| message.key().map(|key| (key, message)))
             .collect();
         messages.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut latest = None;
+        let mut latest: Option<&PreparedMessage> = None;
         for (key, message) in messages {
-            let final_message = final_assistant(message, running);
+            let final_message = message.is_final_assistant(running);
             let previous = self.seen.get(&key).copied();
             if baseline {
                 self.baseline_time = self.baseline_time.max(key.0);
             }
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            text(message, "text").hash(&mut hasher);
-            let fingerprint = hasher.finish();
-            let legacy =
-                text(message, "phase").is_empty() && text(message, "streamStatus").is_empty();
+            let fingerprint = message.fingerprint;
+            let legacy = message.is_legacy();
             let changed = previous.is_some_and(|previous| previous.fingerprint != fingerprint);
             if !baseline
                 && final_message
                 && (previous.is_some_and(|previous| !previous.finalized || (legacy && changed))
                     || (previous.is_none() && key.0 > self.baseline_time && key > self.watermark))
             {
-                latest = Some((
-                    text(message, "id").to_owned(),
-                    text(message, "text").to_owned(),
-                ));
+                latest = Some(message);
             }
             // Existing final history does not become partial merely because a
             // new turn starts. Actual legacy text changes during that turn do.
             let finalized = if baseline
                 || (previous.is_none() && (key.0 <= self.baseline_time || key <= self.watermark))
             {
-                final_assistant(message, false)
+                message.is_final_assistant(false)
             } else if running && legacy && changed {
                 false
             } else {
@@ -153,11 +243,11 @@ impl Cursor {
                 self.seen.pop_first();
             }
         }
-        latest
+        latest.map(|message| (message.id.clone(), message.resolve_text(history)))
     }
 }
-/// Worker-prepared scope selection. Message bodies are serialized only for
-/// changed IDs, except a baseline/reset/status transition which needs history.
+/// Worker-prepared scope selection. Task histories are read directly from the
+/// typed `History<Message>` index with zero JSON serialization.
 #[derive(Default)]
 pub(crate) struct NotificationProjection {
     tasks: HashMap<String, String>,
@@ -166,7 +256,8 @@ pub(crate) struct NotificationProjection {
 }
 pub(crate) struct PreparedNotifications {
     pub projection: std::sync::Arc<NotificationProjection>,
-    tasks: HashMap<String, Vec<Value>>,
+    tasks: HashMap<String, Vec<PreparedMessage>>,
+    history: Option<History<Message>>,
     channels: HashSet<String>,
     baseline_message_time: Option<i64>,
 }
@@ -192,6 +283,7 @@ pub(crate) fn prepare_notifications(
             .collect(),
     };
     let mut scoped = HashMap::new();
+    let mut needs_history = false;
     for (id, task) in &tasks {
         let full = changes.reset
             || previous.is_none_or(|previous| {
@@ -200,9 +292,24 @@ pub(crate) fn prepare_notifications(
             || changes.task_page_boundaries.contains_key(id)
             || (changes.message_tasks.contains(id) && changes.message_ids.is_empty());
         if full {
-            scoped.insert(id.clone(), index.task_history(id));
+            needs_history = true;
+            let messages = index
+                .messages
+                .scope_indices(id)
+                .iter()
+                .filter_map(|&row_index| {
+                    index
+                        .messages
+                        .get(row_index)
+                        .map(|row| PreparedMessage::from_typed(row, row_index))
+                })
+                .collect();
+            scoped.insert(id.clone(), messages);
         } else if let Some(messages) = updates.get(id) {
-            scoped.insert(id.clone(), messages.clone());
+            scoped.insert(
+                id.clone(),
+                messages.iter().map(PreparedMessage::from_value).collect(),
+            );
         }
     }
     let all_channels = changes.reset
@@ -232,6 +339,7 @@ pub(crate) fn prepare_notifications(
     PreparedNotifications {
         projection: std::sync::Arc::new(projection),
         tasks: scoped,
+        history: needs_history.then(|| index.messages.clone()),
         channels,
         baseline_message_time,
     }
@@ -278,18 +386,19 @@ impl NotificationModel {
         }
     }
     pub fn sync(&mut self, snapshot: &Value) {
-        let mut tasks: HashMap<String, Vec<Value>> = visible_tasks(snapshot)
+        let mut tasks: HashMap<String, Vec<PreparedMessage>> = visible_tasks(snapshot)
             .keys()
             .map(|id| (id.clone(), Vec::new()))
             .collect();
         for message in rows(snapshot, "messages") {
             if let Some(messages) = tasks.get_mut(text(message, "taskId")) {
-                messages.push(message.clone());
+                messages.push(PreparedMessage::from_value(message));
             }
         }
         let prepared = PreparedNotifications {
             projection: Default::default(),
             tasks,
+            history: None,
             baseline_message_time: rows(snapshot, "messages")
                 .map(|message| message["createdAt"].as_i64().unwrap_or(0))
                 .max(),
@@ -314,7 +423,7 @@ impl NotificationModel {
                         .tasks
                         .values()
                         .flatten()
-                        .map(|message| message["createdAt"].as_i64().unwrap_or(0)),
+                        .map(|message| message.created_at),
                 )
                 .chain(rows(snapshot, "channels").flat_map(|channel| {
                     rows(channel, "messages")
@@ -345,11 +454,11 @@ impl NotificationModel {
             .collect();
         ordered_tasks
             .sort_by_key(|(id, task)| (task["updatedAt"].as_i64().unwrap_or(0), (*id).clone()));
+        let history = prepared.history.as_ref();
         for (id, task) in ordered_tasks {
             let Some(messages) = prepared.tasks.get(id) else {
                 continue;
             };
-            let messages: Vec<_> = messages.iter().collect();
             #[cfg(test)]
             {
                 self.observed_messages += messages.len();
@@ -366,7 +475,7 @@ impl NotificationModel {
             let previous = cursor.status.clone();
             let status = text(task, "status").to_owned();
             cursor.status = status.clone();
-            let latest = cursor.observe(&messages, first || new_scope, status == "running");
+            let latest = cursor.observe(messages, history, first || new_scope, status == "running");
             let ended = !first
                 && previous == "running"
                 && matches!(status.as_str(), "completed" | "error" | "interrupted");
@@ -374,9 +483,8 @@ impl NotificationModel {
             let key = format!("task:{id}");
             let final_message = messages
                 .iter()
-                .copied()
-                .filter(|message| final_assistant(message, status == "running"))
-                .max_by_key(|message| message_key(message));
+                .filter(|message| message.is_final_assistant(status == "running"))
+                .max_by_key(|message| message.key());
             if let Some((message_id, detail)) = latest {
                 self.put(
                     key.clone(),
@@ -404,8 +512,14 @@ impl NotificationModel {
                         channel_id: None,
                         origin: origin.clone(),
                         title: "Completed".into(),
-                        detail: final_message.map(|message| text(message, "text").to_owned()).unwrap_or_else(|| "No final agent message was received; open the chat to inspect its outcome.".into()),
-                        message_id: final_message.map(|message| text(message, "id").to_owned()), summary: None,
+                        detail: final_message
+                            .map(|message| message.resolve_text(history))
+                            .unwrap_or_else(|| {
+                                "No final agent message was received; open the chat to inspect its outcome."
+                                    .into()
+                            }),
+                        message_id: final_message.map(|message| message.id.clone()),
+                        summary: None,
                         kind: NotificationKind::Attention,
                         tone: NotificationTone::Success,
                     },
@@ -460,8 +574,9 @@ impl NotificationModel {
             });
             let messages: Vec<_> = rows(channel, "messages")
                 .filter(|message| !internal.contains(text(message, "agentId")))
+                .map(PreparedMessage::from_value)
                 .collect();
-            if let Some((_, detail)) = cursor.observe(&messages, first || new_scope, false) {
+            if let Some((_, detail)) = cursor.observe(&messages, None, first || new_scope, false) {
                 let key = format!("channel:{id}");
                 self.put(
                     key.clone(),
@@ -1113,5 +1228,53 @@ mod tests {
             "recreated scope baselines retained history"
         );
         models.sync(&state, true);
+    }
+
+    #[::core::prelude::v1::test]
+    fn notification_typed_prepare_matches_running_to_idle_and_reset_without_eager_text_clones() {
+        use monitter_gpui_desktop::native_publication::{PublicationChanges, PublicationIndex};
+        let mut state = snapshot();
+        state["messages"] = json!([
+            {"id":"legacy-1","taskId":"task","role":"assistant","text":"Initial partial","createdAt":20}
+        ]);
+        let mut models = Differential::default();
+        // Reset baseline reads typed History without eagerly cloning message text.
+        models.sync(&state, true);
+        assert!(models.incremental.entries(&state).is_empty());
+        // Update legacy text while running -> stays suppressed until running -> idle.
+        state["messages"][0]["text"] = json!("Updated final legacy reply");
+        models.sync(&state, false);
+        assert!(models.incremental.entries(&state).is_empty());
+        // Transition running -> idle triggers full typed scope scan from History.
+        state["tasks"][0]["status"] = json!("idle");
+        let mut index = PublicationIndex::default();
+        index.messages = state["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_value::<monitter_lib::model::Message>(row.clone()).unwrap())
+            .collect::<Vec<_>>()
+            .into();
+        let mut compact = state.clone();
+        compact["messages"] = json!([]);
+        let prepared = super::prepare_notifications(
+            &compact,
+            &index,
+            &std::collections::HashMap::new(),
+            &PublicationChanges::default(),
+            models.projection.as_deref(),
+        );
+        assert!(prepared.history.is_some());
+        assert!(prepared.tasks["task"].iter().all(|row| row.text.is_none()));
+        models.sync(&state, false);
+        let entries = models.incremental.entries(&compact);
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0].kind, NotificationKind::Message));
+        assert_eq!(entries[0].detail, "Updated final legacy reply");
+        // Subsequent reset must not re-announce the same finalized message.
+        models.incremental.dismiss("task:task");
+        models.full.dismiss("task:task");
+        models.sync(&state, true);
+        assert!(models.incremental.entries(&compact).is_empty());
     }
 }

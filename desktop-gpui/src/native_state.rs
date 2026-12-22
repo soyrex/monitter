@@ -4,6 +4,7 @@
 //! is usable only after its merge succeeds at the current revision.
 use monitter_lib::{
     experimental_desktop::{ChannelMessagesPage, TaskMessagesPage, UiDeltaResponse},
+    history::{History, HistoryRecord},
     model::{ChannelMessage, Message, Snapshot},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +75,73 @@ fn merge_channel(
     removed: &[String],
 ) -> Vec<ChannelMessage> {
     merge(old, updates, removed, |row| &row.id, |row| row.created_at)
+}
+fn compare_history_order<T: HistoryRecord>(
+    a: &T,
+    b: &T,
+    time: &impl Fn(&T) -> i64,
+) -> std::cmp::Ordering {
+    time(a).cmp(&time(b)).then_with(|| a.id().cmp(b.id()))
+}
+/// Apply a delta in O(k log M) when there are no removals and every incoming
+/// row is either an existing same-scope/same-sort-key point update or a new ID
+/// strictly after the current tail's `(created_at, id)` sort key. Preserves the
+/// persistent `History` lineage and falls back to sorted `merge` otherwise.
+fn apply_history_delta<T: HistoryRecord + Clone>(
+    old: &History<T>,
+    updates: Vec<T>,
+    removed: &[String],
+    time: impl Fn(&T) -> i64,
+) -> History<T> {
+    if updates.is_empty() && removed.is_empty() {
+        return old.clone();
+    }
+    if removed.is_empty() {
+        let last = old.last();
+        let fast_eligible = updates.iter().all(|next| match old.get_by_id(next.id()) {
+            Ok(Some(prior)) => prior.scope_id() == next.scope_id() && time(prior) == time(next),
+            Ok(None) => last.is_none_or(|tail| compare_history_order(next, tail, &time).is_gt()),
+            Err(_) => false,
+        });
+        if fast_eligible {
+            let mut history = old.clone();
+            let mut appends: Vec<T> = Vec::new();
+            for next in updates {
+                if old.get_by_id(next.id()).ok().flatten().is_some() {
+                    let key = next.id().to_owned();
+                    history
+                        .update_by_id(&key, |row| *row = next)
+                        .expect("validated unique history ID");
+                } else {
+                    appends.push(next);
+                }
+            }
+            if appends.len() == 1 {
+                history.push(appends.pop().expect("single append"));
+            } else if appends.len() > 1 {
+                let strictly_increasing = appends
+                    .windows(2)
+                    .all(|pair| compare_history_order(&pair[0], &pair[1], &time).is_lt());
+                if strictly_increasing {
+                    for next in appends {
+                        history.push(next);
+                    }
+                } else {
+                    let mut deduped: BTreeMap<String, T> = BTreeMap::new();
+                    for next in appends {
+                        deduped.insert(next.id().to_owned(), next);
+                    }
+                    let mut sorted: Vec<T> = deduped.into_values().collect();
+                    sorted.sort_by(|a, b| compare_history_order(a, b, &time));
+                    for next in sorted {
+                        history.push(next);
+                    }
+                }
+            }
+            return history;
+        }
+    }
+    merge(old.iter().cloned(), updates, removed, |row| row.id(), time).into()
 }
 impl NativeState {
     pub fn snapshot(&self) -> Option<&Snapshot> {
@@ -240,37 +308,15 @@ impl NativeState {
                     .map(|prior| prior.task_id.clone()),
             ),
         );
-        // Point replacements preserve the persistent History lineage and its
-        // indexes. Inserts, scope/order changes and removals use the sorted merge.
-        let point_updates = delta.removed_message_ids.is_empty()
-            && delta.messages.iter().all(|next| {
-                old.messages
-                    .get_by_id(&next.id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|prior| {
-                        prior.task_id == next.task_id && prior.created_at == next.created_at
-                    })
-            });
-        metadata.messages = if point_updates {
-            let mut messages = old.messages.clone();
-            for next in delta.messages {
-                let key = next.id.clone();
-                messages
-                    .update_by_id(&key, |row| *row = next)
-                    .expect("validated unique message ID");
-            }
-            messages
-        } else if delta.messages.is_empty() && delta.removed_message_ids.is_empty() {
-            old.messages.clone()
-        } else {
-            merge_messages(
-                old.messages.iter().cloned(),
-                delta.messages,
-                &delta.removed_message_ids,
-            )
-            .into()
-        };
+        // Point replacements and monotonic tail appends preserve the persistent
+        // History lineage and indexes in O(k log M). Out-of-order inserts,
+        // scope/order changes, and removals fall back to the full sorted merge.
+        metadata.messages = apply_history_delta(
+            &old.messages,
+            delta.messages,
+            &delta.removed_message_ids,
+            |row| row.created_at,
+        );
         let retained: BTreeSet<_> = delta.retained_channel_ids.into_iter().collect();
         let mut channel_changes: BTreeMap<_, _> = delta
             .channel_message_changes
@@ -286,14 +332,20 @@ impl NativeState {
                     channel.messages =
                         merge_channel(std::iter::empty(), change.messages, &[]).into();
                 } else {
-                    channel.messages = merge_channel(
-                        previous
-                            .into_iter()
-                            .flat_map(|row| row.messages.iter().cloned()),
-                        change.messages,
-                        &change.removed_message_ids,
-                    )
-                    .into();
+                    channel.messages = match previous {
+                        Some(previous) => apply_history_delta(
+                            &previous.messages,
+                            change.messages,
+                            &change.removed_message_ids,
+                            |row| row.created_at,
+                        ),
+                        None => merge_channel(
+                            std::iter::empty(),
+                            change.messages,
+                            &change.removed_message_ids,
+                        )
+                        .into(),
+                    };
                 }
             } else if retained.contains(&channel.id) {
                 if let Some(previous) = previous {
@@ -813,5 +865,80 @@ mod tests {
         assert_eq!(messages[1].task_id, "other");
         assert_eq!(messages.scope_indices("t").len(), 1);
         assert_eq!(messages.scope_indices("other").len(), 1);
+    }
+    #[::core::prelude::v1::test]
+    fn monotonic_tail_append_and_mixed_point_update_preserve_lineage_and_match_merge() {
+        use monitter_lib::history::HistoryDelta;
+        let mut state = state();
+        let before = state.snapshot().unwrap().messages.clone();
+        // Mix a point update on "tail" with monotonic tail appends (including
+        // out-of-order incoming appends and a duplicate new ID where last wins).
+        let incoming = vec![
+            message("tail", "t", 10, "updated"),
+            message("z-same-ts", "t", 10, "tie-after-tail"),
+            message("m2", "t", 20, "second-v1"),
+            message("m1", "t", 15, "first"),
+            message("m2", "t", 20, "second-v2"),
+        ];
+        let expected: History<Message> =
+            merge_messages(before.iter().cloned(), incoming.clone(), &[]).into();
+        let mut edit = delta(&state);
+        edit.messages = incoming;
+        assert!(matches!(state.apply(response(edit)), ApplyResult::Delta(_)));
+        let actual = &state.snapshot().unwrap().messages;
+        assert_eq!(actual, &expected);
+        assert!(
+            matches!(actual.delta_since(&before), HistoryDelta::Incremental { .. }),
+            "monotonic tail append fast path must preserve persistent History lineage"
+        );
+        assert_eq!(actual.scope_indices("t").len(), 4);
+        assert_eq!(actual.get_by_id("m2").unwrap().unwrap().text, "second-v2");
+    }
+    #[::core::prelude::v1::test]
+    fn out_of_order_and_same_timestamp_before_tail_fallback_matches_merge() {
+        use monitter_lib::history::HistoryDelta;
+        let mut state = state();
+        let before = state.snapshot().unwrap().messages.clone();
+        // "a-before-tail" shares created_at=10 with "tail" but sorts before "tail".
+        let incoming = vec![
+            message("a-before-tail", "t", 10, "before"),
+            message("after-tail", "t", 11, "after"),
+        ];
+        let expected: History<Message> =
+            merge_messages(before.iter().cloned(), incoming.clone(), &[]).into();
+        let mut edit = delta(&state);
+        edit.messages = incoming;
+        assert!(matches!(state.apply(response(edit)), ApplyResult::Delta(_)));
+        let actual = &state.snapshot().unwrap().messages;
+        assert_eq!(actual, &expected);
+        assert!(matches!(actual.delta_since(&before), HistoryDelta::Full));
+        assert_eq!(
+            actual.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["a-before-tail", "tail", "after-tail"]
+        );
+    }
+    #[::core::prelude::v1::test]
+    fn fast_path_into_empty_history_and_sort_key_change_match_merge() {
+        use monitter_lib::history::HistoryDelta;
+        let empty = History::<Message>::new();
+        let incoming = vec![
+            message("b", "t", 10, "b"),
+            message("a", "t", 10, "a"),
+        ];
+        let actual = apply_history_delta(&empty, incoming.clone(), &[], |row| row.created_at);
+        let expected: History<Message> =
+            merge_messages(empty.iter().cloned(), incoming, &[]).into();
+        assert_eq!(actual, expected);
+        assert!(matches!(
+            actual.delta_since(&empty),
+            HistoryDelta::Incremental { .. }
+        ));
+        // Changing an existing message's created_at must fall back to merge.
+        let moved = vec![message("a", "t", 20, "moved")];
+        let reordered = apply_history_delta(&actual, moved.clone(), &[], |row| row.created_at);
+        let expected_reordered: History<Message> =
+            merge_messages(actual.iter().cloned(), moved, &[]).into();
+        assert_eq!(reordered, expected_reordered);
+        assert!(matches!(reordered.delta_since(&actual), HistoryDelta::Full));
     }
 }
