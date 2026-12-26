@@ -51,7 +51,7 @@ impl PresentedTheme {
 
 impl Desktop {
     pub(super) fn base_shared_settings(&self) -> Value {
-        self.native_state.snapshot().and_then(|snapshot| serde_json::to_value(&snapshot.settings).ok()).unwrap_or_else(|| self.snapshot["settings"].clone())
+        self.typed_snapshot.as_ref().and_then(|snapshot| serde_json::to_value(&snapshot.settings).ok()).unwrap_or_else(|| self.snapshot["settings"].clone())
     }
 
     pub(super) fn refresh_custom_theme(&mut self, cx: &mut Context<Self>) {
@@ -66,7 +66,7 @@ impl Desktop {
         if !changed { return; }
         custom_theme_live::set(next.active.as_ref());
         custom_theme_render::install(next.active.as_ref(), &next.revision, cx);
-        if self.native_state.snapshot().is_some() {
+        if self.authoritative_revision.is_some() {
             self.queue_native_publication(PublicationChanges::default(), cx);
         }
         for view in std::iter::once(&mut self.window).chain(self.parked_window_views.values_mut()).chain(self.workspace_view_cache.values_mut()) {

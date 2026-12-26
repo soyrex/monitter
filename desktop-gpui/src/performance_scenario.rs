@@ -507,7 +507,9 @@ impl PerformanceScenario {
         self.index = Some(prepared.index.clone());
         self.records = prepared.collaboration_records;
         self.child_transcripts = prepared.collaboration_transcripts;
-        let snapshot = Rc::new(prepared.snapshot);
+        let snapshot = Rc::new(
+            Arc::try_unwrap(prepared.snapshot).unwrap_or_else(|shared| (*shared).clone()),
+        );
         let retired_snapshot = std::mem::replace(&mut self.snapshot, snapshot.clone());
         let revision = Some(format!("synthetic-{generation}"));
         crate::activity_effects::sync(&snapshot, self.palette, cx);

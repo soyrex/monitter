@@ -72,7 +72,7 @@ fn workspace_restore_waits_for_matching_publication_without_consuming_initial_in
 ) {
     use crate::Desktop;
     use monitter_gpui_desktop::native_publication::{self, PublicationChanges};
-    use monitter_lib::experimental_desktop::{DesktopService, NativePreferences, UiDeltaResponse};
+    use monitter_lib::experimental_desktop::{DesktopService, NativePreferences};
     use std::collections::HashSet;
     cx.update(gpui_kit::init);
     let mut desktop = None;
@@ -93,12 +93,7 @@ fn workspace_restore_waits_for_matching_publication_without_consuming_initial_in
             "createdAt":0,"updatedAt":0,"hostId":"fixture-host","cwd":"/tmp","provider":"codex",
             "model":"fixture","sandbox":"read-only"
         })).unwrap());
-            view.native_state.apply(UiDeltaResponse {
-                mcp_presence: Default::default(),
-                revision: "fixture:1".into(),
-                snapshot: Some(snapshot.clone()),
-                delta: None,
-            });
+            view.authoritative_revision = Some("fixture:1".into());
             view.snapshot = Rc::new(json!({"tasks":[]}));
             view.publication_index = None;
             view.revision = None;
@@ -153,7 +148,7 @@ fn workspace_restore_waits_for_matching_publication_without_consuming_initial_in
                 native_publication::prepare(snapshot, HashSet::new(), &changes, None).unwrap();
             let notifications = crate::notification_model::prepare_notifications(
                 &prepared.snapshot, &prepared.index, &prepared.message_updates, &changes, None);
-            let shell_inputs = std::sync::Arc::new(crate::publication_scope::ShellInputs::prepare(&prepared.snapshot, None));
+            let shell_inputs = std::sync::Arc::new(crate::publication_scope::ShellInputs::prepare_typed(&prepared.typed_snapshot, None));
             view.commit_native_publication(prepared, Some("fixture:1".into()), changes, notifications, Default::default(), shell_inputs, cx);
             view.revision = Some("fixture:older".into());
             view.restore_preferences(window, cx);
