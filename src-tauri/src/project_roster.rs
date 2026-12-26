@@ -96,8 +96,18 @@ fn collisions(entries: &[Entry], caller: &str, proposed: Option<&[Resource]>) ->
     (found, truncated)
 }
 fn fallback_summary(snapshot: &Snapshot, task_id: &str, run_id: &str, title: &str, started_at: i64) -> (String, i64) {
-    if let Some(event) = snapshot.events.iter().rev().find(|event| event.task_id == task_id && event.kind == "agent_progress"
-        && serde_json::from_str::<Value>(&event.detail).ok().is_some_and(|detail| detail["runId"] == run_id)) {
+    // progress_update replaces one stable row per task, just as in ui_sync.
+    // Keep ownership and turn checks even when the ID matches.
+    let current = |event: &&std::sync::Arc<model::RunEvent>| {
+        event.task_id == task_id && event.kind == "agent_progress"
+            && serde_json::from_str::<Value>(&event.detail).ok().is_some_and(|detail| detail["runId"] == run_id)
+    };
+    let progress = match snapshot.events.get_by_id(&format!("agent-progress:{task_id}")) {
+        Ok(event) => event.filter(current),
+        // Preserve newest-first resolution if history has duplicate IDs.
+        Err(_) => snapshot.events.iter().rev().find(current),
+    };
+    if let Some(event) = progress {
         return (event.title.chars().take(240).collect(), event.created_at);
     }
     // Do not present a plan from an earlier turn as newly reported activity.
@@ -243,6 +253,24 @@ mod tests {
         assert_eq!(entry["summary"], "Peer");
         assert_eq!(entry["reported"], false);
         assert!(entry["resources"].as_array().unwrap().is_empty());
+    }
+    #[test]
+    fn roster_progress_requires_matching_owner_kind_and_turn() {
+        let mut snapshot = model::default_snapshot();
+        let event = |task: &str, kind: &str, run: &str| Arc::new(model::RunEvent {
+            id: "agent-progress:peer".into(), task_id: task.into(), kind: kind.into(),
+            title: "Current progress".into(), detail: json!({"runId":run}).to_string().into(),
+            created_at: 42,
+        });
+        let summary = |snapshot: &Snapshot| fallback_summary(snapshot, "peer", "current", "Peer", 1);
+        for row in [event("other", "agent_progress", "current"), event("peer", "tool", "current"),
+                    event("peer", "agent_progress", "stale")] {
+            snapshot.events.clear();
+            snapshot.events.push(row);
+            assert_eq!(summary(&snapshot), ("Peer".into(), 1));
+        }
+        snapshot.events.push(event("peer", "agent_progress", "current"));
+        assert_eq!(summary(&snapshot), ("Current progress".into(), 42));
     }
     #[test]
     fn project_roster_uses_current_progress_and_rejects_absent_runtime_and_project() {
