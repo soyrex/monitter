@@ -12,10 +12,19 @@ struct State {
 thread_local! { static WINDOWS: RefCell<HashMap<u64, State>> = RefCell::new(HashMap::new()); }
 static READY: AtomicBool = AtomicBool::new(false);
 static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static LAST_NOTIFIED_READY: AtomicBool = AtomicBool::new(false);
+static LAST_NOTIFIED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 fn key(window: &Window) -> u64 { window.window_handle().window_id().as_u64() }
 fn update_ready(windows: &HashMap<u64, State>) {
-    READY.store(!windows.is_empty() && windows.values().all(|s| s.supported && !s.submitted.is_empty()), Ordering::Release);
-    UNSUPPORTED.store(windows.values().any(|s| s.unsupported), Ordering::Release);
+    let next_ready = !windows.is_empty() && windows.values().all(|s| s.supported && !s.submitted.is_empty());
+    let next_unsupported = windows.values().any(|s| s.unsupported);
+    READY.store(next_ready, Ordering::Release);
+    UNSUPPORTED.store(next_unsupported, Ordering::Release);
+    let ready_changed = LAST_NOTIFIED_READY.swap(next_ready, Ordering::AcqRel) != next_ready;
+    let unsupported_changed = LAST_NOTIFIED_UNSUPPORTED.swap(next_unsupported, Ordering::AcqRel) != next_unsupported;
+    if ready_changed || unsupported_changed {
+        crate::omarchy_window_border::notify_state_changed();
+    }
 }
 pub(crate) fn ready() -> bool { READY.load(Ordering::Acquire) }
 pub(crate) fn unsupported() -> bool { UNSUPPORTED.load(Ordering::Acquire) }

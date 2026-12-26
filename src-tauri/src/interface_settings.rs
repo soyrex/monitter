@@ -121,7 +121,11 @@ pub(crate) fn update(service: &Service, caller_task: &str, args: &Map<String, Va
         }
         "appearance" => {
             #[cfg(feature = "experimental-gpui")]
-            { let prefs = service.native_preferences.update_appearance(expected, patch)?; Ok(json!({"domain":"appearance","revision":prefs.revision,"values":selected(serde_json::to_value(prefs.data.appearance).map_err(|e| e.to_string())?, APPEARANCE)})) }
+            {
+                let prefs = service.native_preferences.update_appearance(expected, patch)?;
+                service.notify_native_subscribers();
+                Ok(json!({"domain":"appearance","revision":prefs.revision,"values":selected(serde_json::to_value(prefs.data.appearance).map_err(|e| e.to_string())?, APPEARANCE)}))
+            }
             #[cfg(not(feature = "experimental-gpui"))]
             { Err("Native appearance is unavailable on this backend.".into()) }
         }
@@ -229,6 +233,18 @@ mod tests {
         assert_eq!(saved["values"]["borderOpacity"], 20);
         assert!(service.native_preferences.save(&before.revision, before.data).is_err());
         assert!(call(&service, json!({"domain":"appearance","patch":{"borderOpacity":30},"expected_revision":before.revision})).is_err());
+        drop(service); let _ = std::fs::remove_dir_all(dir);
+    }
+    #[cfg(feature = "experimental-gpui")]
+    #[test]
+    fn appearance_update_wakes_native_subscribers() {
+        let (service, dir) = fixture();
+        let (tx, rx) = async_channel::bounded(1);
+        service.native_subscribers.lock().unwrap().push(tx);
+        let before = service.native_preferences.load().unwrap();
+        let saved = call(&service, json!({"domain":"appearance","patch":{"borderOpacity":35},"expected_revision":before.revision})).unwrap();
+        assert_eq!(saved["values"]["borderOpacity"], 35);
+        assert!(rx.try_recv().is_ok(), "appearance update must notify native subscribers");
         drop(service); let _ = std::fs::remove_dir_all(dir);
     }
 }

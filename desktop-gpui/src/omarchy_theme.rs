@@ -78,15 +78,113 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Reopen each poll to follow palette replacement and compare the whole theme.
+/// Stat candidate palettes before reopening so unchanged polls skip reading and parsing.
 #[cfg(target_os = "linux")]
 pub fn refresh() -> Snapshot {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let state = xdg_root("XDG_STATE_HOME", home.as_deref(), ".local/state");
     let config = xdg_root("XDG_CONFIG_HOME", home.as_deref(), ".config");
-    let next = read_palettes(state.as_deref(), config.as_deref());
+    let next = match cache().lock() {
+        Ok(mut cache) => cache.refresh(state.as_deref(), config.as_deref()),
+        Err(_) => read_palettes(state.as_deref(), config.as_deref()),
+    };
     if let Ok(mut current) = snapshot().lock() { *current = next; }
     next
+}
+
+#[cfg(target_os = "linux")]
+fn cache() -> &'static Mutex<PaletteCache> {
+    static CACHE: OnceLock<Mutex<PaletteCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PaletteCache::default()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    // `metadata` follows symlinks so retargeting `omarchy/current/theme` changes `(dev, ino)`.
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() { return None; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileStamp { len: meta.len(), modified: meta.modified().ok() })
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CacheKey {
+    state_root: Option<std::path::PathBuf>,
+    config_root: Option<std::path::PathBuf>,
+    state_stamp: Option<FileStamp>,
+    config_stamp: Option<FileStamp>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct PaletteCache {
+    key: Option<CacheKey>,
+    snapshot: Snapshot,
+    #[cfg(test)]
+    reads: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PaletteCache {
+    fn refresh(&mut self, state: Option<&std::path::Path>, config: Option<&std::path::Path>) -> Snapshot {
+        let state_stamp = state.and_then(|root| file_stamp(&root.join("omarchy/current/theme/colors.toml")));
+        let config_stamp = config.and_then(|root| file_stamp(&root.join("omarchy/current/theme/colors.toml")));
+        if self.key.as_ref().is_some_and(|key| {
+            key.state_root.as_deref() == state
+                && key.config_root.as_deref() == config
+                && key.state_stamp == state_stamp
+                && key.config_stamp == config_stamp
+        }) {
+            return self.snapshot;
+        }
+        #[cfg(test)]
+        { self.reads += 1; }
+        let next = read_palettes(state, config);
+        self.key = Some(CacheKey {
+            state_root: state.map(std::path::Path::to_path_buf),
+            config_root: config.map(std::path::Path::to_path_buf),
+            state_stamp,
+            config_stamp,
+        });
+        self.snapshot = next;
+        next
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -286,6 +384,83 @@ mod tests {
         let after = read_palettes(Some(&root), None);
         assert_ne!(before, after);
         assert_eq!(before.focus, after.focus);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_skips_unchanged_polls_and_tracks_atomic_replace_and_precedence() {
+        let root = std::env::temp_dir().join(format!("monitter-theme-cache-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let state = root.join("state");
+        let config = root.join("config");
+        for path in [&state, &config] { std::fs::create_dir_all(path.join("omarchy/current/theme")).unwrap(); }
+        let palette = |base: &std::path::Path| base.join("omarchy/current/theme/colors.toml");
+        let mut cache = super::PaletteCache::default();
+
+        std::fs::write(palette(&config), "accent='#112233'").unwrap();
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x112233));
+        assert_eq!(cache.reads, 1);
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x112233));
+        assert_eq!(cache.reads, 1, "unchanged stat must skip file read/parse");
+
+        // State appearing overrides config.
+        std::fs::write(palette(&state), "accent='#445566'").unwrap();
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x445566));
+        assert_eq!(cache.reads, 2);
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x445566));
+        assert_eq!(cache.reads, 2);
+
+        // Atomic rename replaces inode and invalidates cache.
+        let next = state.join("omarchy/current/theme/next.toml");
+        std::fs::write(&next, "accent='#778899'").unwrap();
+        std::fs::rename(&next, palette(&state)).unwrap();
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x778899));
+        assert_eq!(cache.reads, 3);
+
+        // Removing state falls back to config.
+        std::fs::remove_file(palette(&state)).unwrap();
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x112233));
+        assert_eq!(cache.reads, 4);
+        assert_eq!(cache.refresh(Some(&state), Some(&config)).focus, Some(0x112233));
+        assert_eq!(cache.reads, 4);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_detects_atomic_symlink_theme_switch() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("monitter-theme-symlink-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let themes = root.join("themes");
+        let theme_a = themes.join("theme-a");
+        let theme_b = themes.join("theme-b");
+        let current_dir = root.join("config/omarchy/current");
+        for dir in [&theme_a, &theme_b, &current_dir] { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(theme_a.join("colors.toml"), "background='#111111'\nforeground='#eeeeee'\naccent='#aa1122'").unwrap();
+        std::fs::write(theme_b.join("colors.toml"), "background='#222222'\nforeground='#eeeeee'\naccent='#33bb44'").unwrap();
+
+        let link = current_dir.join("theme");
+        symlink(&theme_a, &link).unwrap();
+
+        let config = root.join("config");
+        let mut cache = super::PaletteCache::default();
+        let first = cache.refresh(None, Some(&config));
+        assert_eq!(first.focus, Some(0xaa1122));
+        assert_eq!(cache.reads, 1);
+        assert_eq!(cache.refresh(None, Some(&config)), first);
+        assert_eq!(cache.reads, 1);
+
+        // Atomically retarget symlink `omarchy/current/theme` -> `theme-b`.
+        let tmp_link = current_dir.join(".theme.next");
+        symlink(&theme_b, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &link).unwrap();
+
+        let second = cache.refresh(None, Some(&config));
+        assert_eq!(second.focus, Some(0x33bb44));
+        assert_eq!(cache.reads, 2);
+        assert_eq!(cache.refresh(None, Some(&config)), second);
+        assert_eq!(cache.reads, 2);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

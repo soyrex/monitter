@@ -13,11 +13,14 @@ pub(crate) fn enabled() -> bool {
 }
 pub(crate) fn set_enabled(value: bool) -> Result<(), String> {
     if !crate::omarchy_window_border::available() { return Err("Omarchy mode requires Omarchy and Hyprland.".into()); }
-    let mut current = preference().lock().map_err(|_| "Omarchy mode preference is unavailable".to_owned())?;
-    let dir = monitter_lib::experimental_desktop::profile_dir().map_err(|e| e.to_string())?;
-    let temp = dir.join(format!(".{FILE}.{}.tmp", std::process::id()));
-    std::fs::write(&temp, format!("{{\"enabled\":{value}}}\n")).map_err(|e| e.to_string())?;
-    std::fs::rename(temp, dir.join(FILE)).map_err(|e| e.to_string())?;
-    *current = value;
+    {
+        let mut current = preference().lock().map_err(|_| "Omarchy mode preference is unavailable".to_owned())?;
+        let dir = monitter_lib::experimental_desktop::profile_dir().map_err(|e| e.to_string())?;
+        let temp = dir.join(format!(".{FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&temp, format!("{{\"enabled\":{value}}}\n")).map_err(|e| e.to_string())?;
+        std::fs::rename(temp, dir.join(FILE)).map_err(|e| e.to_string())?;
+        *current = value;
+    }
+    crate::omarchy_window_border::notify_state_changed();
     Ok(())
 }

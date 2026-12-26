@@ -1,8 +1,7 @@
 //! Read-only, task-scoped Codex observations. No provider actions originate here.
 use crate::design::{Palette, ui_scaled_px as px};
-use futures::channel::oneshot;
 use gpui_kit::{
-    AnyElement, Context, Pixels, UniformListScrollHandle, Window, div, prelude::*, rgb,
+    AnyElement, Context, Pixels, Task, UniformListScrollHandle, Window, div, prelude::*, rgb,
     uniform_list,
 };
 #[cfg(test)]
@@ -144,6 +143,8 @@ pub struct PaneEvents {
     events: Rc<Vec<Value>>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
+    poll_task: Option<Task<()>>,
+    page_task: Option<Task<()>>,
 }
 impl PaneEvents {
     pub fn new(
@@ -169,6 +170,8 @@ impl PaneEvents {
             events: Rc::new(Vec::new()),
             selected: None,
             scroll: UniformListScrollHandle::new(),
+            poll_task: None,
+            page_task: None,
         }
     }
     pub fn set_context(&mut self, snapshot: Rc<Value>, task_id: &str, cx: &mut Context<Self>) {
@@ -177,6 +180,7 @@ impl PaneEvents {
             self.task_id = task_id.into();
             self.generation = self.generation.wrapping_add(1);
             self.request = self.request.wrapping_add(1);
+            self.page_task = None;
             self.events = Rc::new(Vec::new());
             self.selected = None;
             self.loaded = false;
@@ -200,11 +204,12 @@ impl PaneEvents {
         self.visible = visible;
         self.visibility_generation = self.visibility_generation.wrapping_add(1);
         if !visible {
+            self.poll_task = None;
             return;
         }
         self.start_page(None, cx);
         let token = self.visibility_generation;
-        cx.spawn(async move |pane, cx| {
+        self.poll_task = Some(cx.spawn(async move |pane, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep = pane
@@ -223,8 +228,47 @@ impl PaneEvents {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
+    }
+    fn apply_page_result(
+        &mut self,
+        task: &str,
+        generation: u64,
+        request: u64,
+        before: Option<i64>,
+        result: Result<Value, String>,
+    ) -> bool {
+        if self.task_id != task || self.generation != generation || self.request != request {
+            return false;
+        }
+        self.loading = false;
+        match result {
+            Ok(page) if page["events"].is_array() => {
+                let incoming: Vec<_> = page["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .take(PAGE_LIMIT)
+                    .cloned()
+                    .collect();
+                let (events, cursor, loaded_older) = reconcile_page(
+                    &self.events,
+                    &incoming,
+                    task,
+                    before,
+                    self.next_before,
+                    page["nextBefore"].as_i64(),
+                    self.loaded_older,
+                );
+                self.events = Rc::new(events);
+                self.next_before = cursor;
+                self.loaded_older = loaded_older;
+                self.loaded = true;
+            }
+            Ok(_) => self.error = Some("Events reader returned an invalid page".into()),
+            Err(error) => self.error = Some(error),
+        }
+        true
     }
     fn start_page(&mut self, before: Option<i64>, cx: &mut Context<Self>) {
         if self.loading || self.task_id.is_empty() {
@@ -239,63 +283,21 @@ impl PaneEvents {
         let task = self.task_id.clone();
         let worker_task = task.clone();
         let service = self.service.clone();
-        let (sender, receiver) = oneshot::channel();
-        let started = std::thread::Builder::new()
-            .name("monitter-captured-events".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                let mut args = json!({"taskId":worker_task,"limit":PAGE_LIMIT});
-                if let Some(before) = before {
-                    args["before"] = json!(before);
-                }
-                let _ = sender.send(service.invoke("get_task_captured_events", args));
-            });
-        if let Err(error) = started {
-            self.loading = false;
-            self.error = Some(format!("Could not start Events reader: {error}"));
-            cx.notify();
-            return;
-        }
-        cx.spawn(async move |pane, cx| {
-            let result = receiver
-                .await
-                .unwrap_or_else(|_| Err("Events reader ended without a result".into()));
+        let fetch = cx.background_executor().spawn(async move {
+            let mut args = json!({"taskId": worker_task, "limit": PAGE_LIMIT});
+            if let Some(before) = before {
+                args["before"] = json!(before);
+            }
+            service.invoke("get_task_captured_events", args)
+        });
+        self.page_task = Some(cx.spawn(async move |pane, cx| {
+            let result = fetch.await;
             let _ = pane.update(cx, |pane, cx| {
-                if pane.task_id != task || pane.generation != generation || pane.request != request
-                {
-                    return;
+                if pane.apply_page_result(&task, generation, request, before, result) {
+                    cx.notify();
                 }
-                pane.loading = false;
-                match result {
-                    Ok(page) if page["events"].is_array() => {
-                        let incoming: Vec<_> = page["events"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .take(PAGE_LIMIT)
-                            .cloned()
-                            .collect();
-                        let (events, cursor, loaded_older) = reconcile_page(
-                            &pane.events,
-                            &incoming,
-                            &task,
-                            before,
-                            pane.next_before,
-                            page["nextBefore"].as_i64(),
-                            pane.loaded_older,
-                        );
-                        pane.events = Rc::new(events);
-                        pane.next_before = cursor;
-                        pane.loaded_older = loaded_older;
-                        pane.loaded = true;
-                    }
-                    Ok(_) => pane.error = Some("Events reader returned an invalid page".into()),
-                    Err(error) => pane.error = Some(error),
-                }
-                cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
     pub fn render_body(
@@ -650,5 +652,86 @@ mod tests {
         assert!(viewport.right().as_f32() <= 300., "{diagnostic}");
         assert!(details.bottom().as_f32() <= 420., "{diagnostic}");
         assert!(details.origin.y >= viewport.bottom(), "{diagnostic}");
+    }
+
+    #[gpui_kit::test]
+    fn captured_event_page_result_rejects_stale_generations_and_records_errors(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let pane = cx.new(|cx| {
+            PaneEvents::new(
+                DesktopService::disconnected_for_ui_fixture(),
+                Rc::new(json!({})),
+                "task-a",
+                cx,
+            )
+        });
+        cx.update(|cx| {
+            pane.update(cx, |pane, cx| {
+                pane.loading = true;
+                pane.request = 1;
+                let gen_a = pane.generation;
+                // Stale request id is ignored.
+                assert!(!pane.apply_page_result(
+                    "task-a",
+                    gen_a,
+                    0,
+                    None,
+                    Ok(json!({"events": [event("e1", "task-a", 10)], "nextBefore": null})),
+                ));
+                assert!(pane.loading);
+                assert!(pane.events.is_empty());
+
+                // Matching generation/request applies page and clears loading.
+                assert!(pane.apply_page_result(
+                    "task-a",
+                    gen_a,
+                    1,
+                    None,
+                    Ok(json!({"events": [event("e1", "task-a", 10)], "nextBefore": 5})),
+                ));
+                assert!(!pane.loading);
+                assert!(pane.loaded);
+                assert_eq!(pane.events.len(), 1);
+                assert_eq!(pane.next_before, Some(5));
+
+                // Switching tasks bumps generation and rejects in-flight results from prior task.
+                pane.set_context(Rc::new(json!({})), "task-b", cx);
+                assert!(!pane.apply_page_result(
+                    "task-a",
+                    gen_a,
+                    1,
+                    None,
+                    Ok(json!({"events": [event("e2", "task-a", 20)], "nextBefore": null})),
+                ));
+                assert!(pane.events.is_empty());
+
+                // Invalid page and error responses surface cleanly on current generation.
+                let gen_b = pane.generation;
+                let req_b = pane.request;
+                pane.loading = true;
+                assert!(pane.apply_page_result("task-b", gen_b, req_b, None, Ok(json!({"bad": true}))));
+                assert!(!pane.loading);
+                assert_eq!(pane.error.as_deref(), Some("Events reader returned an invalid page"));
+
+                pane.loading = true;
+                assert!(pane.apply_page_result("task-b", gen_b, req_b, None, Err("boom".into())));
+                assert!(!pane.loading);
+                assert_eq!(pane.error.as_deref(), Some("boom"));
+
+                // Background-executor `start_page` clears loading and records disconnected error.
+                pane.error = None;
+                pane.start_page(None, cx);
+                assert!(pane.loading);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            pane.update(cx, |pane, _| {
+                assert!(!pane.loading);
+                assert!(pane.error.is_some());
+            });
+        });
     }
 }
