@@ -605,6 +605,7 @@ impl Render for CommandPalette {
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
         let border = cx.theme().border;
+        let divider = cx.theme().menu_divider();
         let highlighted = cx.theme().muted;
         let items = uniform_list("palette-results", visible.len(), move |range, _, _| {
             range
@@ -806,7 +807,7 @@ impl Render for CommandPalette {
                     .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(divider)
                     .child(
                         div()
                             .flex()
@@ -837,7 +838,7 @@ impl Render for CommandPalette {
                     .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(divider)
                     .child(Icon::new(IconName::Search).size(px(18.)).text_color(muted))
                     .child(Input::new(&self.query).appearance(false).flex_1()),
             )
@@ -865,7 +866,7 @@ impl Render for CommandPalette {
                     .px_3()
                     .py_2()
                     .border_t_1()
-                    .border_color(border)
+                    .border_color(divider)
                     .text_size(px(10.))
                     .text_color(muted)
                     .child(format!("{} results", self.visible.len()))

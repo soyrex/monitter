@@ -466,7 +466,8 @@ impl NotificationBell {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        for entry in &self.entries {
+        let divider = cx.theme().menu_divider();
+        for (index, entry) in self.entries.iter().enumerate() {
             let id = entry.id.clone();
             let detail = entry.formatted_detail();
             let expandable = entry
@@ -619,8 +620,7 @@ impl NotificationBell {
                     .gap(px(10.))
                     .px(px(12.))
                     .py(px(10.))
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                    .when(index + 1 < self.entries.len(), |row| row.border_b_1().border_color(divider))
                     .bg(background)
                     .hover(move |style| style.bg(hover))
                     .cursor_pointer()
@@ -652,7 +652,7 @@ impl NotificationBell {
             .font_family(cx.theme().font_family.clone())
             .text_size(font)
             .when_some(self.workspace.as_ref(), |surface, (_, name)| surface.child(
-                div().px(px(12.)).py(px(8.)).border_b_1().border_color(cx.theme().border)
+                div().px(px(12.)).py(px(8.)).border_b_1().border_color(divider)
                     .text_size(font).text_color(cx.theme().muted_foreground).truncate()
                     .child(format!("{name} · Notifications")),
             ))
@@ -914,6 +914,16 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn menu_divider_keeps_the_border_hue_at_one_tenth_strength() {
+        let mut theme = gpui_kit::component::Theme::default();
+        for border in [gpui_kit::hsla(0.5, 0.9, 0.4, 1.), gpui_kit::hsla(0.1, 0.6, 0.7, 0.5)] {
+            theme.colors.border = border;
+            assert_eq!(theme.menu_divider(), border.alpha(border.a * 0.1));
+            assert_eq!(theme.border, border);
+        }
+    }
+
     #[test]
     fn short_messages_have_no_expansion_and_commands_are_recognized() {
         assert!(!super::can_expand("All checks passed."));

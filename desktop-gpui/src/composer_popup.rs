@@ -256,6 +256,7 @@ impl Render for PermissionPopupState {
         let surface = cx.theme().popover;
         let track = cx.theme().muted;
         let edge = cx.theme().border;
+        let divider = cx.theme().menu_divider();
         let secondary = cx.theme().muted_foreground;
         let font_ratio = props.font_ratio;
         let popup_state = cx.entity();
@@ -407,7 +408,7 @@ impl Render for PermissionPopupState {
                     .px(popup_px(18.))
                     .py(popup_px(13.))
                     .border_b_1()
-                    .border_color(edge)
+                    .border_color(divider)
                     .child(
                         v_flex()
                             .gap_y(popup_px(2.))
@@ -517,7 +518,7 @@ impl Render for PermissionPopupState {
                     .px(popup_px(18.))
                     .py(popup_px(10.))
                     .border_t_1()
-                    .border_color(edge)
+                    .border_color(divider)
                     .text_size(popup_px(10. * font_ratio))
                     .text_color(secondary)
                     .child(props.hint),
@@ -1221,6 +1222,7 @@ impl Render for ModelPopupState {
         let surface = cx.theme().popover;
         let track = cx.theme().muted;
         let edge = cx.theme().border;
+        let divider = cx.theme().menu_divider();
         let secondary = cx.theme().muted_foreground;
         let foreground = cx.theme().popover_foreground;
         // The popup is clamped to the window height below; shorten the
@@ -1333,7 +1335,7 @@ impl Render for ModelPopupState {
                     .px(popup_px(22.))
                     .h(popup_px(60.))
                     .border_b_1()
-                    .border_color(edge)
+                    .border_color(divider)
                     .child(
                         v_flex()
                             .w(popup_px(114. - name_shrink))
@@ -1657,7 +1659,7 @@ impl Render for ModelPopupState {
                     .py(popup_px(12.))
                     .justify_between()
                     .border_t_1()
-                    .border_color(edge)
+                    .border_color(divider)
                     .pt(popup_px(8.))
                     .child(
                         Button::new("model-picker-reset-defaults")

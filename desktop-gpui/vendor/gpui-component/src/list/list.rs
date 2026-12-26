@@ -48,6 +48,7 @@ struct ListOptions {
     size: Size,
     scrollbar_visible: bool,
     search_placeholder: Option<SharedString>,
+    search_border: Option<gpui::Hsla>,
     max_height: Option<Length>,
     paddings: EdgesRefinement<DefiniteLength>,
 }
@@ -59,6 +60,7 @@ impl Default for ListOptions {
             scrollbar_visible: true,
             max_height: None,
             search_placeholder: None,
+            search_border: None,
             paddings: EdgesRefinement::default(),
         }
     }
@@ -679,7 +681,7 @@ where
                             _ => this.px_2(),
                         })
                         .border_b_1()
-                        .border_color(cx.theme().border)
+                        .border_color(self.options.search_border.unwrap_or(cx.theme().border))
                         .child(
                             Input::new(&input)
                                 .with_size(self.options.size)
@@ -741,6 +743,11 @@ where
     /// Set whether the scrollbar is visible, default is `true`.
     pub fn scrollbar_visible(mut self, visible: bool) -> Self {
         self.options.scrollbar_visible = visible;
+        self
+    }
+
+    pub(crate) fn search_border(mut self, color: gpui::Hsla) -> Self {
+        self.options.search_border = Some(color);
         self
     }
 

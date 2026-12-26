@@ -483,6 +483,12 @@ impl Theme {
         crate::text::install_text_view_defaults(&theme, cx);
     }
 
+    /// Internal menu lines keep the border hue without competing with the outer ring.
+    #[inline]
+    pub fn menu_divider(&self) -> Hsla {
+        self.border.opacity(0.10)
+    }
+
     /// Get the input background color.
     ///
     /// The host owns surface opacity. Preserve the configured input surface in

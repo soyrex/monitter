@@ -621,6 +621,7 @@ where
                                 .popover_style(cx)
                                 .child(
                                     List::new(&self.state.list)
+                                        .search_border(cx.theme().menu_divider())
                                         .when_some(
                                             self.state.search_placeholder.clone(),
                                             |this, placeholder| {
