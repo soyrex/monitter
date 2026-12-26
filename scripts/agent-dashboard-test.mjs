@@ -109,6 +109,16 @@ try {
   assert(unchanged>0);
   await expect(view.locator('.frame')).toHaveCSS('background-color','rgb(28, 28, 30)');
   await expect(view.locator('.card .sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
+  const expectAnimationHeight = async (field, percent) => {
+    await expect(field).toHaveCSS('--pane-extent',percent+'%');
+    const height = await field.evaluate(el => 100 * el.offsetHeight / el.parentElement.clientHeight);
+    assert(Math.abs(height-percent)<1, `Expected ${percent}% animation height, got ${height}%`);
+  };
+  const frontField = view.locator('.card .sparkle-field');
+  await expectAnimationHeight(frontField,20);
+  snapshot.settings.activityAnimationExtent=65;
+  revision='height';
+  await expectAnimationHeight(frontField,65);
   const spinner = view.locator('.running .spinner');
   await expect(spinner).toHaveCount(1);
   await expect(view.locator('.waiting .spinner')).toHaveCount(0);
@@ -126,6 +136,10 @@ try {
   const back=view.locator('.back');
   await expect(back.locator('.sparkle-field[data-effect="sparkles"]')).toHaveCount(1);
   await expect(view.locator('.flipped .card .sparkle-field')).toHaveCount(0);
+  await expectAnimationHeight(back.locator('.sparkle-field'),65);
+  snapshot.settings.activityAnimationExtent=90;
+  revision='height-max';
+  await expectAnimationHeight(back.locator('.sparkle-field'),90);
   await expect(back).toHaveCSS('border-radius','3px');
   const checkFaces=async()=>back.evaluate(el=>{
     const bar=el.querySelector('.track').getBoundingClientRect();
@@ -258,6 +272,7 @@ try {
   await expect(view.locator('.card .detail')).toContainText(['Zoom checks passed','Working…']);
   await expect(view).not.toContainText('Previous turn');
   await expect(view.locator('.card .sparkle-field[data-effect="grid"]')).toHaveCount(4);
+  await expectAnimationHeight(frontField.first(),90);
   await page.emulateMedia({reducedMotion:'reduce'});
   await expect(spinner).toHaveCount(4);
   assert.equal(await spinner.first().evaluate(el=>el.getAnimations().length),0);
@@ -329,6 +344,7 @@ try {
   await page.locator('.brand').screenshot({path:out+'/header.png'});
   await launch.click();
   await expect(view).toBeVisible();
+  await expectAnimationHeight(frontField.first(),90);
   await page.goto('http://127.0.0.1:19436/?dashboard=1');
   await expect(view).toBeVisible();
   expired=true;

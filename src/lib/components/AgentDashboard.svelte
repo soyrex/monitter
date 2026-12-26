@@ -194,6 +194,12 @@
   });
 </script>
 
+{#snippet workingAnimation()}
+  <SparkleField active contained pane
+    animation={source?.settings.activityAnimation ?? 'sparkles'}
+    extent={source?.settings.activityAnimationExtent ?? 20} />
+{/snippet}
+
 <svelte:head><title>Agent dashboard · Monitter</title></svelte:head>
 <svelte:window bind:innerWidth={windowWidth}/>
 <div class="receiver" class:flush data-monitter-startup-ready={source ? true : undefined}
@@ -254,7 +260,7 @@
                     </div>
                   {/if}
                   {#if active && !flipped}
-                    <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
+                    {@render workingAnimation()}
                   {/if}
                   <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
                     <b class:running={card.live && !card.request}>
@@ -282,7 +288,7 @@
                   </button>
                   <div class="tile back" inert={!flipped} class:waiting={!!card.request}>
                     {#if active && flipped}
-                      <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
+                      {@render workingAnimation()}
                     {/if}
                     <strong title={card.task.title}>{card.task.title || 'Untitled chat'}</strong>
                     <ol class="plan" aria-label="Work plan" tabindex="0" use:centerStep={flipped ? plan.position : 0}>
