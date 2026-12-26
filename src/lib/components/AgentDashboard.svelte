@@ -12,7 +12,7 @@
   import CircleDashed from '@lucide/svelte/icons/circle-dashed';
   import CircleDot from '@lucide/svelte/icons/circle-dot';
   import Flag from '@lucide/svelte/icons/flag';
-  import ProviderIcon from './ProviderIcon.svelte';
+  import UsageRings from './UsageRings.svelte';
   import DashboardMeter from './DashboardMeter.svelte';
   import { contextCleared } from '$lib/context-usage-data';
   import DashboardApproval from './DashboardApproval.svelte';
@@ -92,6 +92,21 @@
   const source = $derived(workspace?.snapshot ?? snapshot);
   const online = $derived(relay && (workspace ? workspace.connected : connected && now - synced < 12000));
   const view = $derived(source && projectDashboard(source, workspace ? workspace.usage : usage));
+  const cardLayout = $derived.by(() => {
+    const full = view?.fullCount ?? 0;
+    const completed = (view?.cards.length ?? 0) - full;
+    // Share any extra height from the Milestones column in the same 5:3 ratio.
+    const rows = (regular: number, short: number) => [
+      regular && `repeat(${regular},minmax(min-content,5fr))`,
+      short && `repeat(${short},minmax(min-content,3fr))`,
+    ].filter(Boolean).join(' ') || 'auto';
+    return {
+      paired: rows(Math.ceil(full/2), Math.ceil(completed/2)),
+      single: rows(full, completed),
+      lastFull: full % 2 ? full - 1 : -1,
+      lastCompleted: completed % 2 ? full + completed - 1 : -1,
+    };
+  });
   let reviewId = $state<string | null>(null);
   let resolving = $state(false);
   let reviewError = $state('');
@@ -243,15 +258,16 @@
               {/each}
             </section>
           {/if}
-          <div class="cards">
-            {#each view.cards as card (card.task.id)}
+          <div class="cards" style:--paired-rows={cardLayout.paired} style:--single-rows={cardLayout.single}>
+            {#each view.cards as card,i (card.task.id)}
               {@const turn = card.live ? card.start == null ? null : Math.max(0,(online?now:synced || checked)-card.start) : card.last}
               {@const plan = card.preview}
               {@const key = JSON.stringify([card.task.id,plan?.id])}
               {@const active = online && $desktopAppearance?.motion !== false && card.live && !card.request}
               {@const outcome = !card.live && (card.task.status === 'completed' || card.task.status === 'error') ? card.task.status : null}
               {@const flipped = !!plan && flippedPlans.has(key)}
-              <div class="flip" use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
+              <div class="flip" class:wide={i===cardLayout.lastFull || i===cardLayout.lastCompleted}
+                class:compact={outcome==='completed'} use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
                 <div class="tile card" inert={flipped} class:waiting={!!card.request} data-outcome={outcome}>
                   {#if outcome}
                     <div class="outcome-corner" aria-hidden="true">
@@ -262,7 +278,7 @@
                   {#if active && !flipped}
                     {@render workingAnimation()}
                   {/if}
-                  <span class="title"><button class="open-card" disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
+                  <span class="title"><button class="open-card" title={card.task.title} disabled={!online || resolving} onclick={()=>card.request ? reviewId=card.request.id : onopen(card.task)}>{card.task.title || 'Untitled chat'}</button>
                     <b class:running={card.live && !card.request}>
                       {#if card.live && !card.request}
                         <span class="spinner" class:online={online} aria-hidden="true"><LoaderCircle size={14} /></span>
@@ -270,7 +286,7 @@
                       {card.request ? card.request.input?'Input':'Approval' : card.live?'Running':card.task.status}
                     </b>
                   </span>
-                  <small>{card.agent.name} · {card.harness.label}</small>
+                  <small>{card.agent.name} · {card.harness}</small>
                   <span class="detail" title={card.detail}>{card.detail}{!card.live && card.detail==='Last activity'?' · '+time(card.task.updatedAt):''}</span>
                   <span class="stats">
                     <span>Total<strong>{elapsed(card.prior == null ? null : card.prior+(card.live ? turn ?? 0 : 0))}</strong></span>
@@ -313,35 +329,10 @@
           </div>
         </div>
         <div class="stack">
-          {#if view.rings.length}
-            <section class="tile"><h2><ChartPie size={17}/>Harness usage</h2>
-              {#each view.rings as group}
-                {@const ring = group.ring}
-                <div class="quota">
-                  <div class="harness-ring" aria-hidden="true">
-                    <svg viewBox="0 0 64 64" width="54" height="54" aria-hidden="true">
-                      {#each [ring?.active,ring?.weekly] as quota,i}
-                        {#if !i || quota}
-                          <circle cx="32" cy="32" r={27-i*7} fill="none" stroke="var(--edge)" stroke-width="4"/>
-                          {#if quota?.usedPercent != null}
-                            <circle cx="32" cy="32" r={27-i*7} transform="rotate(-90 32 32)" fill="none"
-                              stroke={quota.usedPercent>=85?'var(--warn)':i?'var(--highlight)':'var(--ok)'} stroke-width="4" pathLength="100"
-                              stroke-linecap="round" stroke-dasharray={Math.max(0,Math.min(100,quota.usedPercent))+' 100'}/>
-                          {/if}
-                        {/if}
-                      {/each}
-                    </svg>
-                    <ProviderIcon provider={group.icon} size={21}/>
-                  </div>
-                  <div><strong>{group.label} · {group.count}</strong>
-                    <small>{ring?.active?.label ?? 'Quota'} {ring?.active?.unlimited?'Unlimited':percent(ring?.active?.usedPercent)}
-                      {ring?.weekly?' · Week '+percent(ring.weekly.usedPercent):''}{ring?.status==='stale'?' · Stale':''}</small>
-                  </div>
-                  {#if ring?.active?.resetsAt}<small>Resets {time(ring.active.resetsAt)}</small>{/if}
-                </div>
-              {/each}
-            </section>
-          {/if}
+          <section class="tile harness-usage">
+            <h2><ChartPie size={17}/>Harness usage</h2>
+            <UsageRings usage={view.rings} showHeader={false} iconOnly />
+          </section>
           <section class="tile">
             <div class="heading"><h2><Activity size={17}/>Machine</h2><small>Monitter processes</small></div>
             {#each [cpu,ram] as values,i}
@@ -358,7 +349,7 @@
               </div>
             {/each}
           </section>
-          <section class="tile"><h2><Flag size={17}/>Milestones</h2>
+          <section class="tile milestones"><h2><Flag size={17}/>Milestones</h2>
             {#each view.milestones as item}
               <button class="event" disabled={!online} onclick={()=>onopen(item.task)}>
                 <time>{time(item.at)}</time><b class:running={!item.failed}>{item.failed?'!':'✓'}</b>
@@ -377,7 +368,7 @@
   .receiver{position:fixed;inset:0;z-index:9000;overflow:auto;overscroll-behavior:contain;display:flex;background:var(--base);color:var(--fg);font:16px/1.35 "IBM Plex Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:max(16px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
   .receiver *{box-sizing:border-box;min-width:0}
   .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:var(--dashboard-radius);padding:20px 24px;box-shadow:0 0 200px color-mix(in srgb,var(--highlight) 40%,transparent)}
-  header,.heading,.title,.request,.quota,.metric,.event{display:flex;align-items:center;gap:12px}
+  header,.heading,.title,.request,.metric,.event{display:flex;align-items:center;gap:12px}
   header{flex-wrap:wrap;row-gap:2px}
   h1,h2{padding:0;margin:0;line-height:1.2;font-family:inherit;font-weight:600;letter-spacing:-.02em;color:inherit}
   h1{display:flex;align-items:center;gap:8px;font-size:20px} h2{font-size:18px}
@@ -395,7 +386,7 @@
   .tile,.receiver .card{padding:16px;background:var(--tile);border:1px solid var(--edge);border-radius:var(--dashboard-radius);overflow-wrap:anywhere}
   .receiver .waiting,.attention{border-color:var(--warn);border-color:color-mix(in srgb,var(--warn) 52%,var(--edge))}
   .attention{background:color-mix(in srgb,var(--warn) 7%,var(--bg))}
-  .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .cards{display:grid;grid-template-rows:var(--paired-rows);grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
   .receiver .card{position:relative;isolation:isolate;overflow:hidden;--accent:var(--highlight);--accent-ink:var(--highlight);display:flex;flex-direction:column;align-items:stretch;gap:6px}
   .card > span:not(.title),.card > small{position:relative}
   .receiver .open-card{font-weight:600;overflow-wrap:anywhere}
@@ -403,13 +394,23 @@
   .card:has(.open-card:enabled:hover){border-color:var(--highlight)}
   @media(min-width:981px){
     .frame{zoom:var(--desktop-scale)}
-    .cards{flex:1 0 auto;grid-auto-rows:minmax(min-content,1fr)}
+    .milestones{flex:1 0 auto}
+    .cards{flex:1 0 auto}
     .detail{margin-block:auto}
     .card .stats{margin-top:0}
   }
   .flip{display:grid;position:relative;perspective:1000px;grid-template-columns:minmax(0,1fr)}
   .flip>.tile{grid-area:1/1;backface-visibility:hidden}
-  .flip:last-child:nth-child(odd){grid-column:1/-1}
+  .flip.wide{grid-column:1/-1}
+  .flip:not(.compact){min-height:180px}
+  .flip.compact{min-height:108px}
+  .receiver .compact .card,.compact .back{padding:8px 12px;gap:2px}
+  .compact .open-card,.compact .card>small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .compact .card>small{font-size:13px}
+  .compact .detail{margin-block:auto;-webkit-line-clamp:1;font-size:14px}
+  .compact .card .stats{margin-top:0;padding-top:4px;grid-template-columns:auto auto auto;justify-content:space-between}
+  .compact .stats strong,.compact .stats :global(.meter strong){display:inline;margin-left:4px;font-size:13px}
+  .compact .back>strong{padding-right:40px}
   .has-plan{--plan-space:34px}
   .title{padding-right:calc(var(--plan-space,0px) + var(--corner-space,0px))}
   .has-plan .title b{margin-left:auto}
@@ -468,12 +469,15 @@
   .stats{display:grid;grid-template-columns:1fr 1fr auto;gap:4px;padding-top:8px;margin-top:auto;border-top:1px solid var(--edge);font-size:12px}
   .stats strong{display:block;color:var(--fg);font-size:14px;font-weight:500}
   .stats{align-items:center}
-  .receiver .request,.receiver .event,.metric,.quota{margin-top:11px;padding-top:11px;border-top:1px solid var(--edge);border-radius:0;width:100%}
+  .receiver .request,.receiver .event,.metric{margin-top:11px;padding-top:11px;border-top:1px solid var(--edge);border-radius:0;width:100%}
   .event{align-items:baseline;font-size:15px}
-  .event time,.event b,.quota svg,.metric strong,.metric span{flex:none}
-  .harness-ring{display:grid;place-items:center;flex:none}
-  .harness-ring > svg,.harness-ring :global(.provider-icon){grid-area:1/1}
-  .quota>small{margin-left:auto}
+  .event time,.event b,.metric strong,.metric span{flex:none}
+  .harness-usage{container-type:inline-size;--ink:var(--fg);--muted:var(--dim);--accent:var(--highlight);--line:var(--edge);--panel:var(--tile)}
+  .harness-usage :global(.usage-rings){margin-top:11px;background:transparent;border:0;border-radius:0}
+  .harness-usage :global(.usage-rings.rings-only .usage-body){padding:8px 0 0}
+  @container (min-width:330px){
+    .harness-usage :global(.usage-rings){zoom:1.3}
+  }
   .metric svg{flex:1;width:100%;height:34px}
   .metric strong{text-align:right;width:82px}
   @media(hover:hover){.receiver button:enabled:hover:not(.open-card){background:var(--base)}}
@@ -485,7 +489,7 @@
   @media(max-width:620px){
     .receiver{background:var(--bg)}
     .frame{padding:0;border:0;box-shadow:none}
-    .cards{grid-template-columns:1fr}
+    .cards{grid-template-columns:1fr;grid-template-rows:var(--single-rows)}
     .receiver header small{font-size:12px}
     .receiver header button{min-height:44px}
     .tile,.receiver .card{padding:12px}

@@ -24,6 +24,7 @@ const snapshot = {
 const usage = {subscriptions:[{provider:'codex',hostId:'local',source:'test',state:'available',windows:[{key:'primary',label:'5h',usedPercent:42},{key:'weekly',label:'Week',usedPercent:22}]}],
   recentRuns:[{taskId:'t',startedAt:now-60000,final:false,tokens:{total:500},costUsd:1},{taskId:'t',startedAt:now-180000,finishedAt:now-120000,final:true,tokens:{total:1000},costUsd:0.25}]};
 usage.subscriptions.push({provider:'gemini',hostId:'local',source:'gemini-cli',state:'available',windows:[{key:'primary',label:'Daily',usedPercent:36}]});
+usage.subscriptions.push({...usage.subscriptions[0],codexHome:'second',accountLabel:'Second',windows:[{key:'primary',label:'5h',usedPercent:15}]});
 const out='artifacts/gpui/dashboard';
 await mkdir(out,{recursive:true});
 const browser = await chromium.launch();
@@ -104,7 +105,27 @@ try {
   await meter.getByRole('checkbox').press('Space');
   await expect(meter).toContainText('$2.75');
   await expect(view.locator('header')).not.toContainText('Workspace');
-  await expect(view).toContainText('42%');
+  // Only Codex is running, but the workspace row includes every provider.
+  const rings=view.locator('.harness-usage .usage-ring');
+  const expectWorkspaceRings=async()=>{
+    await expect(rings).toHaveCount(5);
+    assert.deepEqual(await rings.evaluateAll(nodes=>nodes.map(el=>el.getAttribute('aria-label').split(':')[0])),
+      ['Codex','Claude','Gemini','MiniMax','OpenCode Go']);
+    await expect(rings.nth(2)).toHaveAccessibleName('Gemini: 36% used in Daily');
+    await expect(view.locator('.usage-provider.unavailable')).toHaveCount(3);
+  };
+  await expect(rings.first()).toHaveAccessibleName('Codex: 42% used in 5h');
+  await expectWorkspaceRings();
+  await expect(rings.first().locator('.ring-weekly')).toHaveAttribute('stroke-dashoffset','78');
+  await view.getByRole('button',{name:'Next Codex account'}).click();
+  await expect(rings.first()).toHaveAccessibleName('Codex: 15% used in 5h');
+  await view.getByRole('button',{name:'Previous Codex account'}).click();
+  await view.locator('.usage-ring-wrap').first().click();
+  const usageDialog=page.getByRole('dialog',{name:'Codex usage'});
+  await expect(usageDialog).toContainText('42%');
+  await expect(usageDialog).toContainText('22%');
+  await page.keyboard.press('Escape');
+  await expect(usageDialog).toHaveCount(0);
   await expect(view).toContainText('20%',{timeout:8000});
   assert(unchanged>0);
   await expect(view.locator('.frame')).toHaveCSS('background-color','rgb(28, 28, 30)');
@@ -178,6 +199,12 @@ try {
   await flip.press('Enter');
   await expect(view.locator('.card:not(.waiting)')).toHaveCSS('transform','none');
   await expect(view.locator('.card .detail').last()).toContainText('Checking zoom controls');
+  const expectAlignedBottoms=async()=>{
+    const cards=await view.locator('.flip').last().boundingBox();
+    const milestones=await view.locator('.milestones').boundingBox();
+    assert(Math.abs(cards.y+cards.height-milestones.y-milestones.height)<1,'Card and Milestones bottoms differ');
+  };
+  await expectAlignedBottoms();
   const stack = await view.locator('.cards').boundingBox();
   const tile = await view.locator('.card').first().boundingBox();
   assert(Math.abs(stack.y+stack.height-tile.y-tile.height)<2);
@@ -278,6 +305,14 @@ try {
   assert.equal(await spinner.first().evaluate(el=>el.getAnimations().length),0);
   const completed = view.locator('.card[data-outcome="completed"]');
   await expect(completed.locator('.detail')).toHaveText(['Passed all 12 checks. Verified the mobile layout.', 'Tablet checks passed']);
+  const expectCompactCards=async()=>{
+    const full=await view.locator('.flip:has(.running)').first().boundingBox();
+    const heights=await completed.evaluateAll(cards=>cards.map(card=>card.parentElement.getBoundingClientRect().height));
+    assert(heights.length && heights.every(h=>Math.abs(h-full.height*.6)<1),
+      'Expected 60% of '+full.height+', got '+heights);
+    assert(await completed.evaluateAll(cards=>cards.every(card=>card.scrollHeight<=card.clientHeight+1 && card.scrollWidth<=card.clientWidth+1)));
+  };
+  await expectCompactCards();
   await expect(completed.locator('.spinner')).toHaveCount(0);
   await expect(completed.locator('.outcome-corner .lucide-check')).toHaveCount(2);
   await expect(completed.first().locator('.detail')).toHaveCSS('opacity','0.5');
@@ -286,13 +321,12 @@ try {
   assert(await checkFaces());
   await expect(view.locator('.back small')).toHaveText('3/4');
   await expect(plan.locator('.focus')).toContainText('Run layout tests');
-  const gemini=view.locator('.quota').filter({hasText:'Gemini · 1'});
-  await expect(gemini).toContainText('36%');
-  await expect(gemini.locator('.provider-icon svg title')).toHaveText('Gemini');
-  await expect(view.locator('.quota strong')).toHaveText(['Codex · 2','Gemini · 1','MiniMax · 1']);
-  await expect(view.locator('.quota .provider-icon')).toHaveCount(3);
+  await expectWorkspaceRings();
   await expect(view.locator('.card').filter({hasText:'Gemini check'})).toContainText('Atlas · Gemini');
   await page.setViewportSize({width:1440,height:1000});
+  await expectCompactCards();
+  await expectAlignedBottoms();
+  await page.screenshot({path:out+'/mixed.png',fullPage:true});
   // Transition an existing card to error and give it a plan button in the same corner.
   snapshot.tasks.find(t=>t.id==='fallback').status='error';
   snapshot.workPlans.push({...snapshot.workPlans[0],taskId:'fallback',status:'closed'});
@@ -304,6 +338,18 @@ try {
   await expect(view.locator('.outcome-corner')).toHaveCount(2);
   for(const width of [320,1024,1440]){
     await page.setViewportSize({width,height:1000});
+    await expectCompactCards();
+    if(width>980)await expectAlignedBottoms();
+    assert(await rings.evaluateAll(nodes=>{
+      const row=nodes[0].closest('.usage-rings').getBoundingClientRect();
+      let right=row.left;
+      return nodes.every(node=>{
+        const box=node.getBoundingClientRect();
+        const fits=box.left>=right && box.right<=row.right && box.width>0;
+        right=box.right;
+        return fits;
+      });
+    }), 'Usage rings overlap or clip at '+width);
     for(const [card,color] of [[completed,'rgb(25, 135, 84)'],[failed,'rgb(209, 48, 66)']]){
       await expect(card.locator('.outcome-corner')).toHaveCSS('background-color',color);
       const tint=await card.evaluate(el=>{
@@ -326,6 +372,16 @@ try {
   await completedTitle.hover();
   await expect(completedTitle).toHaveCSS("background-color","rgba(0, 0, 0, 0)");
   await completed.first().screenshot({path:out+'/completed.png'});
+  // A finished task with a plan stays compact on both faces.
+  snapshot.tasks.find(t=>t.id==='fallback').status='completed';
+  revision='closed';
+  await expect(completed).toHaveCount(2);
+  const closedPlan=view.getByRole('button',{name:'Show work plan for Tablet layout'});
+  await closedPlan.click();
+  await expectCompactCards();
+  await expectAlignedBottoms();
+  await expect(view.locator('.compact.flipped .plan')).toBeVisible();
+  await view.getByRole('button',{name:'Show status for Tablet layout'}).click();
   fail=true;
   await expect(dot).toHaveAccessibleName(/Offline/,{timeout:6000});
   await expect(view.locator('.open-card').first()).toBeDisabled();

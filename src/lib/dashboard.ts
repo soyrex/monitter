@@ -2,15 +2,12 @@ import { deriveProviderKey, getProviderOption, knownProviderFromLaunch } from '.
 import type { Snapshot, Task, UsageOverview, WorkPlan } from './types';
 import { usageRingMap } from './usage-ring-data';
 
-function harnessFor(task: Task, agent: Snapshot['agents'][number]) {
+function harnessLabel(task: Task, agent: Snapshot['agents'][number]) {
   const key = task.provider === 'acp'
     ? knownProviderFromLaunch(task.acp ?? agent.acp)
       ?? (/\bgemini\b/i.test(task.model) ? 'gemini' : null)
     : deriveProviderKey(task);
-  if (!key) return { id:'acp', label:'ACP', icon:'acp' } as const;
-  const id = key === 'claude-code' ? 'claude' : key;
-  const icon = id === 'mona' || id === 'omp' ? 'acp' : id;
-  return { id, icon, label:getProviderOption(key).friendlyName } as const;
+  return key ? getProviderOption(key).friendlyName : 'ACP';
 }
 
 function planPreview(plan: WorkPlan | undefined) {
@@ -90,7 +87,9 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
         at:t.updatedAt, failed:t.status !== 'completed'});
   }
   const runs = usage?.recentRuns ?? [];
-  const cards = [...active, ...recent].map(task => {
+  // Keep the most recent selection, then group completed tasks into shorter rows.
+  const full = [...active, ...recent.filter(t => t.status !== 'completed')];
+  const cards = [...full, ...recent.filter(t => t.status === 'completed')].map(task => {
     const request = waiting.get(task.id);
     const live = task.status === 'running' || !!request;
     const history = runs.filter(r => r.taskId === task.id).sort((a,b) => b.startedAt - a.startedAt);
@@ -112,30 +111,12 @@ export function projectDashboard(snapshot: Snapshot, usage: UsageOverview | null
       : task.status === 'error' ? 'Turn failed' : task.status === 'interrupted' ? 'Turn interrupted' : 'Last activity';
     const agent = agents.get(task.agentId)!;
     const preview = planPreview(live && plan?.status === 'closed' ? undefined : plan);
-    return {task, agent, preview, harness:harnessFor(task,agent), live, request, detail, start,
+    return {task, agent, preview, harness:harnessLabel(task,agent), live, request, detail, start,
       prior: finished.length || start != null ? prior : null,
       last:latest ? duration(latest) : null,
       tokens:history.length && history.every(r => r.tokens.total != null) ? history.reduce((n,r) => n + r.tokens.total!,0) : null,
       cost:history.length && history.every(r => r.costUsd != null) ? history.reduce((n,r) => n + r.costUsd!,0) : null};
   });
-  const groups = new Map<string, ReturnType<typeof harnessFor> & {count:number; host:string; home?:string|null}>();
-  for (const task of active) {
-    const agent = agents.get(task.agentId)!;
-    const harness = harnessFor(task,agent);
-    const home = harness.id === 'codex' ? task.codexHome ?? agent.codexHome : null;
-    const key = JSON.stringify([task.hostId,harness.id,home]);
-    const old = groups.get(key);
-    if (old) old.count++;
-    else groups.set(key,{...harness,count:1,host:task.hostId,home});
-  }
-  const rings = Array.from(groups.values(), g => {
-    const filtered = usage && {...usage, subscriptions:usage.subscriptions.filter(s =>
-      s.hostId === g.host && (!g.home || s.codexHome === g.home))};
-    const map = usageRingMap(filtered);
-    const id = g.id === 'opencode' ? 'opencode-go' : g.id;
-    const ring = Object.hasOwn(map,id) ? map[id as keyof typeof map] : undefined;
-    return {label:id === 'opencode-go' ? 'OpenCode Go' : g.label,icon:g.icon,count:g.count,ring:ring?.accounts && ring.accounts.length > 1 ? undefined : ring};
-  });
-  return {cards, requests, byId, rings, active:active.length, waiting:waiting.size,
+  return {cards, fullCount:full.length, requests, byId, rings:usageRingMap(usage), active:active.length, waiting:waiting.size,
     milestones:milestones.sort((a,b) => b.at-a.at).slice(0,5)};
 }

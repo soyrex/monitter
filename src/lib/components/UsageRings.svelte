@@ -334,7 +334,7 @@
     </button>
   {/if}
   {#if expanded || compact || simple}
-    <div class="usage-body" id="sidebar-usage-body">
+    <div class="usage-body" id={showHeader ? 'sidebar-usage-body' : undefined}>
       {#each providers.filter(provider => !quietProviders.includes(provider)) as provider (provider.id)}
         {@const sourceData = usage[provider.id]}
         {@const selectedAccount = sourceData?.accounts?.find(account => account.key === selectedAccountKeys[provider.id]) ?? sourceData?.accounts?.[0]}
