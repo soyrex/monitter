@@ -545,7 +545,6 @@ mod unix {
     fn read_optional_frame<T: DeserializeOwned>(
         reader: &mut impl std::io::Read,
     ) -> Result<Option<T>, String> {
-        use std::io::Read as _;
         let mut size = [0u8; 4];
         let mut read = 0;
         while read < size.len() {
@@ -584,7 +583,7 @@ mod unix {
         reader: &mut impl std::io::Read,
         writer: &mut impl std::io::Write,
     ) -> Result<(), String> {
-        use std::io::{Read as _, Write as _};
+        use std::io::Read as _;
         let mut header = [0u8; 4];
         reader.read_exact(&mut header).map_err(|e| e.to_string())?;
         let size = u32::from_be_bytes(header) as usize;
@@ -1679,7 +1678,17 @@ mod unix {
         }
         let wire: TypedResponse<T> = match client_read_classified(socket, true, from_pool) {
             Ok(frame) => frame,
-            Err(error) => return error,
+            Err(error) => {
+                return match error {
+                    SocketRequestResult::StalePooled(failure) => {
+                        SocketRequestResult::StalePooled(failure)
+                    }
+                    SocketRequestResult::Failure(failure) => SocketRequestResult::Failure(failure),
+                    SocketRequestResult::Ok(_) | SocketRequestResult::BackendError(_) => {
+                        unreachable!("read failure never yields a response")
+                    }
+                };
+            }
         };
         match decode_typed_response(wire, id) {
             DecodedResponse::Ok(value) => SocketRequestResult::Ok(value),
