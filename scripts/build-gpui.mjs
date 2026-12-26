@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runCargo } from './gpui-toolchain.mjs';
+import { packagingJobs, runCargo } from './gpui-toolchain.mjs';
 import { checkBuildSpace, defaultTarget, recordDisk } from './gpui-disk.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -14,7 +14,7 @@ if (!['darwin', 'linux'].includes(process.platform)) {
 let release = false;
 let visualExport = false;
 let performanceProfiling = false;
-let jobs = 2;
+let requestedJobs;
 for (let i = 2; i < process.argv.length; i += 1) {
   const arg = process.argv[i];
   if (arg === '--release') {
@@ -28,7 +28,7 @@ for (let i = 2; i < process.argv.length; i += 1) {
     if (!value || !/^\d+$/.test(value) || Number(value) < 1) {
       throw new Error('--jobs requires a positive integer.');
     }
-    jobs = Number(value);
+    requestedJobs = Number(value);
   } else {
     throw new Error(`Unknown build:gpui option: ${arg}`);
   }
@@ -37,6 +37,7 @@ if (release && visualExport) {
   throw new Error('Visual export is a development feature; release measurements must use the normal renderer.');
 }
 
+const jobs = packagingJobs(requestedJobs);
 const profile = release ? 'release' : 'debug';
 const targetDir = process.env.CARGO_TARGET_DIR
   ? resolve(root, process.env.CARGO_TARGET_DIR)
