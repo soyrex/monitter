@@ -1191,7 +1191,9 @@ impl BackendService {
         {
             return Err("The experimental desktop is shutting down.".into());
         }
-        self.0.service.native_preferences.save(expected_revision, data)
+        let saved = self.0.service.native_preferences.save(expected_revision, data)?;
+        self.0.service.notify_native_subscribers();
+        Ok(saved)
     }
     pub(crate) fn prepare_replacement(&self) -> Result<(), String> { self.0.service.prepare_replacement() }
     pub(crate) fn begin_restart(&self, mode: crate::server_restart::RestartMode) -> Result<crate::server_restart::RestartStatus, String> { self.0.service.begin_restart(mode) }

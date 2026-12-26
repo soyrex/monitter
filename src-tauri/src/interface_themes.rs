@@ -151,6 +151,8 @@ pub(crate) fn dispatch(service: &Service, caller: &str, tool: &str, args: &Map<S
         Ok(())
     })?;
     drop(runs);
+    drop(_writer);
+    service.notify_native_subscribers();
     Ok(json!({"revision":updated.revision,"themeId":saved_id,"active":updated.data.appearance.custom_themes.active,"saved":true,"warning":capture_warning,"application":"Stored atomically. A compatible native GUI reconciles the theme without restarting; this receipt is not rendered-frame verification."}))
 }
 #[cfg(not(feature = "experimental-gpui"))]
@@ -287,6 +289,18 @@ mod tests {
         let after = fixture.service.native_preferences.load().unwrap();
         assert_eq!(after.revision, before.revision);
         assert!(after.data.appearance.custom_themes.active.is_none());
+    }
+
+    #[cfg(feature = "experimental-gpui")]
+    #[test]
+    fn custom_theme_update_wakes_native_subscribers() {
+        let fixture = CaptureFixture::new();
+        let (tx, rx) = async_channel::bounded(1);
+        fixture.service.native_subscribers.lock().unwrap().push(tx);
+        let expected = fixture.service.native_preferences.load().unwrap().revision;
+        let args = json!({"patch":{"dark":{"ui":{"paper":"#123456"}}},"expected_revision":expected});
+        dispatch(&fixture.service, &fixture.task_id, "interface_theme_update", args.as_object().unwrap()).unwrap();
+        assert!(rx.try_recv().is_ok(), "custom theme write must notify native subscribers");
     }
 
 }

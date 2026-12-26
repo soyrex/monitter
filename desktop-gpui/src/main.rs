@@ -735,15 +735,19 @@ impl Desktop {
                 if view.update_in(cx, |view, window, cx| view.refresh_wallpaper(window, cx)).is_err() { break; }
             }
         }).detach();
-        // Omarchy replaces its current palette on theme switches. Read it off the
-        // UI thread, including at startup, and repaint only when the color changes.
+        // Omarchy replaces its current palette on theme switches. Stat/read it off
+        // the UI thread, including at startup, and repaint only when it changes.
         #[cfg(target_os = "linux")]
         cx.spawn_in(window, async move |view, cx| {
             let mut previous_color = None;
             loop {
                 let color = cx.background_executor().spawn(async { omarchy_theme::refresh() }).await;
                 let changed = Some(color) != previous_color;
+                let was_initialized = previous_color.is_some();
                 previous_color = Some(color);
+                if was_initialized && changed && omarchy_window_border::available() {
+                    omarchy_window_border::notify_reload();
+                }
                 if view.update_in(cx, |view, window, cx| {
                     if changed {
                         view.apply_native_theme(window, cx);
@@ -755,11 +759,16 @@ impl Desktop {
             }
         }).detach();
         #[cfg(target_os = "linux")]
-        if omarchy_window_border::available() {
+        if omarchy_window_border::available() && !cfg!(test) {
+            omarchy_window_border::start_event_listener();
+            let wake = omarchy_window_border::subscribe_sync();
             cx.spawn_in(window, async move |view, cx| {
                 let mut last_error = None;
+                let mut force_reload = false;
                 loop {
-                    let error = cx.background_executor().spawn(async { omarchy_window_border::sync().err() }).await;
+                    let error = cx.background_executor().spawn(async move {
+                        omarchy_window_border::sync_if_needed(force_reload).err()
+                    }).await;
                     if view.update_in(cx, |view, _, cx| {
                         if error != last_error {
                             if let Some(error) = &error { view.window.error = Some(error.clone()); }
@@ -767,7 +776,18 @@ impl Desktop {
                         }
                     }).is_err() { break; }
                     last_error = error;
-                    cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                    force_reload = if omarchy_window_border::socket2_connected() {
+                        if wake.recv().await.is_err() { break; }
+                        omarchy_window_border::take_pending_reload()
+                    } else {
+                        let recv = std::pin::pin!(wake.recv());
+                        let fallback = std::pin::pin!(cx.background_executor().timer(std::time::Duration::from_secs(30)));
+                        match futures::future::select(recv, fallback).await {
+                            futures::future::Either::Left((Ok(()), _)) => omarchy_window_border::take_pending_reload(),
+                            futures::future::Either::Left((Err(_), _)) => break,
+                            futures::future::Either::Right(((), _)) => true,
+                        }
+                    };
                 }
             }).detach();
         }
@@ -1113,6 +1133,7 @@ impl Desktop {
     }
     fn backend_changed(&mut self, cx: &mut Context<Self>) {
         self.browser_requests_pending = true;
+        interface_settings_sync::notify_backend_changed();
         self.refresh(cx);
         // The feed covers message tokens too. Probe the browser request queue
         // independently; only an actual request/error invalidates its shell.
