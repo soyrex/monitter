@@ -171,6 +171,7 @@ pub(crate) fn animation_area(pane: Bounds<Pixels>, extent: f32) -> Bounds<Pixels
 #[derive(Clone, Default)]
 pub(crate) struct ChatDecorationBounds {
     pub header: PaintBounds,
+    pub header_logo: PaintBounds,
     pub pane: PaintBounds,
     pub composer: PaintBounds,
     pub working_anchor: PaintBounds,

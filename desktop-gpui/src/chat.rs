@@ -57,7 +57,7 @@ mod transcript_view;
 mod watcher;
 pub(crate) use watcher::WatchViewport;
 #[path = "chat_working_logo.rs"]
-mod working_logo;
+pub(crate) mod working_logo;
 use transcript_view::{TranscriptGeometry, TranscriptPreparationKey, TranscriptViewport};
 #[path = "chat_slash.rs"]
 mod chat_slash;
@@ -564,7 +564,9 @@ pub struct ChatPane {
     companion_saved_visible: bool,
     companion_programmatic_resizes: usize,
     header_controls_hovered: bool,
-    header_provider_logo: Entity<working_logo::WorkingLogo>,
+    header_logo_hosted: Rc<std::cell::Cell<bool>>,
+    header_provider_logo_content: Rc<std::cell::RefCell<working_logo::WorkingLogoContent>>,
+    pub(crate) header_provider_logo: Entity<working_logo::WorkingLogo>,
     pane_width_design: f32,
     pane_height_design: f32,
     compact_detail: bool,
@@ -871,6 +873,16 @@ impl ChatPane {
                 }
             },
         );
+        let header_provider_logo_content = Rc::new(std::cell::RefCell::new(
+            working_logo::WorkingLogoContent::default(),
+        ));
+        let header_provider_logo = cx.new(|_| {
+            working_logo::WorkingLogo::new(
+                header_provider_logo_content.clone(),
+                decoration_bounds.header_logo.clone(),
+                decoration_bounds.header.clone(),
+            )
+        });
         let activity = cx.new(|cx| task_activity::TaskActivityPane::new(service.clone(), cx));
         activity.update(cx, |view, cx| view.set_context(&snapshot, &task_id, cx));
         let computer_bubble =
@@ -1168,7 +1180,9 @@ impl ChatPane {
             companion_saved_visible: true,
             companion_programmatic_resizes: 0,
             header_controls_hovered: false,
-            header_provider_logo: cx.new(|_| working_logo::WorkingLogo::default()),
+            header_logo_hosted: Rc::new(std::cell::Cell::new(false)),
+            header_provider_logo_content,
+            header_provider_logo,
             pane_width_design: 0.0,
             pane_height_design: 0.0,
             compact_detail: false,
@@ -1439,6 +1453,7 @@ impl ChatPane {
             self.activity.entity_id(),
             self.computer_bubble.entity_id(),
             self.working_bubble.entity_id(),
+            self.header_provider_logo.entity_id(),
             self.companion.entity_id(),
             self.agent_graph.entity_id(),
             self.details.entity_id(),
@@ -5933,6 +5948,14 @@ impl Render for ChatPane {
             cx,
         );
         if self.agent_graph_visible {
+            self.decoration_bounds.header_logo.set(None);
+            if self
+                .header_provider_logo_content
+                .borrow_mut()
+                .set_visible(false)
+            {
+                gpui_kit::App::notify(cx, self.header_provider_logo.entity_id());
+            }
             self.events
                 .update(cx, |pane, cx| pane.set_visible(false, cx));
             let bar = self.companion.update(cx, |pane, cx| {
@@ -7643,6 +7666,21 @@ impl ChatPane {
         }
     }
 
+    pub(crate) fn set_header_logo_hosted(&mut self, hosted: bool, cx: &mut Context<Self>) {
+        if self.header_logo_hosted.replace(hosted) != hosted {
+            if !hosted {
+                self.decoration_bounds.header_logo.set(None);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Record that `NativePanel` is mounting `header_provider_logo` as a
+    /// sibling overlay without mutating `ChatPane` during `NativePanel::render`.
+    pub(crate) fn mark_header_logo_hosted(&self) {
+        self.header_logo_hosted.set(true);
+    }
+
     fn header_metrics(&self) -> (bool, f32, f32) {
         let tern_tiles =
             design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern;
@@ -7710,27 +7748,77 @@ impl ChatPane {
             branding::provider_for_ink(&field(task, "provider"), &field(task, "model"), palette.ink)
         });
         let (tern_tiles, header_padding_y, avatar_size) = self.header_metrics();
+        let hosted = self.header_logo_hosted.get();
+        let logo_visible = provider_icon.is_some()
+            && !self.watcher.enabled
+            && (!hosted || !self.approval_popup_open);
         // Working motion belongs to the header in both layouts, never the dock tab.
-        let animate_identity = self.is_working()
+        let animate_identity = logo_visible
+            && self.is_working()
+            && !self.approval_popup_open
             && !self.conversation.read(cx).presented()
             && !cx.reduce_motion()
             && crate::native_motion::motion_allowed();
         let logo_size = px(22. * avatar_size / 30.);
+        if !logo_visible {
+            self.decoration_bounds.header_logo.set(None);
+        }
         #[cfg(feature = "performance-profiling")]
         let owner_pane = cx.entity_id();
-        self.header_provider_logo.update(cx, |logo, cx| {
+        let logo_changed = {
+            let mut content = self.header_provider_logo_content.borrow_mut();
             #[cfg(feature = "performance-profiling")]
-            logo.set_content(
-                provider_icon.clone(),
-                logo_size,
-                animate_identity,
-                cx,
-                owner_pane,
-            );
+            {
+                content.set(
+                    provider_icon.clone(),
+                    logo_size,
+                    animate_identity,
+                    logo_visible,
+                    hosted,
+                    owner_pane,
+                )
+            }
             #[cfg(not(feature = "performance-profiling"))]
-            logo.set_content(provider_icon.clone(), logo_size, animate_identity, cx);
-        });
+            {
+                content.set(
+                    provider_icon.clone(),
+                    logo_size,
+                    animate_identity,
+                    logo_visible,
+                    hosted,
+                )
+            }
+        };
+        if logo_changed {
+            gpui_kit::App::notify(cx, self.header_provider_logo.entity_id());
+        }
         let identity_mark = if provider_icon.is_some() {
+            let logo_slot = if hosted {
+                let geometry = self.decoration_bounds.header_logo.clone();
+                let logo_id = self.header_provider_logo.entity_id();
+                div()
+                    .size(logo_size)
+                    .flex_shrink_0()
+                    .debug_selector(|| "chat-header-provider-logo-slot".into())
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                let previous = geometry.replace(Some(bounds));
+                                if previous != Some(bounds) {
+                                    cx.notify(logo_id);
+                                }
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element()
+            } else {
+                self.header_provider_logo
+                    .clone()
+                    .cached(StyleRefinement::default().size(logo_size).flex_shrink_0())
+                    .into_any_element()
+            };
             div()
                 .size(px(avatar_size))
                 .flex_shrink_0()
@@ -7739,11 +7827,7 @@ impl ChatPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    self.header_provider_logo
-                        .clone()
-                        .cached(StyleRefinement::default().size(logo_size).flex_shrink_0()),
-                )
+                .child(logo_slot)
                 .into_any_element()
         } else {
             div()
