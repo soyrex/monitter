@@ -2,7 +2,6 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkOpenUI, needsOpenUI } from './gpui-openui.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MIN_RUST = [1, 95, 0];
@@ -78,10 +77,12 @@ export function selectToolchain() {
 }
 
 export function runCargo(args, options = {}) {
-  const cwd = options.cwd ?? ROOT;
-  if (needsOpenUI(args, cwd)) checkOpenUI();
   const selected = selectToolchain();
-  const result = spawnSync(selected.cargo, args, { cwd, env: selected.env, stdio: 'inherit' });
+  const result = spawnSync(selected.cargo, args, {
+    cwd: options.cwd ?? ROOT,
+    env: selected.env,
+    stdio: 'inherit',
+  });
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -89,17 +90,23 @@ export function runCargo(args, options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
+    const selected = selectToolchain();
     if (args.length === 1 && args[0] === '--version') {
-      const selected = selectToolchain();
       const cargoVersion = versionOf(selected.cargo, ['--version'], selected.env);
       console.log(`GPUI toolchain: ${selected.kind}; ${selected.rustcVersion}; ${cargoVersion}`);
     } else {
       const cargoArgs = args[0] === 'cargo' ? args.slice(1) : args;
       if (cargoArgs.length === 0) throw new Error('Usage: node scripts/gpui-toolchain.mjs [cargo] <cargo arguments> | --version');
-      process.exitCode = runCargo(cargoArgs);
+      process.exitCode = runSelectedCargo(selected, cargoArgs);
     }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   }
+}
+
+function runSelectedCargo(selected, args) {
+  const result = spawnSync(selected.cargo, args, { cwd: ROOT, env: selected.env, stdio: 'inherit' });
+  if (result.error) throw result.error;
+  return result.status ?? 1;
 }

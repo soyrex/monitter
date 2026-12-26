@@ -15,14 +15,12 @@ export function checkOpenUI(directory = desktop) {
   }
 }
 
-export function needsOpenUI(args, cwd) {
-  const end = args.indexOf('--');
-  const flags = args.slice(0, end === -1 ? args.length : end);
-  if (!['check', 'build', 'test', 'run', 'clippy'].includes(flags[0])) return false;
-  if (flags.some(arg => ['--help', '-h', '--version', '-V'].includes(arg))) return false;
-  const index = flags.indexOf('--manifest-path');
-  const manifest = index === -1
-    ? flags.find(arg => arg.startsWith('--manifest-path='))?.slice('--manifest-path='.length)
-    : flags[index + 1];
-  return resolve(cwd, manifest || 'Cargo.toml') === join(desktop, 'Cargo.toml');
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    checkOpenUI();
+    console.log('OpenUI bundler ready.');
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }
