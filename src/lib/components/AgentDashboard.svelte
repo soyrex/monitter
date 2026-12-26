@@ -1,7 +1,7 @@
 <script lang="ts">
   import { desktopAppearance } from '$lib/desktop-appearance';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
-  import CircleCheck from '@lucide/svelte/icons/circle-check';
+  import X from '@lucide/svelte/icons/x';
   import Activity from '@lucide/svelte/icons/activity';
   import ChartPie from '@lucide/svelte/icons/chart-pie';
   import ShieldAlert from '@lucide/svelte/icons/shield-alert';
@@ -243,11 +243,15 @@
               {@const plan = card.preview}
               {@const key = JSON.stringify([card.task.id,plan?.id])}
               {@const active = online && $desktopAppearance?.motion !== false && card.live && !card.request}
+              {@const outcome = !card.live && (card.task.status === 'completed' || card.task.status === 'error') ? card.task.status : null}
               {@const flipped = !!plan && flippedPlans.has(key)}
               <div class="flip" use:watchExit={key} class:flipped class:animated={$desktopAppearance?.motion !== false} class:has-plan={!!plan}>
-                <div class="tile card" inert={flipped} class:waiting={!!card.request}>
-                  {#if !card.live && card.task.status === 'completed'}
-                    <div class="completion-mark" aria-hidden="true"><CircleCheck size={56} /></div>
+                <div class="tile card" inert={flipped} class:waiting={!!card.request} data-outcome={outcome}>
+                  {#if outcome}
+                    <div class="outcome-corner" aria-hidden="true">
+                      {#if outcome === 'completed'}<Check size={18} strokeWidth={3}/>
+                      {:else}<X size={18} strokeWidth={3}/>{/if}
+                    </div>
                   {/if}
                   {#if active && !flipped}
                     <SparkleField active contained pane animation={source?.settings.activityAnimation ?? 'sparkles'} />
@@ -366,7 +370,7 @@
 <style>
   .receiver{position:fixed;inset:0;z-index:9000;overflow:auto;overscroll-behavior:contain;display:flex;background:var(--base);color:var(--fg);font:16px/1.35 "IBM Plex Sans",system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:max(16px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
   .receiver *{box-sizing:border-box;min-width:0}
-  .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:var(--dashboard-radius);padding:20px 24px;box-shadow:0 0 150px var(--highlight)}
+  .frame{width:min(100%,1292px);margin:auto;background:var(--bg);border:1px solid var(--edge);border-radius:var(--dashboard-radius);padding:20px 24px;box-shadow:0 0 200px color-mix(in srgb,var(--highlight) 40%,transparent)}
   header,.heading,.title,.request,.quota,.metric,.event{display:flex;align-items:center;gap:12px}
   header{flex-wrap:wrap;row-gap:2px}
   h1,h2{padding:0;margin:0;line-height:1.2;font-family:inherit;font-weight:600;letter-spacing:-.02em;color:inherit}
@@ -400,7 +404,8 @@
   .flip{display:grid;position:relative;perspective:1000px;grid-template-columns:minmax(0,1fr)}
   .flip>.tile{grid-area:1/1;backface-visibility:hidden}
   .flip:last-child:nth-child(odd){grid-column:1/-1}
-  .has-plan .title{padding-right:34px}
+  .has-plan{--plan-space:34px}
+  .title{padding-right:calc(var(--plan-space,0px) + var(--corner-space,0px))}
   .has-plan .title b{margin-left:auto}
   .receiver .flip-toggle{position:absolute;top:5px;right:4px;width:44px;height:44px;display:grid;place-items:center;z-index:3;color:var(--fg)}
   .back{
@@ -423,10 +428,23 @@
   .heading,.title,.request{justify-content:space-between}
   .title b,.request b{font-size:13px;flex:none;text-transform:capitalize}
   .title b{color:var(--dim)}.waiting .title b{color:var(--warn)}
-  .completion-mark{position:absolute;inset:0;display:grid;place-items:center;pointer-events:none;z-index:-1;color:var(--ok);opacity:.45}
-  .completion-mark ~ .title,.completion-mark ~ small,.completion-mark ~ .detail,.completion-mark ~ .stats > :global(*){opacity:.5}
-  .completion-mark ~ small,.completion-mark ~ .detail,.completion-mark ~ .stats{pointer-events:none}
-  .completion-mark ~ .stats :global(.meter){pointer-events:auto}
+  .card[data-outcome="completed"]{--outcome-color:#198754}
+  .card[data-outcome="error"]{--outcome-color:#d13042}
+  .card[data-outcome]{--corner-space:24px}
+  .card[data-outcome]::before{
+    content:"";position:absolute;inset:0;pointer-events:none;z-index:-1;
+    background:var(--outcome-color);opacity:.05;
+  }
+  .outcome-corner{
+    position:absolute;top:0;right:0;width:42px;height:42px;pointer-events:none;
+    display:flex;justify-content:flex-end;padding:4px;color:white;background:var(--outcome-color);
+    clip-path:polygon(0 0,100% 0,100% 100%);
+  }
+  .flip:not(.flipped) .card[data-outcome] + .flip-toggle{right:38px}
+  .has-plan .card[data-outcome]{--corner-space:40px}
+  .card[data-outcome="completed"] > :is(.title,small,.detail),.card[data-outcome="completed"] .stats > :global(*){opacity:.5}
+  .card[data-outcome="completed"] > :is(small,.detail,.stats){pointer-events:none}
+  .card[data-outcome="completed"] .stats :global(.meter){pointer-events:auto}
   .receiver b.running{color:var(--ok);display:inline-flex;align-items:center;gap:5px}
   .spinner{display:grid}
   @keyframes spin{to{transform:rotate(360deg)}}

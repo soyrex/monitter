@@ -186,7 +186,7 @@ try {
     const frame=view.locator('.frame');
     const boxed=width>1340;
     await expect(frame).toHaveCSS('border-top-width',boxed?'1px':'0px');
-    await expect(frame).toHaveCSS('box-shadow',boxed?'rgb(255, 159, 10) 0px 0px 150px 0px':'none');
+    await expect(frame).toHaveCSS('box-shadow',boxed?/ \/ 0\.4\) 0px 0px 200px 0px$/:'none');
     await expect(frame).toHaveCSS('padding-left',boxed?'24px':'0px');
     await expect(frame).toHaveCSS('border-radius',boxed?'3px':'0px');
     await expect(view.locator('.card').first()).toHaveCSS('border-radius','3px');
@@ -261,10 +261,10 @@ try {
   await page.emulateMedia({reducedMotion:'reduce'});
   await expect(spinner).toHaveCount(4);
   assert.equal(await spinner.first().evaluate(el=>el.getAnimations().length),0);
-  const completed = view.locator('.card').filter({has:page.locator('.completion-mark')});
+  const completed = view.locator('.card[data-outcome="completed"]');
   await expect(completed.locator('.detail')).toHaveText(['Passed all 12 checks. Verified the mobile layout.', 'Tablet checks passed']);
   await expect(completed.locator('.spinner')).toHaveCount(0);
-  await expect(completed.first().locator('.completion-mark svg circle')).toHaveCount(1);
+  await expect(completed.locator('.outcome-corner .lucide-check')).toHaveCount(2);
   await expect(completed.first().locator('.detail')).toHaveCSS('opacity','0.5');
   await flip.click();
   await expect(view.locator('.back')).toHaveCSS('transition-duration','0s');
@@ -278,12 +278,35 @@ try {
   await expect(view.locator('.quota .provider-icon')).toHaveCount(3);
   await expect(view.locator('.card').filter({hasText:'Gemini check'})).toContainText('Atlas · Gemini');
   await page.setViewportSize({width:1440,height:1000});
-  assert(await completed.evaluateAll(cards => cards.every(card => {
-    const box = card.getBoundingClientRect();
-    const mark = card.querySelector('.completion-mark svg').getBoundingClientRect();
-    return Math.abs(mark.x + mark.width/2 - box.x - box.width/2) < 1
-      && Math.abs(mark.y + mark.height/2 - box.y - box.height/2) < 1;
-  })));
+  // Transition an existing card to error and give it a plan button in the same corner.
+  snapshot.tasks.find(t=>t.id==='fallback').status='error';
+  snapshot.workPlans.push({...snapshot.workPlans[0],taskId:'fallback',status:'closed'});
+  revision='3';
+  const failed=view.locator('.card[data-outcome="error"]');
+  await expect(failed.locator('.outcome-corner .lucide-x')).toHaveCount(1);
+  await expect(failed.locator('.detail')).toHaveText('Turn failed');
+  await expect(completed).toHaveCount(1);
+  await expect(view.locator('.outcome-corner')).toHaveCount(2);
+  for(const width of [320,1024,1440]){
+    await page.setViewportSize({width,height:1000});
+    for(const [card,color] of [[completed,'rgb(25, 135, 84)'],[failed,'rgb(209, 48, 66)']]){
+      await expect(card.locator('.outcome-corner')).toHaveCSS('background-color',color);
+      const tint=await card.evaluate(el=>{
+        const overlay=getComputedStyle(el,'::before');
+        return [overlay.backgroundColor,overlay.opacity,overlay.inset,overlay.pointerEvents];
+      });
+      assert.deepEqual(tint,[color,'0.05','0px','none']);
+      assert(await card.evaluate(el=>{
+        const box=el.getBoundingClientRect();
+        const mark=el.querySelector('.outcome-corner svg').getBoundingClientRect();
+        const toggle=el.parentElement.querySelector('.flip-toggle')?.getBoundingClientRect();
+        const label=el.querySelector('.title b').getBoundingClientRect();
+        return mark.top>box.top && mark.right<box.right && mark.top-box.top<10 && box.right-mark.right<10
+          && label.right<(toggle?.left ?? mark.left) && (!toggle || toggle.right<mark.left);
+      }), 'Corner icon overlaps the status or work plan button at '+width);
+    }
+  }
+  await failed.screenshot({path:out+'/error.png'});
   const completedTitle=completed.first().locator(".open-card");
   await completedTitle.hover();
   await expect(completedTitle).toHaveCSS("background-color","rgba(0, 0, 0, 0)");
