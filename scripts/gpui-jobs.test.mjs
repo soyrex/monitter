@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { defaultJobs, packagingJobs } from './gpui-jobs.mjs';
+import { defaultJobs, packagingJobs } from './gpui-toolchain.mjs';
 
 test('reduce background competition on a single CPU or low available memory', () => {
   const GiB = 1024 ** 2; // KiB
