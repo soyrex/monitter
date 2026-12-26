@@ -27,7 +27,7 @@
   let sessionShare = $state<ActiveOperatorShare | null>(null);
   let unsubscribe: (() => void) | undefined, generation = 0, creating = $state(false), profileLoad = 0;
   const timer = setInterval(() => now = Date.now(), 1000);
-  const key = $derived(registration && registration.expiresAt > now ? registration.code.match(/.{3}/g)?.join(' ') : '');
+  const key = $derived(registration && registration.expiresAt !== null && registration.expiresAt > now ? registration.code.match(/.{3}/g)?.join(' ') : '');
   // Peer identity changes inside the session object; connection status is the
   // reactive signal that makes the approved display name refresh.
   const visitor = $derived.by(() => { status; return session?.getPeer()?.name ?? 'Visitor'; });
