@@ -10,6 +10,7 @@ visual-export = ["gpui-kit/test-support", "monitter/gpui-ui-fixtures"]
 performance-profiling = ["gpui-pre/profiler", "monitter/gpui-ui-fixtures", "gpui-wry/performance-profiling"]
 
 [dependencies]
+mimalloc = { version = "0.1", default-features = false }
 nsh-platform-gpui = { path = "vendor/nsh-platform-gpui", default-features = false, features = ["js"] }
 nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "c1511fa4dda6ce2ed04e8f47ed087a1e7dee876b", default-features = false }
 nsh-engine = { git = "https://github.com/longbridge/nsh.git", rev = "c1511fa4dda6ce2ed04e8f47ed087a1e7dee876b", default-features = false }

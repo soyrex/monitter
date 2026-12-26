@@ -1,7 +1,9 @@
-//! Apply before starting worker threads. Keep this policy local to Monitter:
-//! exporting MALLOC_ARENA_MAX would also change every launched agent and shell.
-//! Also provides rate-limited glibc heap trimming after workspace eviction,
-//! hidden-chat compaction, or wallpaper decode.
+//! Rust allocations in the GUI and persistent server use mimalloc. Native
+//! libraries still use libc, so keep the Linux arena limits and occasional
+//! trims for their allocations local to these processes.
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod imp {

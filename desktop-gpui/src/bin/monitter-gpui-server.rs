@@ -456,7 +456,6 @@ mod replacement_tests {
 #[path = "../linux_server_tray.rs"]
 mod linux_server_tray;
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "../linux_allocator.rs"]
 mod linux_allocator;
 
