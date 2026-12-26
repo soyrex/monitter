@@ -249,10 +249,13 @@ const fullHistory: Snapshot = { ...source, messages: [
     role: 'assistant' as const, text: `Shared history ${i}`, createdAt: i + 2 })),
 ] };
 const compatibilityGrant = grant();
-let compatibilityReads = 0, compatibilitySends = 0;
+let boundedReads = 0, legacyReads = 0, compatibilitySends = 0;
 const compatibilityBridge = createOperatorScopedBridge({
-  getSnapshot: async () => ({ ...fullHistory, messages: fullHistory.messages.slice(-64) }),
-  getLegacySnapshot: async () => { compatibilityReads += 1; return fullHistory; },
+  getSnapshot: async () => {
+    boundedReads += 1;
+    return { ...fullHistory, messages: fullHistory.messages.slice(-64) };
+  },
+  getLegacySnapshot: async () => { legacyReads += 1; return fullHistory; },
   getTaskMessages: async () => ({ messages: [
     { id: 'page-visible', taskId: selectedId, role: 'user', text: 'older', createdAt: 0,
       attachments: [{ id: 'page-file', name: 'file', mimeType: 'text/plain', size: 1, path: '/private/page-file' }] },
@@ -272,7 +275,9 @@ assert.equal('getLegacySnapshot' in compatibilityBridge, false);
 const compatibilityReceipt = await compatibilityBridge.sendMessage(selectedId, 'Continue');
 assert.equal(compatibilityReceipt.messages.length, 24);
 assert.equal(compatibilitySends, 1);
-assert.equal(compatibilityReads, 6);
+// Initial read, two page checks, one denied page check and two send checks.
+assert.equal(boundedReads, 6);
+assert.equal(legacyReads, 0, 'Visitor operations must never load the entire transcript.');
 let releasePage!: () => void;
 const pageGate = new Promise<void>(resolve => { releasePage = resolve; });
 let pageShare: ActiveOperatorShare | null = grant();
