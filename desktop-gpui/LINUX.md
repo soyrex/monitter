@@ -25,6 +25,14 @@ rustup toolchain install 1.98.1
 rustup override set 1.98.1
 ```
 
+## Check a fresh worktree
+
+Before reserving a shared compiler cache, run `node scripts/gpui-openui.mjs`
+from the checkout root. It tests a tiny transform with the esbuild binary for
+this host. If the check fails, install the locked OpenUI dependencies in the
+worktree as shown below, then rerun the probe. It does not install packages
+or invoke Cargo.
+
 ## Clone, build and run
 
 ```sh
@@ -32,6 +40,7 @@ git clone --branch main --single-branch \
   https://github.com/soyrex/monitter.git monitter-gpui
 cd monitter-gpui
 npm ci
+npm ci --ignore-scripts --prefix desktop-gpui/openui
 npm run build
 npm run build:gpui -- --jobs 2
 npm run dev:gpui -- --jobs 2
