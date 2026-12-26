@@ -61,15 +61,17 @@ fn parse_stat(text: &str) -> Option<Stat> {
     }
     let pid = text[..left].trim().parse().ok()?;
     let name = text[left + 1..right].to_owned();
-    let f: Vec<&str> = text[right + 1..].split_whitespace().collect();
-    let state = f.first()?.chars().next()?;
-    let ppid = f.get(1)?.parse().ok()?;
-    let user: u64 = f.get(11)?.parse().ok()?;
-    let system: u64 = f.get(12)?.parse().ok()?;
-    let child_user: i64 = f.get(13)?.parse().ok()?;
-    let child_system: i64 = f.get(14)?.parse().ok()?;
-    let start = f.get(19)?.parse().ok()?;
-    let rss: i64 = f.get(21)?.parse().ok()?;
+    // /proc/PID/stat has dozens of fields. Stop at RSS instead of building
+    // a Vec of every field for every process on the host on each sample.
+    let mut fields = text[right + 1..].split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?; // 3
+    let ppid = fields.next()?.parse().ok()?; // 4
+    let user: u64 = fields.nth(9)?.parse().ok()?; // 14
+    let system: u64 = fields.next()?.parse().ok()?;
+    let child_user: i64 = fields.next()?.parse().ok()?;
+    let child_system: i64 = fields.next()?.parse().ok()?; // 17
+    let start = fields.nth(4)?.parse().ok()?; // 22
+    let rss: i64 = fields.nth(1)?.parse().ok()?; // 24
     let own = user.saturating_add(system);
     let tree = own
         .saturating_add(child_user.max(0) as u64)
@@ -215,6 +217,15 @@ mod tests {
         fields[11] = "-1";
         assert!(parse_stat(&format!("42 (bad) {}", fields.join(" "))).is_none());
     }
+    #[test]
+    fn stat_field_offsets_ignore_trailing_data_but_require_rss() {
+        let line = "81 (test (pid)) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23";
+        assert!(parse_stat(line).is_none());
+        let s = parse_stat(&format!("{line} 24 25 26 ignored")).unwrap();
+        assert_eq!((s.ppid, s.own, s.tree, s.start, s.rss), (4, 29, 62, 22, 24));
+        assert_eq!(parse_stat(&format!("{line} -1")).unwrap().rss, 0);
+    }
+
     #[test]
     fn cpu_time_survives_child_reaping() {
         let root = std::process::id() as i32;
