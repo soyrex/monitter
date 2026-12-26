@@ -1214,14 +1214,15 @@ impl Service {
             }
             let event_id = format!("agent-progress:{task_id}");
             let detail = json!({"runId":run_id}).to_string();
-            if let Some(event) = data.snapshot.events.iter().find(|event| event.id == event_id) {
+            let index = data.snapshot.events.index_of_id(&event_id)
+                .unwrap_or_else(|_| data.snapshot.events.iter().position(|event| event.id == event_id));
+            if let Some(event) = index.and_then(|index| data.snapshot.events.get(index)) {
                 if event.title == summary && event.detail.as_ref() == detail {
                     return Ok(json!({"updated":false}));
                 }
             }
             let event = Arc::new(RunEvent { id:event_id.clone(), task_id:task_id.into(),
                 kind:"agent_progress".into(), title:summary.into(), detail:detail.into(), created_at:now() });
-            let index = data.snapshot.events.iter().position(|event| event.id == event_id);
             if let Some(index) = index {
                 data.snapshot.events.update_at(index, |row| *row = event);
             } else { data.snapshot.events.push(event); }
