@@ -3861,11 +3861,20 @@ impl ChatPane {
                                 height,
                                 !crate::native_motion::motion_allowed(),
                             );
-                            let distance = if at_bottom {
+                            // If sliding the composer away would make the whole
+                            // chat fit, the list would report "at bottom" on the
+                            // next upward wheel tick and slide it straight back.
+                            // Keep the composer in place for that short scroll,
+                            // even when the first row grows to show its controls.
+                            let max = state.list.max_offset_for_scrollbar().y;
+                            let keep_visible = hidden == gpui_kit::px(0.)
+                                && (state.history_top_reached
+                                    || (max <= height && state.list.is_scrolled_to_end() == Some(false)));
+                            let distance = if at_bottom || keep_visible {
                                 gpui_kit::px(0.)
                             } else {
                                 crate::composer_scroll::remaining_tail_distance(
-                                    state.list.max_offset_for_scrollbar().y,
+                                    max,
                                     state.list.scroll_px_offset_for_scrollbar().y,
                                     hidden,
                                 )

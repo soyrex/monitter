@@ -758,3 +758,76 @@ fn keyboard_scroll_keys_page_and_preserve_editor(cx: &mut TestAppContext) {
 fn keyboard_scroll_keys_with_motion(cx: &mut TestAppContext) {
     assert_keyboard_scroll_keys(cx, MotionPreference::On);
 }
+
+#[gpui_kit::test]
+fn short_draft_scroll_stays_at_history_start(cx: &mut TestAppContext) {
+    assert_short_draft_scroll(cx, MotionPreference::On, 15.);
+}
+
+#[gpui_kit::test]
+fn short_draft_scroll_with_reduced_motion(cx: &mut TestAppContext) {
+    assert_short_draft_scroll(cx, MotionPreference::Off, 90.);
+}
+
+fn assert_short_draft_scroll(cx: &mut TestAppContext, motion: MotionPreference, delta: f32) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        native_motion::initialize_for_ui_fixture(cx);
+        native_motion::set_preference_for_ui_fixture(motion, cx);
+    });
+    let source = Rc::new(json!({
+        "settings":{"theme":"dark","interfaceFontSize":14},
+        "tasks":[{"id":"short","agentId":"agent","title":"Short chat",
+            "provider":"codex","status":"idle","queue":[]}],
+        "agents":[{"id":"agent","provider":"codex","name":"Codex"}],
+        "messages":(0..4).map(|index| json!({"id":format!("row-{index}"),
+            "taskId":"short","role": if index%2==0 {"user"} else {"assistant"},
+            "text":format!("History row {index}. Keep the reading position. A short chat with a draft."),
+            "createdAt":1_700_000_000_000_i64 + index})).collect::<Vec<_>>(),
+        "events":[],"approvalRequests":[],"hosts":[],"channels":[]
+    }));
+    let (host, visual) = cx.add_window_view(move |window, cx| {
+        let pane = cx.new(|cx| ChatPane::performance_fixture("short".into(), source, window, cx));
+        ScrollHarness { pane }
+    });
+    let pane = host.read_with(visual, |host, _| host.pane.clone());
+    visual.simulate_resize(size(px(680.), px(550.)));
+    visual.update(|window, cx| {
+        window.activate_window();
+        window.focus(&pane.read(cx).composer.read(cx).focus_handle(cx), cx);
+    });
+    draw(visual);
+    draw(visual);
+    visual.simulate_input("Keep this draft");
+    draw(visual);
+    draw(visual);
+    let list = pane.read_with(visual, |pane, _| pane.transcripts["short"].list.clone());
+    // Size from measured rows so only a fraction of the composer overflows.
+    let height = px(550.) + list.max_offset_for_scrollbar().y - px(60.);
+    visual.simulate_resize(size(px(680.), height));
+    draw(visual);
+    draw(visual);
+    let viewport = list.viewport_bounds();
+    let position = viewport.center();
+    let composer = visual.debug_bounds("normal-chat-composer").unwrap();
+    let max = list.max_offset_for_scrollbar().y;
+    assert!(max > px(0.) && max < composer.size.height);
+    let mut previous = list.scroll_px_offset_for_scrollbar().y;
+    for _ in 0..12 {
+        wheel(visual, position, delta);
+        let offset = list.scroll_px_offset_for_scrollbar().y;
+        assert!(offset >= previous, "upward wheel reversed from {previous:?} to {offset:?}");
+        assert!(!list.is_following_tail());
+        assert_eq!(list.viewport_bounds(), viewport);
+        previous = offset;
+    }
+    assert_eq!(previous, px(0.));
+    assert!(visual.debug_bounds("chat-history-boundary-controls").is_some());
+    wheel(visual, position, -500.);
+    assert!(list.is_following_tail());
+    assert_eq!(list.scroll_px_offset_for_scrollbar().y, -list.max_offset_for_scrollbar().y);
+    pane.read_with(visual, |pane, cx| {
+        assert_eq!(pane.composer.read(cx).value().as_ref(), "Keep this draft");
+    });
+}
