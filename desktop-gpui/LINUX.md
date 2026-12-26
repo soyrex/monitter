@@ -224,7 +224,9 @@ how to restore access. Changes apply to newly launched local agents.
 `$XDG_DATA_HOME/com.monitter.gpui.experimental/lan-web` (default
 `~/.local/share/com.monitter.gpui.experimental/lan-web`). An explicit
 `MONITTER_GPUI_PROFILE_DIR` takes precedence. To publish an existing web build,
-run `npm run publish:lan`, then retry Start in LAN settings.
+run `npm run publish:lan`, then retry Start in LAN settings. If the cached web
+build lacks the Activity Dashboard marker, desktop packaging skips publication
+and leaves the current client in place. Run `npm run build` to refresh it.
 
 The backend discovers active private IPv4 and IPv6 interfaces directly on Linux,
 including Tailscale. Open a displayed address from a device on the same LAN or

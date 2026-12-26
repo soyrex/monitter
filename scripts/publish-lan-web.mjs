@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +24,12 @@ export function publishLanWeb(source, destination) {
   }
   const entry = join(source, 'index.html');
   if (!existsSync(entry) || !statSync(entry).isFile()) throw new Error('Build has no index.html; live LAN assets unchanged.');
+  // Linux desktop packaging can reuse a build/ directory from an older checkout.
+  // Never replace a working dashboard with a client that ignores ?dashboard=1.
+  if (!readFileSync(entry, 'utf8').includes('name="monitter-activity-dashboard"')) {
+    console.warn('Skipping LAN web publish. This build lacks the Activity Dashboard marker. Run npm run build to refresh it.');
+    return false;
+  }
   function copyDirectory(from, to, root = false) {
     mkdirSync(to, { recursive: true });
     for (const item of readdirSync(from, { withFileTypes: true })) {
@@ -41,13 +47,14 @@ export function publishLanWeb(source, destination) {
   const staged = join(destination, `index.${randomUUID()}.tmp`);
   copyFileSync(entry, staged);
   renameSync(staged, join(destination, 'index.html'));
+  return true;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (['darwin', 'linux'].includes(process.platform)) {
     const source = resolve(dirname(fileURLToPath(import.meta.url)), '../build');
     const destination = join(lanProfile(), 'lan-web');
-    publishLanWeb(source, destination);
-    console.log(`Published live LAN web assets: ${destination}`);
+    if (publishLanWeb(source, destination)) console.log(`Published live LAN web assets: ${destination}`);
+    else process.exitCode = 1;
   } else console.log('LAN web auto-publish is unavailable on this platform; web build is available in build/.');
 }

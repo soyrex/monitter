@@ -14,20 +14,26 @@ try {
 
   const source = join(root, 'build'), live = join(root, 'live');
   mkdirSync(join(source, '_app/immutable'), { recursive: true });
-  writeFileSync(join(source, 'index.html'), 'first');
+  const marker = '<meta name="monitter-activity-dashboard" content="1" />';
+  writeFileSync(join(source, 'index.html'), marker + 'first');
   writeFileSync(join(source, '_app/immutable/old.js'), 'old');
   assert.throws(() => publishLanWeb(source, join(homedir(), '.local/share/com.monitter.desktop/lan-web')), /Refusing to publish/);
-  publishLanWeb(source, live);
-  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), 'first');
+  assert.equal(publishLanWeb(source, live), true);
+  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), marker + 'first');
   rmSync(join(source, '_app/immutable/old.js'));
   writeFileSync(join(source, '_app/immutable/new.js'), 'new');
-  writeFileSync(join(source, 'index.html'), 'second');
-  publishLanWeb(source, live);
-  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), 'second');
+  writeFileSync(join(source, 'index.html'), marker + 'second');
+  assert.equal(publishLanWeb(source, live), true);
+  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), marker + 'second');
   assert.ok(existsSync(join(live, '_app/immutable/old.js')));
   assert.ok(existsSync(join(live, '_app/immutable/new.js')));
+  writeFileSync(join(source, 'index.html'), '<html>Old workspace</html>');
+  writeFileSync(join(source, '_app/immutable/new.js'), 'stale');
+  assert.equal(publishLanWeb(source, live), false);
+  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), marker + 'second');
+  assert.equal(readFileSync(join(live, '_app/immutable/new.js'), 'utf8'), 'new');
   rmSync(join(source, 'index.html'));
   assert.throws(() => publishLanWeb(source, live));
-  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), 'second');
+  assert.equal(readFileSync(join(live, 'index.html'), 'utf8'), marker + 'second');
   console.log('Live web publishing, retained chunks and incomplete-build protection passed.');
 } finally { rmSync(root, { recursive: true, force: true }); }
