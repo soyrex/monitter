@@ -240,7 +240,12 @@ try {
   await page.evaluate(() => window.__syncQA.switchChannel('other-channel'));
   await expect(page.locator('[data-channel-message-id="d080"]')).toBeVisible();
   const otherChannelPager = page.getByRole('button', { name: 'Load earlier channel messages' });
-  await expect(otherChannelPager).toBeVisible();
+  // A programmatic scroll into view is immediately undone while following.
+  // Navigate to history as a reader would before clicking the pager.
+  await channelViewport.press('Home');
+  await expect.poll(() => page.evaluate(() => window.__syncQA.channelHeld())).toBe(true);
+  await otherChannelPager.scrollIntoViewIfNeeded();
+  await expect(otherChannelPager).toBeInViewport();
   await page.evaluate(() => window.__syncServer.delayNextChannelPage());
   await otherChannelPager.click();
   await expect.poll(() => page.evaluate(() => window.__syncServer.state.channelPageCalls)).toBe(2);
