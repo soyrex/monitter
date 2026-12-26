@@ -19,7 +19,10 @@ use gpui_wry::WebView;
 pub(crate) use monitter_lib::experimental_desktop::{
     NativeBrowserMetadata as BrowserMetadataSnapshot, NativeBrowserTab as BrowserTabMetadata,
 };
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 #[cfg(feature = "performance-profiling")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
@@ -87,6 +90,7 @@ const MAX_BROWSER_TABS: usize = 64;
 const MAX_BROWSER_URL_BYTES: usize = 8192;
 const MAX_BROWSER_TITLE_BYTES: usize = 512;
 const MAX_BROWSER_METADATA_BYTES: usize = 256 * 1024;
+const DEFAULT_IDLE_SUSPEND_TTL: Duration = Duration::from_secs(15 * 60);
 
 fn normalized_font_ratio(value: f32) -> f32 {
     if value.is_finite() {
@@ -444,6 +448,7 @@ fn create_private_static_native(window: &Window, html: &'static str) -> Result<g
 }
 
 pub(crate) struct BrowserTab {
+    weak: WeakEntity<Self>,
     focus: FocusHandle,
     address: Entity<InputState>,
     webview: Option<Entity<WebView>>,
@@ -459,6 +464,11 @@ pub(crate) struct BrowserTab {
     title: String,
     error: Option<String>,
     visible: bool,
+    hidden_since: Option<Instant>,
+    idle_suspend_ttl: Duration,
+    idle_suspend_generation: u64,
+    _idle_suspend_task: Option<Task<()>>,
+    suspended_url: Option<String>,
     #[cfg(feature = "performance-profiling")]
     native_visible: bool,
     pending_address: Option<String>,
@@ -591,6 +601,120 @@ impl BrowserTab {
         self._loading_watch.take();
         if loading {
             self.ensure_loading_watch(cx);
+        } else if !self.visible && !self.unloaded && self.hidden_since.is_some() {
+            self.schedule_idle_suspend(cx);
+        }
+        cx.notify();
+    }
+
+    fn suspendable_url(&self) -> Option<String> {
+        let candidate = self.actual_url.as_deref().unwrap_or(&self.location);
+        if candidate == "about:blank" {
+            return None;
+        }
+        validated_url(candidate).ok().map(|url| url.to_string())
+    }
+
+    fn has_suspension_blocker(&self, cx: &App) -> bool {
+        if self.loading {
+            return true;
+        }
+        if self
+            .browser_auth
+            .as_ref()
+            .is_some_and(auth::BrowserAuth::is_active)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .webview
+            .as_ref()
+            .is_some_and(|view| view.read(cx).raw().is_audible())
+        {
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cx;
+        false
+    }
+
+    fn cancel_idle_suspend(&mut self) {
+        self._idle_suspend_task.take();
+        self.idle_suspend_generation = self.idle_suspend_generation.wrapping_add(1);
+    }
+
+    fn schedule_idle_suspend(&mut self, cx: &mut App) {
+        self.cancel_idle_suspend();
+        if self.visible
+            || self.unloaded
+            || self.hidden_since.is_none()
+            || self.idle_suspend_ttl.is_zero()
+            || self.suspendable_url().is_none()
+        {
+            return;
+        }
+        let generation = self.idle_suspend_generation;
+        let ttl = self.idle_suspend_ttl;
+        let tab = self.weak.clone();
+        self._idle_suspend_task = Some(cx.spawn(async move |cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = tab.update(cx, |tab, cx| {
+                tab.suspend_if_idle(generation, cx);
+            });
+        }));
+    }
+
+    fn suspend_if_idle(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.idle_suspend_generation != generation
+            || self.visible
+            || self.unloaded
+            || self.hidden_since.is_none()
+        {
+            return;
+        }
+        let Some(resume_url) = self.suspendable_url() else {
+            self.cancel_idle_suspend();
+            return;
+        };
+        if self.has_suspension_blocker(cx) {
+            // Re-arm once for another idle window while load/auth/media finishes.
+            self.schedule_idle_suspend(cx);
+            return;
+        }
+        self.cancel_idle_suspend();
+        self._loading_watch.take();
+        self._native_init.take();
+        self._omnibar_snapshot_task.take();
+        self.loading = false;
+        self.unloaded = true;
+        self.native_deferred = true;
+        self.initial_address_pending = false;
+        self.ignore_initial_blank_event = true;
+        self.suspended_url = Some(resume_url);
+        if let Some(auth) = &self.browser_auth {
+            auth.cancel();
+        }
+        if let Some(controls) = &self.browser_controls {
+            controls.hide();
+        }
+        if let Some(view) = self.webview.clone() {
+            let visibility_error = view.update(cx, |view, _| view.set_visible(false)).err();
+            #[cfg(feature = "performance-profiling")]
+            self.record_native_visibility(false, visibility_error.is_none());
+            let _ = visibility_error;
+        }
+        self.address_shortcut.take();
+        self.context_click.take();
+        self.browser_auth.take();
+        self.browser_controls.take();
+        self.webview.take();
+        self._events = cx.spawn(async move |_, _| {});
+        self._context_clicks = cx.spawn(async move |_, _| {});
+        self._address_shortcuts = cx.spawn(async move |_, _| {});
+        #[cfg(target_os = "macos")]
+        {
+            self.applied_corner_radius = None;
         }
         cx.notify();
     }
@@ -933,6 +1057,7 @@ impl BrowserTab {
                 tab._address_shortcuts = ready._address_shortcuts;
                 tab._events = ready._events;
                 if tab.webview.is_some() {
+                    tab.ignore_initial_blank_event = true;
                     if let Some((url, title)) = tab.pending_navigation.take() {
                         let _ = tab.open_url(&url, title.as_deref(), cx);
                     }
@@ -1169,6 +1294,7 @@ impl BrowserTab {
             cx.spawn(async move |_, _| {})
         };
         Self {
+            weak: cx.weak_entity(),
             focus,
             address,
             webview,
@@ -1184,6 +1310,11 @@ impl BrowserTab {
             title: String::new(),
             error,
             visible: false,
+            hidden_since: None,
+            idle_suspend_ttl: DEFAULT_IDLE_SUSPEND_TTL,
+            idle_suspend_generation: 0,
+            _idle_suspend_task: None,
+            suspended_url: None,
             #[cfg(feature = "performance-profiling")]
             native_visible: false,
             pending_address: None,
@@ -1236,6 +1367,7 @@ impl BrowserTab {
                 return Err("Browser URL exceeds the 8192 byte limit.".into());
             }
             let url = url.to_string();
+            self.suspended_url = None;
             self.pending_navigation = Some((url.clone(), title.map(str::to_owned)));
             self.requested_url = url.clone();
             self.actual_url = None;
@@ -1279,9 +1411,13 @@ impl BrowserTab {
                 self.actual_url = None;
                 self.location = requested_url;
                 self.unloaded = false;
+                self.suspended_url = None;
                 self.dirty_address = false;
                 self.pending_address = Some(self.location.clone());
                 self.error = None;
+                if !self.visible && self.hidden_since.is_some() && self._idle_suspend_task.is_none() {
+                    self.schedule_idle_suspend(cx);
+                }
                 if self.visible && !self.omnibar_open && self.context_menu.is_none() && !crate::session_lock::locked(cx) {
                     if let Some(view) = self.webview.clone() {
                         let shown = view.update(cx, |view, _| {
@@ -1311,7 +1447,15 @@ impl BrowserTab {
     fn reload(&mut self, cx: &mut Context<Self>) {
         if let Some(auth) = &self.browser_auth { auth.cancel(); }
         if self.unloaded {
-            self.navigate(cx);
+            if let Some(url) = self.suspended_url.clone() {
+                if let Err(error) = self.open_url(&url, None, cx) {
+                    self.set_loading(false, cx);
+                    self.error = Some(error);
+                    cx.notify();
+                }
+            } else {
+                self.navigate(cx);
+            }
             return;
         }
         self.set_loading(self.location != "about:blank", cx);
@@ -1393,6 +1537,12 @@ impl BrowserTab {
                 self.error = Some(format!("Cannot hide native browser: {error}"));
             }
         }
+        if self.hidden_since.is_none() {
+            self.hidden_since = Some(Instant::now());
+        }
+        if !self.unloaded && self._idle_suspend_task.is_none() {
+            self.schedule_idle_suspend(cx);
+        }
     }
 
     /// Restore a retained pane when returning to its native browser surface.
@@ -1400,7 +1550,27 @@ impl BrowserTab {
         #[cfg(feature = "performance-profiling")]
         SHOW_REQUESTS.fetch_add(1, Ordering::Relaxed);
         if crate::session_lock::locked(cx) {self.hide(cx);return;}
+        self.hidden_since = None;
+        self.cancel_idle_suspend();
         self.visible = true;
+        if let Some(url) = self.suspended_url.take() {
+            self.pending_navigation = Some((url, None));
+            let tab = self.weak.clone();
+            cx.defer(move |cx| {
+                let _ = tab.update(cx, |tab, cx| {
+                    if !tab.visible || !tab.native_deferred || tab.pending_navigation.is_none() {
+                        return;
+                    }
+                    if let Err(error) = cx.update_window_context(tab.host_window, |window, cx| {
+                        tab.start_native(window, cx);
+                    }) {
+                        tab.error = Some(format!("Cannot resume suspended browser tab: {error}"));
+                    }
+                    cx.notify();
+                });
+            });
+            return;
+        }
         if let Some(view) = self.webview.clone() {
             if self.unloaded || self.omnibar_open || self.context_menu.is_some() {
                 let result = view.update(cx, |view, _| view.set_visible(false));
@@ -1490,6 +1660,9 @@ impl BrowserTab {
         self.pending_navigation = None;
         self._loading_watch.take();
         self.hide(cx);
+        self.hidden_since = None;
+        self.suspended_url = None;
+        self.cancel_idle_suspend();
         self.address_shortcut.take();
         self.context_click.take();
         self.browser_auth.take();
@@ -1515,6 +1688,9 @@ impl BrowserTab {
             .to_owned();
         self.title = metadata.title.clone();
         self.unloaded = true;
+        self.hidden_since = None;
+        self.suspended_url = None;
+        self.cancel_idle_suspend();
         self.set_context_snapshot(None, Some(window), cx);
         self.set_omnibar_snapshot(None, Some(window), cx);
         self.set_loading(false, cx);
@@ -1634,7 +1810,9 @@ impl Render for BrowserTab {
             );
         }
         if self.unloaded {
-            let start_message = if self.requested_url == "about:blank" {
+            let start_message = if self.pending_navigation.is_some() || self.suspended_url.is_some() {
+                "Resuming suspended tab…"
+            } else if self.requested_url == "about:blank" {
                 "Press ⌘L / Ctrl+L to enter an address or search."
             } else {
                 "Press ⌘L / Ctrl+L to open the saved page or enter an address."
@@ -3133,6 +3311,256 @@ mod tests {
         assert!(!is_stale_initial_title(false, None));
         assert!(!is_stale_initial_title(true, Some("https://example.com/")));
         assert_eq!(bounded_title("safe\nmalicious\u{7f}"), "safemalicious");
+    }
+
+    #[gpui_kit::test]
+    fn hidden_tab_suspends_after_idle_ttl_and_resumes_on_show(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use std::time::Duration;
+        cx.update(gpui_kit::init);
+        let (tab, visual) = cx.add_window_view(|window, cx| {
+            let mut tab = super::BrowserTab::new_with_native(
+                window,
+                cx,
+                Err("No native view in idle suspension test".into()),
+                None,
+            );
+            tab.error = None;
+            tab.visible = true;
+            tab.unloaded = false;
+            tab.initial_address_pending = false;
+            tab.ignore_initial_blank_event = false;
+            tab.requested_url = "https://example.com/article".into();
+            tab.actual_url = Some("https://example.com/article".into());
+            tab.location = "https://example.com/article".into();
+            tab.title = "Article".into();
+            tab
+        });
+
+        let (first_hidden_since, first_generation) = visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.hide(cx);
+                assert!(!tab.visible);
+                assert!(tab.hidden_since.is_some());
+                assert!(!tab.unloaded);
+                assert!(tab._idle_suspend_task.is_some());
+                (tab.hidden_since, tab.idle_suspend_generation)
+            })
+        });
+
+        // A redundant hide mid-TTL must not reset the original idle countdown.
+        visual
+            .executor()
+            .advance_clock(super::DEFAULT_IDLE_SUSPEND_TTL / 2);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.hide(cx);
+                assert_eq!(tab.hidden_since, first_hidden_since);
+                assert_eq!(tab.idle_suspend_generation, first_generation);
+                assert!(!tab.unloaded);
+            });
+        });
+
+        // One second short of TTL must not suspend early.
+        visual.executor().advance_clock(
+            super::DEFAULT_IDLE_SUSPEND_TTL - (super::DEFAULT_IDLE_SUSPEND_TTL / 2)
+                - Duration::from_secs(1),
+        );
+        visual.run_until_parked();
+        visual.read(|cx| {
+            let state = tab.read(cx);
+            assert!(!state.unloaded);
+            assert!(state.suspended_url.is_none());
+        });
+
+        // Crossing TTL suspends the hidden tab while preserving URL & title.
+        visual.executor().advance_clock(Duration::from_secs(2));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                assert!(tab.unloaded);
+                assert!(tab.webview.is_none());
+                assert!(tab.native_deferred);
+                assert!(tab.ignore_initial_blank_event);
+                assert_eq!(
+                    tab.suspended_url.as_deref(),
+                    Some("https://example.com/article")
+                );
+                assert_eq!(tab.requested_url, "https://example.com/article");
+                assert_eq!(
+                    tab.actual_url.as_deref(),
+                    Some("https://example.com/article")
+                );
+                assert_eq!(tab.location, "https://example.com/article");
+                assert_eq!(tab.title, "Article");
+
+                // Showing queues automatic resume for the suspended URL.
+                tab.show(cx);
+                assert!(tab.visible);
+                assert!(tab.hidden_since.is_none());
+                assert!(tab.suspended_url.is_none());
+                assert_eq!(
+                    tab.pending_navigation.as_ref().map(|(url, _)| url.as_str()),
+                    Some("https://example.com/article")
+                );
+                assert_eq!(tab.title, "Article");
+                // Cancel deferred native startup in offline test before returning.
+                tab.close(cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn showing_hidden_tab_before_ttl_cancels_idle_suspension(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        cx.update(gpui_kit::init);
+        let (tab, visual) = cx.add_window_view(|window, cx| {
+            let mut tab = super::BrowserTab::new_with_native(
+                window,
+                cx,
+                Err("No native view in cancel test".into()),
+                None,
+            );
+            tab.error = None;
+            tab.visible = true;
+            tab.unloaded = false;
+            tab.requested_url = "https://example.com/keep-alive".into();
+            tab.actual_url = Some("https://example.com/keep-alive".into());
+            tab.location = "https://example.com/keep-alive".into();
+            tab.title = "Keep Alive".into();
+            tab
+        });
+
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.hide(cx);
+                assert!(tab._idle_suspend_task.is_some());
+            });
+        });
+
+        visual
+            .executor()
+            .advance_clock(super::DEFAULT_IDLE_SUSPEND_TTL / 2);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.show(cx);
+                assert!(tab.visible);
+                assert!(tab.hidden_since.is_none());
+                assert!(tab._idle_suspend_task.is_none());
+                assert!(!tab.unloaded);
+            });
+        });
+
+        visual
+            .executor()
+            .advance_clock(super::DEFAULT_IDLE_SUSPEND_TTL * 2);
+        visual.run_until_parked();
+        visual.read(|cx| {
+            let state = tab.read(cx);
+            assert!(state.visible);
+            assert!(!state.unloaded);
+            assert!(state.suspended_url.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn idle_suspension_skips_loading_and_blank_tabs_and_clears_on_close(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        use std::time::Duration;
+        cx.update(gpui_kit::init);
+        let (tab, visual) = cx.add_window_view(|window, cx| {
+            let mut tab = super::BrowserTab::new_with_native(
+                window,
+                cx,
+                Err("No native view in blocker test".into()),
+                None,
+            );
+            tab.error = None;
+            tab.visible = true;
+            tab.unloaded = false;
+            tab.loading = true;
+            tab.requested_url = "https://example.com/slow".into();
+            tab.location = "https://example.com/slow".into();
+            tab.title = "Slow".into();
+            tab
+        });
+
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                tab.hide(cx);
+                assert!(tab._idle_suspend_task.is_some());
+            });
+        });
+
+        // While loading, passing TTL skips suspension and keeps the tab live.
+        visual
+            .executor()
+            .advance_clock(super::DEFAULT_IDLE_SUSPEND_TTL + Duration::from_secs(1));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                assert!(!tab.unloaded, "loading tab must not suspend");
+                assert!(tab.suspended_url.is_none());
+                // Once loading finishes while still hidden, idle TTL re-arms.
+                tab.page_load(false, "https://example.com/slow", cx);
+                assert!(!tab.loading);
+                assert!(tab._idle_suspend_task.is_some());
+            });
+        });
+
+        visual
+            .executor()
+            .advance_clock(super::DEFAULT_IDLE_SUSPEND_TTL + Duration::from_secs(1));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            tab.update(cx, |tab, cx| {
+                assert!(tab.unloaded, "tab suspends once loading completes and TTL elapses");
+                assert_eq!(
+                    tab.suspended_url.as_deref(),
+                    Some("https://example.com/slow")
+                );
+                // Closing clears all idle suspension state cleanly.
+                tab.close(cx);
+                assert!(tab.hidden_since.is_none());
+                assert!(tab.suspended_url.is_none());
+                assert!(tab._idle_suspend_task.is_none());
+            });
+        });
+
+        // Blank (about:blank) live tabs are never idle-suspended.
+        let blank = visual.update(|window, cx| {
+            cx.new(|cx| {
+                let mut tab = super::BrowserTab::new_with_native(
+                    window,
+                    cx,
+                    Err("No native view in blank test".into()),
+                    None,
+                );
+                tab.error = None;
+                tab.visible = true;
+                tab.unloaded = false;
+                tab
+            })
+        });
+        visual.update(|_, cx| {
+            blank.update(cx, |tab, cx| {
+                tab.hide(cx);
+                assert!(tab._idle_suspend_task.is_none());
+            });
+        });
+        visual
+            .executor()
+            .advance_clock(super::DEFAULT_IDLE_SUSPEND_TTL * 2);
+        visual.run_until_parked();
+        visual.read(|cx| {
+            let state = blank.read(cx);
+            assert!(!state.unloaded);
+            assert!(state.suspended_url.is_none());
+        });
     }
 }
 

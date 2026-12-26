@@ -279,6 +279,10 @@ mod native {
         pub(super) fn cancel(&self) {
             self.session.cancel();
         }
+
+        pub(super) fn is_active(&self) -> bool {
+            self.session.pending.borrow().is_some()
+        }
     }
 
     impl Drop for Guard {
@@ -318,5 +322,16 @@ impl BrowserAuth {
     pub(super) fn cancel(&self) {
         #[cfg(target_os = "macos")]
         self.guard.cancel();
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.guard.is_active()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 }
