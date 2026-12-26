@@ -296,7 +296,7 @@ reconnection and a new authoritative snapshot.
   accepted and activated the extension context, not that its popup, permissions,
   native messaging, or autofill work. Direct Web Store installation is outside v1.
 - `load_dev_ui {}` -> `()`. Owner desktop only. The native app connects directly to exact IPv4
-  loopback port 18420, requires a compatible Monitter marker, and then navigates the existing main
+  loopback port 19420, requires a compatible Monitter marker, and then navigates the existing main
   WebView to its dedicated Vite bridge path. It does not start a server, launch another backend, or
   accept an arbitrary URL. The remote renderer has no general Tauri IPC.
 - `use_packaged_ui {}` -> `()`. Restores the packaged URL captured when the native app launched.
@@ -2482,7 +2482,7 @@ rewritten as if the agent authored new text. User-authored queued messages remai
 ## LAN browser access
 
 The desktop hot-reload interface is separate from LAN browser access. An installed app may load
-`http://127.0.0.1:18420/monitter-app-ui/?monitter-dev-ui=1` only after a native compatibility-marker
+`http://127.0.0.1:19420/monitter-app-ui/?monitter-dev-ui=1` only after a native compatibility-marker
 probe succeeds. The marker is not an authentication mechanism. Its Tauri capability is restricted to returning to the packaged main-window URL; arbitrary
 hosts, LAN peers, the `dev:web` port, and the developer renderer receive no native task, terminal,
 filesystem, approval or settings IPC. The renderer instead uses the existing localhost developer bridge,

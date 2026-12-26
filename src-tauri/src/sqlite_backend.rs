@@ -2897,13 +2897,17 @@ mod tests {
     #[test]
     fn bad_schema_and_payload_are_rejected_without_reinitializing() {
         let (directory, path) = temp_path("strict");
+        let unsupported_version = (SCHEMA_VERSION + 1).to_string();
         let database = Database::create(&path).unwrap();
         let snapshot = default_snapshot();
         database.replace_all(state(&snapshot), &[], None).unwrap();
         {
             let connection = database.lock().unwrap();
             connection
-                .execute("UPDATE meta SET value='3' WHERE key='schema_version'", [])
+                .execute(
+                    "UPDATE meta SET value=?1 WHERE key='schema_version'",
+                    [&unsupported_version],
+                )
                 .unwrap();
         }
         drop(database);
@@ -2916,7 +2920,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, "3");
+        assert_eq!(version, unsupported_version);
         drop(raw);
         fs::remove_dir_all(directory).unwrap();
     }
