@@ -90,6 +90,14 @@ try {
   );
 
   drift(
+    'duplicate top-level LAN command',
+    'src-tauri/src/lib.rs',
+    '            "read_terminal" => {',
+    '            "autoname" => { unreachable!() }\n            "read_terminal" => {',
+    /LAN dispatcher vs manifest surface differ/,
+  );
+
+  drift(
     'undeclared LAN command exposure',
     'src-tauri/src/lib.rs',
     '            "read_terminal" => {',
@@ -129,7 +137,7 @@ try {
     /visitor must keep cancelTask denied/,
   );
 
-  console.log('Command contract negative tests passed (7 drift cases).');
+  console.log('Command contract negative tests passed (8 drift cases).');
 } finally {
   if (existsSync(fixture)) rmSync(fixture, { recursive: true, force: true });
 }
