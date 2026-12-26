@@ -5,6 +5,44 @@ use std::{
     time::Instant,
 };
 
+/// New identities in final history order. A tracked edit can change an ID,
+/// and a truncate followed by an append can reuse a previous position.
+fn new_event_indices(before: &Snapshot, after: &Snapshot) -> Vec<usize> {
+    use crate::history::{HistoryChange, HistoryDelta};
+    match after.events.delta_since(&before.events) {
+        HistoryDelta::Incremental { changes, .. } => {
+            let mut indices: Vec<_> = changes
+                .into_iter()
+                .filter_map(|change| match change {
+                    HistoryChange::Append { index } | HistoryChange::Update { index } => {
+                        Some(index)
+                    }
+                    HistoryChange::TruncateFrom { .. } => None,
+                })
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            indices.retain(|&index| {
+                // Duplicate IDs in the previous snapshot also count as present.
+                after
+                    .events
+                    .get(index)
+                    .is_some_and(|event| matches!(before.events.index_of_id(&event.id), Ok(None)))
+            });
+            indices
+        }
+        HistoryDelta::Full => {
+            let old: HashSet<_> = before.events.iter().map(|e| e.id.as_str()).collect();
+            after
+                .events
+                .iter()
+                .enumerate()
+                .filter_map(|(index, event)| (!old.contains(event.id.as_str())).then_some(index))
+                .collect()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Lifecycle {
     spans: HashMap<String, ActiveSpan>,
@@ -375,7 +413,10 @@ impl Lifecycle {
         let at = now();
         let mut records = Vec::new();
         let mut ended = Vec::new();
-        let old_events: HashSet<_> = before.events.iter().map(|e| e.id.as_str()).collect();
+        if self.active.is_empty() {
+            return records;
+        }
+        let new_events = new_event_indices(before, after);
         for (id, (run, context, clock)) in &mut self.active {
             let task = after.tasks.iter().find(|t| t.id == run.task_id);
             let terminal = task.is_none_or(|t| t.status != "running");
@@ -440,22 +481,7 @@ impl Lifecycle {
             });
             let checkpoint = span.clock.elapsed().as_secs() >= 10;
             let mut changed_model = false;
-            if let Some(model) = after
-                .messages
-                .iter()
-                .rev()
-                .filter(|m| {
-                    m.task_id == run.task_id
-                        && before
-                            .messages
-                            .iter()
-                            .find(|old| old.id == m.id)
-                            .and_then(|old| old.response_metadata.as_ref())
-                            != m.response_metadata.as_ref()
-                })
-                .find_map(|m| m.response_metadata.as_ref().map(|meta| meta.model.as_str()))
-                .filter(|m| !m.is_empty())
-            {
+            if let Some(model) = changed_model_for_task(before, after, &run.task_id) {
                 if run.observed_model.as_deref() != Some(model) {
                     run.observed_model = Some(model.chars().take(240).collect());
                     changed_model = true;
@@ -613,11 +639,11 @@ impl Lifecycle {
                 }
             }
             // Only structured event identity/kind/title; raw detail/tool args never enter telemetry.
-            for source in after
-                .events
-                .iter()
-                .filter(|e| e.task_id == run.task_id && !old_events.contains(e.id.as_str()))
-            {
+            for &index in &new_events {
+                let source = &after.events[index];
+                if source.task_id != run.task_id {
+                    continue;
+                }
                 if matches!(
                     source.kind.as_str(),
                     "tool" | "approval" | "input" | "status"
@@ -644,6 +670,66 @@ impl Lifecycle {
         records
     }
 }
+
+// Compare only the task's replies with metadata. The previous row may be
+// elsewhere in history after a removal or reorder, so match by identity.
+fn changed_model_for_task<'a>(
+    before: &Snapshot,
+    after: &'a Snapshot,
+    task_id: &str,
+) -> Option<&'a str> {
+    let indices = after.messages.scope_indices(task_id);
+    indices
+        .iter()
+        .rev()
+        .find_map(|&index| {
+            let message = &after.messages[index];
+            let metadata = message.response_metadata.as_ref()?;
+            let old = before.messages.get_by_id(&message.id).unwrap_or_else(|_| {
+                // Preserve first-match behavior on duplicate historical IDs.
+                before.messages.iter().find(|old| old.id == message.id)
+            });
+            (old.and_then(|m| m.response_metadata.as_ref()) != Some(metadata))
+                .then_some(metadata.model.as_str())
+        })
+        .filter(|model| !model.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn changed_model_follows_task_order_and_message_identity() {
+    use crate::model::{default_snapshot, Message};
+    let reply = |task: &str, id: &str, model: &str| -> Message {
+        serde_json::from_value(serde_json::json!({
+            "taskId": task, "id": id, "role": "assistant", "text": "", "createdAt": 1,
+            "responseMetadata": {"model": model, "inputTokens": 1, "outputTokens": 2}
+        }))
+        .unwrap()
+    };
+    let mut before = default_snapshot();
+    before
+        .messages
+        .extend([reply("task", "a", "initial"), reply("task", "b", "same")]);
+    let mut after = before.clone();
+    after.messages.insert(0, reply("peer", "c", "elsewhere"));
+    assert_eq!(changed_model_for_task(&before, &after, "task"), None);
+    after
+        .messages
+        .update_at(1, |m| *m = reply("task", "a", "edited"));
+    assert_eq!(
+        changed_model_for_task(&before, &after, "task"),
+        Some("edited")
+    );
+    after.messages.push(reply("task", "d", "newest"));
+    after.messages.push(reply("peer", "e", "peer"));
+    assert_eq!(
+        changed_model_for_task(&before, &after, "task"),
+        Some("newest")
+    );
+    after.messages.push(reply("task", "f", ""));
+    assert_eq!(changed_model_for_task(&before, &after, "task"), None);
+}
+
 pub fn event(
     run: &WorkRun,
     kind: &str,
@@ -665,5 +751,50 @@ pub fn event(
         labels: vec![],
         source: source.into(),
         coverage: "observed".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{default_snapshot, RunEvent};
+    use std::sync::Arc;
+
+    fn row(id: &str) -> Arc<RunEvent> {
+        Arc::new(RunEvent {
+            id: id.into(),
+            task_id: "task".into(),
+            kind: "tool".into(),
+            title: String::new(),
+            detail: "".into(),
+            created_at: 1,
+        })
+    }
+
+    #[test]
+    fn new_events_use_final_identity_and_order_after_tracked_edits() {
+        let mut before = default_snapshot();
+        before.events.extend([row("a"), row("b")]);
+        let mut after = before.clone();
+        assert!(new_event_indices(&before, &after).is_empty());
+        after.events.push(row("c"));
+        after.events.update_at(2, |event| *event = row("d"));
+        after.events.update_at(0, |event| *event = row("e"));
+        after.events.update_at(1, |event| *event = row("b"));
+        assert_eq!(new_event_indices(&before, &after), [0, 2]);
+        after.events.truncate(1);
+        after.events.push(row("a"));
+        assert_eq!(new_event_indices(&before, &after), [0]);
+    }
+
+    #[test]
+    fn new_events_fall_back_for_shifted_rows_and_ignore_preexisting_duplicates() {
+        let mut before = default_snapshot();
+        before.events.extend([row("a"), row("a")]);
+        let mut after = before.clone();
+        after.events.push(row("a"));
+        assert!(new_event_indices(&before, &after).is_empty());
+        after.events.insert(1, row("new"));
+        assert_eq!(new_event_indices(&before, &after), [1]);
     }
 }
