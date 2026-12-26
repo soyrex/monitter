@@ -41,13 +41,12 @@ assert.equal(off.calls.length, 0, 'URL-off mode must make no Performance API cal
 
 const on = await load('?monitter-perf=1');
 const finish = on.mod.perfGeometryStart('row-measure');
-assert.equal(typeof finish, 'function');
+on.advance(10);
 finish();
 const geometry = on.calls.find(call => call[0] === 'measure');
 assert.equal(geometry[1], 'monitter.geometry.row-measure');
-assert.equal(typeof geometry[2].start, 'number');
-assert.equal(typeof geometry[2].end, 'number');
-assert.ok(geometry[2].end >= geometry[2].start);
+// The fake clock starts at 100 and advances three on each read.
+assert.deepEqual(geometry[2], { start: 103, end: 116 });
 
 on.mod.perfMark('chat-open');
 on.mod.perfMark('chat-mount');

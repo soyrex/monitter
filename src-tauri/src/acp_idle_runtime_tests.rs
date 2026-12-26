@@ -3,7 +3,6 @@
 
 use crate::{
     model::{AcpLaunch, CreateTaskInput},
-    runtime_gc::IDLE_RUNTIME_TIMEOUT,
     Service,
 };
 use std::{
@@ -105,7 +104,7 @@ fn wait_until_idle(service: &Service, task_id: &str) {
 }
 
 #[test]
-fn planned_acp_retirement_wakes_one_saved_native_session_without_reconnect() {
+fn acp_keeps_one_native_session_across_idle_collection() {
     let fixture = fixture();
     let agent = fixture.service.snapshot().unwrap().agents.remove(0);
     let task = fixture
@@ -143,23 +142,10 @@ fn planned_acp_retirement_wakes_one_saved_native_session_without_reconnect() {
 
     wait_until_idle(&fixture.service, &task.id);
     let before = fixture.service.snapshot().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline
-        && fixture.service.collect_idle_runtimes_at(
-            Instant::now() + IDLE_RUNTIME_TIMEOUT + Duration::from_millis(1),
-        ) == 0
-    {
-        thread::sleep(Duration::from_millis(15));
-    }
+    let retired = crate::runtime_gc_tests::assert_idle_sweep(
+        &fixture.service, &task.id, Duration::from_secs(5),
+    );
     assert_eq!(before, fixture.service.snapshot().unwrap());
-    assert!(fixture
-        .service
-        .runs
-        .lock()
-        .unwrap()
-        .tasks
-        .get(&task.id)
-        .is_none());
 
     let second = fixture
         .service
@@ -197,7 +183,7 @@ fn planned_acp_retirement_wakes_one_saved_native_session_without_reconnect() {
             .lines()
             .filter(|line| *line == "session/resume")
             .count(),
-        1,
+        usize::from(retired),
         "{capture}"
     );
     assert_eq!(

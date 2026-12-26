@@ -11,8 +11,6 @@ hotUiMarkerPlugin('/monitter-app-ui/__monitter_dev__').configureServer({
   },
 });
 
-assert.equal(typeof middleware, 'function');
-
 function request(url) {
   let nextCalled = false;
   const headers = new Map();

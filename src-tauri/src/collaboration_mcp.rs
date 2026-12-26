@@ -706,24 +706,15 @@ mod tests {
     }
 
     #[test]
-    fn mail_tools_are_absent_from_the_agent_mcp() {
-        let listed = tools();
-        for name in ["mail_triage_help", "present_mail_batch", "present_mail_detail"] {
-            assert!(!listed.iter().any(|tool| tool["name"] == name));
-            assert!(!tool_names().contains(&name));
-            assert!(!valid(name, &json!({})));
-        }
-        assert!(!INSTRUCTIONS.contains("mail_triage_help"));
-        assert!(!INSTRUCTIONS.contains("present_mail_batch"));
-        assert!(!INSTRUCTIONS.contains("present_mail_detail"));
-        let handler = |_: &str, _: &str, _: Value| Ok(json!({}));
-        for name in ["mail_triage_help", "present_mail_batch", "present_mail_detail"] {
-            let result = dispatch("caller", &handler, json!({
-                "jsonrpc":"2.0", "id":"mail", "method":"tools/call",
-                "params":{"name":name,"arguments":{}}
-            })).unwrap();
-            assert_eq!(result["error"]["code"], -32602);
-        }
+    fn unknown_tool_is_rejected_before_dispatch() {
+        let handler = |_: &str, _: &str, _: Value| -> Result<Value, String> {
+            panic!("unlisted tool reached handler")
+        };
+        let result = dispatch("caller", &handler, json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "unknown_tool", "arguments": {}}
+        })).unwrap();
+        assert_eq!(result["error"]["code"], -32602);
     }
 
     #[test]

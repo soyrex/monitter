@@ -580,28 +580,27 @@ fn work_log_export_shutdown_joins_cleanup_and_preserves_complete_artifacts() {
     flush(&service, &db);
     let run = db.connection().unwrap().runs().unwrap()[0].clone();
     let mut sequence = db.connection().unwrap().watermark().unwrap();
-    for batch in 0..40 {
-        let records = (0..50)
-            .map(|n| {
-                sequence += 1;
-                let mut event = work_log::lifecycle::event(
-                    &run,
-                    "fixture",
-                    Some("x".repeat(1000)),
-                    "synthetic",
-                    now(),
-                );
-                event.event_id = format!("fixture-{batch}-{n}");
-                CommittedRecord {
-                    sequence,
-                    source_key: format!("fixture-{batch}-{n}"),
-                    schema_version: VERSION,
-                    record: WorkRecord::Event(event),
-                }
-            })
-            .collect::<Vec<_>>();
-        db.apply_batch(&records).unwrap();
-    }
+    // Populate the same 2,000 events in one transaction before racing shutdown.
+    let records = (0..2_000)
+        .map(|n| {
+            sequence += 1;
+            let mut event = work_log::lifecycle::event(
+                &run,
+                "fixture",
+                Some("x".repeat(1000)),
+                "synthetic",
+                now(),
+            );
+            event.event_id = format!("fixture-{n}");
+            CommittedRecord {
+                sequence,
+                source_key: format!("fixture-{n}"),
+                schema_version: VERSION,
+                record: WorkRecord::Event(event),
+            }
+        })
+        .collect::<Vec<_>>();
+    db.apply_batch(&records).unwrap();
     let path = profile.0.join("export.json");
     let started = service
         .work_log_owner(

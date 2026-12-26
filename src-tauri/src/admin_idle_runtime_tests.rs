@@ -139,7 +139,7 @@ fn admin_turn(f: &Fixture, prompt: &str) -> String {
 }
 
 #[test]
-fn admin_reuses_then_cold_resumes_without_snapshot_leakage() {
+fn admin_keeps_native_session_across_idle_collection_without_snapshot_leakage() {
     let f = fixture();
     let task = f.service.ensure_internal_admin_task().unwrap();
     assert_eq!(admin_turn(&f, "first"), "fixture response");
@@ -174,12 +174,7 @@ fn admin_reuses_then_cold_resumes_without_snapshot_leakage() {
         .native_session_id
         .clone()
         .unwrap();
-    assert_eq!(
-        f.service
-            .collect_idle_runtimes_at(Instant::now() + (crate::runtime_gc::IDLE_RUNTIME_TIMEOUT + Duration::from_secs(1))),
-        1
-    );
-    assert!(f.service.runs.lock().unwrap().tasks.get(&task).is_none());
+    let retired = crate::runtime_gc_tests::assert_idle_sweep(&f.service, &task, Duration::ZERO);
     assert_eq!(admin_turn(&f, "third"), "fixture response");
     let third = f
         .service
@@ -190,7 +185,7 @@ fn admin_reuses_then_cold_resumes_without_snapshot_leakage() {
         .get(&task)
         .cloned()
         .unwrap();
-    assert!(!Arc::ptr_eq(&first, &third));
+    assert_eq!(Arc::ptr_eq(&first, &third), !retired);
     let snapshot = f.service.snapshot().unwrap();
     assert_eq!(
         snapshot

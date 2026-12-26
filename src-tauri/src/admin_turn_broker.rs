@@ -1072,9 +1072,8 @@ mod tests {
         );
         // Drop the owner and the watchdog must close the entry silently.
         drop(owner);
-        thread::sleep(Duration::from_millis(500));
         assert!(matches!(
-            receiver.recv_timeout(Duration::from_millis(50)),
+            receiver.recv_timeout(Duration::from_millis(550)),
             Err(RecvTimeoutError::Disconnected)
         ));
     }

@@ -90,7 +90,7 @@ fn wait_until_idle(f: &Fixture, id: &str) {
 }
 
 #[test]
-fn claude_idle_retirement_cold_resumes_same_native_session_without_snapshot_mutation() {
+fn claude_keeps_native_session_and_snapshot_across_idle_collection() {
     let f = fixture();
     let a = f.service.snapshot().unwrap().agents[0].clone();
     let t = f
@@ -125,18 +125,9 @@ fn claude_idle_retirement_cold_resumes_same_native_session_without_snapshot_muta
         .native_session_id
         .clone()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut retired = 0;
-    while Instant::now() < deadline {
-        retired = f
-            .service
-            .collect_idle_runtimes_at(Instant::now() + Duration::from_secs(301));
-        if retired == 1 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(retired, 1);
+    let retired = crate::runtime_gc_tests::assert_idle_sweep(
+        &f.service, &t.id, Duration::from_secs(8),
+    );
     assert_eq!(before, f.service.snapshot().unwrap());
     f.service
         .send_fast(t.id.clone(), "second".into(), vec![])
@@ -161,6 +152,10 @@ fn claude_idle_retirement_cold_resumes_same_native_session_without_snapshot_muta
     );
     let log = fs::read_to_string(&f.log).unwrap();
     let args: Vec<&str> = log.lines().filter(|x| x.starts_with("ARGS:")).collect();
-    assert_eq!(args.len(), 2);
-    assert!(args[1].contains("--resume") && args[1].contains(&native));
+    if retired {
+        assert_eq!(args.len(), 2);
+        assert!(args[1].contains("--resume") && args[1].contains(&native));
+    } else {
+        assert_eq!(args.len(), 1, "unverified owner must be reused");
+    }
 }

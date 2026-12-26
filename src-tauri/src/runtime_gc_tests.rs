@@ -9,6 +9,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Only macOS can verify the child process tree. Without that proof the
+/// collector must leave the resident owner in place for the next turn.
+pub(super) fn assert_idle_sweep(service: &Arc<Service>, task: &str, wait: Duration) -> bool {
+    let can_retire = cfg!(target_os = "macos");
+    let deadline = Instant::now() + wait;
+    loop {
+        let retired = service.collect_idle_runtimes_at(
+            Instant::now() + crate::runtime_gc::IDLE_RUNTIME_TIMEOUT + Duration::from_secs(1),
+        );
+        if !can_retire || retired > 0 || Instant::now() >= deadline {
+            assert_eq!(retired, usize::from(can_retire));
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(service.runs.lock().unwrap().tasks.contains_key(task), !can_retire);
+    can_retire
+}
+
 struct Fixture {
     service: Arc<Service>,
     root: PathBuf,
@@ -54,6 +73,7 @@ impl Fixture {
         control
     }
 
+    // The retirement inspector can verify PID/start-time identity only on macOS.
     fn owned_idle_runtime(&self, task_id: &str) -> Arc<RunControl> {
         let owner = self.idle_owner(task_id, true);
         let mut command = std::process::Command::new("/bin/cat");
@@ -65,7 +85,12 @@ impl Fixture {
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take();
         owner.install(child, stdin).unwrap();
-        owner.capture_runtime_process_baseline().unwrap();
+        let baseline = owner.capture_runtime_process_baseline();
+        if cfg!(target_os = "macos") {
+            baseline.unwrap();
+        } else {
+            assert!(baseline.is_err(), "unexpected process ownership support");
+        }
         owner
     }
 }
@@ -76,6 +101,7 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn native_subagent(parent_task_id: &str, source: &str, status: &str) -> crate::model::SubagentSession {
     crate::model::SubagentSession {
         id: format!("{source}-child-{parent_task_id}"),
@@ -97,30 +123,20 @@ fn native_subagent(parent_task_id: &str, source: &str, status: &str) -> crate::m
 }
 
 #[test]
-fn eligible_idle_runtime_is_retired_after_timeout() {
+fn idle_retirement_requires_verified_process_ownership() {
     let f = Fixture::new("eligible");
     let task = f.task("Eligible", Some("native-eligible"));
-    let owner = f.idle_owner(&task.id, true);
-    // Successful retirement requires verified process ownership, not just
-    // synthetic lifecycle state. Keep a real owned child waiting for EOF.
-    let mut command = std::process::Command::new("/bin/cat");
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::runner::isolate_child(&mut command);
-    let mut child = command.spawn().unwrap();
-    let stdin = child.stdin.take();
-    owner.install(child, stdin).unwrap();
-    owner.capture_runtime_process_baseline().unwrap();
+    let owner = f.owned_idle_runtime(&task.id);
     let retired = f
         .service
         .collect_idle_runtimes_at(Instant::now() + (crate::runtime_gc::IDLE_RUNTIME_TIMEOUT + Duration::from_secs(1)));
-    assert_eq!(retired, 1);
+    let supported = cfg!(target_os = "macos");
+    assert_eq!(retired, usize::from(supported));
     assert!(!owner.is_retiring());
-    assert!(!f.service.has_resident_run(&task.id));
+    assert_eq!(f.service.has_resident_run(&task.id), !supported);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn nonterminal_native_codex_subagents_pin_idle_runtime() {
     for (index, status) in ["queued", "running", "future-status"].into_iter().enumerate() {
@@ -146,6 +162,7 @@ fn nonterminal_native_codex_subagents_pin_idle_runtime() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn terminal_native_codex_subagents_allow_idle_runtime_retirement() {
     for (index, status) in ["completed", "error", "interrupted"].into_iter().enumerate() {
@@ -170,6 +187,7 @@ fn terminal_native_codex_subagents_allow_idle_runtime_retirement() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn other_tasks_and_subagent_sources_do_not_pin_idle_runtime() {
     let f = Fixture::new("codex-child-unrelated");
