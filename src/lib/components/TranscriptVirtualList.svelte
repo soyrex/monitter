@@ -55,15 +55,26 @@
     await tick();
     const index = items.findIndex((item, itemIndex) => getKey(item, itemIndex) === key);
     if (index < 0 || !scrollParent) return false;
+    const viewport = scrollParent;
     instance().scrollToIndex(index, { align: 'start' });
-    await tick();
-    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-    await tick();
-    const row = root?.querySelector<HTMLElement>(`[data-item-key="${CSS.escape(key)}"]`);
-    if (!row || !scrollParent) return false;
-    const viewportTop = scrollParent.getBoundingClientRect().top;
-    scrollParent.scrollTop += row.getBoundingClientRect().top - viewportTop - offset;
-    return true;
+    // The scroll event can land after the first animation frame. Give the
+    // virtualizer a bounded opportunity to mount and measure the new range.
+    const selector = `[data-item-key="${CSS.escape(key)}"]`;
+    let restored = false;
+    for (let frame = 0; frame < 4; frame++) {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      await tick();
+      if (scrollParent !== viewport || isFollowing() || !active) return false;
+      const row = root?.querySelector<HTMLElement>(selector);
+      if (!row) continue;
+      const delta = row.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset;
+      if (restored && Math.abs(delta) < 1) return true;
+      // Replace the index target so later measurements cannot reapply start
+      // alignment over the reader's exact offset.
+      instance().scrollToOffset(viewport.scrollTop + delta);
+      restored = true;
+    }
+    return restored;
   }
 
   // The virtualizer owns history measurement, but not the live bottom edge.
