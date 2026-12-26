@@ -11745,7 +11745,16 @@ name@rafa.test",
                 .find(|message| message.task_id == task.id && message.role == "system")
                 .unwrap()
                 .text,
-            "You are acting as Codex. You are an agent running inside the Monitter harness. Your user is \"Alex\".\n\nAgent settings and instructions:\n\nPurpose: Local Codex CLI\n\nKeep this instruction"
+            [
+                "You are acting as Codex. You are an agent running inside the Monitter harness. Your user is \"Alex\".",
+                "Agent settings and instructions:",
+                crate::collaboration_mcp::PROGRESS_INSTRUCTIONS,
+                crate::collaboration_mcp::QUESTION_INSTRUCTIONS,
+                crate::collaboration_mcp::OPENUI_INSTRUCTIONS,
+                "Purpose: Local Codex CLI",
+                "Keep this instruction",
+            ]
+            .join("\n\n")
         );
         let _ = std::fs::remove_dir_all(dir);
     }
