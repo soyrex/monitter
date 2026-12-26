@@ -1648,3 +1648,385 @@ fn custom_theme_settings_refresh_retained_chat_and_restore_base(cx: &mut TestApp
         (false, true, false, false)
     );
 }
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
+fn working_logo_animation_ticks_do_not_rerender_cached_chat_pane(cx: &mut TestAppContext) {
+    use crate::docking::{DockWorkspace, PaneSpec};
+    use gpui_kit::component::{Root, dock::DockPlacement};
+    use gpui_kit::{px, size};
+    use monitter_lib::experimental_desktop::DesktopService;
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        crate::native_motion::initialize_for_ui_fixture(cx);
+    });
+    let snapshot = Rc::new(json!({
+        "settings": {"theme": "dark", "accent": "#6594db", "interfaceDensity": "normal"},
+        "tasks": [{
+            "id": "logo-isolation-task",
+            "agentId": "logo-isolation-agent",
+            "title": "Running logo isolation",
+            "provider": "codex",
+            "status": "running",
+            "queue": []
+        }],
+        "agents": [{"id": "logo-isolation-agent", "name": "Codex", "provider": "codex"}],
+        "messages": [], "events": [], "approvalRequests": [], "queuedMessages": [],
+        "sharing": {}, "hosts": [], "channels": []
+    }));
+    let mut retained = None;
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let pane = cx.new(|cx| {
+            super::super::ChatPane::performance_fixture(
+                "logo-isolation-task".into(),
+                snapshot.clone(),
+                window,
+                cx,
+            )
+        });
+        let dock = cx.new(|cx| {
+            DockWorkspace::new("working-logo-isolation", Rc::new(|_, _, _| None), window, cx)
+        });
+        let palette = design::palette(&snapshot["settings"], window.appearance());
+        dock.update(cx, |dock, cx| {
+            dock.set_pane_appearance(&snapshot["settings"], palette, cx);
+            dock.add(
+                PaneSpec {
+                    id: "chat:logo-isolation-task".into(),
+                    title: "Running logo isolation".into(),
+                    focus: pane.read(cx).focus_handle(cx),
+                    content: pane.clone().into(),
+                    lifecycle: None,
+                    closable: true,
+                },
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
+        });
+        retained = Some(pane);
+        workspace = Some(dock.clone());
+        Root::new(dock, window, cx)
+    });
+    let pane = retained.unwrap();
+    let _dock = workspace.unwrap();
+    visual.simulate_resize(size(px(650.), px(600.)));
+    // Settle initial mount, deferred pane measurement, and working bubble sync.
+    draw(visual);
+    draw(visual);
+    draw(visual);
+
+    let header = visual
+        .debug_bounds("chat-pane-header")
+        .expect("chat header mounted");
+    let trigger = visual
+        .debug_bounds("chat-header-menu-trigger")
+        .expect("header menu button mounted");
+    let slot = visual
+        .debug_bounds("chat-header-provider-logo-slot")
+        .expect("hosted logo placeholder slot mounted");
+    let logo = visual
+        .debug_bounds("chat-header-provider-logo")
+        .expect("hosted working logo overlay painted");
+    assert_eq!(
+        logo, slot,
+        "sibling working logo must align identically with header placeholder slot"
+    );
+    assert!(
+        logo.left() >= trigger.left()
+            && logo.right() <= trigger.right()
+            && logo.top() >= trigger.top()
+            && logo.bottom() <= trigger.bottom(),
+        "working logo must stay inside the pane menu button: {logo:?} in {trigger:?}"
+    );
+    assert!(
+        logo.left() >= header.left()
+            && logo.right() <= header.right()
+            && logo.top() >= header.top()
+            && logo.bottom() <= header.bottom(),
+        "working logo must stay inside the chat header: {logo:?} in {header:?}"
+    );
+
+    let logo_entity = pane.read_with(visual, |pane, _| pane.header_provider_logo.clone());
+    let baseline_pane = pane.read_with(visual, |pane, _| pane.chrome_render_count);
+    let mut previous_logo_renders = logo_entity.read_with(visual, |logo, _| logo.render_count);
+    assert!(previous_logo_renders > 0, "working logo rendered initially");
+
+    let window_id = visual.update(|window, _| window.window_handle().window_id());
+    crate::performance_chat::begin(window_id);
+    for tick in 0..10 {
+        visual.executor().advance_clock(Duration::from_millis(40));
+        visual.run_until_parked();
+        let frames = visual.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(
+            frames >= 1,
+            "tick {tick}: pane_animation_clock must schedule a frame for the running logo"
+        );
+        draw(visual);
+        let logo_renders = logo_entity.read_with(visual, |logo, _| logo.render_count);
+        assert!(
+            logo_renders > previous_logo_renders,
+            "tick {tick}: WorkingLogo must re-render on each 30 fps tick"
+        );
+        previous_logo_renders = logo_renders;
+        assert_eq!(
+            pane.read_with(visual, |pane, _| pane.chrome_render_count),
+            baseline_pane,
+            "tick {tick}: 30 fps WorkingLogo tick must not re-render cached ChatPane"
+        );
+    }
+    let report = crate::performance_chat::finish(window_id);
+    assert_eq!(
+        report["chatPanes"][0]["renderCount"], 0,
+        "working logo ticks must produce zero ChatPane chrome renders: {report}"
+    );
+    assert!(
+        report["chatPanes"][0]["workingLogoRenderCount"]
+            .as_u64()
+            .unwrap_or_default()
+            >= 10,
+        "working logo must have rendered on every tick: {report}"
+    );
+    assert!(
+        report["workingLogos"][0]["animationEvaluationCount"]
+            .as_u64()
+            .unwrap_or_default()
+            >= 10,
+        "working logo must evaluate rotation on every tick: {report}"
+    );
+
+    // Resizing must reposition the hoisted sibling overlay on the same frame.
+    visual.simulate_resize(size(px(340.), px(600.)));
+    draw(visual);
+    assert_eq!(
+        visual.debug_bounds("chat-header-provider-logo"),
+        visual.debug_bounds("chat-header-provider-logo-slot"),
+        "resized sibling working logo must stay aligned with its header slot"
+    );
+
+    // Clicking directly on the sibling logo must pass through to header-pane-menu.
+    visual.update(|window, _| window.activate_window());
+    pane.update(visual, |pane, _| {
+        pane.service = Some(DesktopService::disconnected_for_ui_fixture());
+    });
+    draw(visual);
+    let logo_center = visual
+        .debug_bounds("chat-header-provider-logo")
+        .expect("working logo mounted after resize")
+        .center();
+    visual.simulate_click(logo_center, Default::default());
+    draw(visual);
+    visual.simulate_keystrokes("down");
+    visual.simulate_keystrokes("enter");
+    draw(visual);
+    pane.read_with(visual, |pane, cx| {
+        let action = pane
+            .task_actions
+            .as_ref()
+            .expect("clicking through the sibling WorkingLogo must open header-pane-menu");
+        assert_eq!(action.read(cx).task_id(), "logo-isolation-task");
+    });
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
+fn working_logo_overlay_respects_visibility_modes(cx: &mut TestAppContext) {
+    use crate::docking::{DockWorkspace, PaneSpec};
+    use gpui_kit::component::{Root, dock::DockPlacement};
+    use gpui_kit::{px, size};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::surface_blend::initialize_for_ui_fixture();
+        crate::native_motion::initialize_for_ui_fixture(cx);
+    });
+    let base_snapshot = json!({
+        "settings": {"theme": "dark", "accent": "#6594db", "interfaceDensity": "normal"},
+        "tasks": [{
+            "id": "logo-vis-task",
+            "agentId": "logo-vis-agent",
+            "title": "Logo visibility modes",
+            "provider": "codex",
+            "status": "running",
+            "queue": []
+        }],
+        "agents": [{"id": "logo-vis-agent", "name": "Codex", "provider": "codex"}],
+        "messages": [], "events": [], "approvalRequests": [], "queuedMessages": [],
+        "sharing": {}, "hosts": [], "channels": []
+    });
+    let mounted = Rc::new(base_snapshot.clone());
+    let mut retained = None;
+    let mut workspace = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let pane = cx.new(|cx| {
+            super::super::ChatPane::performance_fixture(
+                "logo-vis-task".into(),
+                mounted.clone(),
+                window,
+                cx,
+            )
+        });
+        let dock = cx.new(|cx| {
+            DockWorkspace::new("working-logo-visibility", Rc::new(|_, _, _| None), window, cx)
+        });
+        let palette = design::palette(&mounted["settings"], window.appearance());
+        dock.update(cx, |dock, cx| {
+            dock.set_pane_appearance(&mounted["settings"], palette, cx);
+            dock.add(
+                PaneSpec {
+                    id: "chat:logo-vis-task".into(),
+                    title: "Logo visibility modes".into(),
+                    focus: pane.read(cx).focus_handle(cx),
+                    content: pane.clone().into(),
+                    lifecycle: None,
+                    closable: true,
+                },
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
+        });
+        retained = Some(pane);
+        workspace = Some(dock.clone());
+        Root::new(dock, window, cx)
+    });
+    let pane = retained.unwrap();
+    let _dock = workspace.unwrap();
+    visual.simulate_resize(size(px(640.), px(600.)));
+    draw(visual);
+    draw(visual);
+    assert!(
+        visual.debug_bounds("chat-header-provider-logo").is_some(),
+        "hosted working logo renders in normal chat mode"
+    );
+
+    // Watch mode replaces the identity icon with a back-to-chat button and
+    // stops requesting logo animation ticks.
+    pane.update(visual, |pane, cx| {
+        pane.watcher.enabled = true;
+        cx.notify();
+    });
+    draw(visual);
+    assert!(
+        visual.debug_bounds("chat-header-provider-logo").is_none(),
+        "Watch mode must hide the sibling working logo overlay"
+    );
+    let logo_entity = pane.read_with(visual, |pane, _| pane.header_provider_logo.clone());
+    // Drain any in-flight 30 fps batch scheduled before Watch mode was entered,
+    // then verify the hidden logo never requests another tick.
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(40));
+    visual.run_until_parked();
+    let _ = visual.update(|window, cx| window.simulate_next_frame(cx));
+    draw(visual);
+    let watch_logo_renders = logo_entity.read_with(visual, |logo, _| logo.render_count);
+    visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(80));
+    visual.run_until_parked();
+    let _ = visual.update(|window, cx| window.simulate_next_frame(cx));
+    draw(visual);
+    assert_eq!(
+        logo_entity.read_with(visual, |logo, _| logo.render_count),
+        watch_logo_renders,
+        "hidden Watch-mode logo must not keep ticking on the 30 fps clock"
+    );
+
+    // Agent graph replaces the chat header completely.
+    pane.update(visual, |pane, cx| {
+        pane.watcher.enabled = false;
+        pane.agent_graph_visible = true;
+        cx.notify();
+    });
+    draw(visual);
+    assert!(
+        visual.debug_bounds("chat-header-provider-logo").is_none(),
+        "Agent graph must hide the sibling working logo overlay"
+    );
+
+    // Returning to normal chat restores the sibling logo.
+    pane.update(visual, |pane, cx| {
+        pane.agent_graph_visible = false;
+        cx.notify();
+    });
+    draw(visual);
+    assert_eq!(
+        visual.debug_bounds("chat-header-provider-logo"),
+        visual.debug_bounds("chat-header-provider-logo-slot"),
+        "leaving agent graph must restore the sibling logo at its slot"
+    );
+
+    // Blocking approval overlay covers the pane; the sibling logo must not bleed above it.
+    let mut with_approval = base_snapshot.clone();
+    with_approval["approvalRequests"] = json!([{
+        "id": "pending-logo-approval",
+        "taskId": "logo-vis-task",
+        "status": "pending",
+        "provider": "codex",
+        "tool": "Command execution",
+        "summary": "echo fixture",
+        "detail": "{\"command\":\"echo fixture\"}",
+        "risk": "low",
+        "rememberable": false
+    }]);
+    pane.update(visual, |pane, cx| {
+        pane.sync(Rc::new(with_approval), Some("logo-approval".into()), cx);
+    });
+    draw(visual);
+    assert!(
+        visual.debug_bounds("pane-approval-overlay").is_some(),
+        "approval overlay mounted"
+    );
+    assert!(
+        visual.debug_bounds("chat-header-provider-logo").is_none(),
+        "sibling working logo must hide while approval overlay covers the pane"
+    );
+
+    // Non-provider letter avatar fallback hides the sibling logo cleanly.
+    let mut letter_avatar = base_snapshot;
+    letter_avatar["tasks"][0]["provider"] = json!("unknown-custom-provider");
+    pane.update(visual, |pane, cx| {
+        pane.sync(Rc::new(letter_avatar), Some("logo-letter".into()), cx);
+    });
+    draw(visual);
+    assert!(
+        visual.debug_bounds("chat-header-provider-logo").is_none(),
+        "letter avatar fallback must not paint a stale provider logo"
+    );
+    assert!(
+        visual.debug_bounds("chat-header-provider-logo-slot").is_none(),
+        "letter avatar fallback renders inline instead of a logo slot"
+    );
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
+fn standalone_chat_pane_renders_working_logo_inline(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+
+    // Standalone ChatPane outside NativePanel must still render WorkingLogo inline.
+    let (_, standalone_visual) = mount_retention_pane(cx, Rc::new(retention_snapshot(0)));
+    standalone_visual.simulate_resize(size(px(640.), px(600.)));
+    draw(standalone_visual);
+    assert!(
+        standalone_visual
+            .debug_bounds("chat-header-provider-logo")
+            .is_some(),
+        "standalone ChatPane must render WorkingLogo inline when not hosted by NativePanel"
+    );
+    assert!(
+        standalone_visual
+            .debug_bounds("chat-header-provider-logo-slot")
+            .is_none(),
+        "standalone ChatPane must not leave an empty hosted placeholder slot"
+    );
+}

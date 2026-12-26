@@ -199,7 +199,10 @@ impl NativePanel {
             ideas.update(cx, |ideas, cx| ideas.set_dock_group(group.clone(), cx));
         }
         if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
-            chat.update(cx, |chat, cx| chat.set_dock_group(group.clone(), cx));
+            chat.update(cx, |chat, cx| {
+                chat.set_dock_group(group.clone(), cx);
+                chat.set_header_logo_hosted(true, cx);
+            });
         }
         if let Ok(browser) = self.spec.content.clone().downcast::<crate::browser::BrowserTab>() {
             browser.update(cx, |browser, cx| browser.set_dock_group(group, cx));
@@ -304,7 +307,10 @@ impl BasePanel for NativePanel {
         if let Some(background) = &self.background { background.update(cx, |background, cx| background.set_visible(false, cx)); }
         if self.retaining_layout.get() {
             if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
-                chat.update(cx, |chat, cx| chat.set_dock_group(None, cx));
+                chat.update(cx, |chat, cx| {
+                    chat.set_dock_group(None, cx);
+                    chat.set_header_logo_hosted(false, cx);
+                });
             }
             if let Ok(browser) = self.spec.content.clone().downcast::<crate::browser::BrowserTab>() {
                 browser.update(cx, |browser, cx| browser.set_dock_group(None, cx));
@@ -314,7 +320,10 @@ impl BasePanel for NativePanel {
         }
         self.removed = true;
         if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
-            chat.update(cx, |chat, cx| chat.set_dock_group(None, cx));
+            chat.update(cx, |chat, cx| {
+                chat.set_dock_group(None, cx);
+                chat.set_header_logo_hosted(false, cx);
+            });
         }
         if let Ok(browser) = self.spec.content.clone().downcast::<crate::browser::BrowserTab>() {
             browser.update(cx, |browser, cx| browser.set_dock_group(None, cx));
@@ -584,12 +593,23 @@ impl Render for NativePanel {
         // notifications must never invalidate the transcript or composer.
         let mut decorations = Vec::new();
         let mut working_bubble = None;
+        let mut header_logo = None;
         let mut chat_header_hover = None;
-        if let Some(task) = self.spec.id.strip_prefix("chat:") {
-            if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
-                let geometry = chat.read(cx).decoration_bounds.clone();
-                working_bubble = Some(chat.read(cx).working_bubble.clone());
-                chat_header_hover = Some((chat.clone(), chat.read(cx).pane_header_height()));
+        if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
+            let (geometry, bubble, logo, header_height) = {
+                let chat = chat.read(cx);
+                chat.mark_header_logo_hosted();
+                (
+                    chat.decoration_bounds.clone(),
+                    chat.working_bubble.clone(),
+                    chat.header_provider_logo.clone(),
+                    chat.pane_header_height(),
+                )
+            };
+            working_bubble = Some(bubble);
+            header_logo = Some(logo);
+            chat_header_hover = Some((chat.clone(), header_height));
+            if let Some(task) = self.spec.id.strip_prefix("chat:") {
                 for (surface, layout, mirror, bounds) in [
                     ("pane", crate::activity_sparkles::SparkleLayout::Pane, false, geometry.pane),
                     ("header", crate::activity_sparkles::SparkleLayout::Header, true, geometry.header),
@@ -676,7 +696,10 @@ impl Render for NativePanel {
             .child(div().absolute().inset_0().child(background))
             .child(pane_content_layers(content, decorations, content_opacity)
                 .when_some(working_bubble, |this, bubble| this.child(
-                    div().absolute().inset_0().opacity(content_opacity).child(bubble))))
+                    div().absolute().inset_0().opacity(content_opacity).child(bubble)))
+                .when_some(header_logo, |this, logo| this.child(
+                    div().absolute().inset_0().opacity(content_opacity).child(
+                        logo.cached(StyleRefinement::default().size_full())))))
             .when_some(chat_header_sensor, |this, sensor| this.child(sensor))
     }
 }
@@ -1172,6 +1195,9 @@ impl DockWorkspace {
         let paint = self.paint.clone();
         let panel = cx.new(|cx: &mut Context<NativePanel>| {
             let chat = spec.content.clone().downcast::<crate::chat::ChatPane>().ok();
+            if let Some(chat) = &chat {
+                chat.update(cx, |chat, cx| chat.set_header_logo_hosted(true, cx));
+            }
             let browser = spec.content.clone().downcast::<crate::browser::BrowserTab>().ok();
             let working = chat.as_ref().is_some_and(|chat| chat.read(cx).is_working())
                 || browser.as_ref().is_some_and(|browser| browser.read(cx).is_loading());
