@@ -44,6 +44,127 @@ struct Response {
     result: Value,
     error: Option<String>,
 }
+struct TypedResponse<T> {
+    id: String,
+    /// `None` when the wire `"result"` field was JSON `null`; `Some(value)` otherwise.
+    result: Option<T>,
+    error: Option<String>,
+}
+const TYPED_RESPONSE_FIELDS: &[&str] = &["id", "result", "error"];
+enum TypedResponseField {
+    Id,
+    Result,
+    Error,
+}
+struct TypedResponseFieldVisitor;
+impl<'de> serde::de::Visitor<'de> for TypedResponseFieldVisitor {
+    type Value = TypedResponseField;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("`id`, `result`, or `error`")
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<TypedResponseField, E> {
+        match value {
+            "id" => Ok(TypedResponseField::Id),
+            "result" => Ok(TypedResponseField::Result),
+            "error" => Ok(TypedResponseField::Error),
+            _ => Err(serde::de::Error::unknown_field(
+                value,
+                TYPED_RESPONSE_FIELDS,
+            )),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for TypedResponseField {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_identifier(TypedResponseFieldVisitor)
+    }
+}
+struct TypedResponseVisitor<T>(std::marker::PhantomData<T>);
+impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for TypedResponseVisitor<T> {
+    type Value = TypedResponse<T>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("struct TypedResponse")
+    }
+    fn visit_map<V: serde::de::MapAccess<'de>>(
+        self,
+        mut map: V,
+    ) -> Result<TypedResponse<T>, V::Error> {
+        let mut id: Option<String> = None;
+        let mut result: Option<Option<T>> = None;
+        let mut error: Option<Option<String>> = None;
+        while let Some(key) = map.next_key::<TypedResponseField>()? {
+            match key {
+                TypedResponseField::Id => {
+                    if id.is_some() {
+                        return Err(serde::de::Error::duplicate_field("id"));
+                    }
+                    id = Some(map.next_value()?);
+                }
+                TypedResponseField::Result => {
+                    if result.is_some() {
+                        return Err(serde::de::Error::duplicate_field("result"));
+                    }
+                    result = Some(map.next_value()?);
+                }
+                TypedResponseField::Error => {
+                    if error.is_some() {
+                        return Err(serde::de::Error::duplicate_field("error"));
+                    }
+                    error = Some(map.next_value()?);
+                }
+            }
+        }
+        let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+        let result = result.ok_or_else(|| serde::de::Error::missing_field("result"))?;
+        Ok(TypedResponse {
+            id,
+            result,
+            error: error.flatten(),
+        })
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for TypedResponse<T> {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_struct(
+            "TypedResponse",
+            TYPED_RESPONSE_FIELDS,
+            TypedResponseVisitor(std::marker::PhantomData),
+        )
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum DecodedResponse<T> {
+    Ok(T),
+    /// Valid framed server error (`id` matched, `result` was `null`).
+    /// Connection framing is intact and safe to return to the pool.
+    BackendError(String),
+    /// Protocol or type mismatch. Connection must not be returned to the pool.
+    ProtocolError(String),
+}
+fn decode_typed_response<T: DeserializeOwned>(
+    response: TypedResponse<T>,
+    id: &str,
+) -> DecodedResponse<T> {
+    if response.id != id {
+        return DecodedResponse::ProtocolError(
+            "Private IPC response identifier mismatch; refresh state before retrying a mutation."
+                .into(),
+        );
+    }
+    match response.error {
+        None => match response.result {
+            Some(value) => DecodedResponse::Ok(value),
+            // Wire `"result": null` succeeds only for types accepting JSON null
+            // (such as `()`, `Option<_>`, or `Value`), with zero DOM allocation.
+            None => match serde_json::from_value(Value::Null) {
+                Ok(value) => DecodedResponse::Ok(value),
+                Err(_) => DecodedResponse::ProtocolError("Invalid private IPC result.".into()),
+            },
+        },
+        Some(error) if response.result.is_none() => DecodedResponse::BackendError(error),
+        Some(_) => DecodedResponse::ProtocolError("Invalid private IPC response.".into()),
+    }
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Event {
@@ -408,13 +529,246 @@ mod unix {
         }
     }
 
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+    const CLIENT_POOL_MAX: usize = 4;
+    const CLIENT_POOL_MAX_IDLE: Duration = Duration::from_secs(45);
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RequestRef<'a> {
+        id: &'a str,
+        method: &'a str,
+        args: &'a Value,
+    }
+
+    fn read_optional_frame<T: DeserializeOwned>(
+        reader: &mut impl std::io::Read,
+    ) -> Result<Option<T>, String> {
+        use std::io::Read as _;
+        let mut size = [0u8; 4];
+        let mut read = 0;
+        while read < size.len() {
+            match reader.read(&mut size[read..]) {
+                Ok(0) if read == 0 => return Ok(None),
+                Ok(0) => {
+                    return Err(
+                        "Private IPC connection lost; delivery may be ambiguous. Refresh state before retrying a mutation."
+                            .into(),
+                    );
+                }
+                Ok(n) => read += n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    return Err(
+                        "Private IPC connection lost; delivery may be ambiguous. Refresh state before retrying a mutation."
+                            .into(),
+                    );
+                }
+            }
+        }
+        let size = u32::from_be_bytes(size) as usize;
+        if size == 0 || size > MAX_FRAME {
+            return Err("Invalid private IPC frame size.".into());
+        }
+        let mut bytes = vec![0u8; size];
+        reader.read_exact(&mut bytes).map_err(|_| {
+            "Private IPC response incomplete; delivery may be ambiguous. Refresh state before retrying a mutation."
+        })?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| "Invalid private IPC frame.".into())
+    }
+
+    fn copy_frame(
+        reader: &mut impl std::io::Read,
+        writer: &mut impl std::io::Write,
+    ) -> Result<(), String> {
+        use std::io::{Read as _, Write as _};
+        let mut header = [0u8; 4];
+        reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let size = u32::from_be_bytes(header) as usize;
+        if size == 0 || size > MAX_FRAME {
+            return Err("Invalid private IPC frame size.".into());
+        }
+        writer.write_all(&header).map_err(|e| e.to_string())?;
+        let mut limited = reader.by_ref().take(size as u64);
+        let copied = std::io::copy(&mut limited, writer).map_err(|e| e.to_string())?;
+        if copied != size as u64 {
+            return Err("Incomplete private IPC frame.".into());
+        }
+        Ok(())
+    }
+
+    /// Broadcast wake for idle keep-alive workers: shutting down the write half
+    /// makes the read half permanently poll-ready for every worker thread at once
+    /// without periodic wakeup timers.
+    struct PeerShutdownWake {
+        owner: UnixStream,
+    }
+    impl PeerShutdownWake {
+        fn pair() -> std::io::Result<(Self, UnixStream)> {
+            let (owner, worker) = UnixStream::pair()?;
+            Ok((Self { owner }, worker))
+        }
+        fn stop(&self) {
+            let _ = self.owner.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
+    enum KeepAliveWait {
+        Ready,
+        IdleOrStopping,
+    }
+
+    fn wait_for_next_request(
+        stream: &UnixStream,
+        shutdown_wait: &UnixStream,
+        stopping: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<KeepAliveWait, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if stopping.load(Ordering::Acquire) {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut fds = [
+                libc::pollfd {
+                    fd: shutdown_wait.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err("Private IPC keep-alive wait failed.".into());
+            }
+            if ready == 0 {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            if fds[0].revents != 0 || stopping.load(Ordering::Acquire) {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            if fds[1].revents != 0 {
+                return Ok(KeepAliveWait::Ready);
+            }
+        }
+    }
+
+    fn wait_for_relay_activity(
+        client: &UnixStream,
+        owner: &UnixStream,
+        shutdown_wait: &UnixStream,
+        stopping: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<KeepAliveWait, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if stopping.load(Ordering::Acquire) {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut fds = [
+                libc::pollfd {
+                    fd: shutdown_wait.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: owner.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: client.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err("Private IPC relay wait failed.".into());
+            }
+            if ready == 0 {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            if fds[0].revents != 0 || stopping.load(Ordering::Acquire) {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            // If upstream owner closed (idle timeout, restart, or legacy one-shot
+            // server) or sent unexpected bytes while idle, close the relay cleanly.
+            if fds[1].revents != 0 {
+                return Ok(KeepAliveWait::IdleOrStopping);
+            }
+            if fds[2].revents != 0 {
+                return Ok(KeepAliveWait::Ready);
+            }
+        }
+    }
+
+    fn socket_looks_alive(stream: &UnixStream) -> bool {
+        let mut fd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            // An idle request-response socket must have neither peer EOF/HUP/ERR
+            // nor unsolicited unread bytes.
+            return ready == 0;
+        }
+    }
+
+    fn is_stale_socket_error(kind: ErrorKind) -> bool {
+        matches!(
+            kind,
+            ErrorKind::UnexpectedEof
+                | ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+        )
+    }
+
     struct ServerState {
         backend: BackendService,
         replay: ReplayReceipts,
         profile: PathBuf,
         instance: String,
         stopping: AtomicBool,
+        shutdown_wait: UnixStream,
         connections: Arc<AtomicUsize>,
+        #[cfg(test)]
+        accepted_connections: AtomicUsize,
         // Remains held by connection workers until they have finished. The
         // backend's existing database lease independently protects SQLite.
         _lease: Lease,
@@ -424,6 +778,7 @@ mod unix {
         socket: PathBuf,
         accept: Mutex<Option<thread::JoinHandle<()>>>,
         wake: ListenerWake,
+        peer_wake: PeerShutdownWake,
     }
     impl DesktopServer {
         pub fn start() -> Result<Self, String> {
@@ -451,17 +806,22 @@ mod unix {
             listener
                 .set_nonblocking(true)
                 .map_err(|_| "Cannot configure private IPC socket.")?;
+            let (wake, wait) = ListenerWake::pair()
+                .map_err(|e| format!("Cannot create private IPC shutdown wake: {e}"))?;
+            let (peer_wake, shutdown_wait) = PeerShutdownWake::pair()
+                .map_err(|e| format!("Cannot create private IPC peer wake: {e}"))?;
             let state = Arc::new(ServerState {
                 backend,
                 replay: ReplayReceipts::default(),
                 profile,
                 instance: uuid::Uuid::new_v4().to_string(),
                 stopping: AtomicBool::new(false),
+                shutdown_wait,
                 connections: Arc::new(AtomicUsize::new(0)),
+                #[cfg(test)]
+                accepted_connections: AtomicUsize::new(0),
                 _lease: lease,
             });
-            let (wake, wait) = ListenerWake::pair()
-                .map_err(|e| format!("Cannot create private IPC shutdown wake: {e}"))?;
             state.backend.start_external_mcp_remote();
             let worker = Arc::clone(&state);
             let accept = thread::Builder::new()
@@ -476,6 +836,8 @@ mod unix {
                                     worker.connections.fetch_sub(1, Ordering::AcqRel);
                                     continue;
                                 }
+                                #[cfg(test)]
+                                worker.accepted_connections.fetch_add(1, Ordering::AcqRel);
                                 let peer = Arc::clone(&worker);
                                 let connections = Arc::clone(&worker.connections);
                                 let result = thread::Builder::new()
@@ -513,6 +875,7 @@ mod unix {
                 socket,
                 accept: Mutex::new(Some(accept)),
                 wake,
+                peer_wake,
             })
         }
         pub fn prepare_replacement(&self) -> Result<(), String> { self.state.backend.prepare_replacement() }
@@ -529,6 +892,7 @@ mod unix {
                 return;
             }
             self.wake.stop();
+            self.peer_wake.stop();
             self.state.backend.shutdown();
             if let Ok(mut join) = self.accept.lock() {
                 if let Some(join) = join.take() {
@@ -547,35 +911,70 @@ mod unix {
     // Terminate the local handshake before opening one SSH-forwarded Unix
     // connection. Send a *plain* hello downstream, so links never recurse.
     // The owner supplies the instance fence, subscription and replay tickets.
-    fn relay(mut client: UnixStream, peer: desktop_peer::Peer, stopping: &AtomicBool) -> Result<(), String> {
+    fn relay(
+        mut client: UnixStream,
+        peer: desktop_peer::Peer,
+        stopping: &AtomicBool,
+        shutdown_wait: &UnixStream,
+    ) -> Result<(), String> {
         peer.validate()?;
         let dir = peer.socket.parent().ok_or("Missing desktop link directory.")?;
         owner_metadata(dir, true)?;
         if dir.canonicalize().map_err(|e| e.to_string())? != dir {
             return Err("Linked socket directory must be canonical.".into());
         }
+        let socket_meta = owner_metadata(&peer.socket, false)?;
+        if !socket_meta.file_type().is_socket() {
+            return Err("Private IPC endpoint is not a socket.".into());
+        }
+        let owner_socket_id = (socket_meta.dev(), socket_meta.ino());
         let (mut owner, welcome) = connect_socket_typed(&peer.profile, &peer.socket)
             .map_err(|error| error.message)?;
         write_frame(&mut client, &welcome)?;
-        let request: Request = read_frame(&mut client)?;
-        let subscription = request.method == "subscribe_changes";
-        owner.set_read_timeout(Some(Duration::from_secs(if subscription { 5 } else { 360 })))
-            .map_err(|e| e.to_string())?;
-        write_frame(&mut owner, &request)?;
-        if subscription {
-            // Heartbeats bound shutdown latency even when no data changes.
-            let response: Response = read_frame(&mut owner)?;
-            write_frame(&mut client, &response)?;
-            while response.error.is_none() && !stopping.load(Ordering::Acquire) {
-                let event: Event = read_frame(&mut owner)?;
-                write_frame(&mut client, &event)?;
+        loop {
+            match wait_for_relay_activity(
+                &client,
+                &owner,
+                shutdown_wait,
+                stopping,
+                KEEPALIVE_IDLE_TIMEOUT,
+            )? {
+                KeepAliveWait::IdleOrStopping => return Ok(()),
+                KeepAliveWait::Ready => {}
             }
-        } else {
-            // One response. Preserve the owner's framing and avoid buffering
-            // a second copy of large transcript responses.
-            std::io::copy(&mut owner, &mut client).map_err(|e| e.to_string())?;
+            client
+                .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+                .map_err(|_| "Cannot configure private IPC peer.")?;
+            let Some(request) = read_optional_frame::<Request>(&mut client)? else {
+                return Ok(());
+            };
+            // Re-verify the forwarded socket still exists with the same owner,
+            // permissions and inode before reusing the upstream connection.
+            let current_meta = owner_metadata(&peer.socket, false)?;
+            if !current_meta.file_type().is_socket()
+                || (current_meta.dev(), current_meta.ino()) != owner_socket_id
+            {
+                return Err("Linked desktop endpoint changed or is unavailable.".into());
+            }
+            let subscription = request.method == "subscribe_changes";
+            owner
+                .set_read_timeout(Some(Duration::from_secs(if subscription { 5 } else { 360 })))
+                .map_err(|e| e.to_string())?;
+            write_frame(&mut owner, &request)?;
+            if subscription {
+                // Heartbeats bound shutdown latency even when no data changes.
+                let response: Response = read_frame(&mut owner)?;
+                write_frame(&mut client, &response)?;
+                while response.error.is_none() && !stopping.load(Ordering::Acquire) {
+                    let event: Event = read_frame(&mut owner)?;
+                    write_frame(&mut client, &event)?;
+                }
+                return Ok(());
+            }
+            // One framed response. Preserve the owner's framing and avoid
+            // buffering a second copy of large transcript responses.
+            copy_frame(&mut owner, &mut client)?;
         }
-        Ok(())
     }
 
     // A worker can only be offered over owner IPC by a trusted desktop.
@@ -635,7 +1034,15 @@ mod unix {
         Ok(())
     }
 
-    fn serve(mut stream: UnixStream, state: &Arc<ServerState>) -> Result<(), String> {
+    fn serve(stream: UnixStream, state: &Arc<ServerState>) -> Result<(), String> {
+        serve_with_idle_timeout(stream, state, KEEPALIVE_IDLE_TIMEOUT)
+    }
+
+    fn serve_with_idle_timeout(
+        mut stream: UnixStream,
+        state: &Arc<ServerState>,
+        idle_timeout: Duration,
+    ) -> Result<(), String> {
         // BSD/macOS accepts inherit listener O_NONBLOCK. Restore blocking I/O
         // before framed reads: a normal gap between hello and request must not
         // become WouldBlock and disconnect a healthy client.
@@ -644,12 +1051,15 @@ mod unix {
             .map_err(|_| "Cannot configure blocking private IPC peer.")?;
         authenticate(&stream)?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
             .map_err(|_| "Cannot configure private IPC peer.")?;
         stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
+            .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
             .map_err(|_| "Cannot configure private IPC peer.")?;
-        let hello: Hello = read_frame(&mut stream)?;
+        let Some(hello) = read_optional_frame::<Hello>(&mut stream)? else {
+            // Transport-only probes (e.g. server_availability) close cleanly before Hello.
+            return Ok(());
+        };
         if hello.version != VERSION || hello.profile != state.profile.to_string_lossy() {
             return Err("Incompatible private IPC handshake.".into());
         }
@@ -657,7 +1067,7 @@ mod unix {
             if state.stopping.load(Ordering::Acquire) {
                 return Err("Local server is shutting down.".into());
             }
-            return relay(stream, peer, &state.stopping);
+            return relay(stream, peer, &state.stopping, &state.shutdown_wait);
         }
         write_frame(
             &mut stream,
@@ -667,88 +1077,108 @@ mod unix {
                 pid: std::process::id(),
             },
         )?;
-        let request: Request = read_frame(&mut stream)
-            .map_err(|error| format!("Private IPC request decode failed: {error}"))?;
-        if uuid::Uuid::parse_str(&request.id).is_err() {
-            return Err("Invalid private IPC request identifier.".into());
-        }
-        if state.stopping.load(Ordering::Acquire) {
-            return Err("Experimental server is shutting down.".into());
-        }
-        if matches!(request.method.as_str(), "linked_host_info" | "bind_linked_host") {
-            return link_host(stream, state, request);
-        }
-        if request.method == "subscribe_changes" {
-            let changes = state.backend.subscribe_changes()?;
-            write_frame(
-                &mut stream,
-                &Response {
+        loop {
+            match wait_for_next_request(
+                &stream,
+                &state.shutdown_wait,
+                &state.stopping,
+                idle_timeout,
+            )? {
+                KeepAliveWait::IdleOrStopping => return Ok(()),
+                KeepAliveWait::Ready => {}
+            }
+            // Bound mid-frame stalls once a request starts arriving.
+            stream
+                .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+                .map_err(|_| "Cannot configure private IPC peer.")?;
+            let Some(request) = read_optional_frame::<Request>(&mut stream)
+                .map_err(|error| format!("Private IPC request decode failed: {error}"))?
+            else {
+                // Clean EOF between requests (including single-request v1 clients
+                // or Client::connect probes that close after Welcome).
+                return Ok(());
+            };
+            if uuid::Uuid::parse_str(&request.id).is_err() {
+                return Err("Invalid private IPC request identifier.".into());
+            }
+            if state.stopping.load(Ordering::Acquire) {
+                return Err("Experimental server is shutting down.".into());
+            }
+            if matches!(request.method.as_str(), "linked_host_info" | "bind_linked_host") {
+                return link_host(stream, state, request);
+            }
+            if request.method == "subscribe_changes" {
+                let changes = state.backend.subscribe_changes()?;
+                write_frame(
+                    &mut stream,
+                    &Response {
+                        id: request.id,
+                        result: Value::Null,
+                        error: None,
+                    },
+                )?;
+                // Mandatory initial wake closes the connect/subscribe race. Consumers
+                // resolve any revision gap through the existing full snapshot path.
+                write_frame(
+                    &mut stream,
+                    &Event {
+                        instance_id: state.instance.clone(),
+                        changed: true,
+                    },
+                )?;
+                let mut heartbeat = Instant::now();
+                while !state.stopping.load(Ordering::Acquire) {
+                    let remaining = Duration::from_secs(2).saturating_sub(heartbeat.elapsed());
+                    let changed = match wait_for_change(&changes, remaining.min(Duration::from_millis(250))) {
+                        Some(Ok(())) => {
+                            // One wake represents the current state, so coalesce queued wakes.
+                            while changes.try_recv().is_ok() {}
+                            true
+                        }
+                        Some(Err(_)) => break,
+                        None => false,
+                    };
+                    if state.stopping.load(Ordering::Acquire) { break; }
+                    if changed || heartbeat.elapsed() >= Duration::from_secs(2) {
+                        write_frame(
+                            &mut stream,
+                            &Event {
+                                instance_id: state.instance.clone(),
+                                changed,
+                            },
+                        )?;
+                        heartbeat = Instant::now();
+                    }
+                }
+                return Ok(());
+            }
+            let result = match request.method.as_str() {
+                "reserve_replay" => (|| {
+                    let method = arg::<String>(&request.args, "method")?;
+                    let args = arg::<Value>(&request.args, "args")?;
+                    state.replay.reserve(method, args).map(Value::String)
+                })(),
+                "execute_replay" => (|| {
+                    let ticket = arg::<String>(&request.args, "ticket")?;
+                    state.replay.execute(&ticket, |method, args| dispatch(&state.backend, method, args))
+                })(),
+                _ => dispatch(&state.backend, &request.method, request.args),
+            };
+            let response = match result {
+                Ok(result) => Response {
                     id: request.id,
-                    result: Value::Null,
+                    result,
                     error: None,
                 },
-            )?;
-            // Mandatory initial wake closes the connect/subscribe race. Consumers
-            // resolve any revision gap through the existing full snapshot path.
-            write_frame(
-                &mut stream,
-                &Event {
-                    instance_id: state.instance.clone(),
-                    changed: true,
+                Err(error) => Response {
+                    id: request.id,
+                    result: Value::Null,
+                    error: Some(error),
                 },
-            )?;
-            let mut heartbeat = Instant::now();
-            while !state.stopping.load(Ordering::Acquire) {
-                let remaining = Duration::from_secs(2).saturating_sub(heartbeat.elapsed());
-                let changed = match wait_for_change(&changes, remaining.min(Duration::from_millis(250))) {
-                    Some(Ok(())) => {
-                        // One wake represents the current state, so coalesce queued wakes.
-                        while changes.try_recv().is_ok() {}
-                        true
-                    }
-                    Some(Err(_)) => break,
-                    None => false,
-                };
-                if state.stopping.load(Ordering::Acquire) { break; }
-                if changed || heartbeat.elapsed() >= Duration::from_secs(2) {
-                    write_frame(
-                        &mut stream,
-                        &Event {
-                            instance_id: state.instance.clone(),
-                            changed,
-                        },
-                    )?;
-                    heartbeat = Instant::now();
-                }
-            }
-            return Ok(());
+            };
+            write_frame(&mut stream, &response)
+                .map_err(|error| format!("Private IPC response write failed: {error}"))?;
         }
-        let result = match request.method.as_str() {
-            "reserve_replay" => (|| {
-                let method = arg::<String>(&request.args, "method")?;
-                let args = arg::<Value>(&request.args, "args")?;
-                state.replay.reserve(method, args).map(Value::String)
-            })(),
-            "execute_replay" => (|| {
-                let ticket = arg::<String>(&request.args, "ticket")?;
-                state.replay.execute(&ticket, |method, args| dispatch(&state.backend, method, args))
-            })(),
-            _ => dispatch(&state.backend, &request.method, request.args),
-        };
-        let response = match result {
-            Ok(result) => Response {
-                id: request.id,
-                result,
-                error: None,
-            },
-            Err(error) => Response {
-                id: request.id,
-                result: Value::Null,
-                error: Some(error),
-            },
-        };
-        write_frame(&mut stream, &response)
-            .map_err(|error| format!("Private IPC response write failed: {error}"))
     }
 
     #[derive(Debug)]
@@ -798,6 +1228,11 @@ mod unix {
         }
     }
 
+    struct PooledSocket {
+        stream: UnixStream,
+        last_used: Instant,
+        peer_socket_id: Option<(u64, u64)>,
+    }
     struct ClientState {
         profile: PathBuf,
         socket: PathBuf,
@@ -805,6 +1240,16 @@ mod unix {
         preferences: Option<NativePreferenceStore>,
         instance: String,
         disconnected: AtomicBool,
+        pool: Mutex<Vec<PooledSocket>>,
+    }
+    fn current_peer_socket_id(peer: Option<&desktop_peer::Peer>) -> Option<Option<(u64, u64)>> {
+        match peer {
+            None => Some(None),
+            Some(link) => owner_metadata(&link.socket, false)
+                .ok()
+                .filter(|meta| meta.file_type().is_socket())
+                .map(|meta| Some((meta.dev(), meta.ino()))),
+        }
     }
     #[derive(Clone)]
     pub(crate) struct Client(Arc<ClientState>);
@@ -818,6 +1263,7 @@ mod unix {
                 preferences: None,
                 instance: "synthetic-ui-fixture".into(),
                 disconnected: AtomicBool::new(true),
+                pool: Mutex::new(Vec::new()),
             }))
         }
         pub(crate) fn connect(profile: &Path) -> Result<Self, String> {
@@ -826,7 +1272,8 @@ mod unix {
         fn connect_to(profile: &Path, peer: Option<desktop_peer::Peer>) -> Result<Self, String> {
             let profile = secure_profile(profile, false)?;
             let socket = socket_path(&profile, false)?;
-            let (_, welcome) = retry_client(true, || connect_via(&profile, &socket, peer.clone()), thread::sleep)?;
+            let (stream, welcome) = retry_client(true, || connect_via(&profile, &socket, peer.clone()), thread::sleep)?;
+            let peer_socket_id = current_peer_socket_id(peer.as_ref()).flatten();
             let preferences = match &peer {
                 Some(link) => Some(NativePreferenceStore::new(secure_profile(&link.cache(&profile), true)?)),
                 None => None,
@@ -838,6 +1285,11 @@ mod unix {
                 preferences,
                 instance: welcome.instance_id,
                 disconnected: AtomicBool::new(false),
+                pool: Mutex::new(vec![PooledSocket {
+                    stream,
+                    last_used: Instant::now(),
+                    peer_socket_id,
+                }]),
             })))
         }
         pub(crate) fn instance_id(&self) -> &str {
@@ -845,16 +1297,152 @@ mod unix {
         }
         pub(crate) fn disconnect(&self) {
             self.0.disconnected.store(true, Ordering::Release);
+            self.clear_pool();
         }
-        fn socket_typed(&self) -> Result<UnixStream, ClientFailure> {
+        fn clear_pool(&self) {
+            let drained = {
+                let mut pool = self.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *pool)
+            };
+            drop(drained);
+        }
+        #[cfg(test)]
+        fn pool_len(&self) -> usize {
+            self.0.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+        fn take_pooled(&self) -> Option<PooledSocket> {
+            if self.0.disconnected.load(Ordering::Acquire) {
+                return None;
+            }
+            let expected_peer_id = match current_peer_socket_id(self.0.peer.as_ref()) {
+                Some(id) => id,
+                None => {
+                    self.clear_pool();
+                    return None;
+                }
+            };
+            loop {
+                let (candidate, discarded) = {
+                    let mut pool = self.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut discarded = Vec::new();
+                    let mut chosen = None;
+                    while let Some(entry) = pool.pop() {
+                        if entry.last_used.elapsed() >= CLIENT_POOL_MAX_IDLE
+                            || entry.peer_socket_id != expected_peer_id
+                        {
+                            discarded.push(entry);
+                            continue;
+                        }
+                        chosen = Some(entry);
+                        break;
+                    }
+                    (chosen, discarded)
+                };
+                drop(discarded);
+                let candidate = candidate?;
+                if socket_looks_alive(&candidate.stream) {
+                    return Some(candidate);
+                }
+                drop(candidate);
+            }
+        }
+        fn return_pooled(&self, mut pooled: PooledSocket) {
+            if self.0.disconnected.load(Ordering::Acquire) {
+                return;
+            }
+            pooled.last_used = Instant::now();
+            let mut discarded = Vec::new();
+            {
+                let mut pool = self.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+                if self.0.disconnected.load(Ordering::Acquire) {
+                    discarded.push(pooled);
+                } else {
+                    let mut index = 0;
+                    while index < pool.len() {
+                        if pool[index].last_used.elapsed() >= CLIENT_POOL_MAX_IDLE {
+                            discarded.push(pool.remove(index));
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    if pool.len() >= CLIENT_POOL_MAX {
+                        discarded.push(pool.remove(0));
+                    }
+                    pool.push(pooled);
+                }
+            }
+            drop(discarded);
+        }
+        fn connect_fresh_pooled(&self) -> Result<PooledSocket, ClientFailure> {
             if self.0.disconnected.load(Ordering::Acquire) {
                 return Err(ClientFailure::permanent("The experimental GUI client is disconnected."));
             }
             let (stream, welcome) = connect_via(&self.0.profile, &self.0.socket, self.0.peer.clone())?;
             if welcome.instance_id != self.0.instance {
+                self.clear_pool();
                 return Err(ClientFailure::permanent("Experimental backend was restarted. Reconnect and refresh state before issuing commands."));
             }
-            Ok(stream)
+            let peer_socket_id = current_peer_socket_id(self.0.peer.as_ref()).flatten();
+            Ok(PooledSocket {
+                stream,
+                last_used: Instant::now(),
+                peer_socket_id,
+            })
+        }
+        fn socket_typed(&self) -> Result<UnixStream, ClientFailure> {
+            self.connect_fresh_pooled().map(|pooled| pooled.stream)
+        }
+        fn call_attempt<T: DeserializeOwned>(
+            &self,
+            id: &str,
+            method: &str,
+            args: &Value,
+            allow_pool: bool,
+        ) -> Result<T, ClientFailure> {
+            if allow_pool {
+                if let Some(mut pooled) = self.take_pooled() {
+                    match send_typed_request(&mut pooled.stream, id, method, args, true) {
+                        SocketRequestResult::Ok(value) => {
+                            self.return_pooled(pooled);
+                            return Ok(value);
+                        }
+                        SocketRequestResult::BackendError(message) => {
+                            self.return_pooled(pooled);
+                            return Err(ClientFailure::permanent(message));
+                        }
+                        SocketRequestResult::StalePooled(_) => {
+                            // Peer closed this idle pooled socket (idle timeout,
+                            // legacy one-shot server, or restart). Discard it and
+                            // fall through once to a fresh connection without
+                            // consuming a retry attempt or sleeping.
+                            drop(pooled);
+                        }
+                        SocketRequestResult::Failure(error) => {
+                            drop(pooled);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            let mut fresh = self.connect_fresh_pooled()?;
+            match send_typed_request(&mut fresh.stream, id, method, args, false) {
+                SocketRequestResult::Ok(value) => {
+                    if allow_pool {
+                        self.return_pooled(fresh);
+                    }
+                    Ok(value)
+                }
+                SocketRequestResult::BackendError(message) => {
+                    if allow_pool {
+                        self.return_pooled(fresh);
+                    }
+                    Err(ClientFailure::permanent(message))
+                }
+                SocketRequestResult::StalePooled(error) | SocketRequestResult::Failure(error) => {
+                    drop(fresh);
+                    Err(error)
+                }
+            }
         }
         pub(crate) fn call<T: DeserializeOwned>(
             &self,
@@ -887,24 +1475,33 @@ mod unix {
             if !read_only {
                 // Reserving cannot execute the target. Older v1 servers reject
                 // this method before dispatch; retain their conservative policy.
-                let reservation: Result<String, String> = retry_client(true, || {
-                    let mut socket = self.socket_typed()?;
-                    request_on_socket_typed(&mut socket, &id, "reserve_replay",
-                        serde_json::json!({"method": method, "args": args.clone()}))
-                }, thread::sleep);
+                let reserve_args = serde_json::json!({"method": method, "args": &args});
+                let reservation: Result<String, String> = retry_client(
+                    true,
+                    || self.call_attempt(&id, "reserve_replay", &reserve_args, true),
+                    thread::sleep,
+                );
                 match reservation {
-                    Ok(ticket) => return retry_client(true, || {
-                        let mut socket = self.socket_typed()?;
-                        request_on_socket_typed(&mut socket, &id, "execute_replay", serde_json::json!({"ticket": ticket}))
-                    }, thread::sleep),
+                    Ok(ticket) => {
+                        let execute_args = serde_json::json!({"ticket": ticket});
+                        return retry_client(
+                            true,
+                            || self.call_attempt(&id, "execute_replay", &execute_args, true),
+                            thread::sleep,
+                        );
+                    }
                     Err(error) if error == UNKNOWN_PRIVATE_NATIVE_METHOD => {},
                     Err(error) => return Err(error),
                 }
             }
-            retry_client(read_only, || {
-                let mut socket = self.socket_typed()?;
-                request_on_socket_typed(&mut socket, &id, method, args.clone())
-            }, thread::sleep)
+            // Only read-only calls use the connection pool here; the legacy
+            // non-replayable mutation fallback always uses a fresh connection
+            // so dispatched-mutation ambiguity is never masked by stale sockets.
+            retry_client(
+                read_only,
+                || self.call_attempt(&id, method, &args, read_only),
+                thread::sleep,
+            )
         }
         #[cfg(test)]
         fn socket(&self) -> Result<UnixStream, String> {
@@ -984,6 +1581,115 @@ mod unix {
         }
     }
 
+    enum SocketRequestResult<T> {
+        Ok(T),
+        BackendError(String),
+        StalePooled(ClientFailure),
+        Failure(ClientFailure),
+    }
+
+    fn client_write_classified(
+        stream: &mut UnixStream,
+        value: &impl Serialize,
+        dispatched: bool,
+        from_pool: bool,
+    ) -> Result<(), SocketRequestResult<()>> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|_| SocketRequestResult::Failure(ClientFailure::permanent("Cannot encode private IPC frame.")))?;
+        if bytes.is_empty() || bytes.len() > MAX_FRAME {
+            return Err(SocketRequestResult::Failure(ClientFailure::permanent(
+                "Private IPC frame exceeds the 32 MiB limit.",
+            )));
+        }
+        use std::io::Write as _;
+        let classify = |error: std::io::Error| {
+            let kind = error.kind();
+            let failure = ClientFailure::io(error, dispatched);
+            if from_pool && is_stale_socket_error(kind) {
+                SocketRequestResult::StalePooled(failure)
+            } else {
+                SocketRequestResult::Failure(failure)
+            }
+        };
+        stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .map_err(classify)?;
+        stream.write_all(&bytes).map_err(classify)
+    }
+
+    fn client_read_classified<T: DeserializeOwned>(
+        stream: &mut UnixStream,
+        dispatched: bool,
+        from_pool: bool,
+    ) -> Result<T, SocketRequestResult<T>> {
+        use std::io::Read as _;
+        let mut size = [0; 4];
+        stream.read_exact(&mut size).map_err(|error| {
+            let kind = error.kind();
+            let failure = ClientFailure::io(error, dispatched);
+            if from_pool && is_stale_socket_error(kind) {
+                SocketRequestResult::StalePooled(failure)
+            } else {
+                SocketRequestResult::Failure(failure)
+            }
+        })?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size == 0 || size > MAX_FRAME {
+            return Err(SocketRequestResult::Failure(ClientFailure::permanent(
+                "Invalid private IPC frame size.",
+            )));
+        }
+        let mut bytes = vec![0; size];
+        // Once a valid frame header arrived, the socket was not stale-idle.
+        stream
+            .read_exact(&mut bytes)
+            .map_err(|error| SocketRequestResult::Failure(ClientFailure::io(error, dispatched)))?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            SocketRequestResult::Failure(ClientFailure::permanent("Invalid private IPC frame."))
+        })
+    }
+
+    fn send_typed_request<T: DeserializeOwned>(
+        socket: &mut UnixStream,
+        id: &str,
+        method: &str,
+        args: &Value,
+        from_pool: bool,
+    ) -> SocketRequestResult<T> {
+        if method != "subscribe_changes"
+            && socket
+                .set_read_timeout(Some(Duration::from_secs(360)))
+                .is_err()
+        {
+            return SocketRequestResult::Failure(ClientFailure::permanent(
+                "Cannot configure private IPC response.",
+            ));
+        }
+        let request = RequestRef { id, method, args };
+        if let Err(error) = client_write_classified(socket, &request, true, from_pool) {
+            return match error {
+                SocketRequestResult::StalePooled(failure) => {
+                    SocketRequestResult::StalePooled(failure)
+                }
+                SocketRequestResult::Failure(failure) => SocketRequestResult::Failure(failure),
+                SocketRequestResult::Ok(()) | SocketRequestResult::BackendError(_) => {
+                    unreachable!("write never yields a response")
+                }
+            };
+        }
+        let wire: TypedResponse<T> = match client_read_classified(socket, true, from_pool) {
+            Ok(frame) => frame,
+            Err(error) => return error,
+        };
+        match decode_typed_response(wire, id) {
+            DecodedResponse::Ok(value) => SocketRequestResult::Ok(value),
+            DecodedResponse::BackendError(message) => SocketRequestResult::BackendError(message),
+            DecodedResponse::ProtocolError(message) => {
+                SocketRequestResult::Failure(ClientFailure::permanent(message))
+            }
+        }
+    }
+
     #[cfg(test)]
     fn request_on_socket<T: DeserializeOwned>(
         socket: &mut UnixStream,
@@ -999,20 +1705,32 @@ mod unix {
             .map_err(|_| "Cannot configure private IPC response.")?;
         write_frame(
             socket,
-            &Request {
-                id: id.to_owned(),
-                method: method.to_owned(),
-                args,
+            &RequestRef {
+                id,
+                method,
+                args: &args,
             },
         )?;
-        decode_response::<T>(read_frame(socket)?, id)
-    }
-    fn request_on_socket_typed<T: DeserializeOwned>(socket: &mut UnixStream, id: &str, method: &str, args: Value) -> Result<T, ClientFailure> {
-        if method != "subscribe_changes" {
-            socket.set_read_timeout(Some(Duration::from_secs(360))).map_err(|_| ClientFailure::permanent("Cannot configure private IPC response."))?;
+        match decode_typed_response(read_frame::<TypedResponse<T>>(socket)?, id) {
+            DecodedResponse::Ok(value) => Ok(value),
+            DecodedResponse::BackendError(error) | DecodedResponse::ProtocolError(error) => {
+                Err(error)
+            }
         }
-        client_write(socket, &Request { id: id.to_owned(), method: method.to_owned(), args }, true)?;
-        decode_response(client_read(socket, true)?, id).map_err(ClientFailure::permanent)
+    }
+    fn request_on_socket_typed<T: DeserializeOwned>(
+        socket: &mut UnixStream,
+        id: &str,
+        method: &str,
+        args: Value,
+    ) -> Result<T, ClientFailure> {
+        match send_typed_request(socket, id, method, &args, false) {
+            SocketRequestResult::Ok(value) => Ok(value),
+            SocketRequestResult::BackendError(message) => Err(ClientFailure::permanent(message)),
+            SocketRequestResult::StalePooled(error) | SocketRequestResult::Failure(error) => {
+                Err(error)
+            }
+        }
     }
     #[cfg(test)]
     fn connect_socket(profile: &Path, socket: &Path) -> Result<(UnixStream, Welcome), String> {
@@ -1650,7 +2368,7 @@ mod unix {
             };
             std::fs::hard_link(&server.socket, &peer.socket).unwrap();
             let (left, _right) = UnixStream::pair().unwrap();
-            assert!(relay(left, peer.clone(), &server.state.stopping)
+            assert!(relay(left, peer.clone(), &server.state.stopping, &server.state.shutdown_wait)
                 .unwrap_err()
                 .contains("permissions"));
             peer.socket = "relative/owner.sock".into();
@@ -1879,9 +2597,303 @@ mod unix {
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
             retire(root, server);
         }
+
+        #[test]
+        fn pooled_client_reuses_keepalive_connection_across_reads_and_mutations() {
+            let (root, server) = fixture();
+            let client = Client::connect(&server.state.profile).unwrap();
+            assert_eq!(client.pool_len(), 1);
+            assert_eq!(client.call::<i64>("workspace_revision", Value::Null).unwrap(), 0);
+            let _: NativePreferences = client.call("load_native_preferences", Value::Null).unwrap();
+            // Mutation exercises both reserve_replay and execute_replay over the same pooled socket.
+            let mut theme = crate::report_styles::tests::theme();
+            client
+                .call::<()>("publish_report_theme", json!({"theme": theme}))
+                .unwrap();
+            // Semantic backend error keeps the framing healthy and socket reusable.
+            theme.accent = 0x1000000;
+            assert!(client
+                .call::<()>("publish_report_theme", json!({"theme": theme}))
+                .is_err());
+            let _: Value = client.call("read_idle_runtime_status", Value::Null).unwrap();
+            assert_eq!(
+                server.state.accepted_connections.load(Ordering::Acquire),
+                1,
+                "reads, replay mutations, and post-error calls should reuse one keep-alive connection"
+            );
+            assert_eq!(client.pool_len(), 1);
+            client.disconnect();
+            assert_eq!(client.pool_len(), 0);
+            assert_eq!(
+                client.call::<i64>("workspace_revision", Value::Null).unwrap_err(),
+                "The experimental GUI client is disconnected."
+            );
+            drop(client);
+            retire(root, server);
+        }
+
+        #[test]
+        fn pooled_client_recovers_transparently_from_stale_idle_socket() {
+            let root = std::env::temp_dir().join(format!("gpui-ipc-stale-{}", uuid::Uuid::new_v4()));
+            let profile = secure_profile(&root.join(APP_ID), true).unwrap();
+            let path = socket_path(&profile, true).unwrap();
+            let listener = UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let server_profile = profile.clone();
+            let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                let instance = uuid::Uuid::new_v4().to_string();
+                // Connection 0 handles one RPC and closes (simulating idle expiry).
+                {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let hello: Hello = read_frame(&mut peer).unwrap();
+                    assert_eq!(hello.profile, server_profile.to_string_lossy());
+                    write_frame(
+                        &mut peer,
+                        &Welcome {
+                            version: VERSION,
+                            instance_id: instance.clone(),
+                            pid: std::process::id(),
+                        },
+                    )
+                    .unwrap();
+                    let req: Request = read_frame(&mut peer).unwrap();
+                    assert_eq!(req.method, "workspace_revision");
+                    write_frame(
+                        &mut peer,
+                        &Response {
+                            id: req.id,
+                            result: json!(1),
+                            error: None,
+                        },
+                    )
+                    .unwrap();
+                }
+                closed_tx.send(()).unwrap();
+                // Connection 1 stays open and serves two consecutive RPCs.
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let hello: Hello = read_frame(&mut peer).unwrap();
+                assert_eq!(hello.profile, server_profile.to_string_lossy());
+                write_frame(
+                    &mut peer,
+                    &Welcome {
+                        version: VERSION,
+                        instance_id: instance,
+                        pid: std::process::id(),
+                    },
+                )
+                .unwrap();
+                for value in [2_i64, 3_i64] {
+                    let req: Request = read_frame(&mut peer).unwrap();
+                    assert_eq!(req.method, "workspace_revision");
+                    write_frame(
+                        &mut peer,
+                        &Response {
+                            id: req.id,
+                            result: json!(value),
+                            error: None,
+                        },
+                    )
+                    .unwrap();
+                }
+                assert!(read_optional_frame::<Request>(&mut peer).unwrap().is_none());
+            });
+            let client = Client::connect(&profile).unwrap();
+            assert_eq!(client.call::<i64>("workspace_revision", Value::Null).unwrap(), 1);
+            closed_rx.recv().unwrap();
+            let started = Instant::now();
+            assert_eq!(client.call::<i64>("workspace_revision", Value::Null).unwrap(), 2);
+            assert!(
+                started.elapsed() < Duration::from_millis(120),
+                "stale pooled socket recovery must not incur retry_client backoff"
+            );
+            assert_eq!(client.call::<i64>("workspace_revision", Value::Null).unwrap(), 3);
+            assert_eq!(client.pool_len(), 1);
+            drop(client);
+            worker.join().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn send_typed_request_classifies_stale_pooled_eof_distinct_from_fresh_or_partial_failure() {
+            // Pooled socket closed before response header -> StalePooled.
+            {
+                let (mut client, mut peer) = UnixStream::pair().unwrap();
+                let id = uuid::Uuid::new_v4().to_string();
+                let worker = thread::spawn(move || {
+                    let _: Request = read_frame(&mut peer).unwrap();
+                });
+                let outcome =
+                    send_typed_request::<i64>(&mut client, &id, "workspace_revision", &Value::Null, true);
+                worker.join().unwrap();
+                assert!(matches!(outcome, SocketRequestResult::StalePooled(_)));
+            }
+            // Fresh socket closed before response header -> Failure(transient=true, dispatched=true).
+            {
+                let (mut client, mut peer) = UnixStream::pair().unwrap();
+                let id = uuid::Uuid::new_v4().to_string();
+                let worker = thread::spawn(move || {
+                    let _: Request = read_frame(&mut peer).unwrap();
+                });
+                let outcome = send_typed_request::<i64>(
+                    &mut client,
+                    &id,
+                    "workspace_revision",
+                    &Value::Null,
+                    false,
+                );
+                worker.join().unwrap();
+                assert!(matches!(
+                    outcome,
+                    SocketRequestResult::Failure(ClientFailure {
+                        transient: true,
+                        dispatched: true,
+                        ..
+                    })
+                ));
+            }
+            // Pooled socket closed mid-body after a valid length header -> Failure (not StalePooled).
+            {
+                use std::io::Write as _;
+                let (mut client, mut peer) = UnixStream::pair().unwrap();
+                let id = uuid::Uuid::new_v4().to_string();
+                let worker = thread::spawn(move || {
+                    let _: Request = read_frame(&mut peer).unwrap();
+                    peer.write_all(&20u32.to_be_bytes()).unwrap();
+                    peer.write_all(b"{\"id\":").unwrap();
+                });
+                let outcome =
+                    send_typed_request::<i64>(&mut client, &id, "workspace_revision", &Value::Null, true);
+                worker.join().unwrap();
+                assert!(matches!(
+                    outcome,
+                    SocketRequestResult::Failure(ClientFailure {
+                        transient: true,
+                        dispatched: true,
+                        ..
+                    })
+                ));
+            }
+        }
+
+        #[test]
+        fn keepalive_server_retires_idle_connection_after_timeout_and_on_shutdown() {
+            let (root, server) = fixture();
+            // Part 1: idle timeout retires a keep-alive connection cleanly after serving multiple RPCs.
+            let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+            let state = Arc::clone(&server.state);
+            let worker = thread::spawn(move || {
+                serve_with_idle_timeout(server_stream, &state, Duration::from_millis(50))
+            });
+            write_frame(
+                &mut client_stream,
+                &Hello {
+                    version: VERSION,
+                    profile: server.state.profile.to_string_lossy().into_owned(),
+                    peer: None,
+                },
+            )
+            .unwrap();
+            let welcome: Welcome = read_frame(&mut client_stream).unwrap();
+            assert_eq!(welcome.instance_id, server.instance_id());
+            for _ in 0..2 {
+                let id = uuid::Uuid::new_v4().to_string();
+                let rev: i64 =
+                    request_on_socket(&mut client_stream, &id, "workspace_revision", Value::Null)
+                        .unwrap();
+                assert_eq!(rev, 0);
+            }
+            // Leave client_stream open and idle; server worker must exit cleanly after 50ms.
+            assert!(worker.join().unwrap().is_ok());
+            assert!(read_optional_frame::<Response>(&mut client_stream).unwrap().is_none());
+            drop(client_stream);
+
+            // Part 2: server shutdown immediately wakes idle keep-alive workers even while a client stays open.
+            let client = Client::connect(&server.state.profile).unwrap();
+            assert_eq!(client.call::<i64>("workspace_revision", Value::Null).unwrap(), 0);
+            assert_eq!(client.pool_len(), 1);
+            assert_eq!(server.state.connections.load(Ordering::Acquire), 1);
+            retire(root, server);
+            drop(client);
+        }
+
+        #[test]
+        fn client_pool_is_bounded_and_disconnect_closes_pooled_sockets() {
+            let root = std::env::temp_dir().join(format!("gpui-ipc-pool-cap-{}", uuid::Uuid::new_v4()));
+            let profile = secure_profile(&root.join(APP_ID), true).unwrap();
+            let path = socket_path(&profile, true).unwrap();
+            let listener = UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let total = CLIENT_POOL_MAX + 2;
+            let barrier = Arc::new(std::sync::Barrier::new(total));
+            let server_profile = profile.clone();
+            let server_barrier = Arc::clone(&barrier);
+            let server_thread = thread::spawn(move || {
+                let instance = uuid::Uuid::new_v4().to_string();
+                let mut peers = Vec::with_capacity(total);
+                for _ in 0..total {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    let expected_profile = server_profile.clone();
+                    let peer_instance = instance.clone();
+                    let peer_barrier = Arc::clone(&server_barrier);
+                    peers.push(thread::spawn(move || {
+                        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let hello: Hello = read_frame(&mut peer).unwrap();
+                        assert_eq!(hello.profile, expected_profile.to_string_lossy());
+                        write_frame(
+                            &mut peer,
+                            &Welcome {
+                                version: VERSION,
+                                instance_id: peer_instance,
+                                pid: std::process::id(),
+                            },
+                        )
+                        .unwrap();
+                        while let Some(req) = read_optional_frame::<Request>(&mut peer).unwrap() {
+                            peer_barrier.wait();
+                            write_frame(
+                                &mut peer,
+                                &Response {
+                                    id: req.id,
+                                    result: json!(1),
+                                    error: None,
+                                },
+                            )
+                            .unwrap();
+                        }
+                    }));
+                }
+                for peer in peers {
+                    peer.join().unwrap();
+                }
+            });
+            let client = Client::connect(&profile).unwrap();
+            let callers: Vec<_> = (0..total)
+                .map(|_| {
+                    let c = client.clone();
+                    thread::spawn(move || c.call::<i64>("workspace_revision", Value::Null).unwrap())
+                })
+                .collect();
+            for caller in callers {
+                assert_eq!(caller.join().unwrap(), 1);
+            }
+            assert_eq!(client.pool_len(), CLIENT_POOL_MAX);
+            client.disconnect();
+            assert_eq!(client.pool_len(), 0);
+            drop(client);
+            server_thread.join().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(path.parent().unwrap()).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }
 
+#[cfg(test)]
 fn decode_response<T: DeserializeOwned>(response: Response, id: &str) -> Result<T, String> {
     if response.id != id {
         return Err(
@@ -2098,5 +3110,112 @@ mod tests {
             "expected"
         )
         .is_err());
+    }
+
+    #[test]
+    fn typed_response_decodes_ok_err_unit_option_value_and_rejects_malformed() {
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct Sample {
+            count: u32,
+            label: String,
+        }
+        fn frame_json(raw: &str) -> Vec<u8> {
+            let bytes = raw.as_bytes();
+            let mut framed = Vec::with_capacity(4 + bytes.len());
+            framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            framed.extend_from_slice(bytes);
+            framed
+        }
+        fn decode_wire<T: DeserializeOwned>(raw: &str, id: &str) -> Result<DecodedResponse<T>, String> {
+            let framed = frame_json(raw);
+            let typed: TypedResponse<T> = read_frame(&mut &framed[..])?;
+            Ok(decode_typed_response(typed, id))
+        }
+
+        // Direct typed struct decoding (zero intermediate serde_json::Value).
+        assert_eq!(
+            decode_wire::<Sample>(
+                r#"{"id":"1","result":{"count":7,"label":"ok"},"error":null}"#,
+                "1"
+            )
+            .unwrap(),
+            DecodedResponse::Ok(Sample {
+                count: 7,
+                label: "ok".into()
+            })
+        );
+        // Unit `()` and `Option<_>` and `Value` with JSON null result.
+        assert_eq!(
+            decode_wire::<()>(r#"{"id":"v","result":null,"error":null}"#, "v").unwrap(),
+            DecodedResponse::Ok(())
+        );
+        assert_eq!(
+            decode_wire::<Option<String>>(r#"{"id":"o1","result":null,"error":null}"#, "o1")
+                .unwrap(),
+            DecodedResponse::Ok(None)
+        );
+        assert_eq!(
+            decode_wire::<Option<String>>(r#"{"id":"o2","result":"hi","error":null}"#, "o2")
+                .unwrap(),
+            DecodedResponse::Ok(Some("hi".into()))
+        );
+        assert_eq!(
+            decode_wire::<Value>(r#"{"id":"j1","result":null,"error":null}"#, "j1").unwrap(),
+            DecodedResponse::Ok(Value::Null)
+        );
+        assert_eq!(
+            decode_wire::<Value>(r#"{"id":"j2","result":{"k":1},"error":null}"#, "j2").unwrap(),
+            DecodedResponse::Ok(serde_json::json!({"k": 1}))
+        );
+        // Backend errors with result: null work for every T regardless of JSON key order.
+        for raw in [
+            r#"{"id":"e","result":null,"error":"boom"}"#,
+            r#"{"id":"e","error":"boom","result":null}"#,
+        ] {
+            assert_eq!(
+                decode_wire::<Sample>(raw, "e").unwrap(),
+                DecodedResponse::BackendError("boom".into())
+            );
+            assert_eq!(
+                decode_wire::<()>(raw, "e").unwrap(),
+                DecodedResponse::BackendError("boom".into())
+            );
+            assert_eq!(
+                decode_wire::<Option<String>>(raw, "e").unwrap(),
+                DecodedResponse::BackendError("boom".into())
+            );
+            assert_eq!(
+                decode_wire::<Value>(raw, "e").unwrap(),
+                DecodedResponse::BackendError("boom".into())
+            );
+        }
+        // Protocol errors: mismatched ID, contradictory error+result, null for non-nullable T.
+        assert!(matches!(
+            decode_wire::<Value>(r#"{"id":"other","result":null,"error":null}"#, "expected")
+                .unwrap(),
+            DecodedResponse::ProtocolError(_)
+        ));
+        assert!(matches!(
+            decode_wire::<Value>(
+                r#"{"id":"expected","result":{"unexpected":true},"error":"contradiction"}"#,
+                "expected"
+            )
+            .unwrap(),
+            DecodedResponse::ProtocolError(_)
+        ));
+        assert!(matches!(
+            decode_wire::<Sample>(r#"{"id":"expected","result":null,"error":null}"#, "expected")
+                .unwrap(),
+            DecodedResponse::ProtocolError(_)
+        ));
+        // Malformed envelopes (missing required fields, unknown fields, duplicate fields) fail frame decode.
+        for malformed in [
+            r#"{"id":"1","error":null}"#,
+            r#"{"result":null,"error":null}"#,
+            r#"{"id":"1","result":null,"error":null,"extra":1}"#,
+            r#"{"id":"1","id":"2","result":null,"error":null}"#,
+        ] {
+            assert!(decode_wire::<Value>(malformed, "1").is_err(), "{malformed}");
+        }
     }
 }
