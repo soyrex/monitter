@@ -2887,11 +2887,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, show_cursor, disabled, selected_range, editor_style, editor_paddings) = {
+        let (focus_handle, caret_layer, disabled, selected_range, editor_style, editor_paddings) = {
             let state = self.state.read(cx);
             (
                 state.focus_handle.clone(),
-                state.show_cursor(window, cx),
+                state.caret_layer.get().cloned(),
                 state.disabled,
                 *state.active_selection(),
                 state.editor_style.clone(),
@@ -3108,9 +3108,24 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
 
         // Paint blinking cursors (shared blink state for all carets)
-        if focused && show_cursor {
-            for cursor_info in prepaint.cursor_infos_with_scroll() {
-                window.paint_quad(fill(cursor_info.bounds, editor_style.caret));
+        if focused && !disabled {
+            if let Some(layer) = caret_layer {
+                // GPUI Fast replays this observer with the original paint range.
+                // Keep the blink entity out of the cached input's dependencies.
+                let paint = Rc::new(super::textarea::CaretPaint {
+                    bounds: prepaint
+                        .cursor_infos_with_scroll()
+                        .into_iter()
+                        .map(|c| c.bounds)
+                        .collect(),
+                    color: editor_style.caret,
+                    mask: window.content_mask(),
+                });
+                window.observe_paint(move || layer.set(Some(paint.clone())));
+            } else if self.state.read(cx).show_cursor(window, cx) {
+                for cursor_info in prepaint.cursor_infos_with_scroll() {
+                    window.paint_quad(fill(cursor_info.bounds, editor_style.caret));
+                }
             }
         }
 

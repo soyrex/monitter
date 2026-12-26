@@ -1650,54 +1650,40 @@ fn custom_theme_settings_refresh_retained_chat_and_restore_base(cx: &mut TestApp
 }
 
 #[cfg(feature = "performance-profiling")]
-#[gpui::test]
-fn working_logo_animation_ticks_do_not_rerender_cached_chat_pane(cx: &mut TestAppContext) {
+fn mount_docked_chat(
+    cx: &mut TestAppContext,
+    snapshot: Rc<Value>,
+) -> (Entity<super::super::ChatPane>, &mut VisualTestContext) {
     use crate::docking::{DockWorkspace, PaneSpec};
     use gpui_kit::component::{Root, dock::DockPlacement};
     use gpui_kit::{px, size};
-    use monitter_lib::experimental_desktop::DesktopService;
-    use std::time::Duration;
 
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::surface_blend::initialize_for_ui_fixture();
         crate::native_motion::initialize_for_ui_fixture(cx);
     });
-    let snapshot = Rc::new(json!({
-        "settings": {"theme": "dark", "accent": "#6594db", "interfaceDensity": "normal"},
-        "tasks": [{
-            "id": "logo-isolation-task",
-            "agentId": "logo-isolation-agent",
-            "title": "Running logo isolation",
-            "provider": "codex",
-            "status": "running",
-            "queue": []
-        }],
-        "agents": [{"id": "logo-isolation-agent", "name": "Codex", "provider": "codex"}],
-        "messages": [], "events": [], "approvalRequests": [], "queuedMessages": [],
-        "sharing": {}, "hosts": [], "channels": []
-    }));
+    let task_id = snapshot["tasks"][0]["id"].as_str().unwrap();
     let mut retained = None;
-    let mut workspace = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let pane = cx.new(|cx| {
             super::super::ChatPane::performance_fixture(
-                "logo-isolation-task".into(),
+                task_id.into(),
                 snapshot.clone(),
                 window,
                 cx,
             )
         });
         let dock = cx.new(|cx| {
-            DockWorkspace::new("working-logo-isolation", Rc::new(|_, _, _| None), window, cx)
+            DockWorkspace::new("chat-isolation", Rc::new(|_, _, _| None), window, cx)
         });
         let palette = design::palette(&snapshot["settings"], window.appearance());
         dock.update(cx, |dock, cx| {
             dock.set_pane_appearance(&snapshot["settings"], palette, cx);
             dock.add(
                 PaneSpec {
-                    id: "chat:logo-isolation-task".into(),
-                    title: "Running logo isolation".into(),
+                    id: format!("chat:{task_id}"),
+                    title: snapshot["tasks"][0]["title"].as_str().unwrap().into(),
                     focus: pane.read(cx).focus_handle(cx),
                     content: pane.clone().into(),
                     lifecycle: None,
@@ -1711,12 +1697,16 @@ fn working_logo_animation_ticks_do_not_rerender_cached_chat_pane(cx: &mut TestAp
             .unwrap();
         });
         retained = Some(pane);
-        workspace = Some(dock.clone());
         Root::new(dock, window, cx)
     });
     let pane = retained.unwrap();
-    let _dock = workspace.unwrap();
     visual.simulate_resize(size(px(650.), px(600.)));
+    (pane, visual)
+}
+
+#[cfg(feature = "performance-profiling")]
+fn settle_docked_chat(pane: &Entity<super::super::ChatPane>, visual: &mut VisualTestContext) {
+    use std::time::Duration;
     // Settle initial mount, deferred pane measurement, DockWorkspace's initial
     // visibility/auto-size next-frame callbacks, working bubble sync, virtual-clock
     // mount springs, and the 180 ms wall-clock `inactive-footer-settle` animation.
@@ -1738,7 +1728,104 @@ fn working_logo_animation_ticks_do_not_rerender_cached_chat_pane(cx: &mut TestAp
             quiet = 0;
         }
     }
+}
 
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
+fn caret_blink_repaints_without_rendering_cached_chat(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let (pane, visual) = mount_docked_chat(cx, Rc::new(retention_snapshot(0)));
+    let composer = pane.read_with(visual, |pane, _| pane.composer.clone());
+    visual.update(|window, _| window.activate_window());
+    draw(visual);
+    visual.update(|window, cx| window.focus(&composer.read(cx).focus_handle(cx), cx));
+    settle_docked_chat(&pane, visual);
+    visual.update(|window, cx| {
+        assert!(window.is_window_active());
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+    });
+    let carets = |visual: &mut VisualTestContext| {
+        let input = visual.debug_bounds("composer-activation-viewport").unwrap();
+        visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let width = if cfg!(target_os = "macos") { 1.5 } else { 2.0 };
+            // Rounded clips store child quads in their own scenes.
+            fn collect(scene: &gpui::Scene, quads: &mut Vec<gpui::Quad>) {
+                quads.extend_from_slice(&scene.quads);
+                for frame in &scene.layers.frames {
+                    if frame.tile_size == 0
+                        && let Some(child) = frame.content.scene()
+                    {
+                        collect(child, quads);
+                    }
+                }
+            }
+            let mut quads = Vec::new();
+            collect(window.painted_scene(), &mut quads);
+            quads
+                .into_iter()
+                .filter_map(|quad| {
+                    let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
+                    ((quad.bounds.size.width.as_f32() - width * scale).abs() < 0.1
+                        && clipped.size.height.as_f32() > 8. * scale
+                        && input.scale(scale).contains(&clipped.center()))
+                    .then_some(clipped)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let baseline = pane.read_with(visual, |pane, _| pane.chrome_render_count);
+    let mut previous = carets(visual);
+    for _ in 0..4 {
+        visual.executor().advance_clock(Duration::from_millis(500));
+        draw(visual);
+        let current = carets(visual);
+        assert_eq!(
+            current.len().abs_diff(previous.len()),
+            1,
+            "{previous:?} -> {current:?}"
+        );
+        assert_eq!(
+            pane.read_with(visual, |pane, _| pane.chrome_render_count),
+            baseline
+        );
+        previous = current;
+    }
+    visual.simulate_input("x");
+    draw(visual);
+    assert_eq!(
+        composer.read_with(visual, |input, _| input.value().to_string()),
+        "x"
+    );
+    let typed = carets(visual);
+    visual.update(|window, cx| window.blur(cx));
+    draw(visual);
+    assert_eq!(typed.len(), carets(visual).len() + 1);
+}
+
+#[cfg(feature = "performance-profiling")]
+#[gpui::test]
+fn working_logo_animation_ticks_do_not_rerender_cached_chat_pane(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    use monitter_lib::experimental_desktop::DesktopService;
+    use std::time::Duration;
+
+    let snapshot = Rc::new(json!({
+        "settings": {"theme": "dark", "accent": "#6594db", "interfaceDensity": "normal"},
+        "tasks": [{
+            "id": "logo-isolation-task",
+            "agentId": "logo-isolation-agent",
+            "title": "Running logo isolation",
+            "provider": "codex",
+            "status": "running",
+            "queue": []
+        }],
+        "agents": [{"id": "logo-isolation-agent", "name": "Codex", "provider": "codex"}],
+        "messages": [], "events": [], "approvalRequests": [], "queuedMessages": [],
+        "sharing": {}, "hosts": [], "channels": []
+    }));
+    let (pane, visual) = mount_docked_chat(cx, snapshot);
+    settle_docked_chat(&pane, visual);
     let header = visual
         .debug_bounds("chat-pane-header")
         .expect("chat header mounted");

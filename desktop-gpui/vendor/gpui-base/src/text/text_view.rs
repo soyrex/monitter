@@ -722,13 +722,17 @@ impl Element for TextView {
             }
             // Descendant `Inline`s report their line spans through the state
             // stack during prepaint (in addition to the paint-time push below).
-            GlobalState::global_mut(cx)
+            GlobalState::global(cx)
                 .text_view_state_stack
+                .borrow_mut()
                 .push(state.clone());
         }
         request_layout.element.prepaint(window, cx);
         if max_lines_active {
-            GlobalState::global_mut(cx).text_view_state_stack.pop();
+            GlobalState::global(cx)
+                .text_view_state_stack
+                .borrow_mut()
+                .pop();
         }
 
         let mut clip_bottom = None;
@@ -793,8 +797,9 @@ impl Element for TextView {
             state.update(cx, |state, _| state.selection_adapter.begin_frame());
         }
 
-        GlobalState::global_mut(cx)
+        GlobalState::global(cx)
             .text_view_state_stack
+            .borrow_mut()
             .push(state.clone());
         if let Some(clip_bottom) = prepaint.clip_bottom {
             // Snap the `max_lines` clip to the last whole line that fits, so a
@@ -809,7 +814,10 @@ impl Element for TextView {
         } else {
             request_layout.element.paint(window, cx);
         }
-        GlobalState::global_mut(cx).text_view_state_stack.pop();
+        GlobalState::global(cx)
+            .text_view_state_stack
+            .borrow_mut()
+            .pop();
 
         // Every list has scrolled by now, so the line of a reveal is where
         // it ends up this frame.
@@ -841,7 +849,7 @@ impl Element for TextView {
                     state.text_view_style.selection().alpha(1.),
                 )
             };
-            let document_order = GlobalState::global_mut(cx).next_selection_document_order();
+            let document_order = GlobalState::global(cx).next_selection_document_order(window);
             adapter.register(
                 prepaint.hitbox.clone(),
                 content_bounds,

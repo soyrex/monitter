@@ -276,10 +276,7 @@ impl TextSelectionRegistration {
         self.rendered = Some(
             window
                 .use_keyed_state(
-                    ElementId::NamedInteger(
-                        "text-selection-participant".into(),
-                        participant.entity_id().as_u64(),
-                    ),
+                    selection_participant_id(participant),
                     cx,
                     |_, _| RenderedMarker,
                 )
@@ -895,7 +892,17 @@ impl TextSelectionHandle {
         if let Some(scope) = current_text_selection_scope(window.window_handle().window_id(), cx) {
             registration.scope = scope;
         }
-        if let Some(group) = current_text_selection_group(window.window_handle().window_id(), cx) {
+        // A retained child can repaint without calling its ancestors' paint
+        // methods. GPUI restores the element path for that repaint.
+        let group = window.with_global_id(selection_participant_id(self), |id, _| {
+            id.iter().rev().find_map(|element| match element {
+                ElementId::NamedInteger(name, group) if name.as_ref() == TEXT_SELECTION_GROUP => {
+                    Some(TextSelectionGroupId(*group))
+                }
+                _ => None,
+            })
+        });
+        if let Some(group) = group {
             registration.group = group;
         }
         let Some(state) = WindowSelectionState::existing(window, cx) else {
@@ -2430,60 +2437,13 @@ fn with_text_selection_scope<T>(
     }
 }
 
-#[derive(Default)]
-struct TextSelectionGroupStacks(HashMap<gpui::WindowId, Vec<TextSelectionGroupId>>);
+const TEXT_SELECTION_GROUP: &str = "gpui-base.text-selection-group";
 
-impl Global for TextSelectionGroupStacks {}
-
-fn push_text_selection_group(window_id: gpui::WindowId, group: TextSelectionGroupId, cx: &mut App) {
-    if !cx.has_global::<TextSelectionGroupStacks>() {
-        cx.set_global(TextSelectionGroupStacks::default());
-    }
-    cx.global_mut::<TextSelectionGroupStacks>()
-        .0
-        .entry(window_id)
-        .or_default()
-        .push(group);
-}
-
-fn pop_text_selection_group(window_id: gpui::WindowId, cx: &mut App) {
-    let stacks = &mut cx.global_mut::<TextSelectionGroupStacks>().0;
-    let remove_stack = stacks.get_mut(&window_id).is_some_and(|stack| {
-        stack.pop();
-        stack.is_empty()
-    });
-    if remove_stack {
-        stacks.remove(&window_id);
-    }
-}
-
-fn current_text_selection_group(
-    window_id: gpui::WindowId,
-    cx: &App,
-) -> Option<TextSelectionGroupId> {
-    cx.has_global::<TextSelectionGroupStacks>()
-        .then(|| {
-            cx.global::<TextSelectionGroupStacks>()
-                .0
-                .get(&window_id)
-                .and_then(|stack| stack.last().copied())
-        })
-        .flatten()
-}
-
-fn with_text_selection_group<T>(
-    window_id: gpui::WindowId,
-    group: TextSelectionGroupId,
-    cx: &mut App,
-    callback: impl FnOnce(&mut App) -> T,
-) -> T {
-    push_text_selection_group(window_id, group, cx);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(cx)));
-    pop_text_selection_group(window_id, cx);
-    match result {
-        Ok(result) => result,
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
+fn selection_participant_id(participant: &TextSelectionHandle) -> ElementId {
+    ElementId::NamedInteger(
+        "text-selection-participant".into(),
+        participant.entity_id().as_u64(),
+    )
 }
 
 /// Window-level operations for text selection.
@@ -2756,8 +2716,7 @@ impl<E: Element> Element for TextSelectionGroupMarker<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let window_id = window.window_handle().window_id();
-        with_text_selection_group(window_id, self.group, cx, |cx| {
+        window.with_element_namespace((TEXT_SELECTION_GROUP, self.group.0), |window| {
             self.element.request_layout(id, inspector_id, window, cx)
         })
     }
@@ -2771,8 +2730,7 @@ impl<E: Element> Element for TextSelectionGroupMarker<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let window_id = window.window_handle().window_id();
-        with_text_selection_group(window_id, self.group, cx, |cx| {
+        window.with_element_namespace((TEXT_SELECTION_GROUP, self.group.0), |window| {
             self.element
                 .prepaint(id, inspector_id, bounds, request_layout, window, cx)
         })
@@ -2788,8 +2746,7 @@ impl<E: Element> Element for TextSelectionGroupMarker<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let window_id = window.window_handle().window_id();
-        with_text_selection_group(window_id, self.group, cx, |cx| {
+        window.with_element_namespace((TEXT_SELECTION_GROUP, self.group.0), |window| {
             self.element.paint(
                 id,
                 inspector_id,
@@ -2851,7 +2808,7 @@ impl Element for TextSelectionLayer {
         // first of two selected TextViews temporarily reverses their order
         // against the previous frame and alternates coverage forever.
         GlobalState::init(cx);
-        GlobalState::global_mut(cx).begin_selection_frame();
+        GlobalState::global(cx).begin_selection_frame();
         let state = retain_text_selection_state(global_id, window, cx);
         // The handles and the menu register again as they paint this frame.
         state.update(cx, |state, _| state.touch.begin_frame());
@@ -2888,9 +2845,13 @@ fn retain_text_selection_state(
     if !cx.has_global::<SelectionStateRegistry>() {
         cx.set_global(SelectionStateRegistry::default());
     }
-    cx.global_mut::<SelectionStateRegistry>()
-        .0
-        .insert(window_id, state.downgrade());
+    // The usual case is the same retained window state. Only publish a
+    // registry change on first registration or replacement.
+    if cx.global::<SelectionStateRegistry>().0.get(&window_id) != Some(&state.downgrade()) {
+        cx.global_mut::<SelectionStateRegistry>()
+            .0
+            .insert(window_id, state.downgrade());
+    }
     state
 }
 

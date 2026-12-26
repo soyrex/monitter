@@ -1,6 +1,7 @@
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use gpui::{App, Entity, Global, OwnedMenu};
+use gpui::{App, Entity, Global, OwnedMenu, Window};
 
 use crate::text::TextViewState;
 
@@ -16,8 +17,10 @@ pub struct GlobalState {
     app_menus: Vec<OwnedMenu>,
     deferred_popovers: Vec<Weak<()>>,
     suppress_text_selection: bool,
-    pub(crate) text_view_state_stack: Vec<Entity<TextViewState>>,
-    selection_document_order: u64,
+    // These are scratch values for the current paint traversal. Mutating the
+    // global itself would invalidate every retained text view on every frame.
+    pub(crate) text_view_state_stack: RefCell<Vec<Entity<TextViewState>>>,
+    selection_document_order: Rc<Cell<u64>>,
     /// When a finger last went down. A tap reaches controls as a mouse press;
     /// this is how they tell it from one.
     last_touch: Option<std::time::Instant>,
@@ -31,8 +34,8 @@ impl GlobalState {
             app_menus: Vec::new(),
             deferred_popovers: Vec::new(),
             suppress_text_selection: false,
-            text_view_state_stack: Vec::new(),
-            selection_document_order: 1,
+            text_view_state_stack: RefCell::default(),
+            selection_document_order: Rc::new(Cell::new(1)),
             last_touch: None,
         }
     }
@@ -89,18 +92,21 @@ impl GlobalState {
         cx.global_mut::<Self>()
     }
 
-    pub(crate) fn text_view_state(&self) -> Option<&Entity<TextViewState>> {
-        self.text_view_state_stack.last()
+    pub(crate) fn text_view_state(&self) -> Option<Entity<TextViewState>> {
+        self.text_view_state_stack.borrow().last().cloned()
     }
 
     #[doc(hidden)]
-    pub fn begin_selection_frame(&mut self) {
-        self.selection_document_order = 1;
+    pub fn begin_selection_frame(&self) {
+        self.selection_document_order.set(1);
     }
 
-    pub(crate) fn next_selection_document_order(&mut self) -> u64 {
-        let order = self.selection_document_order;
-        self.selection_document_order = self.selection_document_order.wrapping_add(1);
+    pub(crate) fn next_selection_document_order(&self, window: &mut Window) -> u64 {
+        let order = self.selection_document_order.get();
+        // Replayed text still precedes newly painted text in the same frame.
+        // Count it too so that a partial repaint cannot reuse its position.
+        let next = self.selection_document_order.clone();
+        window.observe_paint(move || next.set(next.get().wrapping_add(1)));
         order
     }
 

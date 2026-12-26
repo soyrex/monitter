@@ -594,11 +594,13 @@ impl Render for NativePanel {
         let mut decorations = Vec::new();
         let mut working_bubble = None;
         let mut header_logo = None;
+        let mut composer_caret = None;
         let mut chat_header_hover = None;
         if let Ok(chat) = self.spec.content.clone().downcast::<crate::chat::ChatPane>() {
             let (geometry, bubble, logo, header_height) = {
                 let chat = chat.read(cx);
                 chat.mark_header_logo_hosted();
+                composer_caret = Some(chat.composer.read(cx).caret_layer());
                 (
                     chat.decoration_bounds.clone(),
                     chat.working_bubble.clone(),
@@ -695,6 +697,8 @@ impl Render for NativePanel {
             .on_hover(move |hovered, _, cx| hover_background.update(cx, |background, cx| background.set_hovered(*hovered, cx)))
             .child(div().absolute().inset_0().child(background))
             .child(pane_content_layers(content, decorations, content_opacity)
+                .when_some(composer_caret, |this, caret| this.child(
+                    div().absolute().inset_0().opacity(content_opacity).child(caret)))
                 .when_some(working_bubble, |this, bubble| this.child(
                     div().absolute().inset_0().opacity(content_opacity).child(bubble)))
                 .when_some(header_logo, |this, logo| this.child(

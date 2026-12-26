@@ -373,6 +373,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
+    pub(super) caret_layer: std::cell::OnceCell<super::textarea::CaretLayer>,
     pub(super) loading: bool,
     /// The cursors and selections.
     ///
@@ -684,8 +685,12 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                 }
             }),
-            // Observe the blink cursor to repaint the view when it changes.
-            cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
+            // A hosted caret has its own paint dependency outside the input.
+            cx.observe(&blink_cursor, |input, _, cx| {
+                if input.caret_layer.get().is_none() {
+                    cx.notify();
+                }
+            }),
         ];
 
         let host_subscriptions = Self::host_subscriptions(&focus_handle, window, cx);
@@ -705,6 +710,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
+            caret_layer: Default::default(),
             undo_manager,
             inline_tokens: None,
             pending_token: None,
@@ -3421,6 +3427,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.blink_cursor.update(cx, |cursor, cx| {
             cursor.start(cx);
         });
+        // Focus changes affect the input itself even with an independent caret.
+        if self.caret_layer.get().is_some() {
+            cx.notify();
+        }
         cx.emit(InputEvent::Focus);
     }
 
