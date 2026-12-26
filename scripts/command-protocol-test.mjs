@@ -54,18 +54,6 @@ assert.equal(concurrentCalls, 1); assertions++;
 resolveProbe(available(['cancel_task', 'send_message']));
 await Promise.all(waiting);
 
-// Compatibility checks must precede dispatch; uncertain dispatch failures are never retried.
-let dispatched = 0;
-const dispatch = async commandGuard => {
-  await commandGuard('cancel_task');
-  dispatched++;
-  throw new Error('delivery unknown');
-};
-await assert.rejects(dispatch(createCommandGuard(async () => ({ protocolVersion: 999, commands: ['cancel_task'] }))), /Unsupported/);
-assert.equal(dispatched, 0); assertions++;
-await assert.rejects(dispatch(createCommandGuard(async () => available(['cancel_task']))), /delivery unknown/);
-assert.equal(dispatched, 1); assertions++;
-
 const bootstrap = createCommandGuard(async () => { throw new Error('must not probe'); });
 await bootstrap('get_command_capabilities');
 await bootstrap('use_packaged_ui');

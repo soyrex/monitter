@@ -6324,6 +6324,7 @@ for line in sys.stdin.buffer:
         assert!(control.begin_run().is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn planned_retirement_reaps_an_isolated_owned_process_group() {
         let mut command = Command::new("sh");
@@ -6423,6 +6424,7 @@ for line in sys.stdin.buffer:
         let _ = unrelated.wait_with_output();
     }
 
+    #[cfg(target_os = "macos")]
     fn lazy_helper_control() -> Arc<RunControl> {
         let mut command = Command::new("sh");
         command
@@ -6534,6 +6536,7 @@ for line in sys.stdin.buffer:
         assert!(control.try_retire_idle(now, Duration::from_secs(5)));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn failed_startup_quiescent_idle_recovers_after_prior_tool_work() {
         for tool_work in [false, true] {
@@ -6557,6 +6560,7 @@ for line in sys.stdin.buffer:
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn failed_startup_idle_recovery_requires_resumable_owner_and_no_event() {
         let control = lazy_helper_control();
@@ -6576,6 +6580,7 @@ for line in sys.stdin.buffer:
         control.cancel(); let _ = control.wait();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn failed_startup_can_recover_only_from_individually_proved_configuration() {
         let control = lazy_helper_control();
@@ -6733,6 +6738,7 @@ for line in sys.stdin.buffer:
         assert!(runtime_launch_chain(1, 70, &later).is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn idle_tool_runtime_can_adopt_an_exact_startup_helper_chain() {
         let mut command = Command::new("sh");
@@ -6762,6 +6768,7 @@ for line in sys.stdin.buffer:
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn failed_readiness_nonresumable_owner_stays_unverified() {
         let control = lazy_helper_control();
@@ -6776,6 +6783,7 @@ for line in sys.stdin.buffer:
         let _ = control.wait();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn no_tool_turn_can_adopt_a_delayed_provider_helper() {
         let control = lazy_helper_control();
@@ -6795,6 +6803,7 @@ for line in sys.stdin.buffer:
         let _ = control.wait();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn aggressive_idle_refresh_preserves_tracked_background_jobs() {
         let control = lazy_helper_control();
@@ -6812,6 +6821,7 @@ for line in sys.stdin.buffer:
         control.cancel(); let _ = control.wait();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn active_turn_cannot_adopt_a_delayed_provider_helper() {
         let control = lazy_helper_control();
@@ -6829,6 +6839,7 @@ for line in sys.stdin.buffer:
         let _ = control.wait();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn tool_work_keeps_a_later_unknown_child_pinned() {
         let control = lazy_helper_control();

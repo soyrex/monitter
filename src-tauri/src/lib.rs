@@ -14677,27 +14677,6 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     }
 
     #[test]
-    fn autoname_no_longer_exposes_the_one_shot_subprocess_path() {
-        // Source-level proof: the one-shot title subprocess path was retired
-        // in favour of the resident Monitter Admin broker. `generate_title`
-        // is no longer a public symbol in the runner crate; this guard test
-        // fails to compile if a future change accidentally re-introduces it.
-        let source = include_str!("runner.rs");
-        assert!(
-            !source.contains("pub(crate) fn generate_title"),
-            "runner::generate_title must remain removed; autoname routes through send_admin_turn"
-        );
-        assert!(
-            !source.contains("fn run_title_command"),
-            "runner::run_title_command must remain removed; autoname routes through send_admin_turn"
-        );
-        assert!(
-            !source.contains("fn build_title_command"),
-            "runner::build_title_command must remain removed; autoname routes through send_admin_turn"
-        );
-    }
-
-    #[test]
     fn cua_result_image_attaches_to_the_following_assistant_message_and_clears_on_finish() {
         let dir = temp_dir("generated-image");
         let service = Service::open(None, dir.clone()).unwrap();

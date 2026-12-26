@@ -44,7 +44,12 @@ jobs:
       - run: ./node_modules/.bin/vite build
       - run: python3 scripts/check-jev-evaluation-fixtures.py
       - name: Test Rust backend
+        # The hosted runner is disposable. Keep debug assertions and avoid
+        # writing incremental state and debug symbols for a one-shot test run.
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: |
           CODEX_HOME="$(mktemp -d "$RUNNER_TEMP/monitter-codex.XXXXXX")"
           export CODEX_HOME
-          cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=2
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=4

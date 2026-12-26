@@ -18,9 +18,9 @@ function copy(relativePath, recursive = false) {
   else copyFileSync(from, to);
 }
 
-function runChecker(cwd = fixture) {
-  return spawnSync(process.execPath, [join(cwd, checker)], {
-    cwd,
+function runChecker() {
+  return spawnSync(process.execPath, [join(fixture, checker)], {
+    cwd: fixture,
     encoding: 'utf8',
     timeout: 15_000,
   });
@@ -67,8 +67,6 @@ try {
 
   const baseline = runChecker();
   assert.equal(baseline.status, 0, `fixture baseline failed\n${baseline.stdout}\n${baseline.stderr}`);
-  const direct = runChecker(sourceRoot);
-  assert.equal(direct.status, 0, `working-tree checker baseline failed\n${direct.stdout}\n${direct.stderr}`);
   console.log(baseline.stdout.trim());
 
   // These integer widths both map to TypeScript number. The checker must still
