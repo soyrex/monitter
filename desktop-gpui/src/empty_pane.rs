@@ -19,6 +19,14 @@ use monitter_gpui_desktop::session_picker::{PickerGroups, SessionEntry};
 use serde_json::Value;
 
 const DEFAULT_FONT_RATIO: f32 = 1.0;
+const PICKER_ROW_HEIGHT: f32 = 48.;
+
+// GPUI's ellipsis handles width, but explicit line breaks still create lines.
+// Flatten only the displayed labels, leaving the searchable chat data intact.
+fn picker_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Below this pane width (design pixels) four labelled cards no longer fit in
 /// one row at the default 14px interface font, so the actions become a 2×2 grid.
 const ACTION_GRID_BREAKPOINT: f32 = 520.;
@@ -256,20 +264,24 @@ impl Render for EmptyPane {
                     .map(|index| match &rows[index] {
                         PickerRow::Heading(label) => div()
                             .w_full()
-                            .h(px(48.))
+                            .h(px(PICKER_ROW_HEIGHT))
+                            .overflow_hidden()
                             .px_3()
                             .flex()
                             .items_center()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(11.))
+                            .line_height(px(15.))
                             .text_color(rgb(palette.muted))
                             .child(*label)
                             .into_any_element(),
                         PickerRow::Session(entry) => {
                             let id = entry.id.clone();
                             let owner = owner.clone();
+                            let title = picker_label(&entry.title);
                             let metadata = [entry.agent_name.as_str(), entry.project_name.as_str()]
                                 .into_iter()
+                                .map(picker_label)
                                 .filter(|text| !text.is_empty())
                                 .collect::<Vec<_>>()
                                 .join(" · ");
@@ -277,11 +289,13 @@ impl Render for EmptyPane {
                                 .id(SharedString::from(format!("existing-session-{id}")))
                                 .w_full()
                                 .role(Role::Button)
-                                .aria_label(format!(
-                                    "Open existing chat: {} · {metadata}",
-                                    entry.title
-                                ))
-                                .h(px(48.))
+                                .aria_label(if metadata.is_empty() {
+                                    format!("Open existing chat: {title}")
+                                } else {
+                                    format!("Open existing chat: {title} · {metadata}")
+                                })
+                                .h(px(PICKER_ROW_HEIGHT))
+                                .overflow_hidden()
                                 .px_3()
                                 .flex()
                                 .items_center()
@@ -293,7 +307,7 @@ impl Render for EmptyPane {
                                 .hover(|row| row.bg(design::surface_color(palette.soft)))
                                 .cursor_pointer()
                                 .text_color(rgb(palette.ink))
-                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(
+                                .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(
                                     if entry.status == "running" {
                                         palette.accent
                                     } else {
@@ -306,20 +320,28 @@ impl Render for EmptyPane {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap_1()
+                                        .gap(px(2.))
                                         .child(
                                             div()
+                                                .debug_selector(|| format!("empty-pane-title-{id}"))
+                                                .w_full()
                                                 .truncate()
                                                 .text_size(px(13.))
-                                                .child(entry.title.clone()),
+                                                .line_height(px(17.))
+                                                .child(title),
                                         )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(palette.muted))
-                                                .child(metadata),
-                                        ),
+                                        .when(!metadata.is_empty(), |column| {
+                                            column.child(
+                                                div()
+                                                    .debug_selector(|| format!("empty-pane-meta-{id}"))
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_size(px(10.))
+                                                    .line_height(px(14.))
+                                                    .text_color(rgb(palette.muted))
+                                                    .child(metadata),
+                                            )
+                                        }),
                                 )
                                 .when_some(
                                     crate::timestamps::local_datetime(entry.updated_at)
@@ -333,6 +355,7 @@ impl Render for EmptyPane {
                                                 .text_right()
                                                 .whitespace_nowrap()
                                                 .text_size(px(10.))
+                                                .line_height(px(14.))
                                                 .text_color(rgb(palette.muted))
                                                 .child(at.format("%b %-d").to_string()),
                                         )
@@ -597,6 +620,15 @@ mod layout_tests {
     use gpui_kit::{AppContext as _, Bounds, Pixels, TestAppContext, px, size};
 
     #[::core::prelude::v1::test]
+    fn picker_labels_keep_pasted_text_on_one_line() {
+        assert_eq!(
+            super::picker_label("Install mirroring.\r\n\nSend your agent\tthe setup…"),
+            "Install mirroring. Send your agent the setup…"
+        );
+        assert_eq!(super::picker_label("  Project\u{2028}name "), "Project name");
+    }
+
+    #[::core::prelude::v1::test]
     fn action_layout_breakpoints_use_design_pixels() {
         assert_eq!(action_layout(None), ActionLayout::Row);
         assert_eq!(action_layout(Some(f32::NAN)), ActionLayout::Row);
@@ -610,7 +642,6 @@ mod layout_tests {
 
     #[gpui_kit::test]
     fn empty_pane_actions_adapt_to_pane_width_and_results_fill_height(cx: &mut TestAppContext) {
-        // Widths below are logical points; at 100% they equal design pixels.
         crate::design::set_interface_scale(100);
         cx.update(gpui_kit::init);
         let mut pane = None;
@@ -620,10 +651,11 @@ mod layout_tests {
             gpui_kit::component::Root::new(view, window, cx)
         });
         let pane = pane.unwrap();
+        let now = chrono::Local::now().timestamp_millis();
         let sessions = PickerGroups { running: vec![], recent: (0..30).map(|i| SessionEntry {
-            id: format!("session-{i}"), title: if i == 0 { "A very long chat title that must truncate within its row".into() } else { "Chat".into() },
-            agent_name: "Codex".into(), project_name: "Monitter".into(), search_text: "chat".into(),
-            updated_at: 1_791_831_000_000 - i * 86_400_000, status: "idle".into(),
+            id: format!("session-{i}"), title: if i == 0 { "A long chat title\n\nwith a pasted second paragraph that must truncate within its row".into() } else { "Chat".into() },
+            agent_name: "Codex".into(), project_name: "Monitter\nDesktop".into(), search_text: "chat".into(),
+            updated_at: now, status: "idle".into(),
         }).collect() };
         cx.update(|_, cx| pane.update(cx, |pane, cx| pane.set_sessions(&sessions, cx)));
         let selectors = [
@@ -633,8 +665,12 @@ mod layout_tests {
             "empty-pane-action-layout-new-browser",
         ];
         let close = |a: Pixels, b: Pixels| (a - b).abs() < px(1.);
-        for (width, height) in [(240., 400.), (320., 500.), (420., 560.), (640., 800.)] {
-            cx.simulate_resize(size(px(width), px(height)));
+        for (width, height, scale) in [
+            (240., 400., 100), (320., 500., 100), (420., 560., 100), (640., 800., 100),
+            (320., 500., 145), (640., 600., 200),
+        ] {
+            crate::design::set_interface_scale(scale);
+            cx.simulate_resize(size(super::px(width), super::px(height)));
             // The first frame measures the pane; the second applies its layout.
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -687,6 +723,13 @@ mod layout_tests {
             let second_date = cx.debug_bounds("empty-pane-date-session-1").unwrap();
             assert!((first_date.right() - second_date.right()).abs() < px(1.));
             assert!(first_date.right() <= results.right());
+            let title = cx.debug_bounds("empty-pane-title-session-0").unwrap();
+            let meta = cx.debug_bounds("empty-pane-meta-session-0").unwrap();
+            let next = cx.debug_bounds("empty-pane-title-session-1").unwrap();
+            assert!(title.bottom() < meta.top() && meta.bottom() < next.top());
+            assert!(title.right() < first_date.left() && meta.right() < first_date.left());
+            assert!(close(title.left(), meta.left()) && close(title.left(), next.left()));
+            assert!(close(next.top() - title.top(), super::px(super::PICKER_ROW_HEIGHT)));
             // The list remains a scroll surface instead of growing the whole pane.
             let offset = cx.update(|_, cx| pane.read(cx).scroll.0.borrow().base_handle.max_offset().y);
             assert!(offset > px(0.));
