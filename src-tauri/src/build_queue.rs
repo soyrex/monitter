@@ -49,36 +49,71 @@ fn queue(s: &Snapshot, p: &str) -> Value {
 
 // MCP callers need the complete coordination state, not the archived build log.
 // Never trim pending work or running reservations, including expired leases.
+// Only pending work and the small terminal window need to be sorted together.
+// Include the original position so timestamp ties retain snapshot order.
+fn queue_window<'a, T>(
+    rows: impl Iterator<Item = &'a T>,
+    limit: usize,
+    classify: impl Fn(&T) -> (bool, i64),
+) -> (Vec<&'a T>, usize) {
+    let mut active = Vec::new();
+    let mut history = Vec::with_capacity(limit);
+    let mut omitted = 0;
+    for (index, row) in rows.enumerate() {
+        let (pending, updated) = classify(row);
+        let key = (std::cmp::Reverse(updated), index);
+        if pending {
+            active.push((key, row));
+            continue;
+        }
+        let at = history.partition_point(|(other, _)| *other < key);
+        if history.len() == limit {
+            omitted += 1;
+            if at == limit {
+                continue;
+            }
+            history.pop();
+        }
+        history.insert(at, (key, row));
+    }
+    active.extend(history);
+    active.sort_unstable_by_key(|(key, _)| *key);
+    (active.into_iter().map(|(_, row)| row).collect(), omitted)
+}
+
+pub(crate) struct CoordinationWindow<'a> {
+    pub requests: Vec<&'a BuildRequest>,
+    pub runs: Vec<&'a BuildRun>,
+    pub omitted_requests: usize,
+    pub omitted_runs: usize,
+}
+
+// Filter before counting so callers can restrict the view to visible tasks.
+pub(crate) fn coordination_window<'a>(
+    s: &'a Snapshot,
+    p: &str,
+    visible: impl Fn(&str) -> bool,
+) -> CoordinationWindow<'a> {
+    let (requests, omitted_requests) = queue_window(
+        s.build_requests.iter().filter(|r| r.project_id == p && visible(&r.task_id)),
+        8,
+        |r| (matches!(r.status.as_str(), "planned" | "ready" | "running"), r.updated_at),
+    );
+    let (runs, omitted_runs) = queue_window(
+        s.build_runs.iter().filter(|r| r.project_id == p && visible(&r.owner_task_id)),
+        4,
+        |r| (r.status == "running", r.updated_at),
+    );
+    CoordinationWindow { requests, runs, omitted_requests, omitted_runs }
+}
+
 fn coordination_queue(s: &Snapshot, p: &str) -> Value {
-    let mut requests: Vec<_> = s.build_requests.iter().filter(|r| r.project_id == p).collect();
-    requests.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
-    let request_count = requests.len();
-    let mut history = 0;
-    requests.retain(|r| {
-        if matches!(r.status.as_str(), "planned" | "ready" | "running") {
-            true
-        } else {
-            history += 1;
-            history <= 8
-        }
-    });
-    let mut runs: Vec<_> = s.build_runs.iter().filter(|r| r.project_id == p).collect();
-    runs.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
-    let run_count = runs.len();
-    history = 0;
-    runs.retain(|r| {
-        if r.status == "running" {
-            true
-        } else {
-            history += 1;
-            history <= 4
-        }
-    });
+    let view = coordination_window(s, p, |_| true);
     json!({"projectId": p,
         "enabled": s.projects.iter().any(|x| x.id == p && x.build_management_enabled),
-        "omittedRequests": request_count - requests.len(),
-        "omittedRuns": run_count - runs.len(),
-        "requests": requests, "runs": runs})
+        "omittedRequests": view.omitted_requests,
+        "omittedRuns": view.omitted_runs,
+        "requests": view.requests, "runs": view.runs})
 }
 
 impl Service {
@@ -506,6 +541,26 @@ mod tests {
     use crate::model::{CreateTaskInput, Project};
 
     #[test]
+    fn bounded_queue_matches_stable_sort_with_ties_and_old_active_work() {
+        let rows: Vec<_> = (0..1000).map(|i| (i, i % 53 == 0, (i * 13) % 31)).collect();
+        for limit in [0, 1, 4, 8, 2000] {
+            let (actual, omitted) = queue_window(rows.iter(), limit, |r| (r.1, r.2));
+            let mut expected: Vec<_> = rows.iter().collect();
+            expected.sort_by_key(|r| std::cmp::Reverse(r.2));
+            let mut terminal = 0;
+            expected.retain(|r| {
+                if r.1 {
+                    return true;
+                }
+                terminal += 1;
+                terminal <= limit
+            });
+            assert_eq!(actual, expected);
+            assert_eq!(omitted, rows.len() - expected.len());
+        }
+    }
+
+    #[test]
     fn coordination_queue_bounds_history_but_keeps_old_pending_work_and_expired_reservations() {
         let dir = std::env::temp_dir().join(format!("monitter-queue-view-{}", id()));
         let service = Service::open(None, dir.clone()).unwrap();
@@ -528,6 +583,9 @@ mod tests {
                 lease_expires_at: 0,
             });
         }
+        let hidden = coordination_window(&snapshot, "p", |_| false);
+        assert!(hidden.requests.is_empty() && hidden.runs.is_empty());
+        assert_eq!((hidden.omitted_requests, hidden.omitted_runs), (0, 0));
         let view = coordination_queue(&snapshot, "p");
         assert_eq!(view["requests"].as_array().unwrap().len(), 11);
         assert_eq!(view["runs"].as_array().unwrap().len(), 5);
