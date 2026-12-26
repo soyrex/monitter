@@ -422,39 +422,33 @@ mod tests {
             .unwrap();
 
         let target = service.delegation_target(&root.id, &recipient.id).unwrap();
-        let catalog_key = crate::model_catalog_key(
+        service.seed_model_catalog(
             &target.host,
             &target.agent.provider,
             &target.cwd,
             target.agent.codex_home.as_deref(),
             target.agent.acp.as_ref(),
-        );
-        service.model_catalogs.lock().unwrap().insert(
-            catalog_key,
-            (
-                Instant::now(),
-                ModelCatalog {
-                    models: vec![CatalogModel {
-                        id: "fixture-model".into(),
-                        name: "Fixture model".into(),
-                        description: "Local app-server test model".into(),
-                        reasoning_efforts: vec![ReasoningEffortOption {
-                            id: "low".into(),
-                            description: "Low effort".into(),
-                        }],
-                        default_effort: Some("low".into()),
-                        supports_fast: false,
-                        fast_description: None,
+            ModelCatalog {
+                models: vec![CatalogModel {
+                    id: "fixture-model".into(),
+                    name: "Fixture model".into(),
+                    description: "Local app-server test model".into(),
+                    reasoning_efforts: vec![ReasoningEffortOption {
+                        id: "low".into(),
+                        description: "Low effort".into(),
                     }],
-                    current: ModelCatalogCurrent {
-                        model: "saved-default-model".into(),
-                        reasoning_effort: None,
-                        fast_mode: None,
-                    },
-                    source: "app-server fixture test".into(),
-                    warning: None,
+                    default_effort: Some("low".into()),
+                    supports_fast: false,
+                    fast_description: None,
+                }],
+                current: ModelCatalogCurrent {
+                    model: "saved-default-model".into(),
+                    reasoning_effort: None,
+                    fast_mode: None,
                 },
-            ),
+                source: "app-server fixture test".into(),
+                warning: None,
+            },
         );
 
         let mut cleanup = FixtureCleanup {

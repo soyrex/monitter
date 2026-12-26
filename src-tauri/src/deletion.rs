@@ -392,14 +392,8 @@ fn remote_python(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        process::Command,
-        sync::{Mutex, OnceLock},
-    };
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
+    use std::process::Command;
+
     fn fixture() -> (PathBuf, String) {
         let home =
             std::env::temp_dir().join(format!("monitter-delete-test-{}", uuid::Uuid::new_v4()));
@@ -415,7 +409,6 @@ mod tests {
     }
     #[test]
     fn local_scan_requires_exact_metadata_and_refuses_symlinks() {
-        let _guard = env_lock().lock().unwrap();
         let (home, id) = fixture();
         let good = home.join(format!("sessions/nested/rollout-{id}.jsonl"));
         write_session(&good, &id);
@@ -428,16 +421,13 @@ mod tests {
         .unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&good, home.join(format!("sessions/link-{id}.jsonl"))).unwrap();
-        std::env::set_var("CODEX_HOME", &home);
         let files = local_files(&id, Some(home.to_str().unwrap())).unwrap();
-        std::env::remove_var("CODEX_HOME");
         assert_eq!(files, vec![fs::canonicalize(&good).unwrap()]);
         assert!(victim.exists());
         let _ = fs::remove_dir_all(home);
     }
     #[test]
     fn local_scan_skips_symlink_base() {
-        let _guard = env_lock().lock().unwrap();
         let (home, id) = fixture();
         let outside =
             std::env::temp_dir().join(format!("monitter-outside-{}", uuid::Uuid::new_v4()));
@@ -447,24 +437,19 @@ mod tests {
             fs::remove_dir_all(home.join("sessions")).unwrap();
             std::os::unix::fs::symlink(&outside, home.join("sessions")).unwrap();
         }
-        std::env::set_var("CODEX_HOME", &home);
         assert!(local_files(&id, Some(home.to_str().unwrap()))
             .unwrap()
             .is_empty());
-        std::env::remove_var("CODEX_HOME");
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(outside);
     }
     #[test]
     fn local_scan_enforces_entry_bound() {
-        let _guard = env_lock().lock().unwrap();
         let (home, id) = fixture();
         for number in 0..=MAX_SCAN_ENTRIES {
             fs::write(home.join(format!("sessions/{number}.txt")), "x").unwrap();
         }
-        std::env::set_var("CODEX_HOME", &home);
         let error = local_files(&id, Some(home.to_str().unwrap())).unwrap_err();
-        std::env::remove_var("CODEX_HOME");
         assert!(error.contains("scan limit"));
         let _ = fs::remove_dir_all(home);
     }
@@ -545,25 +530,21 @@ mod tests {
     }
     #[test]
     fn owned_file_is_deleted_after_reverification() {
-        let _guard = env_lock().lock().unwrap();
         let (home, id) = fixture();
         let file = home.join(format!("sessions/rollout-{id}.jsonl"));
         write_session(&file, &id);
-        std::env::set_var("CODEX_HOME", &home);
         remove_local_files(
             &[fs::canonicalize(&file).unwrap()],
             &id,
             Some(home.to_str().unwrap()),
         )
         .unwrap();
-        std::env::remove_var("CODEX_HOME");
         assert!(!file.exists());
         let _ = fs::remove_dir_all(home);
     }
 
     #[test]
     fn selected_home_scans_and_deletes_only_its_matching_session_file() {
-        let _guard = env_lock().lock().unwrap();
         let (first_home, id) = fixture();
         let (second_home, _) = fixture();
         let first = first_home.join(format!("sessions/rollout-{id}.jsonl"));
