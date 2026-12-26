@@ -5,6 +5,44 @@ use std::{
     time::Instant,
 };
 
+/// New identities in final history order. A tracked edit can change an ID,
+/// and a truncate followed by an append can reuse a previous position.
+fn new_event_indices(before: &Snapshot, after: &Snapshot) -> Vec<usize> {
+    use crate::history::{HistoryChange, HistoryDelta};
+    match after.events.delta_since(&before.events) {
+        HistoryDelta::Incremental { changes, .. } => {
+            let mut indices: Vec<_> = changes
+                .into_iter()
+                .filter_map(|change| match change {
+                    HistoryChange::Append { index } | HistoryChange::Update { index } => {
+                        Some(index)
+                    }
+                    HistoryChange::TruncateFrom { .. } => None,
+                })
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            indices.retain(|&index| {
+                // Duplicate IDs in the previous snapshot also count as present.
+                after
+                    .events
+                    .get(index)
+                    .is_some_and(|event| matches!(before.events.index_of_id(&event.id), Ok(None)))
+            });
+            indices
+        }
+        HistoryDelta::Full => {
+            let old: HashSet<_> = before.events.iter().map(|e| e.id.as_str()).collect();
+            after
+                .events
+                .iter()
+                .enumerate()
+                .filter_map(|(index, event)| (!old.contains(event.id.as_str())).then_some(index))
+                .collect()
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Lifecycle {
     spans: HashMap<String, ActiveSpan>,
@@ -375,7 +413,10 @@ impl Lifecycle {
         let at = now();
         let mut records = Vec::new();
         let mut ended = Vec::new();
-        let old_events: HashSet<_> = before.events.iter().map(|e| e.id.as_str()).collect();
+        if self.active.is_empty() {
+            return records;
+        }
+        let new_events = new_event_indices(before, after);
         for (id, (run, context, clock)) in &mut self.active {
             let task = after.tasks.iter().find(|t| t.id == run.task_id);
             let terminal = task.is_none_or(|t| t.status != "running");
@@ -613,11 +654,11 @@ impl Lifecycle {
                 }
             }
             // Only structured event identity/kind/title; raw detail/tool args never enter telemetry.
-            for source in after
-                .events
-                .iter()
-                .filter(|e| e.task_id == run.task_id && !old_events.contains(e.id.as_str()))
-            {
+            for &index in &new_events {
+                let source = &after.events[index];
+                if source.task_id != run.task_id {
+                    continue;
+                }
                 if matches!(
                     source.kind.as_str(),
                     "tool" | "approval" | "input" | "status"
@@ -665,5 +706,50 @@ pub fn event(
         labels: vec![],
         source: source.into(),
         coverage: "observed".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{default_snapshot, RunEvent};
+    use std::sync::Arc;
+
+    fn row(id: &str) -> Arc<RunEvent> {
+        Arc::new(RunEvent {
+            id: id.into(),
+            task_id: "task".into(),
+            kind: "tool".into(),
+            title: String::new(),
+            detail: "".into(),
+            created_at: 1,
+        })
+    }
+
+    #[test]
+    fn new_events_use_final_identity_and_order_after_tracked_edits() {
+        let mut before = default_snapshot();
+        before.events.extend([row("a"), row("b")]);
+        let mut after = before.clone();
+        assert!(new_event_indices(&before, &after).is_empty());
+        after.events.push(row("c"));
+        after.events.update_at(2, |event| *event = row("d"));
+        after.events.update_at(0, |event| *event = row("e"));
+        after.events.update_at(1, |event| *event = row("b"));
+        assert_eq!(new_event_indices(&before, &after), [0, 2]);
+        after.events.truncate(1);
+        after.events.push(row("a"));
+        assert_eq!(new_event_indices(&before, &after), [0]);
+    }
+
+    #[test]
+    fn new_events_fall_back_for_shifted_rows_and_ignore_preexisting_duplicates() {
+        let mut before = default_snapshot();
+        before.events.extend([row("a"), row("a")]);
+        let mut after = before.clone();
+        after.events.push(row("a"));
+        assert!(new_event_indices(&before, &after).is_empty());
+        after.events.insert(1, row("new"));
+        assert_eq!(new_event_indices(&before, &after), [1]);
     }
 }
