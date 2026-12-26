@@ -1,6 +1,6 @@
 //! Site marks are presentation only: no browser session, credential store, or third-party service.
 use gpui_kit::{assets::IconName, component::{ActiveTheme as _, Icon, Sizable}, prelude::*, *};
-use std::{collections::VecDeque, io::Read, sync::{Arc, Mutex, OnceLock}};
+use std::{collections::VecDeque, io::Read, sync::{Arc, Mutex, OnceLock}, time::Instant};
 
 const MAX_BYTES: u64 = 256 * 1024;
 type Cache = VecDeque<(String, Option<Arc<Image>>)>;
@@ -171,34 +171,44 @@ fn attributes(mut value: &str) -> Vec<(String, String)> {
     }
     result
 }
-pub(super) struct WorkspaceFavicon { id: String, key: Option<(String, Rgba)>, image: Option<Arc<Image>>, fallback: IconName, color: Rgba, spinning: bool }
+pub(super) struct WorkspaceFavicon { id: String, key: Option<(String, Rgba)>, image: Option<Arc<Image>>, fallback: IconName, color: Rgba, spinning: bool, spin_started: Option<Instant> }
+impl WorkspaceFavicon {
+    fn new(id: &str, fallback: IconName, color: Rgba, spinning: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // A tick that lands while the window is hidden is dropped, so restart the clock on return.
+        cx.observe_window_visibility(window, |view, visibility, _, cx| {
+            if visibility.is_visible() && view.spinning { cx.notify(); }
+        }).detach();
+        Self { id: id.to_owned(), key: None, image: None, fallback, color, spinning, spin_started: None }
+    }
+}
 impl Render for WorkspaceFavicon {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = crate::design::workspace_tab_metrics(cx.theme().font_size).icon_size;
-        let spinning = self.spinning && !cx.reduce_motion() && crate::native_motion::motion_allowed();
+        let spinning = self.spinning && window.is_visible() && !cx.reduce_motion() && crate::native_motion::motion_allowed();
+        // The shared 30fps clock batches this with every other working indicator in the window.
+        let progress = if spinning {
+            let start = self.spin_started.get_or_insert_with(Instant::now);
+            let progress = ease_in_out((start.elapsed().as_secs_f64() % 1.5 / 1.5) as f32);
+            let id = cx.entity_id();
+            crate::pane_animation_clock::request(window, cx, id);
+            Some(progress)
+        } else {
+            self.spin_started = None;
+            None
+        };
         let mark = match &self.image {
             Some(image) => {
                 let image = img(image.clone()).size(size);
-                if spinning {
-                    image.with_animation(
-                        "workspace-active-image-spin",
-                        Animation::new(std::time::Duration::from_millis(1500)).repeat().with_easing(ease_in_out),
-                        |image, progress| image.with_transformation(Transformation::rotate(percentage(progress))),
-                    ).into_any_element()
-                } else {
-                    image.into_any_element()
+                match progress {
+                    Some(progress) => image.with_transformation(Transformation::rotate(percentage(progress))).into_any_element(),
+                    None => image.into_any_element(),
                 }
             }
             None => {
                 let icon = Icon::new(self.fallback.clone()).with_size(size).text_color(self.color);
-                if spinning {
-                    icon.with_animation(
-                        "workspace-active-icon-spin",
-                        Animation::new(std::time::Duration::from_millis(1500)).repeat().with_easing(ease_in_out),
-                        |icon, progress| icon.rotate(radians(progress * std::f32::consts::TAU)),
-                    ).into_any_element()
-                } else {
-                    icon.into_any_element()
+                match progress {
+                    Some(progress) => icon.rotate(radians(progress * std::f32::consts::TAU)).into_any_element(),
+                    None => icon.into_any_element(),
                 }
             }
         };
@@ -212,7 +222,7 @@ impl Render for WorkspaceFavicon {
 pub(super) fn workspace_favicon(id: &str, url: Option<&str>, fallback: IconName, color: Rgba,
     spinning: bool, window: &mut Window, cx: &mut App) -> Entity<WorkspaceFavicon> {
     let holder = window.use_keyed_state(SharedString::from(format!("workspace-favicon-{id}")), cx,
-        |_, cx| cx.new(|_| WorkspaceFavicon { id: id.to_owned(), key: None, image: None, fallback: fallback.clone(), color, spinning }));
+        |window, cx| cx.new(|cx| WorkspaceFavicon::new(id, fallback.clone(), color, spinning, window, cx)));
     let entity = holder.read(cx).clone();
     let key = url.filter(|url| monitter_lib::experimental_desktop::validate_native_workspace_url(url).is_ok())
         .map(|url| (url.to_owned(), color));
@@ -336,4 +346,50 @@ mod tests {
         assert!((1..=4).contains(&redirects), "redirect loop must stop within its request and time budgets");
     }
 
+}
+#[cfg(all(test, feature = "visual-export"))]
+mod spinner_tests {
+    use ::core::prelude::v1::test;
+    use super::*;
+    use gpui_kit::{TestAppContext, WindowHandle, WindowVisibility, size};
+    use std::time::Duration;
+
+    /// Lets one shared tick elapse and returns how many display callbacks it queued.
+    fn tick(window: WindowHandle<WorkspaceFavicon>, cx: &mut TestAppContext) -> usize {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap()
+    }
+    fn spin(window: WindowHandle<WorkspaceFavicon>, spinning: bool, cx: &mut TestAppContext) {
+        window.update(cx, |view, _, cx| { view.spinning = spinning; cx.notify(); }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn spinner_uses_the_shared_clock_only_while_spinning_and_visible(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::native_motion::initialize_for_ui_fixture(cx);
+        });
+        let window = cx.open_window(size(px(100.), px(100.)), |window, cx| {
+            WorkspaceFavicon::new("spinner", IconName::Folder, rgb(0x38bfd2), false, window, cx)
+        });
+        assert_eq!(tick(window, cx), 0, "an idle tab requests no frames");
+        spin(window, true, cx);
+        // Stands in for a working logo in the same window.
+        let logo = cx.new(|_| gpui_kit::EmptyView);
+        window.update(cx, |_, window, cx| crate::pane_animation_clock::request(window, cx, logo.entity_id())).unwrap();
+        assert_eq!(tick(window, cx), 1, "spinner and logo share one display callback");
+        assert_eq!(tick(window, cx), 1, "a spinning tab keeps ticking");
+
+        cx.simulate_window_visibility_change(window.into(), WindowVisibility::Hidden);
+        tick(window, cx);
+        assert_eq!(tick(window, cx), 0, "a hidden window requests no frames");
+        cx.simulate_window_visibility_change(window.into(), WindowVisibility::Visible);
+        assert_eq!(tick(window, cx), 1, "the spinner resumes when the window returns");
+
+        spin(window, false, cx);
+        tick(window, cx);
+        assert_eq!(tick(window, cx), 0, "the clock stops with the spinner");
+    }
 }

@@ -37,6 +37,41 @@ struct Frame {
     height: u32,
     rgba: Vec<u8>,
 }
+/// The one CPU copy a view retains. `private` lives beside the pixels it
+/// describes, so the two can only be replaced together.
+struct Rendered {
+    private: bool,
+    width: u32,
+    height: u32,
+    image: Arc<RenderImage>,
+}
+impl Rendered {
+    fn new(frame: Frame) -> Option<Self> {
+        let mut pixels = frame.rgba;
+        swap_red_blue(&mut pixels);
+        let bgra = image::RgbaImage::from_raw(frame.width, frame.height, pixels)?;
+        Some(Self {
+            private: frame.private,
+            width: frame.width,
+            height: frame.height,
+            image: Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])),
+        })
+    }
+    /// Private pages are displayed but never handed out as pixels.
+    fn snapshot(&self) -> Option<image::RgbaImage> {
+        if self.private {
+            return None;
+        }
+        let mut pixels = self.image.as_bytes(0)?.to_vec();
+        swap_red_blue(&mut pixels);
+        image::RgbaImage::from_raw(self.width, self.height, pixels)
+    }
+}
+fn swap_red_blue(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
 #[derive(Default)]
 struct Incoming {
     frames: HashMap<u64, Frame>,
@@ -246,8 +281,7 @@ struct ViewState {
     callbacks: RefCell<HashMap<u64, Callback>>,
     next_request: Cell<u64>,
     loading: Cell<bool>,
-    frame: RefCell<Option<image::RgbaImage>>,
-    render_image: RefCell<Option<Arc<RenderImage>>>,
+    rendered: RefCell<Option<Rendered>>,
     failure_reported: Cell<bool>,
     context_senders: RefCell<Vec<futures::channel::mpsc::UnboundedSender<(f64, f64)>>>,
     observer: RefCell<Option<gpui::WeakEntity<WebView>>>,
@@ -299,8 +333,7 @@ impl NativeWebView {
             callbacks: RefCell::new(HashMap::new()),
             next_request: Cell::new(1),
             loading: Cell::new(false),
-            frame: RefCell::new(None),
-            render_image: RefCell::new(None),
+            rendered: RefCell::new(None),
             failure_reported: Cell::new(false),
             context_senders: RefCell::new(Vec::new()),
             observer: RefCell::new(None),
@@ -315,21 +348,12 @@ impl NativeWebView {
                 let Some(frame) = frame else { continue };
                 // One conversion in flight per view. While it runs, read_output
                 // replaces the queued frame and GPUI remains free to handle input.
-                let (snapshot, pixels) = cx.background_executor().spawn(async move {
-                    let mut pixels = frame.rgba;
-                    let snapshot = (!frame.private).then(|| {
-                        image::RgbaImage::from_raw(frame.width, frame.height, pixels.clone())
-                    }).flatten();
-                    for pixel in pixels.chunks_exact_mut(4) {
-                        pixel.swap(0, 2);
-                    }
-                    (snapshot, image::RgbaImage::from_raw(frame.width, frame.height, pixels))
-                }).await;
+                let rendered = cx
+                    .background_executor()
+                    .spawn(async move { Rendered::new(frame) })
+                    .await;
                 let Some(state) = weak.upgrade() else { break };
-                *state.frame.borrow_mut() = snapshot;
-                *state.render_image.borrow_mut() = pixels.map(|bgra| {
-                    Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]))
-                });
+                *state.rendered.borrow_mut() = rendered;
                 let observer = state.observer.borrow().clone();
                 if let Some(observer) = observer {
                     let _ = observer.update(cx, |_, cx| cx.notify());
@@ -396,7 +420,7 @@ impl NativeWebView {
         rx
     }
     pub fn snapshot_rgba(&self) -> Option<image::RgbaImage> {
-        self.0.frame.borrow().clone()
+        self.0.rendered.borrow().as_ref()?.snapshot()
     }
     pub fn current_frame(&self) -> Option<image::RgbaImage> {
         self.snapshot_rgba()
@@ -594,7 +618,13 @@ fn xy(bounds: Bounds<Pixels>, p: gpui::Point<Pixels>) -> (f32, f32) {
 impl Render for WebView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         *self.raw.0.observer.borrow_mut() = Some(cx.entity().downgrade());
-        let image = self.raw.0.render_image.borrow().clone();
+        let image = self
+            .raw
+            .0
+            .rendered
+            .borrow()
+            .as_ref()
+            .map(|rendered| rendered.image.clone());
         // Frame IDs are unique. Retire the previous GPU atlas allocation as
         // soon as a new frame replaces it, including when the pane closes.
         if self.cleanup.is_none() {
@@ -692,6 +722,49 @@ mod tests {
         assert_eq!(frame_size(10, 20, 799), None);
         assert_eq!(frame_size(u64::MAX, 2, 0), None);
         assert_eq!(frame_size(8192, 8192, 8192 * 8192 * 4), None);
+    }
+    fn frame(private: bool) -> Frame {
+        Frame {
+            private,
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        }
+    }
+    #[test]
+    fn snapshot_restores_exact_rgba_pixels() {
+        let rendered = Rendered::new(frame(false)).unwrap();
+        assert_eq!(
+            rendered.image.as_bytes(0),
+            Some(&[3, 2, 1, 4, 7, 6, 5, 8][..])
+        );
+        // Repeated snapshots must not disturb the retained image.
+        for _ in 0..2 {
+            let snapshot = rendered.snapshot().unwrap();
+            assert_eq!(snapshot.dimensions(), (2, 1));
+            assert_eq!(snapshot.into_raw(), frame(false).rgba);
+        }
+    }
+    #[test]
+    fn private_frames_are_never_snapshotable() {
+        assert!(Rendered::new(frame(true)).unwrap().snapshot().is_none());
+        let mut retained = Rendered::new(frame(false));
+        assert!(retained.as_ref().unwrap().snapshot().is_some());
+        retained = Rendered::new(frame(true));
+        assert!(retained.as_ref().unwrap().snapshot().is_none());
+    }
+    #[test]
+    fn truncated_frame_fails_without_being_queued() {
+        let incoming = Arc::new(Mutex::new(Incoming::default()));
+        let (wake, _receiver) = futures::channel::mpsc::channel(1);
+        incoming.lock().unwrap().wake.insert(1, wake);
+        let mut bytes =
+            b"{\"event\":\"frame\",\"id\":1,\"width\":2,\"height\":2,\"bytes\":16}\n".to_vec();
+        bytes.extend_from_slice(&[7; 15]);
+        read_output(std::io::Cursor::new(bytes), incoming.clone());
+        let q = incoming.lock().unwrap();
+        assert!(q.frames.is_empty());
+        assert_eq!(q.failure.as_deref(), Some("failed to fill whole buffer"));
     }
 }
 

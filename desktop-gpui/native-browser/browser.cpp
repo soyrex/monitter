@@ -11,8 +11,8 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QHash>
 #include <QInputMethodEvent>
@@ -37,6 +37,7 @@
 #include <QWheelEvent>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -160,7 +161,12 @@ struct View {
   Page *page;
   bool visible = false;
   double scale = 1;
-  QByteArray hash;
+  // Capture state. `frame` is the last image sent (implicitly shared, so
+  // retaining it copies nothing) and is only held while the view is visible.
+  QImage frame;
+  bool framePrivate = false;
+  bool dirty = true;
+  qint64 capturedAt = 0;
   double wheelX = 0, wheelY = 0;
   QEventLoop *authLoop = nullptr;
   QWidget *authOverlay = nullptr;
@@ -168,6 +174,36 @@ struct View {
   bool closing = false;
   QString authAttempt = {};
   QJsonObject pendingNavigation = {};
+  // The next capture is sent even if its pixels match the previous one.
+  void invalidate() {
+    frame = QImage();
+    dirty = true;
+  }
+};
+// A view renders offscreen through child widgets (the WebEngine QQuickWidget,
+// the auth overlay, the vault panel and its popup). Each repaint of one of them
+// arrives as Paint or UpdateRequest, including for children created later.
+class RepaintWatcher : public QObject {
+public:
+  explicit RepaintWatcher(const QHash<quint64, View *> &views) : views(views) {}
+  // QWidget::grab() paints synchronously; those events are not page changes.
+  bool grabbing = false;
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (!grabbing && object->isWidgetType() &&
+        (event->type() == QEvent::Paint ||
+         event->type() == QEvent::UpdateRequest)) {
+      const QWidget *window = static_cast<QWidget *>(object)->window();
+      for (auto v : views)
+        if (v->widget == window) {
+          v->dirty = true;
+          break;
+        }
+    }
+    return false;
+  }
+
+private:
+  const QHash<quint64, View *> &views;
 };
 static void cancelAuth(View *v) {
   if (v->authLoop) {
@@ -269,7 +305,7 @@ static void authenticate(View *v, const QUrl &url, QAuthenticator *auth) {
   overlay->show();
   overlay->raise();
   user->setFocus();
-  v->hash.clear();
+  v->invalidate();
   out({{"event", "auth"}, {"id", id}, {"pending", true},
        {"origin", originText}, {"realm", realmText}});
   loop.exec();
@@ -310,7 +346,7 @@ static void authenticate(View *v, const QUrl &url, QAuthenticator *auth) {
     QObject::connect(v->page, &QObject::destroyed, [v] { delete v; });
     v->widget->deleteLater();
   } else {
-    v->hash.clear();
+    v->invalidate();
   }
 }
 static Qt::KeyboardModifiers mods(const QJsonArray &a) {
@@ -501,6 +537,8 @@ int main(int argc, char **argv) {
       error(id, "Unknown view ID");
       return;
     }
+    // Any command may change what is shown. Unchanged pixels are not resent.
+    v->dirty = true;
     if (op == "close") {
       vault.dismiss(v->widget);
       views.remove(quint64(id));
@@ -520,7 +558,7 @@ int main(int argc, char **argv) {
         cancelAuth(v);
         vault.dismiss(v->widget);
       }
-      v->hash.clear();
+      v->invalidate();
       return;
     }
     if (op == "resize") {
@@ -536,7 +574,7 @@ int main(int argc, char **argv) {
       vault.resize(v->widget, s);
       positionAuth(v);
       v->page->setZoomFactor(s);
-      v->hash.clear();
+      v->invalidate();
       return;
     }
     if (op == "focus") {
@@ -752,6 +790,15 @@ int main(int argc, char **argv) {
     }
     error(id, "Unknown operation");
   };
+  RepaintWatcher repaints(views);
+  app.installEventFilter(&repaints);
+  QElapsedTimer clock;
+  clock.start();
+  // Ticks cap the rate near 30fps while any view is visible. A clean view costs
+  // nothing, apart from a slow capture in case a repaint signal was missed.
+  constexpr qint64 safetyMs = 1000;
+  QTimer timer;
+  timer.setInterval(33);
   QByteArray pending;
   QSocketNotifier notifier(STDIN_FILENO, QSocketNotifier::Read);
   QObject::connect(&notifier, &QSocketNotifier::activated, [&] {
@@ -779,27 +826,46 @@ int main(int argc, char **argv) {
       else
         error(-1, "Invalid JSON command");
     }
+    // Only commands change which views are visible.
+    bool visible = false;
+    for (auto view : views) visible |= view->visible;
+    if (!visible)
+      timer.stop();
+    else if (!timer.isActive())
+      timer.start();
   });
-  QTimer timer;
   QObject::connect(&timer, &QTimer::timeout, [&] {
     for (auto it = views.begin(); it != views.end(); ++it) {
       auto v = it.value();
       if (!v->visible)
         continue;
+      // Checked every tick: the vault can close without a command for this view.
+      const bool isPrivate =
+          vault.showing(v->widget) || v->authOverlay != nullptr;
+      const qint64 now = clock.elapsed();
+      if (!v->dirty && isPrivate == v->framePrivate &&
+          now - v->capturedAt < safetyMs)
+        continue;
+      v->dirty = false;
+      v->capturedAt = now;
+      repaints.grabbing = true;
       QImage img =
           v->widget->grab().toImage().convertToFormat(QImage::Format_RGBA8888);
-      if (img.isNull() || img.sizeInBytes() > 64 * 1024 * 1024)
+      repaints.grabbing = false;
+      if (img.isNull() || img.sizeInBytes() > 64 * 1024 * 1024) {
+        v->dirty = true;
         continue;
-      QByteArray hash = QCryptographicHash::hash(
-          QByteArray::fromRawData((const char *)img.constBits(),
-                                  img.sizeInBytes()),
-          QCryptographicHash::Sha256);
-      if (hash == v->hash)
+      }
+      // A change of the private label is sent even when the pixels match.
+      if (isPrivate == v->framePrivate && img.size() == v->frame.size() &&
+          std::memcmp(img.constBits(), v->frame.constBits(),
+                      img.sizeInBytes()) == 0)
         continue;
-      v->hash = hash;
+      v->frame = img;
+      v->framePrivate = isPrivate;
       out({{"event", "frame"},
            {"id", double(it.key())},
-           {"private", vault.showing(v->widget) || v->authOverlay != nullptr},
+           {"private", isPrivate},
            {"width", img.width()},
            {"height", img.height()},
            {"bytes", double(img.sizeInBytes())}});
@@ -807,9 +873,9 @@ int main(int argc, char **argv) {
       fflush(stdout);
     }
   });
-  timer.start(33);
   out({{"event", "ready"}});
   int result = app.exec();
+  app.removeEventFilter(&repaints);
   for (auto v : views) {
     delete v->widget;
     delete v;

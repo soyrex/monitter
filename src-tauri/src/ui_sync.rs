@@ -172,7 +172,15 @@ impl MetadataPatch {
     /// a reset instead of advancing the client's revision with partial state.
     pub fn apply(&self, snapshot: &Snapshot) -> Result<Snapshot, String> {
         let mut result = snapshot.clone();
-        macro_rules! apply_field {
+        // Id-keyed lists are patched in their typed form: retained rows move
+        // and only upserted rows are deserialized.
+        macro_rules! rows {
+            ($name:ident, $patch:expr) => {
+                result.$name = apply_row_patch(std::mem::take(&mut result.$name), $patch)?
+            };
+        }
+        // These have no row IDs and are small: round-trip them through JSON.
+        macro_rules! via_json {
             ($name:ident, $patch:expr) => {{
                 let mut value =
                     serde_json::to_value(&result.$name).map_err(|error| error.to_string())?;
@@ -182,33 +190,149 @@ impl MetadataPatch {
         }
         for (key, patch) in &self.fields {
             match key.as_str() {
-                "hosts" => apply_field!(hosts, patch),
-                "agents" => apply_field!(agents, patch),
-                "tasks" => apply_field!(tasks, patch),
-                "mail_batches" => apply_field!(mail_batches, patch),
-                "work_plans" => apply_field!(work_plans, patch),
-                "build_requests" => apply_field!(build_requests, patch),
-                "build_runs" => apply_field!(build_runs, patch),
-                "events" => apply_field!(events, patch),
-                "channels" => apply_field!(channels, patch),
-                "project_board_messages" => apply_field!(project_board_messages, patch),
-                "projects" => apply_field!(projects, patch),
-                "settings" => apply_field!(settings, patch),
-                "collaborations" => apply_field!(collaborations, patch),
-                "subagent_sessions" => apply_field!(subagent_sessions, patch),
-                "subagent_transcripts" => apply_field!(subagent_transcripts, patch),
-                "queued_messages" => apply_field!(queued_messages, patch),
-                "approval_requests" => apply_field!(approval_requests, patch),
-                "approval_rules" => apply_field!(approval_rules, patch),
-                "schedules" => apply_field!(schedules, patch),
-                "chat_archive_rules" => apply_field!(chat_archive_rules, patch),
-                "schedule_runs" => apply_field!(schedule_runs, patch),
-                "pending_throwaway_task_ids" => apply_field!(pending_throwaway_task_ids, patch),
+                "hosts" => rows!(hosts, patch),
+                "agents" => rows!(agents, patch),
+                "tasks" => rows!(tasks, patch),
+                "mail_batches" => rows!(mail_batches, patch),
+                "work_plans" => rows!(work_plans, patch),
+                "build_requests" => rows!(build_requests, patch),
+                "build_runs" => rows!(build_runs, patch),
+                "events" => {
+                    // Cloning the event Arcs does not copy their records.
+                    let events: Vec<std::sync::Arc<crate::model::RunEvent>> =
+                        result.events.iter().cloned().collect();
+                    result.events = apply_row_patch(events, patch)?.into();
+                }
+                "channels" => rows!(channels, patch),
+                "project_board_messages" => rows!(project_board_messages, patch),
+                "projects" => rows!(projects, patch),
+                "settings" => via_json!(settings, patch),
+                "collaborations" => rows!(collaborations, patch),
+                "subagent_sessions" => rows!(subagent_sessions, patch),
+                "subagent_transcripts" => apply_map_patch(&mut result.subagent_transcripts, patch)?,
+                "queued_messages" => rows!(queued_messages, patch),
+                "approval_requests" => rows!(approval_requests, patch),
+                "approval_rules" => rows!(approval_rules, patch),
+                "schedules" => rows!(schedules, patch),
+                "chat_archive_rules" => via_json!(chat_archive_rules, patch),
+                "schedule_runs" => rows!(schedule_runs, patch),
+                "pending_throwaway_task_ids" => via_json!(pending_throwaway_task_ids, patch),
                 _ => return Err("Unknown metadata field.".into()),
             }
         }
         Ok(result)
     }
+}
+
+/// The stable identity of a row in a `Rows` patch (the JSON `id` field).
+trait MetadataRow {
+    fn row_id(&self) -> &str;
+}
+
+macro_rules! metadata_rows {
+    ($($row:ty),+ $(,)?) => {
+        $(impl MetadataRow for $row {
+            fn row_id(&self) -> &str {
+                &self.id
+            }
+        })+
+    };
+}
+
+metadata_rows!(
+    crate::model::Host,
+    crate::model::Agent,
+    crate::model::Task,
+    crate::model::MailBatch,
+    crate::model::WorkPlan,
+    crate::model::BuildRequest,
+    crate::model::BuildRun,
+    std::sync::Arc<crate::model::RunEvent>,
+    crate::model::Channel,
+    crate::model::ProjectBoardMessage,
+    crate::model::Project,
+    crate::model::Collaboration,
+    crate::model::SubagentSession,
+    crate::model::QueuedMessage,
+    crate::model::ApprovalRequest,
+    crate::model::ApprovalRule,
+    crate::model::Schedule,
+    crate::model::ScheduleRun,
+);
+
+fn apply_row_patch<T>(rows: Vec<T>, patch: &MetadataFieldPatch) -> Result<Vec<T>, String>
+where
+    T: MetadataRow + for<'de> Deserialize<'de>,
+{
+    let (upserts, removed, order) = match patch {
+        MetadataFieldPatch::Replace { value } => {
+            return Vec::<T>::deserialize(value).map_err(|error| error.to_string());
+        }
+        MetadataFieldPatch::Map { .. } => return Err("Invalid metadata map.".into()),
+        MetadataFieldPatch::Rows {
+            upserts,
+            removed,
+            order,
+        } => (upserts, removed, order),
+    };
+    let mut ids = Vec::with_capacity(rows.len());
+    // Ok is a retained row; Err is an upsert that still needs deserializing.
+    // A repeated existing ID keeps its first position and its last content.
+    let mut entries = BTreeMap::new();
+    for row in rows {
+        let id = row.row_id().to_owned();
+        ids.push(id.clone());
+        entries.insert(id, Ok(row));
+    }
+    for id in removed {
+        entries.remove(id);
+    }
+    for (id, row) in upserts {
+        if row.get("id").and_then(serde_json::Value::as_str) != Some(id.as_str()) {
+            return Err("Invalid metadata ID.".into());
+        }
+        entries.insert(id.clone(), Err(row));
+    }
+    let mut next = Vec::with_capacity(entries.len());
+    for id in order.as_ref().unwrap_or(&ids) {
+        if let Some(row) = entries.remove(id) {
+            next.push(row);
+        } else if order.is_some() {
+            return Err("Invalid metadata order.".into());
+        }
+    }
+    if !entries.is_empty() {
+        return Err("Incomplete metadata order.".into());
+    }
+    // Deserialize only after the order is known to be valid.
+    next.into_iter()
+        .map(|row| row.or_else(|value| T::deserialize(value).map_err(|error| error.to_string())))
+        .collect()
+}
+
+fn apply_map_patch<T>(
+    target: &mut std::collections::HashMap<String, T>,
+    patch: &MetadataFieldPatch,
+) -> Result<(), String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    match patch {
+        MetadataFieldPatch::Replace { value } => {
+            *target = Deserialize::deserialize(value).map_err(|error| error.to_string())?;
+        }
+        MetadataFieldPatch::Rows { .. } => return Err("Invalid metadata rows.".into()),
+        MetadataFieldPatch::Map { upserts, removed } => {
+            for id in removed {
+                target.remove(id);
+            }
+            for (id, value) in upserts {
+                let entry = T::deserialize(value).map_err(|error| error.to_string())?;
+                target.insert(id.clone(), entry);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_metadata_field(
@@ -1808,6 +1932,342 @@ mod tests {
                 }
             })
         );
+    }
+
+    /// The previous whole-collection JSON round trip, kept as the contract.
+    fn apply_reference(patch: &MetadataPatch, snapshot: &Snapshot) -> Result<Snapshot, String> {
+        let mut result = snapshot.clone();
+        macro_rules! apply_field {
+            ($name:ident, $patch:expr) => {{
+                let mut value =
+                    serde_json::to_value(&result.$name).map_err(|error| error.to_string())?;
+                apply_metadata_field(&mut value, $patch)?;
+                result.$name = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            }};
+        }
+        for (key, patch) in &patch.fields {
+            match key.as_str() {
+                "hosts" => apply_field!(hosts, patch),
+                "agents" => apply_field!(agents, patch),
+                "tasks" => apply_field!(tasks, patch),
+                "mail_batches" => apply_field!(mail_batches, patch),
+                "work_plans" => apply_field!(work_plans, patch),
+                "build_requests" => apply_field!(build_requests, patch),
+                "build_runs" => apply_field!(build_runs, patch),
+                "events" => apply_field!(events, patch),
+                "channels" => apply_field!(channels, patch),
+                "project_board_messages" => apply_field!(project_board_messages, patch),
+                "projects" => apply_field!(projects, patch),
+                "settings" => apply_field!(settings, patch),
+                "collaborations" => apply_field!(collaborations, patch),
+                "subagent_sessions" => apply_field!(subagent_sessions, patch),
+                "subagent_transcripts" => apply_field!(subagent_transcripts, patch),
+                "queued_messages" => apply_field!(queued_messages, patch),
+                "approval_requests" => apply_field!(approval_requests, patch),
+                "approval_rules" => apply_field!(approval_rules, patch),
+                "schedules" => apply_field!(schedules, patch),
+                "chat_archive_rules" => apply_field!(chat_archive_rules, patch),
+                "schedule_runs" => apply_field!(schedule_runs, patch),
+                "pending_throwaway_task_ids" => apply_field!(pending_throwaway_task_ids, patch),
+                _ => return Err("Unknown metadata field.".into()),
+            }
+        }
+        Ok(result)
+    }
+
+    const ROW_FIELDS: [&str; 18] = [
+        "hosts", "agents", "tasks", "mail_batches", "work_plans", "build_requests",
+        "build_runs", "events", "channels", "project_board_messages", "projects",
+        "collaborations", "subagent_sessions", "queued_messages", "approval_requests",
+        "approval_rules", "schedules", "schedule_runs",
+    ];
+
+    fn row_json(field: &str, id: &str, version: u32) -> serde_json::Value {
+        use serde_json::json;
+        let text = format!("{id}-v{version}");
+        match field {
+            "hosts" => json!({
+                "id": id, "name": text, "kind": "local", "address": "localhost",
+                "user": "user", "port": 22, "identityFile": "", "defaultCwd": "/tmp",
+                "codexPath": "", "claudePath": "", "opencodePath": "", "hermesPath": "",
+            }),
+            "agents" => json!({
+                "id": id, "name": text, "description": "", "instructions": "",
+                "provider": "codex", "model": "gpt", "hostId": "host", "cwd": "/tmp",
+                "color": "#3f9d6a", "sandbox": "read-only",
+            }),
+            "tasks" => json!({
+                "id": id, "agentId": "agent", "title": text, "nativeSessionId": null,
+                "status": "idle", "createdAt": 1, "updatedAt": version, "parentTaskId": null,
+                "channelId": null, "hostId": "host", "cwd": "/tmp", "provider": "codex",
+                "model": "gpt", "sandbox": "read-only",
+            }),
+            "mail_batches" => json!({
+                "id": id, "messageId": "mail", "taskId": "task", "source": "fixture",
+                "accountLabel": text, "queryLabel": "inbox", "createdAt": 1,
+                "classifier": {"mode": "heuristic", "provider": "none", "model": "none", "latencyMs": 0},
+                "items": [],
+            }),
+            "work_plans" => json!({
+                "id": id, "taskId": "task", "requestId": "req", "title": text,
+                "status": "open", "items": [], "summary": null, "createdAt": 1,
+                "updatedAt": version, "closedAt": null,
+            }),
+            "build_requests" => json!({
+                "id": id, "projectId": "project", "taskId": "task", "agentId": "agent",
+                "hostId": "host", "requestId": "req", "title": text, "command": "true",
+                "cwd": "/tmp", "targetKey": "target", "status": "queued",
+                "buildRunId": null, "createdAt": 1, "updatedAt": version,
+            }),
+            "build_runs" => json!({
+                "id": id, "projectId": "project", "ownerTaskId": "task", "hostId": "host",
+                "requestIds": [], "command": "true", "cwd": "/tmp", "targetKey": "target",
+                "status": "queued", "summary": text, "exitCode": null, "createdAt": 1,
+                "updatedAt": version, "leaseExpiresAt": 0,
+            }),
+            "events" => json!({
+                "id": id, "taskId": "task", "kind": "tool", "title": text,
+                "detail": "{}", "createdAt": version,
+            }),
+            "channels" => json!({
+                "id": id, "name": text, "description": "", "agentIds": [],
+                "messages": [{
+                    "id": "message", "role": "assistant", "agentId": null,
+                    "text": text, "createdAt": version, "taskId": null,
+                }],
+            }),
+            "project_board_messages" => json!({
+                "id": id, "projectId": "project", "taskId": null, "agentId": null,
+                "authorName": "user", "text": text, "requestId": null, "createdAt": 1,
+                "sequence": version,
+            }),
+            "projects" => json!({"id": id, "name": text, "description": ""}),
+            "collaborations" => json!({
+                "id": id, "kind": "delegation", "fromAgentId": "a", "fromTaskId": "t1",
+                "toAgentId": "b", "toTaskId": "t2", "text": text, "requestId": "req",
+                "status": "pending", "result": null, "error": null, "createdAt": 1,
+                "updatedAt": version,
+            }),
+            "subagent_sessions" => json!({
+                "id": id, "source": "acp", "parentTaskId": "task", "prompt": text,
+                "status": "running", "createdAt": 1, "updatedAt": version,
+            }),
+            "queued_messages" => json!({
+                "id": id, "taskId": "task", "channelId": null, "text": text,
+                "attachmentIds": [], "createdAt": 1, "status": "queued",
+            }),
+            "approval_requests" => json!({
+                "id": id, "taskId": "task", "provider": "codex", "runId": "run",
+                "tool": "shell", "summary": text, "detail": "{}", "risk": "low",
+                "status": "pending", "createdAt": 1,
+            }),
+            "approval_rules" => json!({
+                "id": id, "agentId": "agent", "hostId": "host", "provider": "codex",
+                "cwd": "/tmp", "tool": "shell", "summary": text, "detail": "{}",
+                "createdAt": 1,
+            }),
+            "schedules" => json!({
+                "id": id, "title": text, "agentId": "agent", "prompt": text,
+                "frequency": "*/5 * * * *", "tz": "host", "mode": "persistent_thread",
+                "createdAt": 1, "updatedAt": version,
+            }),
+            "schedule_runs" => json!({
+                "id": id, "scheduleId": "schedule", "firedAtMs": version,
+                "mode": "persistent_thread", "taskId": null, "status": "succeeded",
+                "finishedAtMs": null, "summary": text,
+            }),
+            other => panic!("no fixture row for {other}"),
+        }
+    }
+
+    fn one_field(field: &str, change: MetadataFieldPatch) -> MetadataPatch {
+        MetadataPatch {
+            fields: BTreeMap::from([(field.to_string(), change)]),
+        }
+    }
+
+    fn replace(value: serde_json::Value) -> MetadataFieldPatch {
+        MetadataFieldPatch::Replace { value }
+    }
+
+    fn row_patch(
+        upserts: &[(&str, serde_json::Value)],
+        removed: &[&str],
+        order: Option<&[&str]>,
+    ) -> MetadataFieldPatch {
+        let owned = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        MetadataFieldPatch::Rows {
+            upserts: upserts.iter().map(|(id, row)| (id.to_string(), row.clone())).collect(),
+            removed: owned(removed),
+            order: order.map(owned),
+        }
+    }
+
+    fn map_patch(upserts: &[(&str, serde_json::Value)], removed: &[&str]) -> MetadataFieldPatch {
+        MetadataFieldPatch::Map {
+            upserts: upserts.iter().map(|(id, row)| (id.to_string(), row.clone())).collect(),
+            removed: removed.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    /// Every row field holds rows "a", "b" and "c".
+    fn patch_fixture() -> Snapshot {
+        let mut fields: BTreeMap<String, MetadataFieldPatch> = ROW_FIELDS
+            .iter()
+            .map(|field| {
+                let rows = ["a", "b", "c"].map(|id| row_json(field, id, 1));
+                (field.to_string(), replace(serde_json::json!(rows)))
+            })
+            .collect();
+        fields.insert("chat_archive_rules".into(), replace(serde_json::json!([{
+            "projectId": null, "olderThanDays": 30, "enabled": true,
+            "createdAt": 1, "updatedAt": 1,
+        }])));
+        fields.insert("pending_throwaway_task_ids".into(), replace(serde_json::json!(["a"])));
+        fields.insert("subagent_transcripts".into(), replace(serde_json::json!({
+            "a": [{"id": "entry", "role": "assistant", "text": "a", "createdAt": 1}],
+            "b": [],
+        })));
+        apply_reference(&MetadataPatch { fields }, &crate::model::default_snapshot()).unwrap()
+    }
+
+    fn assert_matches_reference(
+        snapshot: &Snapshot,
+        patch: &MetadataPatch,
+    ) -> Result<Snapshot, String> {
+        let untouched = snapshot.clone();
+        let result = patch.apply(snapshot);
+        assert_eq!(result, apply_reference(patch, snapshot), "{patch:?}");
+        assert_eq!(snapshot, &untouched);
+        result
+    }
+
+    #[test]
+    fn metadata_apply_matches_json_reference_for_row_fields() {
+        let base = patch_fixture();
+        for field in ROW_FIELDS {
+            let row = |id: &str| row_json(field, id, 2);
+            let check = |change| assert_matches_reference(&base, &one_field(field, change));
+            let error = |change, expected: &str| {
+                assert_eq!(check(change), Err(expected.to_string()), "{field}");
+            };
+            for change in [
+                row_patch(&[("b", row("b"))], &[], None),
+                row_patch(&[], &["b"], None),
+                row_patch(&[], &["missing"], None),
+                row_patch(&[], &["b"], Some(&["c", "a"])),
+                row_patch(&[], &[], Some(&["c", "a", "b"])),
+                row_patch(&[("d", row("d"))], &[], Some(&["d", "a", "b", "c"])),
+                row_patch(&[("b", row("b"))], &["b"], None),
+                replace(serde_json::json!([row("z")])),
+                replace(serde_json::json!([])),
+            ] {
+                assert!(check(change).is_ok(), "{field}");
+            }
+            error(row_patch(&[("b", row("other"))], &[], None), "Invalid metadata ID.");
+            error(row_patch(&[("b", serde_json::json!({}))], &[], None), "Invalid metadata ID.");
+            error(row_patch(&[("d", row("d"))], &[], None), "Incomplete metadata order.");
+            error(row_patch(&[], &[], Some(&["a", "b"])), "Incomplete metadata order.");
+            error(row_patch(&[], &["b"], Some(&["a", "b", "c"])), "Invalid metadata order.");
+            error(row_patch(&[], &[], Some(&["a", "a", "b", "c"])), "Invalid metadata order.");
+            error(map_patch(&[], &[]), "Invalid metadata map.");
+            // Deserialization failures: the first bad row in final order wins.
+            let partial = serde_json::json!({"id": "a"});
+            let mut mistyped = row("b");
+            let key = mistyped.as_object().unwrap().keys().find(|key| *key != "id").unwrap().clone();
+            mistyped[key] = false.into();
+            assert!(check(row_patch(&[("a", partial.clone())], &[], None)).is_err());
+            assert!(check(row_patch(
+                &[("a", partial), ("b", mistyped)],
+                &[],
+                Some(&["b", "a", "c"]),
+            ))
+            .is_err());
+            assert!(check(replace(serde_json::json!({"not": "rows"}))).is_err());
+            assert!(check(replace(serde_json::json!([row("a"), {"id": 1}]))).is_err());
+
+            // Repeated IDs already present in the client's snapshot.
+            let repeated = apply_reference(
+                &one_field(field, replace(serde_json::json!([row("a"), row("b"), row_json(field, "a", 3)]))),
+                &base,
+            )
+            .unwrap();
+            for change in [
+                row_patch(&[], &[], None),
+                row_patch(&[("a", row("a"))], &[], None),
+                row_patch(&[], &["a"], None),
+                row_patch(&[], &[], Some(&["b", "a"])),
+                row_patch(&[], &[], Some(&["a", "b", "a"])),
+            ] {
+                let _ = assert_matches_reference(&repeated, &one_field(field, change));
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_apply_matches_json_reference_for_other_fields() {
+        use serde_json::json;
+        let base = patch_fixture();
+        let entry = json!([{"id": "new", "role": "assistant", "text": "n", "createdAt": 2}]);
+        for field in [
+            "settings",
+            "subagent_transcripts",
+            "chat_archive_rules",
+            "pending_throwaway_task_ids",
+            "not_a_metadata_field",
+        ] {
+            for change in [
+                row_patch(&[], &[], None),
+                row_patch(&[("a", json!({"id": "a"}))], &[], None),
+                map_patch(&[], &[]),
+                map_patch(&[("c", entry.clone())], &["a"]),
+                map_patch(&[("a", entry.clone())], &["a", "missing"]),
+                map_patch(&[("a", json!(1))], &[]),
+                map_patch(&[("userName", json!("Owner"))], &["theme"]),
+                replace(json!({"a": entry.clone()})),
+                replace(json!([])),
+                replace(json!(["b"])),
+                replace(json!(1)),
+            ] {
+                let _ = assert_matches_reference(&base, &one_field(field, change));
+            }
+        }
+        // A later failing field discards the changes already made to earlier ones.
+        let patch = MetadataPatch {
+            fields: BTreeMap::from([
+                ("agents".into(), row_patch(&[], &["a"], None)),
+                ("tasks".into(), map_patch(&[], &[])),
+            ]),
+        };
+        assert!(assert_matches_reference(&base, &patch).is_err());
+    }
+
+    #[test]
+    fn metadata_apply_matches_json_reference_for_journal_patches() {
+        let before = patch_fixture();
+        let mut after = before.clone();
+        after.tasks[0].title = "Renamed".into();
+        after.tasks.swap(1, 2);
+        after.agents.remove(1);
+        after.channels[0].name = "Renamed".into();
+        after.events.push(std::sync::Arc::new(crate::model::RunEvent {
+            id: "new".into(),
+            task_id: "task".into(),
+            kind: "tool".into(),
+            title: "New".into(),
+            detail: "{}".into(),
+            created_at: 5,
+        }));
+        after.subagent_transcripts.remove("a");
+        after.settings.user_name = "Owner".into();
+        let mut patch = MetadataPatch::between(&before, &after).unwrap();
+        let next = assert_matches_reference(&before, &patch).unwrap();
+        let mut last = after.clone();
+        last.tasks.pop();
+        let later = MetadataPatch::between(&after, &last).unwrap();
+        assert!(assert_matches_reference(&next, &later).is_ok());
+        patch.extend(&later);
+        assert!(assert_matches_reference(&before, &patch).is_ok());
     }
 
     #[test]

@@ -1441,18 +1441,24 @@ impl Desktop {
         if let Some(usage) = &self.window.sidebar_usage {
             usage.update(cx, |usage, cx| usage.set_composed_palette(palette, usage_width, cx));
         }
+        // Before the pills, so their layout lookups hit the refreshed cache.
+        crate::workspace_notification_scope::sync_workspaces(
+            self.named_workspaces.as_ref().map_or(&[][..], |set| set.items.as_slice()),
+        );
         let notification_pills = self.workspace_notification_pills(window, cx);
-        let running_task_ids = self.snapshot["tasks"]
+        let snapshot = self.snapshot.clone();
+        let running_task_ids = snapshot["tasks"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|task| task["status"] == "running" && task["archived"] != true)
-            .filter_map(|task| task["id"].as_str().map(str::to_owned))
+            .filter_map(|task| task["id"].as_str())
             .collect::<std::collections::HashSet<_>>();
         let ready = self.workspace_ready();
         let controls_available = self.workspace_controls_available();
         let tab_metrics = design::workspace_tab_metrics(cx.theme().font_size);
-        let workspace_count = self.window_named_workspaces().map_or(0, |set| set.items.len());
+        let named_workspaces = self.window_named_workspaces();
+        let workspace_count = named_workspaces.as_ref().map_or(0, |set| set.items.len());
         let tern =
             design::tile_theme() == monitter_lib::experimental_desktop::NativeTileTheme::Tern;
         // The bar spans the window, or in Tern the column beside the sidebar.
@@ -1497,18 +1503,19 @@ impl Desktop {
             .on_drop(cx.workspace_listener(|desktop,drag:&WorkspaceTabDrag,_,cx| {
                 desktop.queue_workspace_tab_drop(drag.id.clone(),None,cx);cx.stop_propagation();
             }));
-        if let Some(set) = self.window_named_workspaces() {
+        if let Some(set) = named_workspaces {
             for item in &set.items {
                 // A bar too narrow for every icon keeps only the current
                 // workspace; ⌘1–9 and the command menu reach the others.
                 if active_only_tabs && item.id != set.active_id { continue; }
                 let active = !self.activity_visible() && item.id == set.active_id;
                 let switch_pending = self.pending_workspace_activation.get(&self.current_workspace_window) == Some(&item.id);
-                let active_agent = crate::workspace_notification_scope::task_ids_for_layout(
+                let active_agent = crate::workspace_notification_scope::task_ids_for_workspace(
+                    &item.id,
                     item.layout.as_ref(),
                 )
                 .iter()
-                .any(|task_id| running_task_ids.contains(task_id));
+                .any(|task_id| running_task_ids.contains(task_id.as_str()));
                 let id = item.id.clone();
                 let edit_id = id.clone();
                 let menu_id = id.clone();

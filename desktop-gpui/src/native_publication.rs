@@ -2,7 +2,9 @@
 use crate::native_state::ChangeSet;
 use monitter_lib::{
     history::{History, HistoryChange, HistoryDelta, HistoryRecord},
-    model::{ChannelMessage, Message, RunEvent, Snapshot, SubagentTranscriptEntry},
+    model::{
+        ChannelMessage, Message, Project, RunEvent, Snapshot, SubagentTranscriptEntry, Task,
+    },
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -242,31 +244,44 @@ pub fn rebase_history_once(
         && page_revision.is_some()
         && page_revision == current_revision
 }
+/// Rows stay shared between cache generations; only the published DOM copies them.
+type SerializedRows = Arc<Vec<Arc<Value>>>;
+/// Serialised top-level `Snapshot` fields, keyed by their JSON names.
+type Sections = HashMap<&'static str, Arc<Value>>;
 #[derive(Default)]
 pub struct PublicationIndex {
     pub messages: History<Message>,
-    message_context: Arc<HashMap<String, Value>>,
-    serialized_message_context: Arc<Value>,
-    metadata: Arc<Value>,
+    /// The published `nativeMessageContext` object.
+    message_context: Arc<Value>,
+    /// Typed input of `sections`, with every History emptied. A section is
+    /// reused only while its typed field compares equal.
+    source: Option<Arc<Snapshot>>,
+    sections: Sections,
+    hidden_tasks: HashSet<String>,
     /// Build queue and opt-in state are footer inputs scoped to a project.
     /// Keeping them out of global metadata prevents one project's queue from
     /// invalidating every open chat pane.
-    build_management: HashMap<String, Value>,
+    build_management: Arc<HashMap<String, Value>>,
     task_projects: HashMap<String, String>,
     task_activity: HashMap<String, Value>,
     task_statuses: Arc<HashMap<String, String>>,
     raw_events: History<Arc<RunEvent>>,
-    serialized_events: Arc<Vec<Value>>,
-    subagent_transcripts: HashMap<String, (History<SubagentTranscriptEntry>, Arc<Vec<Value>>)>,
-    channel_messages: HashMap<String, (History<ChannelMessage>, Arc<Vec<Value>>)>,
+    serialized_events: SerializedRows,
+    subagent_transcripts: HashMap<String, (History<SubagentTranscriptEntry>, SerializedRows)>,
+    channel_messages: HashMap<String, (History<ChannelMessage>, SerializedRows)>,
 }
 impl PublicationIndex {
     pub fn picker_inputs_unchanged(&self, previous: &Self) -> bool {
-        (Arc::ptr_eq(&self.metadata, &previous.metadata)
-            || ["tasks", "agents", "projects"]
-                .into_iter()
-                .all(|key| self.metadata[key] == previous.metadata[key]))
-            && self.task_activity == previous.task_activity
+        let inputs_unchanged = match (&self.source, &previous.source) {
+            (Some(next), Some(old)) => {
+                Arc::ptr_eq(next, old)
+                    || (visible_tasks_equal(old, &previous.hidden_tasks, next, &self.hidden_tasks)
+                        && old.agents == next.agents
+                        && projects_equal(&old.projects, &next.projects))
+            }
+            (next, old) => next.is_none() && old.is_none(),
+        };
+        inputs_unchanged && self.task_activity == previous.task_activity
     }
     pub fn task_history(&self, id: &str) -> Vec<Value> {
         self.messages
@@ -308,23 +323,184 @@ pub struct PreparedPublication {
 fn rows<'a>(snapshot: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     snapshot[key].as_array().into_iter().flatten()
 }
-/// Transcript preparation does not read top-level channels/projects metadata.
-/// Compare all other borrowed entries conservatively, without cloning the tree.
-fn transcript_metadata_equal(previous: &Value, next: &Value) -> bool {
-    let (Some(previous), Some(next)) = (previous.as_object(), next.as_object()) else {
-        return previous == next;
+/// Serialise the snapshot field by field, reusing each field whose typed value
+/// is unchanged. The flag reports that every field was reused.
+fn serialize_sections(
+    source: &Snapshot,
+    previous: Option<(&Snapshot, &Sections)>,
+) -> Result<(Value, Sections, bool), String> {
+    let mut object = serde_json::Map::new();
+    let mut sections = Sections::new();
+    let mut all_reused = true;
+    macro_rules! sections {
+        ($($field:ident => $key:literal,)+) => {{
+            // Exhaustive: a new Snapshot field fails to compile until listed.
+            let Snapshot { $($field,)+ } = source;
+            $(
+                let cached = previous
+                    .filter(|(old, _)| old.$field == *$field)
+                    .and_then(|(_, cache)| cache.get($key))
+                    .cloned();
+                let section = match cached {
+                    Some(section) => section,
+                    None => {
+                        all_reused = false;
+                        Arc::new(serde_json::to_value($field).map_err(|e| e.to_string())?)
+                    }
+                };
+                object.insert($key.to_owned(), (*section).clone());
+                sections.insert($key, section);
+            )+
+        }};
+    }
+    sections! {
+        hosts => "hosts",
+        agents => "agents",
+        tasks => "tasks",
+        messages => "messages",
+        mail_batches => "mailBatches",
+        work_plans => "workPlans",
+        build_requests => "buildRequests",
+        build_runs => "buildRuns",
+        events => "events",
+        channels => "channels",
+        project_board_messages => "projectBoardMessages",
+        projects => "projects",
+        settings => "settings",
+        collaborations => "collaborations",
+        subagent_sessions => "subagentSessions",
+        subagent_transcripts => "subagentTranscripts",
+        queued_messages => "queuedMessages",
+        approval_requests => "approvalRequests",
+        approval_rules => "approvalRules",
+        schedules => "schedules",
+        chat_archive_rules => "chatArchiveRules",
+        schedule_runs => "scheduleRuns",
+        pending_throwaway_task_ids => "pendingThrowawayTaskIds",
+    }
+    Ok((Value::Object(object), sections, all_reused))
+}
+/// `updatedAt` is tracked separately as task activity.
+fn visible_tasks_equal(
+    old: &Snapshot,
+    old_hidden: &HashSet<String>,
+    next: &Snapshot,
+    next_hidden: &HashSet<String>,
+) -> bool {
+    fn visible<'a>(
+        tasks: &'a [Task],
+        hidden: &'a HashSet<String>,
+    ) -> impl Iterator<Item = &'a Task> {
+        tasks.iter().filter(move |task| !hidden.contains(&task.id))
+    }
+    let mut old = visible(&old.tasks, old_hidden);
+    let mut next = visible(&next.tasks, next_hidden);
+    loop {
+        match (old.next(), next.next()) {
+            (None, None) => return true,
+            (Some(old), Some(next)) if old == next => {}
+            (Some(old), Some(next)) if old.updated_at != next.updated_at => {
+                let mut old = old.clone();
+                old.updated_at = next.updated_at;
+                if old != *next {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+/// Build management opt-in is a project-scoped input, not global metadata.
+fn projects_equal(old: &[Project], next: &[Project]) -> bool {
+    old.len() == next.len()
+        && old.iter().zip(next).all(|(old, next)| {
+            old == next || {
+                let mut old = old.clone();
+                old.build_management_enabled = next.build_management_enabled;
+                old == *next
+            }
+        })
+}
+#[derive(Default)]
+struct MetadataChanges {
+    /// Any metadata that a full pane sync observes.
+    any: bool,
+    /// Metadata read by transcript preparation (not channels or projects).
+    transcript: bool,
+    settings: bool,
+}
+/// Histories are tracked by their own caches and build queues per project, so
+/// neither participates here.
+fn metadata_changes(
+    previous: Option<&PublicationIndex>,
+    next: &Snapshot,
+    next_hidden: &HashSet<String>,
+) -> MetadataChanges {
+    let Some((previous, old)) =
+        previous.and_then(|index| Some((index, index.source.as_deref()?)))
+    else {
+        return MetadataChanges {
+            any: true,
+            transcript: true,
+            settings: true,
+        };
     };
-    let relevant_len = |object: &serde_json::Map<String, Value>| {
-        object
-            .keys()
-            .filter(|key| !matches!(key.as_str(), "channels" | "projects"))
-            .count()
-    };
-    relevant_len(previous) == relevant_len(next)
-        && previous
-            .iter()
-            .filter(|(key, _)| !matches!(key.as_str(), "channels" | "projects"))
-            .all(|(key, value)| next.get(key) == Some(value))
+    // Exhaustive: a new Snapshot field must be classified.
+    let Snapshot {
+        hosts,
+        agents,
+        tasks: _,
+        messages: _,
+        mail_batches,
+        work_plans,
+        build_requests: _,
+        build_runs: _,
+        events: _,
+        channels,
+        project_board_messages,
+        projects,
+        settings,
+        collaborations,
+        subagent_sessions,
+        subagent_transcripts: _,
+        queued_messages,
+        approval_requests,
+        approval_rules,
+        schedules,
+        chat_archive_rules,
+        schedule_runs,
+        pending_throwaway_task_ids,
+    } = next;
+    let settings = old.settings != *settings;
+    let transcript = settings
+        || !visible_tasks_equal(old, &previous.hidden_tasks, next, next_hidden)
+        || old.hosts != *hosts
+        || old.agents != *agents
+        || old.mail_batches != *mail_batches
+        || old.work_plans != *work_plans
+        || old.project_board_messages != *project_board_messages
+        || old.collaborations != *collaborations
+        || old.subagent_sessions != *subagent_sessions
+        || old.queued_messages != *queued_messages
+        || old.approval_requests != *approval_requests
+        || old.approval_rules != *approval_rules
+        || old.schedules != *schedules
+        || old.chat_archive_rules != *chat_archive_rules
+        || old.schedule_runs != *schedule_runs
+        || old.pending_throwaway_task_ids != *pending_throwaway_task_ids;
+    MetadataChanges {
+        any: transcript || old.channels != *channels || !projects_equal(&old.projects, projects),
+        transcript,
+        settings,
+    }
+}
+fn dom_array(rows: &[Arc<Value>]) -> Value {
+    Value::Array(rows.iter().map(|row| (**row).clone()).collect())
+}
+fn serialize_row<T: Serialize>(row: &T) -> Result<Arc<Value>, String> {
+    serde_json::to_value(row)
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
 }
 fn task_id(row: &Value) -> &str {
     row["taskId"].as_str().unwrap_or_default()
@@ -356,12 +532,12 @@ fn task_events_equal(
 fn prepare_events(
     raw_events: &History<Arc<RunEvent>>,
     previous: Option<&PublicationIndex>,
-) -> Result<(Arc<Vec<Value>>, EventChangeScope), String> {
+) -> Result<(SerializedRows, EventChangeScope), String> {
     let Some(old) = previous.filter(|old| old.raw_events.len() == old.serialized_events.len())
     else {
         let mut out = Vec::with_capacity(raw_events.len());
         for event in raw_events.iter() {
-            out.push(serde_json::to_value(event).map_err(|e| e.to_string())?);
+            out.push(serialize_row(event)?);
         }
         return Ok((Arc::new(out), EventChangeScope::All));
     };
@@ -408,11 +584,11 @@ fn prepare_events(
                 if !updated.contains(&index) {
                     out.push(old.serialized_events[index].clone());
                 } else {
-                    out.push(serde_json::to_value(&raw_events[index]).map_err(|e| e.to_string())?);
+                    out.push(serialize_row(&raw_events[index])?);
                 }
             }
             for index in kept_len..raw_events.len() {
-                out.push(serde_json::to_value(&raw_events[index]).map_err(|e| e.to_string())?);
+                out.push(serialize_row(&raw_events[index])?);
             }
             Ok((Arc::new(out), EventChangeScope::Tasks(touched_tasks)))
         }
@@ -441,7 +617,7 @@ fn prepare_events(
                     .cloned();
                 match reused {
                     Some(cached) => out.push(cached),
-                    None => out.push(serde_json::to_value(event).map_err(|e| e.to_string())?),
+                    None => out.push(serialize_row(event)?),
                 }
             }
             Ok((Arc::new(out), EventChangeScope::All))
@@ -450,8 +626,8 @@ fn prepare_events(
 }
 fn serialize_history_cached<T>(
     current: &History<T>,
-    previous: Option<&(History<T>, Arc<Vec<Value>>)>,
-) -> Result<(Arc<Vec<Value>>, bool), String>
+    previous: Option<&(History<T>, SerializedRows)>,
+) -> Result<(SerializedRows, bool), String>
 where
     T: HistoryRecord + Serialize + PartialEq,
 {
@@ -460,7 +636,7 @@ where
     else {
         let mut out = Vec::with_capacity(current.len());
         for item in current.iter() {
-            out.push(serde_json::to_value(item).map_err(|e| e.to_string())?);
+            out.push(serialize_row(item)?);
         }
         return Ok((Arc::new(out), false));
     };
@@ -491,11 +667,11 @@ where
                 if !updated.contains(&index) {
                     out.push(old_serialized[index].clone());
                 } else {
-                    out.push(serde_json::to_value(&current[index]).map_err(|e| e.to_string())?);
+                    out.push(serialize_row(&current[index])?);
                 }
             }
             for index in kept_len..current.len() {
-                out.push(serde_json::to_value(&current[index]).map_err(|e| e.to_string())?);
+                out.push(serialize_row(&current[index])?);
             }
             Ok((Arc::new(out), false))
         }
@@ -514,7 +690,7 @@ where
                     .cloned();
                 match reused {
                     Some(cached) => out.push(cached),
-                    None => out.push(serde_json::to_value(item).map_err(|e| e.to_string())?),
+                    None => out.push(serialize_row(item)?),
                 }
             }
             Ok((Arc::new(out), false))
@@ -597,7 +773,6 @@ pub fn prepare_visible(
             .push(serde_json::to_value(next).map_err(|e| e.to_string())?);
     }
     body_only_tasks.retain(|id| message_updates.contains_key(id));
-    let mut value = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
     let context_tasks: HashSet<String> = if previous.is_none() || changes.reset {
         messages.scope_ids().into_iter().collect()
     } else {
@@ -608,25 +783,21 @@ pub fn prepare_visible(
             .cloned()
             .collect()
     };
-    let (message_context, serialized_message_context) = if let Some(old) =
-        previous.as_ref().filter(|old| {
-            !changes.reset
-                && context_tasks.is_empty()
-                && !changes
-                    .removed_tasks
-                    .iter()
-                    .any(|id| old.message_context.contains_key(id))
-                && old.serialized_message_context.is_object()
-        }) {
-        (
-            old.message_context.clone(),
-            old.serialized_message_context.clone(),
-        )
+    let message_context = if let Some(old) = previous.as_ref().filter(|old| {
+        !changes.reset
+            && context_tasks.is_empty()
+            && !changes
+                .removed_tasks
+                .iter()
+                .any(|id| old.message_context.get(id).is_some())
+            && old.message_context.is_object()
+    }) {
+        old.message_context.clone()
     } else {
         let mut next = previous
             .as_ref()
             .filter(|_| !changes.reset)
-            .map(|index| (*index.message_context).clone())
+            .and_then(|index| index.message_context.as_object().cloned())
             .unwrap_or_default();
         for id in context_tasks {
             let mut user = None;
@@ -665,16 +836,21 @@ pub fn prepare_visible(
         for id in &changes.removed_tasks {
             next.remove(id);
         }
-        let serialized = serde_json::to_value(&next).map_err(|e| e.to_string())?;
-        (Arc::new(next), Arc::new(serialized))
+        Arc::new(Value::Object(next))
     };
-    value["nativeMessageContext"] = (*serialized_message_context).clone();
+    let (mut value, sections, sections_reused) = serialize_sections(
+        &snapshot,
+        previous
+            .as_ref()
+            .and_then(|old| Some((old.source.as_deref()?, &old.sections))),
+    )?;
+    value["nativeMessageContext"] = (*message_context).clone();
     let internal_agents: HashSet<_> = rows(&value, "agents")
         .filter(|row| row["internal"].as_bool() == Some(true))
         .filter_map(|row| row["id"].as_str())
         .map(str::to_owned)
         .collect();
-    let hidden_tasks = rows(&value, "tasks")
+    let hidden_tasks: HashSet<String> = rows(&value, "tasks")
         .filter(|row| {
             row["agentId"]
                 .as_str()
@@ -690,89 +866,40 @@ pub fn prepare_visible(
                 .is_some_and(|id| internal_agents.contains(id))
         });
     }
-    // Message payloads, events, and subagent transcripts are tracked via typed
-    // History caches; channel messages are excluded before copying channel metadata.
-    let mut metadata = Value::Object(
-        value
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(key, _)| {
-                !matches!(
-                    key.as_str(),
-                    "messages"
-                        | "events"
-                        | "subagentTranscripts"
-                        | "buildRequests"
-                        | "buildRuns"
-                        | "nativeMessageContext"
-                )
+    let build_management = previous
+        .as_ref()
+        .filter(|old| {
+            old.source.as_ref().is_some_and(|old| {
+                old.projects == snapshot.projects
+                    && old.build_requests == snapshot.build_requests
+                    && old.build_runs == snapshot.build_runs
             })
-            .map(|(key, value)| {
-                if key == "channels" {
-                    let stripped = value
-                        .as_array()
-                        .map(|channels| {
-                            Value::Array(
-                                channels
-                                    .iter()
-                                    .map(|channel| {
-                                        channel.as_object().map_or_else(
-                                            || channel.clone(),
-                                            |object| {
-                                                Value::Object(
-                                                    object
-                                                        .iter()
-                                                        .filter(|(field, _)| {
-                                                            field.as_str() != "messages"
-                                                        })
-                                                        .map(|(field, val)| {
-                                                            (field.clone(), val.clone())
-                                                        })
-                                                        .collect(),
-                                                )
-                                            },
-                                        )
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .unwrap_or_else(|| value.clone());
-                    (key.clone(), stripped)
-                } else {
-                    (key.clone(), value.clone())
-                }
-            })
-            .collect(),
-    );
-    let mut build_management: HashMap<String, Value> = HashMap::new();
-    if let Some(projects) = metadata["projects"].as_array_mut() {
-        for project in projects {
-            if let Some(object) = project.as_object_mut() {
-                let id = object.get("id").and_then(Value::as_str).map(str::to_owned);
-                let enabled = object
-                    .remove("buildManagementEnabled")
-                    .unwrap_or(Value::Null);
-                if let Some(id) = id {
-                    build_management.entry(id).or_default()["enabled"] = enabled;
+        })
+        .map(|old| old.build_management.clone())
+        .unwrap_or_else(|| {
+            let mut build_management: HashMap<String, Value> = HashMap::new();
+            for project in rows(&value, "projects") {
+                if let Some(id) = project["id"].as_str() {
+                    build_management.entry(id.to_owned()).or_default()["enabled"] =
+                        project["buildManagementEnabled"].clone();
                 }
             }
-        }
-    }
-    for key in ["buildRequests", "buildRuns"] {
-        for row in rows(&value, key) {
-            if let Some(project_id) = row["projectId"].as_str() {
-                let project = build_management.entry(project_id.to_owned()).or_default();
-                if !project[key].is_array() {
-                    project[key] = Value::Array(Vec::new());
+            for key in ["buildRequests", "buildRuns"] {
+                for row in rows(&value, key) {
+                    if let Some(project_id) = row["projectId"].as_str() {
+                        let project = build_management.entry(project_id.to_owned()).or_default();
+                        if !project[key].is_array() {
+                            project[key] = Value::Array(Vec::new());
+                        }
+                        project[key]
+                            .as_array_mut()
+                            .expect("initialized as array")
+                            .push(row.clone());
+                    }
                 }
-                project[key]
-                    .as_array_mut()
-                    .expect("initialized as array")
-                    .push(row.clone());
             }
-        }
-    }
+            Arc::new(build_management)
+        });
     let task_projects: HashMap<String, String> = rows(&value, "tasks")
         .filter_map(|task| {
             Some((
@@ -786,17 +913,13 @@ pub fn prepare_visible(
     // invalidate unrelated panes. Keep every other metadata field conservative.
     let mut task_activity = HashMap::new();
     let mut task_statuses = HashMap::new();
-    if let Some(tasks) = metadata["tasks"].as_array_mut() {
-        for task in tasks {
-            if let Some(task) = task.as_object_mut() {
-                if let Some(id) = task.get("id").and_then(Value::as_str).map(str::to_owned) {
-                    if let Some(status) = task.get("status").and_then(Value::as_str) {
-                        task_statuses.insert(id.clone(), status.to_owned());
-                    }
-                    if let Some(updated_at) = task.remove("updatedAt") {
-                        task_activity.insert(id, updated_at);
-                    }
-                }
+    for task in rows(&value, "tasks") {
+        if let Some(id) = task["id"].as_str() {
+            if let Some(status) = task["status"].as_str() {
+                task_statuses.insert(id.to_owned(), status.to_owned());
+            }
+            if let Some(updated_at) = task.get("updatedAt") {
+                task_activity.insert(id.to_owned(), updated_at.clone());
             }
         }
     }
@@ -813,7 +936,7 @@ pub fn prepare_visible(
                 .and_then(|old| old.channel_messages.get(&channel_id));
             let (serialized, _) = serialize_history_cached(&history, prev_entry)?;
             if let Some(object) = channel_val.as_object_mut() {
-                object.insert("messages".into(), Value::Array((*serialized).clone()));
+                object.insert("messages".into(), dom_array(&serialized));
             }
             next_channel_messages.insert(channel_id, (history, serialized));
         }
@@ -831,12 +954,12 @@ pub fn prepare_visible(
         if !unchanged {
             subagent_transcripts_changed = true;
         }
-        subagent_map.insert(id.clone(), Value::Array((*serialized).clone()));
+        subagent_map.insert(id.clone(), dom_array(&serialized));
         next_subagent_transcripts.insert(id, (history, serialized));
     }
     value["subagentTranscripts"] = Value::Object(subagent_map);
     let (serialized_events, event_change_scope) = prepare_events(&raw_events, previous.as_deref())?;
-    value["events"] = Value::Array((*serialized_events).clone());
+    value["events"] = dom_array(&serialized_events);
     let dependencies: HashMap<String, HashSet<String>> = panes
         .iter()
         .map(|id| {
@@ -860,25 +983,17 @@ pub fn prepare_visible(
             (id.clone(), tasks)
         })
         .collect();
-    let json_metadata_changed = previous
-        .as_ref()
-        .is_none_or(|old| old.metadata.as_ref() != &metadata);
-    let metadata_changed = subagent_transcripts_changed || json_metadata_changed;
+    let metadata = metadata_changes(previous.as_deref(), &snapshot, &hidden_tasks);
+    let metadata_changed = subagent_transcripts_changed || metadata.any;
     // Full pane sync still observes channels/projects. If transcript
     // preparation gains dependencies on either, include them in this check.
-    let transcript_metadata_changed = subagent_transcripts_changed
-        || (json_metadata_changed
-            && previous
-                .as_ref()
-                .is_none_or(|old| !transcript_metadata_equal(old.metadata.as_ref(), &metadata)));
-    let settings_changed = previous.as_ref().is_none_or(|old| {
-        json_metadata_changed && old.metadata["settings"] != metadata["settings"]
-    });
-    let metadata = previous
+    let transcript_metadata_changed = subagent_transcripts_changed || metadata.transcript;
+    let settings_changed = metadata.settings;
+    let source = previous
         .as_ref()
-        .filter(|_| !json_metadata_changed)
-        .map(|old| old.metadata.clone())
-        .unwrap_or_else(|| Arc::new(metadata));
+        .filter(|_| sections_reused)
+        .and_then(|old| old.source.clone())
+        .unwrap_or_else(|| Arc::new(snapshot));
     let task_events_changed = |task_id: &str| -> bool {
         let Some(old) = previous.as_deref() else {
             return true;
@@ -967,6 +1082,7 @@ pub fn prepare_visible(
             }
         }
     }
+    let index_hidden_tasks = hidden_tasks.clone();
     Ok(PreparedPublication {
         snapshot: value,
         message_updates,
@@ -976,8 +1092,9 @@ pub fn prepare_visible(
         index: Arc::new(PublicationIndex {
             messages,
             message_context,
-            serialized_message_context,
-            metadata,
+            source: Some(source),
+            sections,
+            hidden_tasks: index_hidden_tasks,
             build_management,
             task_projects,
             task_activity,
@@ -1818,7 +1935,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(first.index.metadata["channels"][0].get("messages").is_none());
+        assert!(first.index.source.as_ref().unwrap().channels[0].messages.is_empty());
         assert_eq!(
             first.snapshot["channels"][0]["messages"][0]["text"],
             "first channel message"
@@ -1831,7 +1948,10 @@ mod tests {
             Some(first.index.clone()),
         )
         .unwrap();
-        assert!(Arc::ptr_eq(&first.index.metadata, &unchanged.index.metadata));
+        assert!(Arc::ptr_eq(
+            first.index.source.as_ref().unwrap(),
+            unchanged.index.source.as_ref().unwrap()
+        ));
         assert!(Arc::ptr_eq(
             &first.index.channel_messages["chan-1"].1,
             &unchanged.index.channel_messages["chan-1"].1,
@@ -1858,8 +1978,11 @@ mod tests {
             Some(unchanged.index.clone()),
         )
         .unwrap();
-        assert!(updated.index.metadata["channels"][0].get("messages").is_none());
-        assert!(Arc::ptr_eq(&unchanged.index.metadata, &updated.index.metadata));
+        assert!(updated.index.source.as_ref().unwrap().channels[0].messages.is_empty());
+        assert!(Arc::ptr_eq(
+            unchanged.index.source.as_ref().unwrap(),
+            updated.index.source.as_ref().unwrap()
+        ));
         assert!(updated.sync_tasks.is_empty());
         assert_eq!(updated.snapshot["channels"][0]["messages"].as_array().unwrap().len(), 2);
         assert_eq!(
@@ -1980,7 +2103,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(first.index.metadata.get("subagentTranscripts").is_none());
+        assert!(first.index.source.as_ref().unwrap().subagent_transcripts.is_empty());
         assert_eq!(
             first.snapshot["subagentTranscripts"]["sub-1"][0]["text"],
             "working"
@@ -2028,5 +2151,182 @@ mod tests {
         );
         assert!(updated.sync_tasks.contains("a"));
         assert!(updated.transcript_context_unchanged_tasks.is_empty());
+    }
+    fn equivalence_snapshot() -> Snapshot {
+        let mut value = serde_json::to_value(default_snapshot()).unwrap();
+        value["tasks"] = serde_json::json!([
+            {"id":"a","agentId":"agent","projectId":"p","title":"a","status":"running","createdAt":0,"updatedAt":0,"hostId":"host","cwd":"/p","provider":"codex","model":"default","sandbox":"read-only"}
+        ]);
+        value["projects"] = serde_json::json!([
+            {"id":"p","name":"Project","description":"","buildManagementEnabled":true}
+        ]);
+        value["buildRequests"] = serde_json::json!([
+            {"id":"request","projectId":"p","taskId":"a","agentId":"agent","hostId":"host","requestId":"r","title":"Build","command":"make","cwd":"/p","targetKey":"debug","status":"ready","buildRunId":null,"createdAt":1,"updatedAt":1}
+        ]);
+        let mut snapshot: Snapshot = serde_json::from_value(value).unwrap();
+        snapshot.messages = vec![message("m1", "a")].into();
+        snapshot.events.push(Arc::new(RunEvent {
+            id: "e1".into(),
+            task_id: "a".into(),
+            kind: "tool".into(),
+            title: "Read".into(),
+            detail: Arc::<str>::from("file.rs"),
+            created_at: 10,
+        }));
+        snapshot.subagent_transcripts.insert(
+            "sub".into(),
+            vec![SubagentTranscriptEntry {
+                id: "entry-1".into(),
+                role: "assistant".into(),
+                text: "working".into(),
+                created_at: 10,
+            }]
+            .into(),
+        );
+        snapshot
+    }
+    #[test]
+    fn incremental_publication_equals_cold_publication_after_each_change() {
+        let mut snapshot = equivalence_snapshot();
+        let panes = HashSet::from(["a".into()]);
+        let mut previous = prepare(
+            snapshot.clone(),
+            panes.clone(),
+            &PublicationChanges::default(),
+            None,
+        )
+        .unwrap()
+        .index;
+        let steps: [(&str, fn(&mut Snapshot)); 8] = [
+            ("event append", |s| {
+                s.events.push(Arc::new(RunEvent {
+                    id: "e2".into(),
+                    task_id: "a".into(),
+                    kind: "tool".into(),
+                    title: "Edit".into(),
+                    detail: Arc::<str>::from("file.rs"),
+                    created_at: 20,
+                }));
+            }),
+            ("event replace", |s| {
+                s.events
+                    .update_by_id("e2", |row| {
+                        let mut next = (**row).clone();
+                        next.title = "Edited".into();
+                        *row = Arc::new(next);
+                    })
+                    .unwrap();
+            }),
+            ("message", |s| {
+                s.messages
+                    .update_by_id("m1", |row| row.text.push_str(" more"))
+                    .unwrap();
+                s.messages.push(message("m2", "a"));
+            }),
+            ("task", |s| {
+                s.tasks[0].title = "renamed".into();
+                s.tasks[0].updated_at = 5;
+            }),
+            ("transcript", |s| {
+                s.subagent_transcripts
+                    .get_mut("sub")
+                    .unwrap()
+                    .push(SubagentTranscriptEntry {
+                        id: "entry-2".into(),
+                        role: "assistant".into(),
+                        text: "done".into(),
+                        created_at: 20,
+                    });
+            }),
+            ("settings", |s| s.settings.chat_line_height += 0.5),
+            ("project opt-in", |s| {
+                s.projects[0].build_management_enabled = false;
+            }),
+            ("no change", |_| {}),
+        ];
+        for (name, apply) in steps {
+            apply(&mut snapshot);
+            let changes = PublicationChanges {
+                message_tasks: if name == "message" {
+                    panes.clone()
+                } else {
+                    HashSet::new()
+                },
+                ..Default::default()
+            };
+            let next = prepare(snapshot.clone(), panes.clone(), &changes, Some(previous)).unwrap();
+            let cold = prepare(
+                snapshot.clone(),
+                panes.clone(),
+                &PublicationChanges {
+                    reset: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(next.snapshot, cold.snapshot, "{name}");
+            assert_eq!(
+                next.index.build_management, cold.index.build_management,
+                "{name}"
+            );
+            assert_eq!(next.index.task_activity, cold.index.task_activity, "{name}");
+            assert_eq!(next.index.task_statuses, cold.index.task_statuses, "{name}");
+            // The published shape is the plain serialisation of the snapshot,
+            // apart from the pane-owned messages and the added context.
+            let mut plain = serde_json::to_value(&snapshot).unwrap();
+            plain["messages"] = serde_json::json!([]);
+            plain["nativeMessageContext"] = next.snapshot["nativeMessageContext"].clone();
+            assert_eq!(next.snapshot, plain, "{name}");
+            previous = next.index;
+        }
+    }
+    #[test]
+    fn unchanged_sections_and_rows_are_not_reserialized() {
+        let mut snapshot = equivalence_snapshot();
+        let first = prepare(
+            snapshot.clone(),
+            HashSet::new(),
+            &PublicationChanges::default(),
+            None,
+        )
+        .unwrap();
+        snapshot.tasks[0].updated_at = 100;
+        snapshot.events.push(Arc::new(RunEvent {
+            id: "e2".into(),
+            task_id: "a".into(),
+            kind: "tool".into(),
+            title: "Edit".into(),
+            detail: Arc::<str>::from("file.rs"),
+            created_at: 20,
+        }));
+        let next = prepare(
+            snapshot,
+            HashSet::new(),
+            &PublicationChanges::default(),
+            Some(first.index.clone()),
+        )
+        .unwrap();
+        for (key, section) in &first.index.sections {
+            // `events` here is the emptied placeholder; rows have their own cache.
+            assert_eq!(
+                Arc::ptr_eq(section, &next.index.sections[key]),
+                *key != "tasks",
+                "{key}"
+            );
+        }
+        assert!(Arc::ptr_eq(
+            &first.index.serialized_events[0],
+            &next.index.serialized_events[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &first.index.build_management,
+            &next.index.build_management
+        ));
+        assert!(Arc::ptr_eq(
+            &first.index.message_context,
+            &next.index.message_context
+        ));
+        assert_eq!(next.snapshot["tasks"][0]["updatedAt"], 100);
     }
 }
