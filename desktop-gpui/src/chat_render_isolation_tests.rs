@@ -1717,10 +1717,27 @@ fn working_logo_animation_ticks_do_not_rerender_cached_chat_pane(cx: &mut TestAp
     let pane = retained.unwrap();
     let _dock = workspace.unwrap();
     visual.simulate_resize(size(px(650.), px(600.)));
-    // Settle initial mount, deferred pane measurement, and working bubble sync.
+    // Settle initial mount, deferred pane measurement, DockWorkspace's initial
+    // visibility/auto-size next-frame callbacks, working bubble sync, virtual-clock
+    // mount springs, and the 180 ms wall-clock `inactive-footer-settle` animation.
     draw(visual);
-    draw(visual);
-    draw(visual);
+    std::thread::sleep(Duration::from_millis(200));
+    let mut quiet = 0;
+    for _ in 0..20 {
+        let before = pane.read_with(visual, |pane, _| pane.chrome_render_count);
+        visual.executor().advance_clock(Duration::from_millis(40));
+        visual.run_until_parked();
+        let _ = visual.update(|window, cx| window.simulate_next_frame(cx));
+        draw(visual);
+        if pane.read_with(visual, |pane, _| pane.chrome_render_count) == before {
+            quiet += 1;
+            if quiet >= 2 {
+                break;
+            }
+        } else {
+            quiet = 0;
+        }
+    }
 
     let header = visual
         .debug_bounds("chat-pane-header")

@@ -335,7 +335,18 @@ pub(super) fn sync_focused_input_registry(
 ) {
     let state = state.into();
     let focused = state.focus_handle(cx).is_focused(window);
-    WindowState::try_update(window, cx, |root, _, cx| {
+    let Some(root_entity) = WindowState::entity(window, cx) else {
+        return;
+    };
+    let needs_update = if focused {
+        root_entity.read(cx).focused_input.as_ref() != Some(&state)
+    } else {
+        root_entity.read(cx).focused_input.as_ref() == Some(&state)
+    };
+    if !needs_update {
+        return;
+    }
+    root_entity.update(cx, |root, cx| {
         if focused {
             root.focused_input = Some(state.clone());
         } else if root.focused_input.as_ref() == Some(&state) {
