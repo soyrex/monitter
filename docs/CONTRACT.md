@@ -3018,8 +3018,11 @@ clears text typed while the RPC was pending, including an identical new command.
 `/clear` and `/new` retain the task/project identity, durable build requests,
 run reservations and shared cache target keys. The next ordinary turn reinjects
 fresh build guidance plus a separate task-owned intent section, prioritizing
-running, ready and planned work before completed history so peer activity cannot
-push this chat's pending work out of the recent-project window. It includes the
+running, ready and planned work. The task section includes up to 24 requests
+and 8 runs, with at most one terminal record of each kind. It separately lists
+every project reservation. The peer preview includes up to 12 planned or ready
+requests. Completed peer history stays out of that preview. Use `build_queue_list`
+for current coordination state and the owner queue for full history. It includes the
 current task ID, exact command/cwd/targetKey, request/run ownership, current
 project reservations even when peer-owned or expired, and bounded omission counts. Queue payloads remain untrusted coordination data; clearing
 context never changes readiness, grants a claim or releases a reservation.
