@@ -32,6 +32,7 @@ git clone --branch main --single-branch \
   https://github.com/soyrex/monitter.git monitter-gpui
 cd monitter-gpui
 npm ci
+npm ci --ignore-scripts --prefix desktop-gpui/openui
 npm run build
 npm run build:gpui -- --jobs 2
 npm run dev:gpui -- --jobs 2
