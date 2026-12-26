@@ -75,6 +75,15 @@ impl RenderImage {
             .map(|frame| frame.buffer().as_raw().as_slice())
     }
 
+    /// Consume this image and return the raw pixel buffer of the given frame, if present.
+    pub fn into_bytes(mut self, frame_index: usize) -> Option<Vec<u8>> {
+        if frame_index < self.data.len() {
+            Some(self.data.swap_remove(frame_index).into_buffer().into_raw())
+        } else {
+            None
+        }
+    }
+
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         self.data
@@ -129,5 +138,21 @@ mod tests {
         assert_eq!(image.render_size(0), Size::default());
         assert_eq!(image.delay(0), Delay::from_numer_denom_ms(100, 1));
         let _ = format!("{image:?}");
+    }
+
+    #[test]
+    fn into_bytes_returns_frame_buffer_and_handles_out_of_bounds() {
+        let pixels = vec![3, 2, 1, 4, 7, 6, 5, 8];
+        let ptr = pixels.as_ptr();
+        let cap = pixels.capacity();
+        let rgba = image::RgbaImage::from_raw(2, 1, pixels).unwrap();
+        let image = RenderImage::new(SmallVec::from_elem(Frame::new(rgba), 1));
+        let recovered = image.into_bytes(0).unwrap();
+        assert_eq!(recovered, vec![3, 2, 1, 4, 7, 6, 5, 8]);
+        assert_eq!(recovered.as_ptr(), ptr);
+        assert_eq!(recovered.capacity(), cap);
+
+        let empty = RenderImage::new(SmallVec::new());
+        assert_eq!(empty.into_bytes(0), None);
     }
 }

@@ -66,10 +66,17 @@ def click(browser, tab, x, y):
         browser.send(op='mouse', id=tab, x=x, y=y, kind=kind, button='left', buttons=buttons)
 
 
+def pixel(frame, hex_rgba):
+    raw = bytes.fromhex(hex_rgba)
+    if frame.get('format') == 'bgra':
+        return bytes((raw[2], raw[1], raw[0], raw[3]))
+    return raw
+
+
 def enable(browser, tab):
     # Locate the blue button in the actual frame, independently of font metrics.
-    blue = bytes.fromhex('2154ceff')
-    frame = browser.until(lambda e: e.get('private') and e['pixels'].count(blue) > 400)
+    frame = browser.until(lambda e: e.get('private') and e['pixels'].count(pixel(e, '2154ceff')) > 400)
+    blue = pixel(frame, '2154ceff')
     width = frame['width']
     top = frame['pixels'].find(blue) // (4 * width)
     bottom = frame['pixels'].rfind(blue) // (4 * width)
@@ -92,7 +99,7 @@ def exercise(binary, root, origin, repeat):
         browser.send(op='bitwarden', id=selected)
         if not repeat:
             enable(browser, selected)
-        browser.until(lambda e: e.get('private') and e['pixels'].count(bytes.fromhex('9012f5ff')) > 500)
+        browser.until(lambda e: e.get('private') and e['pixels'].count(pixel(e, '9012f5ff')) > 500)
         assert marker.exists()
         browser.send(op='text', id=selected, text='popup-only')
         wanted = 'filled-2' if repeat else 'filled-1'

@@ -25,6 +25,7 @@
 #include <QSocketNotifier>
 #include <QScrollArea>
 #include <QTimer>
+#include <QtGlobal>
 #include <QWebEngineCertificateError>
 #include <QWebEngineDownloadRequest>
 #include <QWebEnginePage>
@@ -500,6 +501,9 @@ int main(int argc, char **argv) {
       QObject::connect(p, &QWebEnginePage::titleChanged, [id](QString t) {
         out({{"event", "title"}, {"id", id}, {"title", t.left(512)}});
       });
+      QObject::connect(p, &QWebEnginePage::recentlyAudibleChanged, [id](bool audible) {
+        out({{"event", "audible"}, {"id", id}, {"audible", audible}});
+      });
       v = new View{w, p, false, 1, {}};
       views.insert(quint64(id), v);
       QObject::connect(p, &QWebEnginePage::loadStarted, [v] {
@@ -849,8 +853,18 @@ int main(int argc, char **argv) {
       v->dirty = false;
       v->capturedAt = now;
       repaints.grabbing = true;
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+      // QImage::Format_ARGB32 stores 0xAARRGGBB as [B, G, R, A] in little-endian
+      // memory (straight alpha), matching GPUI's RenderImage directly without a
+      // per-pixel channel swap on the Rust side.
+      constexpr auto captureFormat = QImage::Format_ARGB32;
+      constexpr const char *captureFormatName = "bgra";
+#else
+      constexpr auto captureFormat = QImage::Format_RGBA8888;
+      constexpr const char *captureFormatName = "rgba";
+#endif
       QImage img =
-          v->widget->grab().toImage().convertToFormat(QImage::Format_RGBA8888);
+          v->widget->grab().toImage().convertToFormat(captureFormat);
       repaints.grabbing = false;
       if (img.isNull() || img.sizeInBytes() > 64 * 1024 * 1024) {
         v->dirty = true;
@@ -866,6 +880,7 @@ int main(int argc, char **argv) {
       out({{"event", "frame"},
            {"id", double(it.key())},
            {"private", isPrivate},
+           {"format", captureFormatName},
            {"width", img.width()},
            {"height", img.height()},
            {"bytes", double(img.sizeInBytes())}});

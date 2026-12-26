@@ -34,6 +34,7 @@ with tempfile.TemporaryDirectory() as d:
   send(op='create',id=1,url=(p/'test.html').as_uri()); send(op='resize',id=1,width=320,height=200,scale=1); send(op='visible',id=1,value=True)
   until(lambda e:e['event']=='load' and not e['loading'])
   frame=until(lambda e:e['event']=='frame' and sum(1 for i in range(0,len(e['pixels']),4) if e['pixels'][i:i+3]==b'\x00\xff\x00')>1000)
+  assert frame.get('format')==('bgra' if sys.byteorder=='little' else 'rgba'), frame.get('format')
   send(op='eval',id=1,request='huge',script='"\u2603".repeat(400000)')
   until(lambda e:e['event']=='error' and 'size limit' in e['message'])
   assert until(lambda e:e['event']=='eval' and e['request']=='huge')['value'] is None

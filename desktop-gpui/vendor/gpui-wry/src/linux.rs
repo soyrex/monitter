@@ -16,14 +16,17 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{SyncSender, TrySendError, sync_channel},
     },
-    time::Duration,
 };
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_EVENTS: usize = 1024;
+const FRAME_POOL_SLOTS: usize = 2;
+/// Drop a pooled buffer instead of retaining it when the requested frame
+/// shrinks drastically (more than 2x smaller above this floor).
+const FRAME_POOL_SHRINK_FLOOR: usize = 256 * 1024;
 #[derive(Clone, Debug)]
 pub enum NativeEvent {
     Load { loading: bool, url: String },
@@ -33,9 +36,68 @@ pub enum NativeEvent {
 }
 struct Frame {
     private: bool,
+    bgra: bool,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    pixels: Vec<u8>,
+}
+/// Bounded 2-slot pixel buffer pool shared between the helper reader and GPUI
+/// frame retirement. Buffers are only recycled when exclusively owned and never
+/// for private overlays (auth / Bitwarden).
+#[derive(Default)]
+struct FramePool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+impl FramePool {
+    fn take(&self, len: usize) -> Vec<u8> {
+        let reused = {
+            let mut pool = self.buffers.lock().unwrap();
+            let best = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| buf.capacity() >= len)
+                .min_by_key(|(_, buf)| buf.capacity())
+                .map(|(index, _)| index)
+                .or_else(|| (!pool.is_empty()).then_some(0));
+            best.map(|index| pool.swap_remove(index))
+        };
+        if let Some(mut buf) = reused {
+            let shrink_limit = len.saturating_mul(2).max(FRAME_POOL_SHRINK_FLOOR);
+            if buf.capacity() <= shrink_limit {
+                if buf.len() > len {
+                    buf.truncate(len);
+                } else if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                return buf;
+            }
+        }
+        vec![0; len]
+    }
+    fn put(&self, buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > MAX_FRAME {
+            return;
+        }
+        let mut pool = self.buffers.lock().unwrap();
+        if pool.len() < FRAME_POOL_SLOTS {
+            pool.push(buf);
+        }
+    }
+    fn recycle_frame(&self, frame: Frame) {
+        if !frame.private {
+            self.put(frame.pixels);
+        }
+    }
+    fn recycle_image(&self, private: bool, image: Arc<RenderImage>) {
+        if private {
+            return;
+        }
+        if let Ok(image) = Arc::try_unwrap(image) {
+            if let Some(buf) = image.into_bytes(0) {
+                self.put(buf);
+            }
+        }
+    }
 }
 /// The one CPU copy a view retains. `private` lives beside the pixels it
 /// describes, so the two can only be replaced together.
@@ -46,10 +108,11 @@ struct Rendered {
     image: Arc<RenderImage>,
 }
 impl Rendered {
-    fn new(frame: Frame) -> Option<Self> {
-        let mut pixels = frame.rgba;
-        swap_red_blue(&mut pixels);
-        let bgra = image::RgbaImage::from_raw(frame.width, frame.height, pixels)?;
+    fn new(mut frame: Frame) -> Option<Self> {
+        if !frame.bgra {
+            swap_red_blue(&mut frame.pixels);
+        }
+        let bgra = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)?;
         Some(Self {
             private: frame.private,
             width: frame.width,
@@ -78,19 +141,27 @@ struct Incoming {
     events: VecDeque<Value>,
     failure: Option<String>,
     wake: HashMap<u64, futures::channel::mpsc::Sender<()>>,
+    input: Option<SyncSender<Vec<u8>>>,
+    pool: Arc<FramePool>,
 }
-fn fail(incoming: &Arc<Mutex<Incoming>>, message: String) {
-    let mut q = incoming.lock().unwrap();
+fn fail_locked(q: &mut Incoming, message: String) {
     if q.failure.is_none() {
         q.failure = Some(message);
     }
+    // Dropping the sender closes the writer thread's channel and helper stdin
+    // immediately so the helper exits cleanly without a polling monitor loop.
+    q.input = None;
     for tx in q.wake.values_mut() {
         let _ = tx.try_send(());
     }
 }
+fn fail(incoming: &Arc<Mutex<Incoming>>, message: String) {
+    let mut q = incoming.lock().unwrap();
+    fail_locked(&mut q, message);
+}
 struct Process {
-    input: SyncSender<Vec<u8>>,
     incoming: Arc<Mutex<Incoming>>,
+    pool: Arc<FramePool>,
     next_id: u64,
     profile: (PathBuf, PathBuf),
 }
@@ -102,15 +173,28 @@ fn send(p: &Rc<RefCell<Process>>, value: Value) -> anyhow::Result<()> {
     }
     bytes.push(b'\n');
     let p = p.borrow();
-    if let Some(error) = p.incoming.lock().unwrap().failure.clone() {
+    let mut q = p.incoming.lock().unwrap();
+    if let Some(error) = q.failure.clone() {
         anyhow::bail!("browser helper: {error}");
     }
-    if let Err(e) = p.input.try_send(bytes) {
+    let result = match q.input.as_ref() {
+        Some(tx) => tx.try_send(bytes),
+        None => Err(TrySendError::Disconnected(bytes)),
+    };
+    if let Err(e) = result {
         let message = format!("browser command queue unavailable: {e}");
-        fail(&p.incoming, message.clone());
+        fail_locked(&mut q, message.clone());
         anyhow::bail!(message);
     }
     Ok(())
+}
+fn frame_is_bgra(format: Option<&Value>) -> anyhow::Result<bool> {
+    match format {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(s)) if s == "rgba" => Ok(false),
+        Some(Value::String(s)) if s == "bgra" => Ok(true),
+        Some(other) => anyhow::bail!("unsupported browser frame format: {other}"),
+    }
 }
 fn frame_size(width: u64, height: u64, bytes: u64) -> Option<usize> {
     let expected = width.checked_mul(height)?.checked_mul(4)?;
@@ -127,6 +211,7 @@ fn frame_size(width: u64, height: u64, bytes: u64) -> Option<usize> {
     }
 }
 fn read_output(output: impl Read, incoming: Arc<Mutex<Incoming>>) {
+    let pool = incoming.lock().unwrap().pool.clone();
     let result = (|| -> anyhow::Result<()> {
         let mut reader = BufReader::new(output);
         loop {
@@ -149,23 +234,36 @@ fn read_output(output: impl Read, incoming: Arc<Mutex<Incoming>>) {
                 let h = event["height"].as_u64().unwrap_or(0);
                 let len = frame_size(w, h, event["bytes"].as_u64().unwrap_or(0))
                     .ok_or_else(|| anyhow::anyhow!("invalid browser frame size"))?;
-                let mut rgba = vec![0; len];
-                reader.read_exact(&mut rgba)?;
-                let mut incoming = incoming.lock().unwrap();
-                if !incoming.wake.contains_key(&id) {
-                    continue;
-                }
-                incoming.frames.insert(
-                    id,
-                    Frame {
-                        private: event["private"].as_bool().unwrap_or(false),
-                        width: w as u32,
-                        height: h as u32,
-                        rgba,
-                    },
-                );
-                if let Some(tx) = incoming.wake.get_mut(&id) {
-                    let _ = tx.try_send(());
+                let private = event["private"].as_bool().unwrap_or(false);
+                let bgra = frame_is_bgra(event.get("format"))?;
+                let mut pixels = pool.take(len);
+                reader.read_exact(&mut pixels)?;
+                let displaced = {
+                    let mut incoming = incoming.lock().unwrap();
+                    if !incoming.wake.contains_key(&id) {
+                        drop(incoming);
+                        if !private {
+                            pool.put(pixels);
+                        }
+                        continue;
+                    }
+                    let displaced = incoming.frames.insert(
+                        id,
+                        Frame {
+                            private,
+                            bgra,
+                            width: w as u32,
+                            height: h as u32,
+                            pixels,
+                        },
+                    );
+                    if let Some(tx) = incoming.wake.get_mut(&id) {
+                        let _ = tx.try_send(());
+                    }
+                    displaced
+                };
+                if let Some(old) = displaced {
+                    pool.recycle_frame(old);
                 }
             } else {
                 let mut q = incoming.lock().unwrap();
@@ -229,13 +327,21 @@ fn process(data: PathBuf, cache: PathBuf) -> anyhow::Result<Rc<RefCell<Process>>
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("helper stdout unavailable"))?;
-        let incoming = Arc::new(Mutex::new(Incoming::default()));
+        let (input, rx) = sync_channel::<Vec<u8>>(256);
+        let pool = Arc::new(FramePool::default());
+        let incoming = Arc::new(Mutex::new(Incoming {
+            input: Some(input),
+            pool: pool.clone(),
+            ..Incoming::default()
+        }));
         let reader = incoming.clone();
         std::thread::spawn(move || read_output(output, reader));
-        let (input, rx) = sync_channel::<Vec<u8>>(256);
         let writer_state = incoming.clone();
         std::thread::spawn(move || {
             for bytes in rx {
+                if writer_state.lock().unwrap().failure.is_some() {
+                    break;
+                }
                 if let Err(error) = stdin.write_all(&bytes).and_then(|_| stdin.flush()) {
                     fail(&writer_state, format!("browser helper input: {error}"));
                     break;
@@ -243,29 +349,13 @@ fn process(data: PathBuf, cache: PathBuf) -> anyhow::Result<Rc<RefCell<Process>>
             }
         });
         let monitor = incoming.clone();
-        std::thread::spawn(move || {
-            loop {
-                if monitor.lock().unwrap().failure.is_some() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        fail(&monitor, format!("browser helper exited: {status}"));
-                        break;
-                    }
-                    Err(e) => {
-                        fail(&monitor, format!("browser helper wait failed: {e}"));
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                }
-            }
+        std::thread::spawn(move || match child.wait() {
+            Ok(status) => fail(&monitor, format!("browser helper exited: {status}")),
+            Err(e) => fail(&monitor, format!("browser helper wait failed: {e}")),
         });
         let p = Rc::new(RefCell::new(Process {
-            input,
             incoming,
+            pool,
             next_id: 1,
             profile: (data, cache),
         }));
@@ -277,10 +367,12 @@ type Callback = Box<dyn Fn(String)>;
 struct ViewState {
     id: u64,
     process: Rc<RefCell<Process>>,
+    pool: Arc<FramePool>,
     callback: Box<dyn Fn(NativeEvent, &mut App)>,
     callbacks: RefCell<HashMap<u64, Callback>>,
     next_request: Cell<u64>,
     loading: Cell<bool>,
+    audible: Cell<bool>,
     rendered: RefCell<Option<Rendered>>,
     failure_reported: Cell<bool>,
     context_senders: RefCell<Vec<futures::channel::mpsc::UnboundedSender<(f64, f64)>>>,
@@ -289,13 +381,21 @@ struct ViewState {
 impl Drop for ViewState {
     fn drop(&mut self) {
         let _ = send(&self.process, json!({"op":"close","id":self.id}));
-        let p = self.process.borrow();
-        let mut incoming = p.incoming.lock().unwrap();
-        incoming.wake.remove(&self.id);
-        incoming.frames.remove(&self.id);
-        incoming
-            .events
-            .retain(|e| e["id"].as_u64() != Some(self.id));
+        let queued = {
+            let p = self.process.borrow();
+            let mut incoming = p.incoming.lock().unwrap();
+            incoming.wake.remove(&self.id);
+            incoming
+                .events
+                .retain(|e| e["id"].as_u64() != Some(self.id));
+            incoming.frames.remove(&self.id)
+        };
+        if let Some(frame) = queued {
+            self.pool.recycle_frame(frame);
+        }
+        if let Some(rendered) = self.rendered.borrow_mut().take() {
+            self.pool.recycle_image(rendered.private, rendered.image);
+        }
     }
 }
 #[derive(Clone)]
@@ -326,13 +426,16 @@ impl NativeWebView {
             process.borrow().incoming.lock().unwrap().wake.remove(&id);
             return Err(error);
         }
+        let pool = process.borrow().pool.clone();
         let view = Self(Rc::new(ViewState {
             id,
             process,
+            pool: pool.clone(),
             callback: Box::new(events),
             callbacks: RefCell::new(HashMap::new()),
             next_request: Cell::new(1),
             loading: Cell::new(false),
+            audible: Cell::new(false),
             rendered: RefCell::new(None),
             failure_reported: Cell::new(false),
             context_senders: RefCell::new(Vec::new()),
@@ -346,14 +449,27 @@ impl NativeWebView {
                 };
                 let frame = cx.update(|cx| NativeWebView(state).poll(cx));
                 let Some(frame) = frame else { continue };
-                // One conversion in flight per view. While it runs, read_output
-                // replaces the queued frame and GPUI remains free to handle input.
-                let rendered = cx
-                    .background_executor()
-                    .spawn(async move { Rendered::new(frame) })
-                    .await;
-                let Some(state) = weak.upgrade() else { break };
-                *state.rendered.borrow_mut() = rendered;
+                let rendered = if frame.bgra {
+                    // Native BGRA frames need no channel swap, so wrap them
+                    // inline without an extra background thread-pool hop.
+                    Rendered::new(frame)
+                } else {
+                    // One conversion in flight per view. While it runs, read_output
+                    // replaces the queued frame and GPUI remains free to handle input.
+                    cx.background_executor()
+                        .spawn(async move { Rendered::new(frame) })
+                        .await
+                };
+                let Some(state) = weak.upgrade() else {
+                    if let Some(rendered) = rendered {
+                        pool.recycle_image(rendered.private, rendered.image);
+                    }
+                    break;
+                };
+                let previous = std::mem::replace(&mut *state.rendered.borrow_mut(), rendered);
+                if let Some(previous) = previous {
+                    pool.recycle_image(previous.private, previous.image);
+                }
                 let observer = state.observer.borrow().clone();
                 if let Some(observer) = observer {
                     let _ = observer.update(cx, |_, cx| cx.notify());
@@ -396,6 +512,9 @@ impl NativeWebView {
     }
     pub fn is_loading(&self) -> bool {
         self.0.loading.get()
+    }
+    pub fn is_audible(&self) -> bool {
+        self.0.audible.get()
     }
     pub fn evaluate_script(&self, script: &str) -> anyhow::Result<()> {
         self.cmd(json!({"op":"eval","request":0,"script":script}))
@@ -455,6 +574,10 @@ impl NativeWebView {
                 }
                 "location" => Some(NativeEvent::Location(s("url"))),
                 "title" => Some(NativeEvent::Title(s("title"))),
+                "audible" => {
+                    self.0.audible.set(e["audible"].as_bool().unwrap_or(false));
+                    None
+                }
                 "error" => Some(NativeEvent::Error(s("message"))),
                 "clipboard" => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(s("text")));
@@ -501,7 +624,7 @@ pub struct WebView {
     geometry: Cell<Option<(u32, u32, u32)>>,
     marked: String,
     marked_selection: std::ops::Range<usize>,
-    painted_image: Option<Arc<RenderImage>>,
+    painted_image: Option<(bool, Arc<RenderImage>)>,
     cleanup: Option<gpui::Subscription>,
 }
 impl WebView {
@@ -618,30 +741,36 @@ fn xy(bounds: Bounds<Pixels>, p: gpui::Point<Pixels>) -> (f32, f32) {
 impl Render for WebView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         *self.raw.0.observer.borrow_mut() = Some(cx.entity().downgrade());
-        let image = self
+        let rendered = self
             .raw
             .0
             .rendered
             .borrow()
             .as_ref()
-            .map(|rendered| rendered.image.clone());
+            .map(|rendered| (rendered.private, rendered.image.clone()));
         // Frame IDs are unique. Retire the previous GPU atlas allocation as
         // soon as a new frame replaces it, including when the pane closes.
         if self.cleanup.is_none() {
             let host = window.window_handle();
+            let pool = self.raw.0.pool.clone();
             self.cleanup = Some(cx.on_release(move |view, cx| {
-                if let Some(image) = view.painted_image.take() {
+                if let Some((private, image)) = view.painted_image.take() {
+                    let pool = pool.clone();
                     cx.defer(move |cx| {
-                        let _ = host.update(cx, |_, window, _| window.drop_image(image));
+                        let _ = host.update(cx, |_, window, _| window.drop_image(image.clone()));
+                        pool.recycle_image(private, image);
                     });
                 }
             }));
         }
-        if self.painted_image.as_ref().map(|image| image.id) != image.as_ref().map(|image| image.id) {
-            if let Some(previous) = self.painted_image.take() {
-                let _ = window.drop_image(previous);
+        if self.painted_image.as_ref().map(|(_, image)| image.id)
+            != rendered.as_ref().map(|(_, image)| image.id)
+        {
+            if let Some((private, previous)) = self.painted_image.take() {
+                let _ = window.drop_image(previous.clone());
+                self.raw.0.pool.recycle_image(private, previous);
             }
-            self.painted_image = image.clone();
+            self.painted_image = rendered.clone();
         }
         let handle = self.focus.clone();
         let raw = self.raw.clone();
@@ -673,7 +802,7 @@ impl Render for WebView {
                 }
                 if k.modifiers.control && !k.modifiers.alt && !k.modifiers.platform { let action = match k.key.as_str() { "c" => Some("copy"), "x" => Some("cut"), "v" => Some("paste"), "a" => Some("selectAll"), _ => None }; if let Some(action) = action { let text = if action == "paste" { cx.read_from_clipboard().and_then(|v| v.text()).unwrap_or_default() } else { String::new() }; let _ = raw_key.cmd(json!({"op":"edit","action":action,"text":text})); cx.stop_propagation(); return; } } if e.prefer_character_input || (!k.modifiers.control && !k.modifiers.alt && (k.key.chars().count() == 1 || k.key == "space")) { return; } let _=raw_key.cmd(json!({"op":"key","kind":"press","key":k.key,"text":k.key_char.as_deref().unwrap_or(""),"modifiers":modifiers(k.modifiers)})); })
             .on_key_up(move |e: &KeyUpEvent, _, _| { let k=&e.keystroke; if app_shortcut(k) { return; } let _=raw_key_up.cmd(json!({"op":"key","kind":"release","key":k.key,"text":k.key_char.as_deref().unwrap_or(""),"modifiers":modifiers(k.modifiers)})); });
-        if let Some(image) = image {
+        if let Some((_, image)) = rendered {
             content = content.child(img(image).size_full());
         }
         content.child(
@@ -726,9 +855,10 @@ mod tests {
     fn frame(private: bool) -> Frame {
         Frame {
             private,
+            bgra: false,
             width: 2,
             height: 1,
-            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
         }
     }
     #[test]
@@ -742,8 +872,29 @@ mod tests {
         for _ in 0..2 {
             let snapshot = rendered.snapshot().unwrap();
             assert_eq!(snapshot.dimensions(), (2, 1));
-            assert_eq!(snapshot.into_raw(), frame(false).rgba);
+            assert_eq!(snapshot.into_raw(), frame(false).pixels);
         }
+    }
+    #[test]
+    fn bgra_frames_skip_channel_swap_and_snapshot_returns_rgba() {
+        let raw = vec![3, 2, 1, 4, 7, 6, 5, 8];
+        let ptr = raw.as_ptr();
+        let rendered = Rendered::new(Frame {
+            private: false,
+            bgra: true,
+            width: 2,
+            height: 1,
+            pixels: raw,
+        })
+        .unwrap();
+        assert_eq!(
+            rendered.image.as_bytes(0),
+            Some(&[3, 2, 1, 4, 7, 6, 5, 8][..])
+        );
+        assert_eq!(rendered.image.as_bytes(0).unwrap().as_ptr(), ptr);
+        let snapshot = rendered.snapshot().unwrap();
+        assert_eq!(snapshot.dimensions(), (2, 1));
+        assert_eq!(snapshot.into_raw(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
     #[test]
     fn private_frames_are_never_snapshotable() {
@@ -752,6 +903,145 @@ mod tests {
         assert!(retained.as_ref().unwrap().snapshot().is_some());
         retained = Rendered::new(frame(true));
         assert!(retained.as_ref().unwrap().snapshot().is_none());
+    }
+    #[test]
+    fn read_output_parses_bgra_rgba_default_and_rejects_unknown_format() {
+        for (header, expected_bgra) in [
+            (
+                "{\"event\":\"frame\",\"id\":1,\"format\":\"bgra\",\"width\":1,\"height\":1,\"bytes\":4}\n",
+                true,
+            ),
+            (
+                "{\"event\":\"frame\",\"id\":1,\"format\":\"rgba\",\"width\":1,\"height\":1,\"bytes\":4}\n",
+                false,
+            ),
+            (
+                "{\"event\":\"frame\",\"id\":1,\"width\":1,\"height\":1,\"bytes\":4}\n",
+                false,
+            ),
+        ] {
+            let incoming = Arc::new(Mutex::new(Incoming::default()));
+            let (wake, _receiver) = futures::channel::mpsc::channel(1);
+            incoming.lock().unwrap().wake.insert(1, wake);
+            let mut bytes = header.as_bytes().to_vec();
+            bytes.extend_from_slice(&[10, 20, 30, 40]);
+            read_output(std::io::Cursor::new(bytes), incoming.clone());
+            let q = incoming.lock().unwrap();
+            let frame = q.frames.get(&1).expect("frame queued");
+            assert_eq!(frame.bgra, expected_bgra);
+            assert_eq!(frame.pixels, vec![10, 20, 30, 40]);
+        }
+
+        let incoming = Arc::new(Mutex::new(Incoming::default()));
+        let (wake, _receiver) = futures::channel::mpsc::channel(1);
+        incoming.lock().unwrap().wake.insert(1, wake);
+        let mut bytes =
+            b"{\"event\":\"frame\",\"id\":1,\"format\":\"rgb24\",\"width\":1,\"height\":1,\"bytes\":4}\n"
+                .to_vec();
+        bytes.extend_from_slice(&[10, 20, 30, 40]);
+        read_output(std::io::Cursor::new(bytes), incoming.clone());
+        let q = incoming.lock().unwrap();
+        assert!(q.frames.is_empty());
+        assert!(
+            q.failure
+                .as_deref()
+                .is_some_and(|msg| msg.contains("unsupported browser frame format"))
+        );
+    }
+    #[test]
+    fn frame_pool_reuses_two_slots_and_drops_oversized_buffers_on_shrink() {
+        let pool = FramePool::default();
+        let a = vec![1u8; 4096];
+        let b = vec![2u8; 4096];
+        let c = vec![3u8; 4096];
+        let ptr_a = a.as_ptr();
+        let ptr_b = b.as_ptr();
+        pool.put(a);
+        pool.put(b);
+        pool.put(c);
+        assert_eq!(pool.buffers.lock().unwrap().len(), FRAME_POOL_SLOTS);
+
+        let r1 = pool.take(4096);
+        let r2 = pool.take(4096);
+        assert!(r1.as_ptr() == ptr_a || r1.as_ptr() == ptr_b);
+        assert!(r2.as_ptr() == ptr_a || r2.as_ptr() == ptr_b);
+        assert_ne!(r1.as_ptr(), r2.as_ptr());
+
+        // Oversized buffer beyond 2x + shrink floor is released instead of pinned.
+        let huge = vec![9u8; 4 * 1024 * 1024];
+        let huge_ptr = huge.as_ptr();
+        pool.put(huge);
+        let small = pool.take(4096);
+        assert_eq!(small.len(), 4096);
+        assert_ne!(small.as_ptr(), huge_ptr);
+        assert!(small.capacity() < 4 * 1024 * 1024);
+    }
+    #[test]
+    fn recycle_image_requires_unique_ownership_and_skips_private_frames() {
+        let pool = FramePool::default();
+        let rendered = Rendered::new(Frame {
+            private: false,
+            bgra: true,
+            width: 2,
+            height: 1,
+            pixels: vec![3, 2, 1, 4, 7, 6, 5, 8],
+        })
+        .unwrap();
+        let ptr = rendered.image.as_bytes(0).unwrap().as_ptr();
+        let shared = rendered.image.clone();
+        // While another Arc clone exists, recycle_image must not touch the buffer.
+        pool.recycle_image(false, rendered.image);
+        assert!(pool.buffers.lock().unwrap().is_empty());
+        assert_eq!(shared.as_bytes(0), Some(&[3, 2, 1, 4, 7, 6, 5, 8][..]));
+
+        // Once uniquely owned, the exact Vec<u8> returns to the pool.
+        pool.recycle_image(false, shared);
+        assert_eq!(pool.buffers.lock().unwrap().len(), 1);
+        let reused = pool.take(8);
+        assert_eq!(reused.as_ptr(), ptr);
+
+        // Private frames are never retained in the shared pool.
+        let private = Rendered::new(Frame {
+            private: true,
+            bgra: true,
+            width: 2,
+            height: 1,
+            pixels: vec![9; 8],
+        })
+        .unwrap();
+        pool.recycle_image(true, private.image);
+        assert!(pool.buffers.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn overwritten_queued_frame_returns_buffer_to_pool() {
+        let incoming = Arc::new(Mutex::new(Incoming::default()));
+        let (wake, _receiver) = futures::channel::mpsc::channel(1);
+        incoming.lock().unwrap().wake.insert(1, wake);
+        let header =
+            b"{\"event\":\"frame\",\"id\":1,\"format\":\"bgra\",\"width\":1,\"height\":1,\"bytes\":4}\n";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[5, 6, 7, 8]);
+        read_output(std::io::Cursor::new(bytes), incoming.clone());
+        let q = incoming.lock().unwrap();
+        assert_eq!(q.frames.get(&1).unwrap().pixels, vec![5, 6, 7, 8]);
+        assert_eq!(q.pool.buffers.lock().unwrap().len(), 1);
+    }
+    #[test]
+    fn fail_closes_input_channel_immediately() {
+        let (tx, rx) = sync_channel::<Vec<u8>>(4);
+        let incoming = Arc::new(Mutex::new(Incoming {
+            input: Some(tx),
+            ..Incoming::default()
+        }));
+        fail(&incoming, "helper failed".into());
+        assert!(rx.recv().is_err());
+        assert_eq!(
+            incoming.lock().unwrap().failure.as_deref(),
+            Some("helper failed")
+        );
     }
     #[test]
     fn truncated_frame_fails_without_being_queued() {
