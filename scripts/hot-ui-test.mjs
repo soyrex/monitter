@@ -42,7 +42,7 @@ const localCapability = JSON.parse(readFileSync(new URL('../src-tauri/capabiliti
 const hotUiCapability = JSON.parse(readFileSync(new URL('../src-tauri/capabilities/hot-ui.json', import.meta.url)));
 assert.equal(localCapability.remote, undefined, 'bundled UI capability must not trust remote origins');
 assert.equal(hotUiCapability.local, false);
-assert.deepEqual(hotUiCapability.remote.urls, ['http://127.0.0.1:18420/monitter-app-ui/*']);
+assert.deepEqual(hotUiCapability.remote.urls, ['http://127.0.0.1:19420/monitter-app-ui/*']);
 assert.deepEqual(hotUiCapability.permissions, ['allow-use-packaged-ui']);
 assert.match(
   readFileSync(new URL('../src-tauri/permissions/default.toml', import.meta.url), 'utf8'),

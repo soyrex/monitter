@@ -1956,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_rejects_aggregate_state_that_cannot_fit_one_jev_request() {
+    fn batch_rejects_classification_chunk_that_exceeds_state_limit() {
         let mut source = input();
         let template = source.messages[0].clone();
         let long_address = "x".repeat(MAX_ADDRESS_BYTES);
@@ -1971,7 +1971,10 @@ mod tests {
             .collect();
 
         let error = validate_batch(&source).unwrap_err();
-        assert!(error.contains("one System One request") || error.contains("System One's 64 KiB state limit"));
+        assert_eq!(
+            error,
+            "A normalized mail classification chunk exceeds System One's state limit."
+        );
     }
 
     #[test]

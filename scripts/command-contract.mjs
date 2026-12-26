@@ -112,7 +112,10 @@ function inventories() {
   if (end < 0) fail('cannot find end of generate_handler inventory');
   const registered = [...lib.slice(start, end).matchAll(/^\s{12}((?:[a-z][a-z0-9_]*::)*[a-z][a-z0-9_]*)[,]?$/gm)]
     .map(match => match[1].split('::').at(-1));
-  const lanStart = lib.indexOf('pub(crate) fn lan_invoke');
+  // Only the dispatcher exposes commands. The native receipt helper above
+  // it also matches "autoname" to shape a reply for an existing command.
+  const portableStart = lib.indexOf('fn portable_invoke(');
+  const lanStart = portableStart < 0 ? -1 : lib.indexOf('\n        match command {', portableStart);
   const lanEnd = lib.indexOf('pub(crate) fn create_approval_request', lanStart);
   if (lanStart < 0 || lanEnd < 0) fail('cannot locate explicit LAN dispatcher');
   const lanSource = lib.slice(lanStart, lanEnd);

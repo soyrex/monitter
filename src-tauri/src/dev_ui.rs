@@ -131,7 +131,7 @@ fn main_window(app: &AppHandle<Wry>) -> Result<WebviewWindow<Wry>, String> {
 }
 
 fn probe() -> Result<(), String> {
-    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18_420);
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_420);
     probe_at(address)
 }
 
@@ -188,7 +188,7 @@ mod tests {
         let url = Url::parse(DEV_UI_ORIGIN).unwrap();
         assert_eq!(url.scheme(), "http");
         assert_eq!(url.host_str(), Some("127.0.0.1"));
-        assert_eq!(url.port(), Some(18_420));
+        assert_eq!(url.port(), Some(19_420));
         assert_eq!(DEV_UI_PATH, "/monitter-app-ui/");
     }
 

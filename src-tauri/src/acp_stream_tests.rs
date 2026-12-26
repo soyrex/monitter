@@ -130,7 +130,11 @@ fn acp_reasoning_precedes_reply_and_completed_answer_is_final() {
 }
 
 fn wait_for(service: &Service, task_id: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_completion(service, task_id, Duration::from_secs(5));
+}
+
+fn wait_for_completion(service: &Service, task_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if service
             .snapshot()
@@ -143,7 +147,12 @@ fn wait_for(service: &Service, task_id: &str) {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("timed out waiting for ACP stream fixture");
+    let snapshot = service.snapshot().unwrap();
+    let errors: Vec<_> = snapshot.events.iter()
+        .filter(|event| event.task_id == task_id && event.kind == "error")
+        .map(|event| &event.detail)
+        .collect();
+    panic!("timed out waiting for ACP stream fixture after {timeout:?}, errors {errors:?}");
 }
 
 #[test]
@@ -266,7 +275,8 @@ fn acp_tool_output_over_two_mib_completes_the_turn() {
     fixture
         .service
         .launch_accepted(task.id.clone(), Some(prompt));
-    wait_for(&fixture.service, &task.id);
+    // Debug builds compact and persist 32 large tool updates before completing.
+    wait_for_completion(&fixture.service, &task.id, Duration::from_secs(20));
     let snapshot = fixture.service.snapshot().unwrap();
     assert_eq!(
         snapshot

@@ -145,6 +145,13 @@ try {
   assert.equal(detached.displayMessages.some(message => message.id === 'm099'), true, 'detached reader freezes live deletion');
   assert.equal(detached.snapshot.messages.some(message => message.id === 'm099'), false, 'cached snapshot applies the deletion while held');
   assert.equal(await page.evaluate(() => window.__syncServer.state.pageCalls), 2, 'a page read racing a delta retries once against the current revision');
+  // Let the first prepend finish restoring, then position the reader at the
+  // pager before measuring. Otherwise Playwright scrolls the offscreen button
+  // into view during click(), moving the baseline independently of the prepend.
+  await expect.poll(() => page.evaluate(() => window.__syncQA.state().loading)).toBe(false);
+  const pager = page.getByRole('button', { name: 'Load earlier messages' });
+  await pager.scrollIntoViewIfNeeded();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const anchorBefore = await viewport.evaluate(node => {
     const top = node.getBoundingClientRect().top;
     const row = [...node.querySelectorAll('[data-message-id]')].find(item => item.getBoundingClientRect().bottom > top + 10);
@@ -152,7 +159,7 @@ try {
   });
   assert.ok(anchorBefore, 'the detached viewport has a visible stable row');
   await page.evaluate(value => { window.__syncAnchorId = value.id; }, anchorBefore);
-  await page.getByRole('button', { name: 'Load earlier messages' }).click();
+  await pager.click();
   await expect.poll(() => page.evaluate(() => window.__syncQA.state().messages.some(message => message.id === 'm005'))).toBe(true);
   await expect.poll(() => page.evaluate(() => window.__syncQA.state().loading)).toBe(false);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -193,7 +200,9 @@ try {
     return !!node && node.scrollHeight > node.clientHeight && node.scrollHeight - node.clientHeight - node.scrollTop <= 3;
   });
   await page.evaluate(() => window.__syncServer.delayNextChannelPage());
-  await page.getByRole('button', { name: 'Load earlier channel messages' }).click();
+  // Exercise explicit history entry while still following the latest message.
+  // Scrolling to the offscreen button first would change the virtual range.
+  await page.getByRole('button', { name: 'Load earlier channel messages' }).evaluate(button => button.click());
   await expect.poll(() => page.evaluate(() => window.__syncServer.state.channelPageCalls)).toBe(1);
   await expect.poll(() => page.evaluate(() => window.__syncQA.channelHeld())).toBe(true);
   const channelAnchor = await channelViewport.evaluate(node => {
@@ -231,7 +240,12 @@ try {
   await page.evaluate(() => window.__syncQA.switchChannel('other-channel'));
   await expect(page.locator('[data-channel-message-id="d080"]')).toBeVisible();
   const otherChannelPager = page.getByRole('button', { name: 'Load earlier channel messages' });
-  await expect(otherChannelPager).toBeVisible();
+  // A programmatic scroll into view is immediately undone while following.
+  // Navigate to history as a reader would before clicking the pager.
+  await channelViewport.press('Home');
+  await expect.poll(() => page.evaluate(() => window.__syncQA.channelHeld())).toBe(true);
+  await otherChannelPager.scrollIntoViewIfNeeded();
+  await expect(otherChannelPager).toBeInViewport();
   await page.evaluate(() => window.__syncServer.delayNextChannelPage());
   await otherChannelPager.click();
   await expect.poll(() => page.evaluate(() => window.__syncServer.state.channelPageCalls)).toBe(2);

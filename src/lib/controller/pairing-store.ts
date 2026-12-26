@@ -39,7 +39,7 @@ let mobileIdentity: Promise<MobilePairingRecord['identity']> | null = null;
 function nativePairing(): { postMessage(message: Record<string, unknown>): Promise<any> } | undefined {
   return typeof window === 'undefined' ? undefined : (window as any).webkit?.messageHandlers?.monitterPairing;
 }
-function decodeNativeKey(value: string): Uint8Array {
+function decodeNativeKey(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(value), char => char.charCodeAt(0));
 }
 let nativeIdentity: Promise<MobilePairingRecord['identity']> | null = null;

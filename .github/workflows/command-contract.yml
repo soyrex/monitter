@@ -3,9 +3,29 @@ name: Harness contracts and regressions
 on:
   pull_request:
   push:
+    branches: [main]
+    tags: ['**']
+  workflow_dispatch:
+
+# Supersede stale PR revisions. Keep main, tag and manual runs independent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Both checks use only Node built-ins and tracked sources.
+      - run: npm run contract:check
+      - run: npm run test:command-contract
+
   contract:
+    needs: inventory
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,9 +35,7 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
-      - run: npm run contract:check
       - run: npm run test:command-protocol
-      - run: npm run test:command-contract
       - run: npm run test:controller
       - run: node scripts/operator-sharing-security-test.mjs
       - run: npm run check
@@ -25,4 +43,8 @@ jobs:
       - run: npm run test:ui-sync
       - run: ./node_modules/.bin/vite build
       - run: python3 scripts/check-jev-evaluation-fixtures.py
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=2
+      - name: Test Rust backend
+        run: |
+          CODEX_HOME="$(mktemp -d "$RUNNER_TEMP/monitter-codex.XXXXXX")"
+          export CODEX_HOME
+          cargo test --manifest-path src-tauri/Cargo.toml --lib -- --test-threads=2
