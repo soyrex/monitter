@@ -3,8 +3,9 @@
 //! This intentionally indexes only task metadata. Message bodies, transcripts,
 //! and other private conversation contents are not part of picker search.
 
+use monitter_lib::model::{Snapshot, Task};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionEntry {
@@ -54,6 +55,95 @@ impl PickerGroups {
 fn activity_time(task: &Value) -> i64 {
     ["updatedAt", "createdAt"].into_iter()
         .find_map(|key| task[key].as_i64().filter(|&t| t > 0)).unwrap_or_default()
+}
+
+fn typed_activity_time(task: &Task) -> i64 {
+    if task.updated_at > 0 {
+        task.updated_at
+    } else if task.created_at > 0 {
+        task.created_at
+    } else {
+        0
+    }
+}
+
+/// Build running and recent picker groups directly from a typed `Snapshot`
+/// without JSON indexing. Internal-agent tasks are excluded just like in
+/// published UI snapshots.
+pub fn build_entries_from_snapshot(snapshot: &Snapshot, query: &str) -> PickerGroups {
+    let internal_agents: HashSet<&str> = snapshot
+        .agents
+        .iter()
+        .filter(|agent| agent.internal)
+        .map(|agent| agent.id.as_str())
+        .collect();
+    let agent_names: HashMap<&str, &str> = snapshot
+        .agents
+        .iter()
+        .filter_map(|agent| Some((nonempty(&agent.id)?, nonempty(&agent.name)?)))
+        .collect();
+    let project_names: HashMap<&str, &str> = snapshot
+        .projects
+        .iter()
+        .filter_map(|project| Some((nonempty(&project.id)?, nonempty(&project.name)?)))
+        .collect();
+    let mut groups = PickerGroups::default();
+    let mut latest: HashMap<&str, &Task> = HashMap::new();
+    for task in &snapshot.tasks {
+        if internal_agents.contains(task.agent_id.as_str()) {
+            continue;
+        }
+        let Some(id) = nonempty(&task.id) else {
+            continue;
+        };
+        let slot = latest.entry(id).or_insert(task);
+        if typed_activity_time(task) >= typed_activity_time(slot) {
+            *slot = task;
+        }
+    }
+    for (id, task) in latest {
+        if task.archived {
+            continue;
+        }
+        let title = nonempty(&task.title).unwrap_or("Untitled chat").to_owned();
+        let agent_name = agent_names
+            .get(task.agent_id.as_str())
+            .copied()
+            .or_else(|| task.archived_agent_name.as_deref().and_then(nonempty))
+            .unwrap_or("Agent")
+            .to_owned();
+        let project_name = task
+            .project_id
+            .as_deref()
+            .and_then(|project_id| project_names.get(project_id).copied())
+            .unwrap_or_default()
+            .to_owned();
+        let search_text = format!(
+            "{title}\n{agent_name}\n{project_name}\n{}\n{}",
+            task.model, task.cwd
+        )
+        .to_lowercase();
+        let entry = SessionEntry {
+            id: id.to_owned(),
+            title,
+            agent_name,
+            project_name,
+            search_text,
+            updated_at: typed_activity_time(task),
+            status: task.status.clone(),
+        };
+        if entry.status == "running" {
+            groups.running.push(entry);
+        } else {
+            groups.recent.push(entry);
+        }
+    }
+
+    groups.running.retain(|entry| matches_query(entry, query));
+    groups.recent.retain(|entry| matches_query(entry, query));
+    groups.running.sort_by(session_order);
+    groups.recent.sort_by(session_order);
+    groups
 }
 
 /// Build running and recent picker groups from the current task, agent, and
@@ -324,6 +414,48 @@ mod tests {
             ("Last 3 Days", vec!["created", "yesterday", "two"]), ("Last Week", vec!["three", "six"])]);
         assert_eq!(buckets("CHAT").last().unwrap(), &("Older Matches", vec!["old", "unknown"]));
         assert_eq!(groups.sections(today.succ_opt().unwrap(), "today")[0].0, "Last 3 Days");
+    }
+
+    #[test]
+    fn typed_snapshot_entries_match_json_entries_and_exclude_internal_tasks() {
+        let mut snapshot = monitter_lib::model::default_snapshot();
+        snapshot.agents = serde_json::from_value(json!([
+            {"id":"a1","name":"Research Agent","description":"","instructions":"","provider":"codex","model":"m","hostId":"h","cwd":"/w","color":"#fff","sandbox":"read-only"},
+            {"id":"admin","name":"Monitter Admin","description":"","instructions":"","provider":"codex","model":"m","hostId":"h","cwd":"/w","color":"#fff","sandbox":"read-only","internal":true}
+        ])).unwrap();
+        snapshot.projects = serde_json::from_value(json!([
+            {"id":"p1","name":"Claims Portal","description":""}
+        ])).unwrap();
+        snapshot.tasks = serde_json::from_value(json!([
+            {"id":"t1","agentId":"a1","projectId":"p1","title":"Quarterly Review","status":"running","createdAt":10,"updatedAt":20,"hostId":"h","cwd":"/Users/alex/Work","provider":"codex","model":"Model-X","sandbox":"read-only"},
+            {"id":"t2","agentId":"gone","archivedAgentName":"Former Agent","title":"","status":"idle","createdAt":5,"updatedAt":0,"hostId":"h","cwd":"/tmp","provider":"codex","model":"m","sandbox":"read-only"},
+            {"id":"t3","agentId":"a1","title":"Archived","status":"running","archived":true,"createdAt":1,"updatedAt":30,"hostId":"h","cwd":"/tmp","provider":"codex","model":"m","sandbox":"read-only"},
+            {"id":"t-internal","agentId":"admin","title":"Internal","status":"running","createdAt":1,"updatedAt":40,"hostId":"h","cwd":"/tmp","provider":"codex","model":"m","sandbox":"read-only"}
+        ])).unwrap();
+        let typed = build_entries_from_snapshot(&snapshot, "");
+        assert_eq!(ids(&typed.running), ["t1"]);
+        assert_eq!(ids(&typed.recent), ["t2"]);
+        assert_eq!(typed.running[0].agent_name, "Research Agent");
+        assert_eq!(typed.running[0].project_name, "Claims Portal");
+        assert_eq!(typed.recent[0].title, "Untitled chat");
+        assert_eq!(typed.recent[0].agent_name, "Former Agent");
+        assert_eq!(typed.recent[0].updated_at, 5);
+
+        let mut json_snapshot = serde_json::to_value(&snapshot).unwrap();
+        json_snapshot["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["agentId"] != "admin");
+        let from_json = build_entries(
+            json_snapshot["tasks"].as_array().unwrap(),
+            json_snapshot["agents"].as_array().unwrap(),
+            json_snapshot["projects"].as_array().unwrap(),
+            "",
+        );
+        assert_eq!(typed, from_json);
+        let filtered = build_entries_from_snapshot(&snapshot, "RESEARCH claims MODEL-X");
+        assert_eq!(ids(&filtered.running), ["t1"]);
+        assert!(filtered.recent.is_empty());
     }
 
     fn ids(entries: &[SessionEntry]) -> Vec<&str> {

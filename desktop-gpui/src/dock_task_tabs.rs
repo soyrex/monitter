@@ -1,7 +1,11 @@
 //! The subset of a publication that affects chat tabs, independent of the
 //! global revision, message bodies, task ordering and activity timestamps.
+use monitter_lib::model::Snapshot;
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TaskTab {
@@ -35,6 +39,49 @@ impl TaskTabs {
         }).collect()))
     }
 
+    pub(crate) fn prepare_typed(snapshot: &Snapshot, previous: Option<&Self>) -> Self {
+        let internal_agents: HashSet<&str> = snapshot
+            .agents
+            .iter()
+            .filter(|agent| agent.internal)
+            .map(|agent| agent.id.as_str())
+            .collect();
+        if let Some(previous) = previous.filter(|previous| {
+            let mut count = 0usize;
+            for task in &snapshot.tasks {
+                if internal_agents.contains(task.agent_id.as_str()) {
+                    continue;
+                }
+                count += 1;
+                let matched = previous.0.get(&task.id).is_some_and(|old| {
+                    task.title == old.title && (task.status == "running") == old.working
+                });
+                if !matched {
+                    return false;
+                }
+            }
+            count == previous.0.len()
+        }) {
+            return previous.clone();
+        }
+        Self(Arc::new(
+            snapshot
+                .tasks
+                .iter()
+                .filter(|task| !internal_agents.contains(task.agent_id.as_str()))
+                .map(|task| {
+                    (
+                        task.id.clone(),
+                        TaskTab {
+                            title: task.title.clone(),
+                            working: task.status == "running",
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
     pub(crate) fn same_publication(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -62,6 +109,35 @@ mod tests {
             {"id":"a", "title":"A", "status":"running", "updatedAt":2}
         ], "messages":[{"text":"streamed"}]}), Some(&a));
         assert!(a.same_publication(&b));
+    }
+
+    #[test]
+    fn typed_task_tabs_reuse_publication_across_activity_ticks_and_hide_internal_tasks() {
+        let mut snapshot = monitter_lib::model::default_snapshot();
+        snapshot.agents = serde_json::from_value(json!([
+            {"id":"a","name":"Visible","description":"","instructions":"","provider":"codex","model":"m","hostId":"h","cwd":"/w","color":"#fff","sandbox":"read-only"},
+            {"id":"admin","name":"Admin","description":"","instructions":"","provider":"codex","model":"m","hostId":"h","cwd":"/w","color":"#fff","sandbox":"read-only","internal":true}
+        ])).unwrap();
+        snapshot.tasks = serde_json::from_value(json!([
+            {"id":"t1","agentId":"a","title":"A","status":"running","createdAt":0,"updatedAt":1,"hostId":"h","cwd":"/w","provider":"codex","model":"m","sandbox":"read-only"},
+            {"id":"t-hidden","agentId":"admin","title":"Hidden","status":"running","createdAt":0,"updatedAt":1,"hostId":"h","cwd":"/w","provider":"codex","model":"m","sandbox":"read-only"}
+        ])).unwrap();
+        let first = TaskTabs::prepare_typed(&snapshot, None);
+        assert!(first.changed_tab("chat:t1", None).is_some());
+        assert!(first.changed_tab("chat:t-hidden", None).is_none());
+        snapshot.tasks[0].updated_at = 999;
+        let second = TaskTabs::prepare_typed(&snapshot, Some(&first));
+        assert!(first.same_publication(&second));
+        snapshot.tasks[0].status = "completed".into();
+        let third = TaskTabs::prepare_typed(&snapshot, Some(&second));
+        assert!(!second.same_publication(&third));
+        assert_eq!(
+            third.changed_tab("chat:t1", Some(&second)),
+            Some(&TaskTab {
+                title: "A".into(),
+                working: false,
+            })
+        );
     }
 
     #[test]

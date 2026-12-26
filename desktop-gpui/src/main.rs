@@ -11,8 +11,8 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use monitter_gpui_desktop::native_state::{ApplyResult, NativeState};
-use monitter_gpui_desktop::native_publication::{self, PublicationChanges, PublicationIndex, PublicationQueue, PreparedPublication};
+use monitter_gpui_desktop::native_state::ApplyResult;
+use monitter_gpui_desktop::native_publication::{self, PublicationChanges, PublicationIndex, PreparedPublication};
 use std::sync::Arc;
 use monitter_lib::experimental_desktop::{
     ChannelMessagesPage, DesktopService, NativeAttachmentDraft, NativeBrowserMetadata,
@@ -201,6 +201,7 @@ mod startup_workspace;
 mod workspace_timing;
 mod publication_scope;
 mod dock_task_tabs;
+mod state_actor;
 use mail::MailPane;
 mod transcript;
 mod transcript_edge_fade;
@@ -536,14 +537,19 @@ struct Desktop {
     service: Option<DesktopService>,
     startup_service: DesktopService,
     snapshot: Rc<Value>,
+    typed_snapshot: Option<Arc<monitter_lib::model::Snapshot>>,
+    published_raw_snapshot: Option<(Arc<Value>, u64)>,
     revision: Option<String>,
-    native_state: NativeState,
-    publication: PublicationQueue,
+    authoritative_revision: Option<String>,
+    state_actor: state_actor::StateActorHandle,
+    _state_actor_task: Option<Task<()>>,
+    state_actor_in_flight: usize,
+    publish_requested: bool,
+    pending_publish_changes: Option<PublicationChanges>,
     publication_index: Option<Arc<PublicationIndex>>,
     shell_inputs: Arc<publication_scope::ShellInputs>,
     shell_metadata_revision: u64,
     publication_error: Option<String>,
-    notification_projection: Option<Arc<notification_model::NotificationProjection>>,
     empty_sessions: monitter_gpui_desktop::session_picker::PickerGroups,
     empty_sessions_generation: u64,
     markdown_typography_sync: Option<MarkdownTypographySync>,
@@ -569,7 +575,6 @@ struct Desktop {
     browser_requests_pending: bool,
     browser_requests_busy: bool,
     browser_requests_seen: HashSet<String>,
-    refreshing: bool,
     refresh_requested: bool,
     reconnecting_backend: bool,
     reload_after_backend_restart: bool,
@@ -833,6 +838,10 @@ impl Desktop {
         let cached_route = cached.as_ref().and_then(|cache| cache.preferences.data.appearance.last_route.as_ref())
             .and_then(|route| Self::palette_routes().into_iter().find(|(id, _, _)| id == route).map(|(_, _, route)| route))
             .unwrap_or(Sidebar::Chats);
+        let initial_shell_inputs = Arc::new(publication_scope::ShellInputs::prepare(
+            cached.as_ref().map(|cache| &cache.snapshot).unwrap_or(&Value::Null),
+            None,
+        ));
         Self {
             window: Self::create_workspace_view(chat_panes.clone(), draft_panes.clone(), cached_route, window, cx),
             window_hosts: HashMap::new(),
@@ -894,14 +903,19 @@ impl Desktop {
             service: None,
             startup_service: DesktopService::pending(),
             snapshot: Rc::new(cached.as_ref().map(|cache| cache.snapshot.clone()).unwrap_or_else(|| json!({}))),
+            typed_snapshot: None,
+            published_raw_snapshot: None,
             revision: None,
-            native_state: NativeState::default(),
-            publication: PublicationQueue::default(),
+            authoritative_revision: None,
+            state_actor: state_actor::StateActorHandle::new(initial_shell_inputs.clone()),
+            _state_actor_task: None,
+            state_actor_in_flight: 0,
+            publish_requested: false,
+            pending_publish_changes: None,
             publication_index: None,
-            shell_inputs: Arc::new(publication_scope::ShellInputs::prepare(cached.as_ref().map(|cache| &cache.snapshot).unwrap_or(&Value::Null), None)),
+            shell_inputs: initial_shell_inputs,
             shell_metadata_revision: 0,
             publication_error: None,
-            notification_projection: None,
             empty_sessions: Default::default(),
             empty_sessions_generation: 0,
             markdown_typography_sync: None,
@@ -927,7 +941,6 @@ impl Desktop {
             browser_requests_pending: true,
             browser_requests_busy: false,
             browser_requests_seen: HashSet::new(),
-            refreshing: false,
             refresh_requested: false,
             reconnecting_backend: false,
             reload_after_backend_restart: false,
@@ -970,6 +983,7 @@ impl Desktop {
                         startup_workspace::mark("backend-connected");
                         let service = view.startup_service.clone();
                         view.service = Some(service.clone());
+                        view.state_actor.set_service(Some(service.clone()));
                         match subscription {
                             Ok(receiver) => view.start_change_subscription(receiver, cx),
                             Err(error) => {
@@ -1066,7 +1080,8 @@ impl Desktop {
                     if let Some(activity) = &self.window.admin_activity {
                         activity.update(cx, |activity, cx| activity.connect(service.clone(), cx));
                     }
-                    self.service = Some(service);
+                    self.service = Some(service.clone());
+                    self.state_actor.set_service(Some(service));
                     self.start_tab_name_refresh(cx);
                     self.start_interface_settings_refresh(cx);
                     self.start_workspace_sync(cx);
@@ -1104,8 +1119,22 @@ impl Desktop {
                 match result {
                     Ok((state, ApplyResult::FullReset(changes))) => {
                         self.publish_mcp_presence(&state.mcp_presence, cx);
-                        self.native_state = state;
-                        self.queue_native_publication(PublicationChanges::from_changes(true, changes), cx);
+                        self.authoritative_revision = state.revision().map(str::to_owned);
+                        let mut pub_changes = PublicationChanges::from_changes(true, changes);
+                        if let Some(pending) = self.pending_publish_changes.take() {
+                            pub_changes.merge(pending);
+                        }
+                        self.publish_requested = false;
+                        if self.ensure_state_actor(cx) {
+                            let context = self.collect_publish_context(cx);
+                            if self.state_actor.send(state_actor::ActorCommand::ImportBootstrap {
+                                state,
+                                changes: pub_changes,
+                                context,
+                            }) {
+                                self.state_actor_in_flight += 1;
+                            }
+                        }
                     }
                     Ok((_state, _)) => self.request_full_reset(cx),
                     Err(error) => {
@@ -2253,6 +2282,8 @@ impl Desktop {
             }
         }
         self.closing = true;
+        self.state_actor.shutdown();
+        self._state_actor_task = None;
         if let Some(browser) = &self.browser {
             browser.update(cx, |browser, cx| browser.close(cx));
         }
@@ -2448,7 +2479,8 @@ impl Desktop {
                             if desktop.preferences_busy { return false; }
                             desktop.reconnecting_backend = false;
                             let replaced = service.server_instance_id() != previous.server_instance_id();
-                            desktop.service = Some(service);
+                            desktop.service = Some(service.clone());
+                            desktop.state_actor.set_service(Some(service));
                             desktop.start_change_subscription(receiver, cx);
                             if replaced {
                                 // Retained panes and their outstanding commands stay pinned
@@ -2517,206 +2549,370 @@ impl Desktop {
         cx.set_global(PaneMcpPresence(next.clone()));
         for pane in changed { pane.update(cx, |_, cx| cx.notify()); }
     }
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        // Backpressure is one read/apply followed by one publication. Continuous
-        // backend events coalesce into one next read rather than starving draws.
-        if self.refreshing || self.publication.busy {
-            self.refresh_requested = true;
+    fn ensure_state_actor(&mut self, cx: &mut Context<Self>) -> bool {
+        if self._state_actor_task.is_some() {
+            return true;
+        }
+        let Some(event_rx) = self.state_actor.start() else {
+            self.window.error = Some("Failed to start background state worker.".into());
+            cx.notify();
+            return false;
+        };
+        self._state_actor_task = Some(cx.spawn(async move |view, cx| {
+            while let Ok(event) = event_rx.recv().await {
+                if view
+                    .update(cx, |view, cx| view.handle_state_actor_event(event, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+        true
+    }
+    fn collect_publish_context(&self, cx: &Context<Self>) -> state_actor::PublishContext {
+        let panes_ref = self.chat_panes.borrow();
+        let mut panes: HashSet<String> = panes_ref.keys().cloned().collect();
+        if let Some(selected) = &self.window.selected {
+            panes.insert(selected.clone());
+        }
+        let visible: HashSet<String> = panes_ref
+            .iter()
+            .filter(|(_, pane)| pane.read(cx).wants_history_publication())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let trim_tasks: HashSet<String> = panes_ref
+            .iter()
+            .filter(|(_, pane)| pane.read(cx).can_trim_hidden_history())
+            .map(|(id, _)| id.clone())
+            .collect();
+        state_actor::PublishContext {
+            panes,
+            visible,
+            trim_tasks,
+        }
+    }
+    fn clear_transient_refresh_error(&mut self, cx: &mut Context<Self>) {
+        if self.window.error.as_deref().is_some_and(|error| {
+            chat::connection_recovery::transient(error)
+                || error == "Could not reconnect to Monitter. Your agents may still be running; try again shortly."
+        }) {
+            self.window.error = None;
+            cx.notify();
+        }
+    }
+    fn drive_state_actor(&mut self, cx: &mut Context<Self>) {
+        // Backpressure is one in-flight read/apply/publication cycle on the
+        // persistent background state actor. Continuous backend events coalesce
+        // into one next read rather than starving draws or cloning NativeState.
+        if self.state_actor_in_flight > 0 || self.closing {
             return;
         }
-        let Some(service) = self.service.clone() else { return; };
-        self.refreshing = true;
-        let force_reset = std::mem::take(&mut self.full_reset_requested);
-        let mut state = self.native_state.clone();
-        let generation = self.publication.generation;
-        let revision = if force_reset { None } else { state.revision().map(str::to_owned) };
-        let message_task_ids: Vec<String> = self.chat_panes.borrow().iter()
-            .filter(|(_, pane)| pane.read(cx).wants_history_publication())
-            .map(|(id, _)| id.clone()).collect();
-        let task = cx.background_executor().spawn(async move {
-            let mut result = service.read_native_ui_changes(revision.as_deref(), &message_task_ids);
-            for wait_ms in [150, 450] {
-                if !result.as_ref().err().is_some_and(|error| chat::connection_recovery::transient(error)) { break; }
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                result = service.read_native_ui_changes(revision.as_deref(), &message_task_ids);
+        if (self.publish_requested || self.pending_publish_changes.is_some())
+            && self.authoritative_revision.is_some()
+        {
+            self.publish_requested = false;
+            let changes = self.pending_publish_changes.take();
+            if self.ensure_state_actor(cx) {
+                let context = self.collect_publish_context(cx);
+                if self.state_actor.send(state_actor::ActorCommand::PublishNow {
+                    changes,
+                    context,
+                }) {
+                    self.state_actor_in_flight += 1;
+                }
             }
-            result.map(|response| {
-                let applied = state.apply(response);
-                (state, applied)
-            })
-        });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |view, cx| {
-                view.refreshing = false;
-                if generation != view.publication.generation {
-                    // A history merge/eviction changed the cache while the read
-                    // was running. Rebase the next delta on that current cache.
-                    view.full_reset_requested |= force_reset;
-                    view.refresh_requested = true;
-                } else {
-                    if result.is_ok() && view.window.error.as_deref().is_some_and(|error|
-                        chat::connection_recovery::transient(error)
-                            || error == "Could not reconnect to Monitter. Your agents may still be running; try again shortly.") {
-                        view.window.error = None;
+            return;
+        }
+        if self.refresh_requested || self.full_reset_requested {
+            if self.service.is_none() {
+                return;
+            }
+            self.refresh_requested = false;
+            let force_reset = std::mem::take(&mut self.full_reset_requested);
+            if self.ensure_state_actor(cx) {
+                let context = self.collect_publish_context(cx);
+                let message_task_ids: Vec<String> = context.visible.iter().cloned().collect();
+                if self.state_actor.send(state_actor::ActorCommand::Refresh {
+                    force_reset,
+                    message_task_ids,
+                    context,
+                }) {
+                    self.state_actor_in_flight += 1;
+                }
+            }
+        }
+    }
+    fn handle_state_actor_event(&mut self, event: state_actor::ActorEvent, cx: &mut Context<Self>) {
+        match event {
+            state_actor::ActorEvent::Published(bundle) => {
+                self.state_actor_in_flight = self.state_actor_in_flight.saturating_sub(1);
+                if bundle.from_refresh {
+                    self.clear_transient_refresh_error(cx);
+                }
+                if let Some(presence) = &bundle.mcp_presence {
+                    self.publish_mcp_presence(presence, cx);
+                }
+                if bundle.full_reset {
+                    if self.window.error.as_deref() == Some(STARTUP_NATIVE_STATE_RETRY_ERROR) {
+                        self.window.error = None;
                         cx.notify();
                     }
-                    if let Ok((state, applied)) = &result {
-                        if *applied != ApplyResult::Gap { view.publish_mcp_presence(&state.mcp_presence, cx); }
+                    if let Some(pane) = &self.window.subagents {
+                        pane.update(cx, |pane, cx| pane.suppress_completion_motion(cx));
                     }
-                    match result {
-                        Ok((state, applied)) => match applied {
-                            ApplyResult::Unchanged => {
-                                if view.publication.resume_failed() { view.start_native_publication(cx); }
-                                if force_reset {
-                                    view.window.error = Some("Backend did not provide the requested native state reset.".into());
-                                    cx.notify();
-                                }
-                            }
-                            ApplyResult::Gap => {
-                                if force_reset {
-                                    view.window.error = Some("Backend did not provide the requested native state reset.".into());
-                                    cx.notify();
-                                } else {
-                                    view.request_full_reset(cx);
-                                }
-                            }
-                            ApplyResult::FullReset(changes) => {
-                                if view.window.error.as_deref() == Some(STARTUP_NATIVE_STATE_RETRY_ERROR) {
-                                    view.window.error = None;
-                                    cx.notify();
-                                }
-                                if let Some(pane) = &view.window.subagents { pane.update(cx, |pane, cx| pane.suppress_completion_motion(cx)); }
-                                view.native_state = state;
-                                view.queue_native_publication(PublicationChanges::from_changes(true, changes), cx);
-                            }
-                            ApplyResult::Delta(changes) => {
-                                if force_reset {
-                                    view.window.error = Some("Backend did not provide the requested native state reset.".into());
-                                    cx.notify();
-                                } else {
-                                    view.native_state = state;
-                                    view.queue_native_publication(PublicationChanges::from_changes(false, changes), cx);
-                                }
-                            }
-                        },
-                        Err(error) => {
-                            view.publish_mcp_presence(&BTreeMap::new(), cx);
-                            if chat::connection_recovery::backend_restarted(&error) {
-                                view.recover_backend_connection(cx);
-                            } else {
-                                if force_reset && view.startup_pending && view.native_state.snapshot().is_none()
-                                    && chat::connection_recovery::transient(&error) {
-                                    view.window.error = Some(STARTUP_NATIVE_STATE_RETRY_ERROR.into());
-                                } else if !chat::connection_recovery::transient(&error) {
-                                    view.window.error = Some(error);
-                                }
-                                cx.notify();
-                            }
+                }
+                if self.publication_error.is_some()
+                    && self.window.error.as_ref() == self.publication_error.as_ref()
+                {
+                    self.window.error = None;
+                    cx.notify();
+                }
+                self.publication_error = None;
+                if bundle.revision.is_some() {
+                    self.authoritative_revision = bundle.revision.clone();
+                }
+                for id in bundle.evicted {
+                    let pane = self.chat_panes.borrow().get(&id).cloned();
+                    if let Some(pane) = pane {
+                        pane.update(cx, |pane, _| pane.mark_hidden_page_eviction());
+                    }
+                }
+                self.commit_native_publication(
+                    bundle.prepared,
+                    bundle.revision,
+                    bundle.changes,
+                    bundle.notifications,
+                    bundle.sessions,
+                    bundle.shell_inputs,
+                    cx,
+                );
+                if bundle.reset_rejected {
+                    self.window.error =
+                        Some("Backend did not provide the requested native state reset.".into());
+                    cx.notify();
+                }
+                self.drive_state_actor(cx);
+            }
+            state_actor::ActorEvent::PublicationFailed {
+                error,
+                from_refresh,
+                full_reset,
+                mcp_presence,
+                revision,
+                reset_rejected,
+            } => {
+                self.state_actor_in_flight = self.state_actor_in_flight.saturating_sub(1);
+                if from_refresh {
+                    self.clear_transient_refresh_error(cx);
+                }
+                if let Some(presence) = &mcp_presence {
+                    self.publish_mcp_presence(presence, cx);
+                }
+                if full_reset {
+                    if self.window.error.as_deref() == Some(STARTUP_NATIVE_STATE_RETRY_ERROR) {
+                        self.window.error = None;
+                    }
+                    if let Some(pane) = &self.window.subagents {
+                        pane.update(cx, |pane, cx| pane.suppress_completion_motion(cx));
+                    }
+                }
+                if revision.is_some() {
+                    self.authoritative_revision = revision;
+                }
+                self.publication_error = Some(error.clone());
+                self.window.error = Some(if reset_rejected {
+                    "Backend did not provide the requested native state reset.".into()
+                } else {
+                    error
+                });
+                cx.notify();
+                // Retain pending refresh intent, but do not turn a
+                // serialization failure into a self-retrying loop.
+            }
+            state_actor::ActorEvent::PublishSkipped {
+                from_refresh,
+                mcp_presence,
+                revision,
+                reset_rejected,
+            } => {
+                self.state_actor_in_flight = self.state_actor_in_flight.saturating_sub(1);
+                if from_refresh {
+                    self.clear_transient_refresh_error(cx);
+                }
+                if let Some(presence) = &mcp_presence {
+                    self.publish_mcp_presence(presence, cx);
+                }
+                if revision.is_some() {
+                    self.authoritative_revision = revision;
+                }
+                if reset_rejected {
+                    self.window.error =
+                        Some("Backend did not provide the requested native state reset.".into());
+                    cx.notify();
+                }
+                self.drive_state_actor(cx);
+            }
+            state_actor::ActorEvent::RefreshUnchanged {
+                mcp_presence,
+                revision,
+                reset_rejected,
+            } => {
+                self.state_actor_in_flight = self.state_actor_in_flight.saturating_sub(1);
+                self.clear_transient_refresh_error(cx);
+                self.publish_mcp_presence(&mcp_presence, cx);
+                if revision.is_some() {
+                    self.authoritative_revision = revision;
+                }
+                if reset_rejected {
+                    self.window.error =
+                        Some("Backend did not provide the requested native state reset.".into());
+                    cx.notify();
+                }
+                self.drive_state_actor(cx);
+            }
+            state_actor::ActorEvent::RefreshResetRejected { mcp_presence } => {
+                self.state_actor_in_flight = self.state_actor_in_flight.saturating_sub(1);
+                self.clear_transient_refresh_error(cx);
+                if let Some(presence) = &mcp_presence {
+                    self.publish_mcp_presence(presence, cx);
+                }
+                self.window.error =
+                    Some("Backend did not provide the requested native state reset.".into());
+                cx.notify();
+                self.drive_state_actor(cx);
+            }
+            state_actor::ActorEvent::RefreshError {
+                error,
+                force_reset,
+                has_snapshot,
+            } => {
+                self.state_actor_in_flight = self.state_actor_in_flight.saturating_sub(1);
+                self.publish_mcp_presence(&BTreeMap::new(), cx);
+                if chat::connection_recovery::backend_restarted(&error) {
+                    self.recover_backend_connection(cx);
+                } else {
+                    if force_reset
+                        && self.startup_pending
+                        && !has_snapshot
+                        && chat::connection_recovery::transient(&error)
+                    {
+                        self.window.error = Some(STARTUP_NATIVE_STATE_RETRY_ERROR.into());
+                    } else if !chat::connection_recovery::transient(&error) {
+                        self.window.error = Some(error);
+                    }
+                    cx.notify();
+                }
+                self.drive_state_actor(cx);
+            }
+            state_actor::ActorEvent::TaskPageMerged {
+                task_id,
+                page,
+                warmup,
+                result,
+                revision,
+            } => {
+                if revision.is_some() {
+                    self.authoritative_revision = revision;
+                }
+                let ok = result.is_ok();
+                if warmup {
+                    self.history_warmup_pending.remove(&task_id);
+                    if ok {
+                        if let Ok(accepted) = page.as_ref() {
+                            self.prewarmed_task_history
+                                .insert(task_id.clone(), accepted.clone());
+                            self.schedule_startup_cache(cx);
                         }
                     }
                 }
-                if std::mem::take(&mut view.refresh_requested) { view.refresh(cx); }
-            });
-        }).detach();
+                let pane = self.chat_panes.borrow().get(&task_id).cloned();
+                if let Some(pane) = pane {
+                    pane.update(cx, |pane, cx| {
+                        // An accepted local page must follow the deferred base,
+                        // never be overwritten later by an older hidden update.
+                        pane.apply_deferred_publication(cx);
+                        if warmup {
+                            if ok {
+                                if let Ok(accepted) = page.as_ref() {
+                                    pane.accept_warmed_history(accepted, cx);
+                                }
+                            } else {
+                                pane.set_history_warmup_pending(false, cx);
+                            }
+                        } else {
+                            pane.accept_history_page(result, cx);
+                        }
+                    });
+                    self.compact_inactive_task(&task_id, cx);
+                }
+                if ok {
+                    self.publish_requested = true;
+                    self.drive_state_actor(cx);
+                }
+            }
+            state_actor::ActorEvent::ChannelPageMerged {
+                channel_id,
+                next_before_id,
+                result,
+                revision,
+                workspace_id,
+            } => {
+                if revision.is_some() {
+                    self.authoritative_revision = revision;
+                }
+                let ok = result.is_ok();
+                let target_view = if let Some(workspace_id) = workspace_id.as_deref() {
+                    if self.window.active_workspace_id.as_deref() == Some(workspace_id) {
+                        &mut self.window
+                    } else if let Some(view) = self
+                        .parked_window_views
+                        .values_mut()
+                        .chain(self.workspace_view_cache.values_mut())
+                        .find(|view| view.active_workspace_id.as_deref() == Some(workspace_id))
+                    {
+                        view
+                    } else {
+                        &mut self.window
+                    }
+                } else {
+                    &mut self.window
+                };
+                if ok {
+                    target_view
+                        .channel_cursors
+                        .insert(channel_id.clone(), next_before_id);
+                }
+                let channels = target_view.channels.clone();
+                if let Some(channels) = channels {
+                    channels.update(cx, |channels, cx| {
+                        channels.accept_history_page(&channel_id, result, cx)
+                    });
+                }
+                if ok {
+                    self.publish_requested = true;
+                    self.drive_state_actor(cx);
+                }
+            }
+        }
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.service.is_none() {
+            return;
+        }
+        self.refresh_requested = true;
+        self.drive_state_actor(cx);
     }
     fn request_full_reset(&mut self, cx: &mut Context<Self>) {
         self.full_reset_requested = true;
         self.refresh(cx);
     }
     fn queue_native_publication(&mut self, changes: PublicationChanges, cx: &mut Context<Self>) {
-        self.publication.enqueue(changes);
-        self.start_native_publication(cx);
-    }
-    fn start_native_publication(&mut self, cx: &mut Context<Self>) {
-        if self.native_state.snapshot().is_none() { return; }
-        let Some((generation, mut changes)) = self.publication.start() else { return; };
-        let mut state = self.native_state.clone();
-        changes.trim_tasks.extend(self.chat_panes.borrow().iter()
-            .filter(|(_, pane)| pane.read(cx).can_trim_hidden_history())
-            .map(|(id, _)| id.clone()));
-        let revision = self.native_state.revision().map(str::to_owned);
-        let visible: HashSet<_> = self.chat_panes.borrow().iter()
-            .filter(|(_, pane)| pane.read(cx).wants_history_publication()).map(|(id, _)| id.clone()).collect();
-        let mut panes: HashSet<_> = self.chat_panes.borrow().keys().cloned().collect();
-        if let Some(selected) = &self.window.selected { panes.insert(selected.clone()); }
-        let previous_records = self.collaboration_records.clone();
-        let previous_transcripts = self.collaboration_transcripts.clone();
-        let previous = self.publication_index.clone();
-        let notification_projection = self.notification_projection.clone();
-        let previous_shell_inputs = self.shell_inputs.clone();
-        let mut worker_changes = changes.clone();
-        let worker = cx.background_executor().spawn(async move {
-            let mut evicted = Vec::new();
-            for id in &worker_changes.trim_tasks {
-                if state.trim_task_messages(id, 256) {
-                    worker_changes.message_tasks.insert(id.clone());
-                    evicted.push(id.clone());
-                }
-            }
-            let panes_for_records = panes.clone();
-            native_publication::prepare_visible(state.snapshot().unwrap().clone(), panes, visible, &worker_changes, previous.clone())
-                .map(|mut prepared| {
-                    for id in &panes_for_records {
-                        let unchanged = prepared.transcript_context_unchanged_tasks.contains(id);
-                        let items = if (!unchanged && prepared.sync_tasks.contains(id)) || !previous_records.contains_key(id) {
-                            Arc::new(collaboration::records(&prepared.snapshot, id))
-                        } else { previous_records[id].clone() };
-                        let transcripts = if (!unchanged && prepared.sync_tasks.contains(id)) || !previous_transcripts.contains_key(id) {
-                            collaboration::prepare_child_transcripts_indexed(&prepared.snapshot, &prepared.index, &items, previous_transcripts.get(id))
-                        } else { previous_transcripts[id].clone() };
-                        prepared.collaboration_records.insert(id.clone(), items);
-                        prepared.collaboration_transcripts.insert(id.clone(), transcripts);
-                    }
-                    let notifications = notification_model::prepare_notifications(&prepared.snapshot,
-                        &prepared.index, &prepared.message_updates, &worker_changes, notification_projection.as_deref());
-                    let sessions = previous.as_ref().is_none_or(|previous| !prepared.index.picker_inputs_unchanged(previous)).then(|| monitter_gpui_desktop::session_picker::build_entries(
-                        prepared.snapshot["tasks"].as_array().map(Vec::as_slice).unwrap_or_default(),
-                        prepared.snapshot["agents"].as_array().map(Vec::as_slice).unwrap_or_default(),
-                        prepared.snapshot["projects"].as_array().map(Vec::as_slice).unwrap_or_default(), ""));
-                    let shell_inputs = publication_scope::ShellInputs::prepare(&prepared.snapshot, Some(&previous_shell_inputs));
-                    let shell_inputs = if *previous_shell_inputs == shell_inputs { previous_shell_inputs }
-                        else { Arc::new(shell_inputs) };
-                    (state, prepared, evicted, notifications, sessions, shell_inputs)
-                })
-        });
-        cx.spawn(async move |view, cx| {
-            let prepared = worker.await;
-            let _ = view.update(cx, |view, cx| {
-                if view.publication.finish(generation, changes.clone()) {
-                    match prepared {
-                        Ok((state, prepared, evicted, notifications, sessions, shell_inputs)) => {
-                            if view.publication_error.is_some() && view.window.error.as_ref() == view.publication_error.as_ref() { view.window.error = None; cx.notify(); }
-                            view.publication_error = None;
-                            view.native_state = state;
-                            let mut changes = changes;
-                            for id in evicted {
-                                // A page can be accepted while its pane is hidden;
-                                // eviction makes its older boundary unknown again.
-                                changes.task_page_boundaries.remove(&id);
-                                if let Some(pane) = view.chat_panes.borrow().get(&id) {
-                                    pane.update(cx, |pane, _| pane.mark_hidden_page_eviction());
-                                }
-                            }
-                            view.commit_native_publication(prepared, revision, changes, notifications, sessions, shell_inputs, cx);
-                        },
-                        Err(error) => {
-                            view.publication.fail(changes);
-                            view.publication_error = Some(error.clone());
-                            view.window.error = Some(error);
-                            cx.notify();
-                            // Retain pending refresh intent, but do not turn a
-                            // serialization failure into a self-retrying loop.
-                            return;
-                        }
-                    }
-                }
-                view.start_native_publication(cx);
-                if !view.publication.busy && std::mem::take(&mut view.refresh_requested) {
-                    view.refresh(cx);
-                }
-            });
-        }).detach();
+        self.pending_publish_changes
+            .get_or_insert_with(Default::default)
+            .merge(changes);
+        self.publish_requested = true;
+        self.drive_state_actor(cx);
     }
     fn commit_native_publication(
         &mut self,
@@ -2747,8 +2943,24 @@ impl Desktop {
         self.publication_index = Some(prepared.index);
         self.collaboration_records = prepared.collaboration_records;
         self.collaboration_transcripts = prepared.collaboration_transcripts;
-        let retired_snapshot = std::mem::replace(&mut self.snapshot, Rc::new(custom_theme_live::presentation_snapshot(prepared.snapshot)));
-        let shared_settings_changed = retired_snapshot["settings"] != self.snapshot["settings"];
+        self.typed_snapshot = Some(prepared.typed_snapshot);
+        let overlay_generation = custom_theme_live::generation();
+        let same_presentation = self
+            .published_raw_snapshot
+            .as_ref()
+            .is_some_and(|(prev_raw, prev_gen)| {
+                Arc::ptr_eq(prev_raw, &prepared.snapshot) && *prev_gen == overlay_generation
+            });
+        let next_snapshot = if same_presentation {
+            self.snapshot.clone()
+        } else {
+            let owned = (*prepared.snapshot).clone();
+            Rc::new(custom_theme_live::presentation_snapshot(owned))
+        };
+        self.published_raw_snapshot = Some((prepared.snapshot, overlay_generation));
+        let retired_snapshot = std::mem::replace(&mut self.snapshot, next_snapshot);
+        let shared_settings_changed = !Rc::ptr_eq(&retired_snapshot, &self.snapshot)
+            && retired_snapshot["settings"] != self.snapshot["settings"];
         // Preparation compares raw backend settings. A theme overlay is applied
         // only at commit, so explicitly publish its effective settings changes
         // to every retained pane, including hidden panes deferred until reveal.
@@ -2767,9 +2979,11 @@ impl Desktop {
         if let Some(index) = self.publication_index.as_ref() {
             shell::sync_task_markers(index, reset, cx);
         }
+        if self.authoritative_revision.is_none() && revision.is_some() {
+            self.authoritative_revision = revision.clone();
+        }
         self.revision = revision;
         self.notification_model.sync_prepared(&self.snapshot, &notifications);
-        self.notification_projection = Some(notifications.projection);
         if let Some(sessions) = sessions {
             self.empty_sessions = sessions;
             self.empty_sessions_generation = self.empty_sessions_generation.wrapping_add(1);
@@ -3008,76 +3222,42 @@ impl Desktop {
         page: Result<TaskMessagesPage, String>,
         cx: &mut Context<Self>,
     ) {
-        self.accept_history_page_attempt(task_id.to_owned(), Arc::new(page), 0, false, cx);
+        self.accept_history_page_attempt(task_id.to_owned(), Arc::new(page), false, cx);
     }
     fn accept_history_page_attempt(
-        &mut self, task_id: String, page: Arc<Result<TaskMessagesPage, String>>,
-        attempt: u8, warmup: bool, cx: &mut Context<Self>,
+        &mut self,
+        task_id: String,
+        page: Arc<Result<TaskMessagesPage, String>>,
+        warmup: bool,
+        cx: &mut Context<Self>,
     ) {
-        let mut state = self.native_state.clone();
-        let generation = self.publication.generation;
-        let worker_id = task_id.clone();
-        let worker_page = page.clone();
-        let worker = cx.background_executor().spawn(async move {
-            worker_page.as_ref().clone().and_then(|page| {
-                let value = serde_json::to_value(&page).map_err(|error| error.to_string())?;
-                let changes = state.merge_task_page(&worker_id, page)?;
-                Ok((state, value, changes))
-            })
-        });
-        cx.spawn(async move |view, cx| {
-            let result = worker.await;
-            let _ = view.update(cx, |view, cx| {
-                if result.is_ok() && native_publication::rebase_history_once(
-                    generation, view.publication.generation,
-                    page.as_ref().as_ref().ok().map(|page| page.revision.as_str()),
-                    view.native_state.revision(), attempt,
-                ) {
-                    view.accept_history_page_attempt(task_id, page, attempt + 1, warmup, cx);
-                    return;
-                }
-                let result = result.and_then(|(state, value, changes)| {
-                    if generation != view.publication.generation {
-                        return Err("Task history page is stale; retry at the current revision.".into());
-                    }
-                    view.native_state = state;
-                    let mut changes = PublicationChanges::from_changes(false, changes);
-                    let accepted_page = page.as_ref().as_ref().unwrap();
-                    changes.task_page_boundaries.insert(task_id.clone(), native_publication::PageBoundary::new(accepted_page.revision.clone(), accepted_page.next_before_id.clone()));
-                    view.queue_native_publication(changes, cx);
-                    Ok(value)
-                });
+        if self.ensure_state_actor(cx)
+            && self
+                .state_actor
+                .send(state_actor::ActorCommand::MergeTaskHistoryPage {
+                    task_id: task_id.clone(),
+                    page: page.clone(),
+                    warmup,
+                })
+        {
+            return;
+        }
+        if warmup {
+            self.history_warmup_pending.remove(&task_id);
+        }
+        let pane = self.chat_panes.borrow().get(&task_id).cloned();
+        if let Some(pane) = pane {
+            pane.update(cx, |pane, cx| {
                 if warmup {
-                    view.history_warmup_pending.remove(&task_id);
-                    if result.is_ok() {
-                        if let Ok(accepted) = page.as_ref() {
-                            view.prewarmed_task_history.insert(task_id.clone(), accepted.clone());
-                            view.schedule_startup_cache(cx);
-                        }
-                    }
-                }
-                let pane = view.chat_panes.borrow().get(&task_id).cloned();
-                if let Some(pane) = pane {
-                    pane.update(cx, |pane, cx| {
-                        // An accepted local page must follow the deferred base,
-                        // never be overwritten later by an older hidden update.
-                        pane.apply_deferred_publication(cx);
-                        if warmup {
-                            if result.is_ok() {
-                                if let Ok(accepted) = page.as_ref() {
-                                    pane.accept_warmed_history(accepted, cx);
-                                }
-                            } else {
-                                pane.set_history_warmup_pending(false, cx);
-                            }
-                        } else {
-                            pane.accept_history_page(result, cx);
-                        }
-                    });
-                    view.compact_inactive_task(&task_id, cx);
+                    pane.set_history_warmup_pending(false, cx);
+                } else {
+                    pane.accept_history_page(
+                        Err("Background state worker is unavailable.".into()),
+                        cx,
+                    );
                 }
             });
-        }).detach();
+        }
     }
     fn accept_channel_page(
         &mut self,
@@ -3086,81 +3266,28 @@ impl Desktop {
         page: Result<ChannelMessagesPage, String>,
         cx: &mut Context<Self>,
     ) {
-        self.accept_channel_page_attempt(channel.to_owned(), before.map(str::to_owned), Arc::new(page), 0, cx);
-    }
-    fn accept_channel_page_attempt(
-        &mut self,
-        channel: String,
-        before: Option<String>,
-        page: Arc<Result<ChannelMessagesPage, String>>,
-        attempt: u8,
-        cx: &mut Context<Self>,
-    ) {
-        let source = self.workspace_weak_desktop(cx);
-        let mut state = self.native_state.clone();
-        let generation = self.publication.generation;
-        let worker_channel = channel.clone();
-        let worker_page = page.clone();
-        let worker_before = before.clone();
-        let worker = cx.background_executor().spawn(async move {
-            worker_page.as_ref().clone().and_then(|page| {
-                if page.next_before_id.is_some() && page.next_before_id == worker_before {
-                    return Err(
-                        "Channel history returned a non-advancing cursor; refresh before retrying."
-                            .into(),
-                    );
-                }
-                let next = page.next_before_id.clone();
-                let value = serde_json::to_value(&page).map_err(|error| error.to_string())?;
-                let changes = state.merge_channel_page(&worker_channel, page)?;
-                Ok((state, value, changes, next))
-            })
-        });
-        cx.spawn(async move |_, cx| {
-            let result = worker.await;
-            let _ = source.update(cx, |view, _, cx| {
-                if result.is_ok()
-                    && native_publication::rebase_history_once(
-                        generation,
-                        view.publication.generation,
-                        page.as_ref()
-                            .as_ref()
-                            .ok()
-                            .map(|page| page.revision.as_str()),
-                        view.native_state.revision(),
-                        attempt,
-                    )
-                {
-                    view.accept_channel_page_attempt(channel, before, page, attempt + 1, cx);
-                    return;
-                }
-                let result = result.and_then(|(state, value, changes, next)| {
-                    if generation != view.publication.generation {
-                        return Err(
-                            "Channel history page is stale; retry at the current revision.".into(),
-                        );
-                    }
-                    view.native_state = state;
-                    view.window
-                        .channel_cursors
-                        .insert(channel.clone(), next.clone());
-                    let mut changes = PublicationChanges::from_changes(false, changes);
-                    let accepted_page = page.as_ref().as_ref().unwrap();
-                    changes.channel_page_boundaries.insert(
-                        channel.clone(),
-                        native_publication::PageBoundary::new(accepted_page.revision.clone(), next),
-                    );
-                    view.queue_native_publication(changes, cx);
-                    Ok(value)
-                });
-                if let Some(channels) = &view.window.channels {
-                    channels.update(cx, |channels, cx| {
-                        channels.accept_history_page(&channel, result, cx)
-                    });
-                }
+        let workspace_id = self.window.active_workspace_id.clone();
+        if self.ensure_state_actor(cx)
+            && self
+                .state_actor
+                .send(state_actor::ActorCommand::MergeChannelHistoryPage {
+                    channel_id: channel.to_owned(),
+                    before: before.map(str::to_owned),
+                    page: Arc::new(page),
+                    workspace_id,
+                })
+        {
+            return;
+        }
+        if let Some(channels) = &self.window.channels {
+            channels.update(cx, |channels, cx| {
+                channels.accept_history_page(
+                    channel,
+                    Err("Background state worker is unavailable.".into()),
+                    cx,
+                )
             });
-        })
-        .detach();
+        }
     }
     fn command(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
         if self.startup_pending || self.window.busy {
@@ -3651,7 +3778,7 @@ impl Desktop {
     ) {
         // Warmup pages must enter the canonical index before a pane sees them;
         // otherwise the next publication replaces them with metadata-only rows.
-        self.accept_history_page_attempt(task_id, Arc::new(result), 0, true, cx);
+        self.accept_history_page_attempt(task_id, Arc::new(result), true, cx);
     }
 
     fn retry_startup_draft_hydration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3667,7 +3794,7 @@ impl Desktop {
                     if view.closing || view.pending_startup_drafts.is_none()
                         || !view.session_lock.read(cx).is_initialized()
                         || view.session_lock.read(cx).is_locked() || view.publication_index.is_none()
-                        || view.revision.as_deref() != view.native_state.revision() {
+                        || view.revision != view.authoritative_revision {
                         view.startup_draft_retry_pending = false;
                         return true;
                     }
@@ -3694,7 +3821,7 @@ impl Desktop {
     fn hydrate_startup_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_startup_drafts.is_none() || !self.session_lock.read(cx).is_initialized()
             || self.session_lock.read(cx).is_locked() || self.publication_index.is_none()
-            || self.revision.as_deref() != self.native_state.revision() { return; }
+            || self.revision != self.authoritative_revision { return; }
         let panes: Vec<_> = self.chat_panes.borrow().iter().map(|(id, pane)| (id.clone(), pane.clone())).collect();
         if panes.iter().any(|(_, pane)| pane.update(cx, |pane, cx| pane.startup_draft_hydration_blocked(window, cx))) {
             self.retry_startup_draft_hydration(window, cx);
@@ -4406,13 +4533,13 @@ impl Desktop {
     fn restore_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.window.preferences_restore
             || self.window.preferences_restoring
-            || self.native_state.snapshot().is_none()
+            || self.authoritative_revision.is_none()
             // The raw backend state arrives before its background UI
             // projection. Pane preparation uses the published snapshot;
             // consuming restore intent early falsely reports saved chats
             // missing and permanently blocks workspace navigation.
             || self.publication_index.is_none()
-            || self.revision.as_deref() != self.native_state.revision()
+            || self.revision != self.authoritative_revision
         {
             return;
         }
@@ -5451,7 +5578,7 @@ impl Desktop {
                 pane.update(cx, |pane, cx| pane.seed_startup_messages(saved.messages.clone(), cx));
             }
             if let Some(page) = self.prewarmed_task_history.get(task_id)
-                .filter(|page| Some(page.revision.as_str()) == self.native_state.revision()).cloned() {
+                .filter(|page| Some(page.revision.as_str()) == self.authoritative_revision.as_deref()).cloned() {
                 pane.update(cx, |pane, cx| pane.accept_warmed_history(&page, cx));
             } else if self.history_warmup_pending.contains(task_id) {
                 pane.update(cx, |pane, cx| pane.set_history_warmup_pending(true, cx));

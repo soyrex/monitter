@@ -918,7 +918,12 @@ impl Desktop {
         self.window.dock.update(cx, |dock, cx| {
             dock.set_pane_appearance(settings, palette, cx)
         });
-        if crate::activity_effects::sync_cached(&self.snapshot, palette, cx) {
+        let activity_changed = if let Some(typed) = &self.typed_snapshot {
+            crate::activity_effects::sync_cached_typed(typed, settings, palette, cx)
+        } else {
+            crate::activity_effects::sync_cached(&self.snapshot, palette, cx)
+        };
+        if activity_changed {
             self.window.dock.update(cx, |dock, cx| dock.refresh_activity(cx));
         }
         // Embedded editors share the active interface type even before Preferences opens.
