@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -76,13 +77,38 @@ export function selectToolchain() {
   return { kind: 'system', cargo: 'cargo', rustcVersion, cargoVersion, env: cargoEnvironment() };
 }
 
+// Both the desktop build script and the shared backend consume generated
+// inputs. Diagnose missing worktree setup before Cargo starts compiling.
+function checkDesktopInputs(args, cwd) {
+  const end = args.indexOf('--');
+  const flags = end < 0 ? args : args.slice(0, end);
+  if (!['build', 'check', 'test', 'run'].includes(flags[0])) return;
+  if (flags.some(arg => ['-h', '--help', '-V', '--version'].includes(arg))) return;
+  const index = flags.indexOf('--manifest-path');
+  const manifest = index >= 0 ? flags[index + 1]
+    : flags.find(arg => arg.startsWith('--manifest-path='))?.slice('--manifest-path='.length);
+  if (!manifest || resolve(cwd, manifest) !== join(ROOT, 'desktop-gpui', 'Cargo.toml')) return;
+
+  const missing = [];
+  // A custom Tauri configuration can replace or remove the web resource.
+  if (!process.env.TAURI_CONFIG && !statSync(join(ROOT, 'build'), { throwIfNoEntry: false })?.isDirectory()) {
+    missing.push('Missing build/ for the shared backend. Run npm ci and npm run build in this worktree.');
+  }
+  try {
+    // Resolve from the actual importer, allowing workspace-level dependencies.
+    createRequire(join(ROOT, 'desktop-gpui', 'openui', 'bundle.mjs')).resolve('esbuild');
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    missing.push('OpenUI cannot resolve esbuild. Run npm ci --ignore-scripts in desktop-gpui/openui.');
+  }
+  if (missing.length) throw new Error(missing.join('\n'));
+}
+
 export function runCargo(args, options = {}) {
+  const cwd = options.cwd ?? ROOT;
+  checkDesktopInputs(args, cwd);
   const selected = selectToolchain();
-  const result = spawnSync(selected.cargo, args, {
-    cwd: options.cwd ?? ROOT,
-    env: selected.env,
-    stdio: 'inherit',
-  });
+  const result = spawnSync(selected.cargo, args, { cwd, env: selected.env, stdio: 'inherit' });
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -90,23 +116,17 @@ export function runCargo(args, options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
-    const selected = selectToolchain();
     if (args.length === 1 && args[0] === '--version') {
+      const selected = selectToolchain();
       const cargoVersion = versionOf(selected.cargo, ['--version'], selected.env);
       console.log(`GPUI toolchain: ${selected.kind}; ${selected.rustcVersion}; ${cargoVersion}`);
     } else {
       const cargoArgs = args[0] === 'cargo' ? args.slice(1) : args;
       if (cargoArgs.length === 0) throw new Error('Usage: node scripts/gpui-toolchain.mjs [cargo] <cargo arguments> | --version');
-      process.exitCode = runSelectedCargo(selected, cargoArgs);
+      process.exitCode = runCargo(cargoArgs);
     }
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   }
-}
-
-function runSelectedCargo(selected, args) {
-  const result = spawnSync(selected.cargo, args, { cwd: ROOT, env: selected.env, stdio: 'inherit' });
-  if (result.error) throw result.error;
-  return result.status ?? 1;
 }
