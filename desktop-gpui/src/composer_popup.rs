@@ -340,7 +340,7 @@ impl Render for PermissionPopupState {
                 .flex_shrink_0()
                 .overflow_y_scroll()
                 .p(popup_px(12.))
-                .rounded(popup_px(9.))
+                .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(edge)
                 .bg(track.opacity(0.62))
@@ -362,7 +362,7 @@ impl Render for PermissionPopupState {
                                 div()
                                     .ml_auto()
                                     .px(popup_px(6.))
-                                    .rounded(popup_px(3.))
+                                    .rounded(cx.theme().control_radius_override.unwrap_or_else(|| popup_px(3.)))
                                     .bg(cx.theme().muted)
                                     .text_size(popup_px(10. * font_ratio))
                                     .text_color(secondary)
@@ -398,7 +398,6 @@ impl Render for PermissionPopupState {
             .popover_style(cx)
             .bg(surface)
             .border_color(edge)
-            .rounded(popup_px(14.))
             .font_family(cx.theme().font_family.clone())
             .text_size(popup_px(12. * font_ratio))
             .child(
@@ -434,7 +433,7 @@ impl Render for PermissionPopupState {
                             .ml_auto()
                             .px(popup_px(7.))
                             .py(popup_px(3.))
-                            .rounded(popup_px(4.))
+                            .rounded(cx.theme().control_radius_override.unwrap_or_else(|| popup_px(4.)))
                             .bg(track)
                             .text_size(popup_px(10. * font_ratio))
                             .text_color(secondary)
@@ -1206,15 +1205,9 @@ impl Render for ModelPopupState {
         let selected_id = selected_model.as_ref().and_then(|model| model["id"].as_str()).unwrap_or_else(|| props.settings["model"].as_str().unwrap_or_default()).to_owned();
         let selected_efforts = selected_model.as_ref().and_then(|model| model["reasoningEfforts"].as_array()).cloned().unwrap_or_default();
         let effort_id = self.selected_effort_id(&selected_efforts);
-        let selected_effort = selected_efforts.iter().find(|level| level["id"].as_str() == Some(&effort_id));
         let hovered_choice = self.hovered_choice.clone();
-        let caption_model_id = hovered_choice.as_ref().map(|choice| choice.0.as_str()).unwrap_or(&selected_id);
-        let caption_effort_id = hovered_choice.as_ref().map(|choice| choice.1.as_str()).unwrap_or(&effort_id);
-        let caption_model = self.models().into_iter().find(|model| model["id"].as_str() == Some(caption_model_id));
-        let caption_effort = caption_model.as_ref().and_then(|model| model["reasoningEfforts"].as_array()).and_then(|efforts| efforts.iter().find(|effort| effort["id"].as_str() == Some(caption_effort_id)));
         let search_available = self.models().len() > 10;
         let search_shown = search_available && self.search_visible;
-        let has_description = caption_model.as_ref().is_some_and(|model| ["description", "note"].iter().any(|key| model[*key].as_str().is_some_and(|text| !text.trim().is_empty())));
         let query = if search_available { self.search.read(cx).value().to_lowercase() } else { String::new() };
         let models = self.models().into_iter().filter(|model| {
             ["name", "id", "description", "note"].into_iter().any(|key| model[key].as_str().unwrap_or_default().to_lowercase().contains(&query))
@@ -1225,12 +1218,10 @@ impl Render for ModelPopupState {
         let divider = cx.theme().menu_divider();
         let secondary = cx.theme().muted_foreground;
         let foreground = cx.theme().popover_foreground;
-        // The popup is clamped to the window height below; shorten the
-        // absolutely placed Fast rail by the same amount so it never runs
-        // into the caption in short windows.
+        // Leave room for the Fast switch even when filtering down to one row.
         let popup_unit = popup_px(1.) / px(1.);
-        let popup_full_height = 110. + if has_description { 70. } else { 0. }
-            + models.len().clamp(2, 7) as f32 * 30. + if search_shown { 46. } else { 0. };
+        let popup_full_height = 110. + models.len().clamp(3, 7) as f32 * 30.
+            + if search_shown { 46. } else { 0. };
         let popup_available_height = (window.viewport_size().height / px(1.) / popup_unit - 64.).max(1.);
         let popup_height_deficit = (popup_full_height - popup_available_height).max(0.);
         let fast_rail_height = (models.len().min(7) as f32 * 30. - 52. - popup_height_deficit).max(48.);
@@ -1301,8 +1292,8 @@ impl Render for ModelPopupState {
                             .max_w_full()
                             .truncate()
                             .text_size(popup_px(8. * font_ratio))
-                            .when(id == caption_effort_id, |label| label.font_weight(FontWeight::SEMIBOLD))
-                            .text_color(if id == caption_effort_id { foreground } else { secondary })
+                            .when(id == &effort_id, |label| label.font_weight(FontWeight::SEMIBOLD))
+                            .text_color(if id == &effort_id { foreground } else { secondary })
                             .child(label.to_owned()),
                     )
             });
@@ -1317,13 +1308,12 @@ impl Render for ModelPopupState {
             }))
             .debug_selector(|| "composer-model-picker".into())
             .w(popup_px(250. - name_shrink + matrix_width))
-            .h(popup_px(110. + if has_description { 70. } else { 0. } + models.len().clamp(2, 7) as f32 * 30. + if search_shown { 46. } else { 0. })
+            .h(popup_px(popup_full_height)
                 .min((window.viewport_size().height - popup_px(64.)).max(popup_px(1.))))
             .flex_shrink_0()
             .relative()
             .overflow_hidden()
             .popover_style(cx).bg(surface).border_color(edge)
-            .rounded(popup_px(16.))
             .font_family(cx.theme().font_family.clone())
             .text_size(popup_px(12. * font_ratio))
             .child(
@@ -1450,8 +1440,6 @@ impl Render for ModelPopupState {
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_owned();
-            // The owner's specialty note sits beside the model name; the
-            // caption below always shows it in full.
             let name = match model.get("note").and_then(Value::as_str).filter(|note| !note.trim().is_empty()) {
                 Some(note) => format!("{name} · {note}"),
                 None => name,
@@ -1511,7 +1499,7 @@ impl Render for ModelPopupState {
             });
             let model_name = if supported.is_empty() {
                 let state = popup_state.clone(); let model_id = id.clone();
-                Button::new(SharedString::from(format!("model-no-effort-{id}"))).ghost().compact().label(name.clone()).disabled(props.disabled)
+                Button::new(SharedString::from(format!("model-no-effort-{id}"))).ghost().compact().selected(chosen).label(name.clone()).disabled(props.disabled)
                     .accessibility_label(format!("{name}, default effort")).tooltip(format!("{name} · harness-selected effort"))
                     .on_click(move |_, _, cx| state.update(cx, |state, cx| state.choose_model_without_effort(model_id.clone(), cx))).into_any_element()
             } else { div().min_w_0().truncate().font_weight(if chosen { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(foreground).child(name.clone()).into_any_element() };
@@ -1619,36 +1607,6 @@ impl Render for ModelPopupState {
             content = content.child(h_flex().absolute().right(popup_px(20.)).top(popup_px(if search_shown { 110. } else { 64. })).mb(popup_px(16.)).child(fast_button));
         }
 
-        if let Some(model) = caption_model.as_ref().filter(|_| has_description) {
-            let model_name = model.get("name").and_then(Value::as_str).unwrap_or("Model");
-            let effort_name = caption_effort
-                .and_then(|level| level.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or(caption_effort_id);
-            let specialty = model.get("note").and_then(Value::as_str).filter(|note| !note.trim().is_empty()).map(|note| format!("Specialty: {note}."));
-            let description = [
-                specialty.as_deref(),
-                model.get("description").and_then(Value::as_str),
-                caption_effort.and_then(|level| level.get("description")).and_then(Value::as_str),
-            ].into_iter().flatten().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
-            // A fixed viewport keeps the matrix and popup anchored as preview text changes.
-            content = content.child(v_flex().id("model-preview-caption").mx(popup_px(22.)).mb(popup_px(10.)).w_auto().h(popup_px(20. + 48. * font_ratio)).flex_shrink_0().overflow_y_scroll().px(popup_px(12.)).pt(popup_px(8.)).pb(popup_px(16.)).text_size(popup_px(10. * font_ratio))
-                    .rounded(popup_px(10.))
-                    .bg(track.opacity(0.65))
-                    .border_1()
-                    .border_color(edge)
-                    .gap_y(popup_px(2.))
-                    .child(h_flex().gap_x(popup_px(6.)).font_weight(FontWeight::SEMIBOLD).child(model_name.to_owned()).child("·").child(div().text_color(foreground).child(effort_name.to_owned())).when(fast_selected(&props.settings), |row| row.child(div().px(popup_px(6.)).rounded(popup_px(3.)).bg(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff)).opacity(0.15)).text_color(rgb(crate::custom_theme_render::ui(crate::custom_theme_render::dark(), "cyan").or_else(|| crate::design::monarchy_colors().map(|theme| theme.cyan)).unwrap_or(0x32c8ff))).child("Fast"))).when(hovered_choice.is_some(), |row| row.child(div().ml_auto().px(popup_px(6.)).rounded(popup_px(3.)).bg(cx.theme().muted).text_size(popup_px(10. * font_ratio)).child("Preview"))))
-                    .when(!description.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_color(secondary)
-                                .text_size(popup_px(9. * font_ratio)).line_height(popup_px(13. * font_ratio))
-                                .child(description.clone()),
-                        )
-                    }));
-        }
-
         {
             let popup_state = popup_state.clone();
             content = content.child(
@@ -1657,6 +1615,7 @@ impl Render for ModelPopupState {
                     .flex_shrink_0()
                     .px(popup_px(22.))
                     .py(popup_px(12.))
+                    .debug_selector(|| "model-picker-footer".into())
                     .justify_between()
                     .border_t_1()
                     .border_color(divider)
@@ -1975,6 +1934,27 @@ mod native_model_popup_tests {
     use serde_json::json;
     use std::rc::Rc;
 
+    fn assert_picker_radius(visual: &mut gpui::VisualTestContext, selector: &'static str) {
+        for radius in [px(0.), px(6.)] {
+            visual.update(|window, cx| {
+                gpui_kit::component::Theme::update(cx, |theme| {
+                    theme.radius = radius;
+                    theme.control_radius_override = Some(radius);
+                });
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            let panel = visual.debug_bounds(selector).expect("picker visible");
+            visual.update(|window, _| {
+                let scale = window.scale_factor();
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.bounds == panel.scale(scale)
+                        && quad.corner_radii.top_left.as_f32() == radius.as_f32() * scale
+                }), "{selector} should use the current corner radius {radius:?}");
+            });
+        }
+    }
+
     struct BottomComposer {
         pane: Entity<ComposerFooterPane>,
     }
@@ -2035,7 +2015,8 @@ mod native_model_popup_tests {
         let panel = visual
             .debug_bounds("composer-model-picker")
             .expect("full retained popover opened");
-        assert!(panel.size.height >= px(300.), "popup collapsed: {panel:?}");
+        assert_eq!(panel.size.height, super::popup_px(320.), "no space below the matrix for a duplicate selection card");
+        assert_picker_radius(visual, "composer-model-picker");
         assert!(panel.top() >= px(0.) && panel.bottom() <= px(800.));
         assert_eq!(panel.size.width, super::popup_px(550.), "wide layout retains its original width");
         visual.simulate_resize(size(px(480.), px(800.)));
@@ -2155,10 +2136,10 @@ mod native_model_popup_tests {
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
         let small = visual.debug_bounds("composer-model-picker").unwrap();
-        assert!(
-            small.size.height > px(250.) && small.size.height <= px(396.),
-            "{small:?}"
-        );
+        assert_eq!(small.size.height, super::popup_px(246.), "compact filtered menu");
+        let fast = visual.debug_bounds("model-picker-fast").unwrap();
+        let footer = visual.debug_bounds("model-picker-footer").unwrap();
+        assert!(fast.bottom() <= footer.top(), "Fast switch overlaps footer: {fast:?}, {footer:?}");
         assert!(small.top() >= px(0.) && small.bottom() <= px(460.));
         let pane = pane_slot.borrow().clone().expect("fixture pane");
         let generation = pane.read_with(visual, |pane, _| pane.catalog_generation);
@@ -2263,6 +2244,7 @@ mod native_model_popup_tests {
             "permission picker width at the active interface scale: {panel:?}",
         );
         assert!(panel.top() >= px(0.) && panel.bottom() <= px(800.));
+        assert_picker_radius(visual, "composer-permission-picker");
         visual.read(|cx| {
             let pane = retained.as_ref().unwrap().read(cx);
             assert_eq!(pane.snapshot["tasks"][0]["sandbox"], "read-only");
