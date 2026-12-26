@@ -440,22 +440,7 @@ impl Lifecycle {
             });
             let checkpoint = span.clock.elapsed().as_secs() >= 10;
             let mut changed_model = false;
-            if let Some(model) = after
-                .messages
-                .iter()
-                .rev()
-                .filter(|m| {
-                    m.task_id == run.task_id
-                        && before
-                            .messages
-                            .iter()
-                            .find(|old| old.id == m.id)
-                            .and_then(|old| old.response_metadata.as_ref())
-                            != m.response_metadata.as_ref()
-                })
-                .find_map(|m| m.response_metadata.as_ref().map(|meta| meta.model.as_str()))
-                .filter(|m| !m.is_empty())
-            {
+            if let Some(model) = changed_model_for_task(before, after, &run.task_id) {
                 if run.observed_model.as_deref() != Some(model) {
                     run.observed_model = Some(model.chars().take(240).collect());
                     changed_model = true;
@@ -644,6 +629,66 @@ impl Lifecycle {
         records
     }
 }
+
+// Compare only the task's replies with metadata. The previous row may be
+// elsewhere in history after a removal or reorder, so match by identity.
+fn changed_model_for_task<'a>(
+    before: &Snapshot,
+    after: &'a Snapshot,
+    task_id: &str,
+) -> Option<&'a str> {
+    let indices = after.messages.scope_indices(task_id);
+    indices
+        .iter()
+        .rev()
+        .find_map(|&index| {
+            let message = &after.messages[index];
+            let metadata = message.response_metadata.as_ref()?;
+            let old = before.messages.get_by_id(&message.id).unwrap_or_else(|_| {
+                // Preserve first-match behavior on duplicate historical IDs.
+                before.messages.iter().find(|old| old.id == message.id)
+            });
+            (old.and_then(|m| m.response_metadata.as_ref()) != Some(metadata))
+                .then_some(metadata.model.as_str())
+        })
+        .filter(|model| !model.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn changed_model_follows_task_order_and_message_identity() {
+    use crate::model::{default_snapshot, Message};
+    let reply = |task: &str, id: &str, model: &str| -> Message {
+        serde_json::from_value(serde_json::json!({
+            "taskId": task, "id": id, "role": "assistant", "text": "", "createdAt": 1,
+            "responseMetadata": {"model": model, "inputTokens": 1, "outputTokens": 2}
+        }))
+        .unwrap()
+    };
+    let mut before = default_snapshot();
+    before
+        .messages
+        .extend([reply("task", "a", "initial"), reply("task", "b", "same")]);
+    let mut after = before.clone();
+    after.messages.insert(0, reply("peer", "c", "elsewhere"));
+    assert_eq!(changed_model_for_task(&before, &after, "task"), None);
+    after
+        .messages
+        .update_at(1, |m| *m = reply("task", "a", "edited"));
+    assert_eq!(
+        changed_model_for_task(&before, &after, "task"),
+        Some("edited")
+    );
+    after.messages.push(reply("task", "d", "newest"));
+    after.messages.push(reply("peer", "e", "peer"));
+    assert_eq!(
+        changed_model_for_task(&before, &after, "task"),
+        Some("newest")
+    );
+    after.messages.push(reply("task", "f", ""));
+    assert_eq!(changed_model_for_task(&before, &after, "task"), None);
+}
+
 pub fn event(
     run: &WorkRun,
     kind: &str,
