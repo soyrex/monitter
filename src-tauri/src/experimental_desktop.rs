@@ -1303,6 +1303,10 @@ impl BackendService {
     pub fn publish_report_theme(&self, theme: &crate::report_styles::ReportTheme) -> Result<(), String> { self.ensure_running()?; self.0.service.publish_report_theme(theme) }
     pub fn work_log_owner(&self,operation:&str,args:Value)->Result<Value,String>{self.ensure_running()?;self.0.service.work_log_owner(operation,args)}
     pub fn read_browser_open_requests(&self) -> Result<Vec<BrowserOpenRequest>, String> { self.ensure_running()?; self.0.service.read_browser_open_requests() }
+    fn read_ssh_preview(&self, task_id: &str, host_id: &str, path: &str) -> Result<crate::ssh_preview::Preview, String> {
+        self.ensure_running()?;
+        self.0.service.read_ssh_preview(task_id, host_id, path)
+    }
     pub fn ack_browser_open_request(&self, id: &str) -> Result<(), String> { self.ensure_running()?; self.0.service.ack_browser_open_request(id) }
     pub fn read_idle_runtime_status(&self) -> Result<Value, String> {
         self.ensure_running()?;
@@ -1944,6 +1948,11 @@ impl DesktopService {
     pub fn publish_report_theme(&self, theme: &crate::report_styles::ReportTheme) -> Result<(), String> { self.0.call("publish_report_theme", serde_json::json!({"theme":theme})) }
     pub fn work_log_owner(&self,operation:&str,args:Value)->Result<Value,String>{self.0.call("work_log_owner",serde_json::json!({"operation":operation,"args":args}))}
     pub fn read_browser_open_requests(&self) -> Result<Vec<BrowserOpenRequest>, String> { self.0.call("read_browser_open_requests", serde_json::json!({})) }
+    pub fn prepare_ssh_preview(&self, task_id: &str, host_id: &str, path: &str) -> Result<PathBuf, String> {
+        let preview: crate::ssh_preview::Preview = self.0.call("read_ssh_preview",
+            serde_json::json!({"taskId":task_id,"hostId":host_id,"path":path}))?;
+        preview.save(&profile_dir()?, path)
+    }
     pub fn ack_browser_open_request(&self, id: &str) -> Result<(), String> { self.0.call("ack_browser_open_request", serde_json::json!({"id":id})) }
     pub fn subscribe_changes(&self) -> Result<async_channel::Receiver<()>, String> {
         self.0.subscribe()

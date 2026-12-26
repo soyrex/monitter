@@ -88,7 +88,7 @@ pub(crate) fn local_href_path(href: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(href))
 }
 
-fn percent_decode(value: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

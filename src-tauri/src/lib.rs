@@ -54,6 +54,8 @@ mod codex_accounts;
 pub mod browser_links;
 mod browser_open;
 #[cfg(feature = "experimental-gpui")]
+mod ssh_preview;
+#[cfg(feature = "experimental-gpui")]
 pub mod sites;
 pub mod report_styles;
 mod collaboration;

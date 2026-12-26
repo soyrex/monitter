@@ -1,6 +1,13 @@
 //! Shared policy for native browser presentation targets.
 use std::path::{Path, PathBuf};
 use url::Url;
+pub fn decode_ssh_path(value: &str) -> Result<String, String> {
+    let path = crate::local_file_link::percent_decode(value)?;
+    if path.is_empty() || path.starts_with('/') || path.chars().any(char::is_control) {
+        return Err("Invalid relative SSH path.".into());
+    }
+    Ok(path)
+}
 const MAX_URL: usize = 8192;
 fn parsed(value: &str) -> Result<Url, String> {
     if value.is_empty() || value.len() > MAX_URL || value.chars().any(char::is_control) { return Err("Browser URL is empty, too long, or contains control characters.".into()); }
@@ -23,15 +30,20 @@ pub fn validate_saved_url(value: &str) -> Result<(), String> {
     if value.chars().any(char::is_control) { return Err("Browser URL contains control characters.".into()); }
     validate(&parsed(value.trim())?, true)
 }
-pub fn normalize_target(value: &str) -> Result<String, String> {
+pub(crate) fn parse_target(value: &str) -> Result<Url, String> {
     if value.chars().any(char::is_control) { return Err("Browser target contains control characters.".into()); }
     let value = value.trim();
-    let mut url = if value.starts_with('/') {
+    let url = if value.starts_with('/') {
         if value.starts_with("//") { return Err("Browser target cannot use a remote file authority.".into()); }
         if value.len() > MAX_URL { return Err("Browser path is too long.".into()); }
         Url::from_file_path(value).map_err(|_| "Invalid absolute browser path.".to_string())?
     } else { parsed(value)? };
     validate(&url, false)?;
+    if url.as_str().len() > MAX_URL { return Err("Browser URL is too long.".into()); }
+    Ok(url)
+}
+pub fn normalize_target(value: &str) -> Result<String, String> {
+    let mut url = parse_target(value)?;
     if url.scheme() == "file" {
         let fragment = url.fragment().map(str::to_owned);
         let path = std::fs::canonicalize(file_path(&url)?).map_err(|_| "Local HTML browser target does not exist or cannot be resolved.".to_string())?;

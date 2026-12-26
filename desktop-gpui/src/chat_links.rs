@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Browser(String),
+    SshFile { path: String, fragment: Option<String> },
     Markdown(PathBuf),
     Image(PathBuf),
     Document(PathBuf),
@@ -22,8 +23,7 @@ pub(crate) fn resolve(link: &str, cwd: &str, local: bool) -> Result<Target, Stri
         match url.scheme() {
             "http" | "https" => return Ok(Target::Browser(url.into())),
             "file" => {
-                if !local { return Err(remote_file_error()); }
-                return classify(url.to_file_path().map_err(|_| "Invalid local file link.")?);
+                return file_target(&url, local);
             }
             _ => return Ok(Target::External(link.to_owned())),
         }
@@ -31,7 +31,7 @@ pub(crate) fn resolve(link: &str, cwd: &str, local: bool) -> Result<Target, Stri
     if link.starts_with("www.") {
         return Ok(Target::Browser(format!("https://{link}")));
     }
-    if !local { return Err(remote_file_error()); }
+    if !local && link.starts_with("//") { return Err("Invalid remote file authority.".into()); }
     // URL joining decodes escaped spaces and removes query/fragment syntax.
     // Strip source references such as app.rs:12:4 before resolving the path.
     let path = link.split(['?', '#']).next().unwrap_or(link);
@@ -42,16 +42,54 @@ pub(crate) fn resolve(link: &str, cwd: &str, local: bool) -> Result<Target, Stri
         }
     }
     if path.is_empty() { return Err("This link has no file or website target.".into()); }
+    if !local && !Path::new(path).is_absolute() {
+        // Leave the actual cwd (including ~) to the task host. Decode once,
+        // without applying the desktop's home directory or looking at its disk.
+        let rel = path.trim_start_matches("./");
+        let decoded = monitter_lib::browser_links::decode_ssh_path(rel)?;
+        return Ok(Target::SshFile { path: decoded, fragment: link.split_once('#').map(|(_, f)| f.into()) });
+    }
     let base = if Path::new(path).is_absolute() { Path::new("/") } else { Path::new(cwd) };
     let base = url::Url::from_directory_path(base)
         .map_err(|_| "The chat has no absolute workspace directory for this file link.")?;
-    let path = base.join(path).map_err(|e| format!("Invalid file link: {e}"))?
-        .to_file_path().map_err(|_| "Invalid local file link.")?;
-    classify(path)
+    let mut url = base.join(path).map_err(|e| format!("Invalid file link: {e}"))?;
+    if !local { url.set_fragment(link.split_once('#').map(|(_, f)| f)); }
+    file_target(&url, local)
 }
 
-fn remote_file_error() -> String {
-    "This file link belongs to a remote task. Ask the agent for an HTTP(S) preview URL.".into()
+fn file_target(url: &url::Url, local: bool) -> Result<Target, String> {
+    let path = url.to_file_path().map_err(|_| "Invalid file link.")?;
+    if local { return classify(path); }
+    let path = path.to_str().ok_or("Invalid UTF-8 in SSH file path.")?;
+    if url.host_str().is_some() || path.starts_with("//") || path.chars().any(char::is_control) {
+        return Err("Invalid SSH file link.".into());
+    }
+    Ok(Target::SshFile { path: path.into(), fragment: url.fragment().map(str::to_owned) })
+}
+
+/// Only classify a private desktop copy after the SSH transfer has succeeded.
+pub(crate) fn preview_target(path: PathBuf, fragment: Option<&str>) -> Result<Target, String> {
+    match classify(path)? {
+        Target::Browser(url) => {
+            let mut url = url::Url::parse(&url).map_err(|e| e.to_string())?;
+            url.set_fragment(fragment);
+            Ok(Target::Browser(url.into()))
+        }
+        Target::Editor(path) => {
+            // A local editor would save to the wrong machine. Present source as
+            // inert text and make the lack of write-back explicit.
+            use std::io::Write;
+            let source = std::fs::read_to_string(&path)
+                .map_err(|_| "No preview is available for this binary file.")?;
+            let text = source.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let page = path.with_file_name("source-preview.html");
+            let mut file = std::fs::File::create_new(&page).map_err(|e| e.to_string())?;
+            write!(file, r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><style>:root{{color-scheme:light dark}}body{{margin:1rem;font:14px system-ui}}pre{{white-space:pre-wrap}}</style>SSH snapshot · Read only<pre>{text}</pre>"#)
+                .map_err(|e| e.to_string())?;
+            classify(page)
+        }
+        target => Ok(target),
+    }
 }
 
 fn classify(path: PathBuf) -> Result<Target, String> {
@@ -222,11 +260,42 @@ fn document_citation_link(attributes: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn ssh_links_keep_the_remote_path_until_transfer() {
+        for (link, path, anchor) in [
+            ("file:///work/My%20report.html#graph", "/work/My report.html", Some("graph")),
+            ("src/app.rs:15:4", "src/app.rs", None),
+            ("./docs/notes%20one.md", "docs/notes one.md", None),
+            ("/tmp/chart.png", "/tmp/chart.png", None),
+            ("~/work/file.pdf", "~/work/file.pdf", None),
+        ] {
+            assert_eq!(resolve(link, "~/workspace", false).unwrap(),
+                Target::SshFile { path: path.into(), fragment: anchor.map(str::to_owned) });
+        }
+        for link in ["file://other/tmp/file.pdf", "//other/file.md", "bad%00.md", "bad%0A.md"] {
+            assert!(resolve(link, "/workspace", false).is_err());
+        }
+        assert_eq!(preview_target("/private/copy.html".into(), Some("graph")).unwrap(),
+            Target::Browser("file:///private/copy.html#graph".into()));
+    }
+
+    #[test]
+    fn ssh_source_snapshot_is_inert_and_read_only() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("source.ts");
+        std::fs::write(&path, "</pre><script>alert(1)</script>").unwrap();
+        let Target::Browser(url) = preview_target(path, None).unwrap() else { panic!() };
+        let page = std::fs::read_to_string(url::Url::parse(&url).unwrap().to_file_path().unwrap()).unwrap();
+        assert!(page.contains("&lt;script&gt;") && !page.contains("<script>"));
+        assert!(page.contains("Read only"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn ux_sweep_documents_use_system_handler_while_source_stays_in_editor() {
         for extension in ["pdf", "PDF", "docx", "xlsx", "pptx", "odt", "rtf"] {
             let path = format!("/work/report one.{extension}");
             assert_eq!(resolve(&path, "/work", true).unwrap(), Target::Document(path.into()));
-            assert!(resolve(&format!("report.{extension}"), "/work", false).is_err());
+            assert!(matches!(resolve(&format!("report.{extension}"), "/work", false).unwrap(), Target::SshFile { .. }));
         }
         assert_eq!(resolve("src/app.rs", "/work", true).unwrap(), Target::Editor("/work/src/app.rs".into()));
     }
@@ -237,7 +306,7 @@ mod tests {
         assert_eq!(rendered, r#"Open [My \[report\] \#1\.pdf](</Users/private/My%20%5Breport%5D%20%231.pdf>)."#);
         assert_eq!(source, r#"Open :codex-file-citation{path="/Users/private/My [report] #1.pdf" purpose="output"}."#);
         assert_eq!(resolve("/Users/private/My%20%5Breport%5D%20%231.pdf", "/work", true).unwrap(), Target::Document("/Users/private/My [report] #1.pdf".into()));
-        assert!(resolve("/Users/private/report.pdf", "/work", false).is_err());
+        assert!(matches!(resolve("/Users/private/report.pdf", "/work", false).unwrap(), Target::SshFile { .. }));
         assert_eq!(normalize_document_citations(r#":codex-file-citation{path="www.report.pdf"}"#), r#"[www\.report\.pdf](<./www.report.pdf>)"#);
         assert_eq!(resolve("./www.report.pdf", "/work", true).unwrap(), Target::Document("/work/www.report.pdf".into()));
     }
@@ -302,8 +371,8 @@ mod tests {
         }
         assert_eq!(resolve("file:///work/photo%20one.jpg", "/other", true).unwrap(), Target::Image("/work/photo one.jpg".into()));
         assert_eq!(resolve("https://example.com/photo.png", "/work", false).unwrap(), Target::Browser("https://example.com/photo.png".into()));
-        assert!(resolve("photo.png", "/work", false).is_err());
-        assert!(resolve("file:///work/photo.jpg", "/work", false).is_err());
+        assert!(matches!(resolve("photo.png", "/work", false).unwrap(), Target::SshFile { .. }));
+        assert!(matches!(resolve("file:///work/photo.jpg", "/work", false).unwrap(), Target::SshFile { .. }));
     }
     #[test]
     fn chat_links_route_web_documents_and_source_files() {
@@ -315,7 +384,7 @@ mod tests {
         assert_eq!(resolve("mailto:person@example.com", "/work", false).unwrap(), Target::External("mailto:person@example.com".into()));
         assert_eq!(resolve("file:///work/notes.txt#L7", "/elsewhere", true).unwrap(), Target::Editor("/work/notes.txt".into()));
         assert_eq!(resolve("/work/report.html", "/work", true).unwrap(), Target::Browser("file:///work/report.html".into()));
-        assert!(resolve("docs/guide.md", "/work", false).is_err());
-        assert!(resolve("file:///work/notes.txt", "/work", false).is_err());
+        assert!(matches!(resolve("docs/guide.md", "/work", false).unwrap(), Target::SshFile { .. }));
+        assert!(matches!(resolve("file:///work/notes.txt", "/work", false).unwrap(), Target::SshFile { .. }));
     }
 }

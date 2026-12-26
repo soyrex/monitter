@@ -3382,11 +3382,28 @@ source/user data, live sessions and required rollback copies stay protected.
 
 ### Agent-requested native browser tabs
 
-The grant-scoped collaboration MCP exposes `browser_open { request_id, url, title? }` to running tasks with collaboration enabled on the GPUI backend. `request_id` is a stable retry key (1–128 bytes); optional title is 1–240 bytes, with no control characters. Targets are credential-free HTTP(S), absolute existing local .html/.htm paths, or local file URIs. Local files canonicalize to regular HTML files; URL encoding preserves spaces and URI fragments. Remote tasks must supply HTTP(S) URLs.
+The grant-scoped collaboration MCP exposes `browser_open { request_id, url, title? }` to running tasks with collaboration enabled on the GPUI backend. `request_id` is a stable retry key (1–128 bytes); optional title is 1–240 bytes, with no control characters. Targets are credential-free HTTP(S), absolute .html/.htm paths or file URIs on the task host. Local files canonicalize to regular HTML files; URL encoding preserves spaces and URI fragments. SSH file requests carry the originating host ID in the private queue. The desktop checks existence over SSH when consuming the request.
 
 Success returns `{ status: "queued", id, url }`; this does not prove opening or rendering. Same task/request ID returns the same receipt; changing target/title rejects the retry. The runtime queue holds at most 64 receipts. Pending requests expire after 30 minutes, acknowledged receipts 30 minutes from first acknowledgement. At capacity, acknowledged receipts may be evicted; 64 pending requests reject additions. Restart does not replay requests.
 
 Private owner IPC provides `read_browser_open_requests {}` and `ack_browser_open_request { id }`, without Snapshot or LAN commands. The GUI consumes pending requests into new native tabs, shows opening errors, and acknowledges handled requests. Web content gets no Monitter IPC. Local HTML uses WKWebView read access to its containing directory for relative assets. Saved file metadata validates syntax; explicit reopening validates existence. GPUI chat HTTP(S), file URI and absolute HTML Markdown links open new browser panes split to the right of the originating chat, keeping it visible. MCP browser_open uses the same split placement, falling back to the focused pane when the originating chat is not mounted.
+
+### SSH file previews
+
+GPUI uses private owner IPC `read_ssh_preview { taskId, hostId, path }` for SSH
+chat links and agent-requested HTML reports. The backend checks the host ID
+against the task, resolves the saved SSH connection and runs a bounded Python 3
+reader over SSH stdio. Relative paths resolve on the host from the task cwd.
+The file must be a regular file inside that workspace or a user-owned file at an
+absolute path in a remote temporary directory. Missing hosts, SSH errors and
+unavailable paths surface as errors. No desktop path fallback is allowed.
+
+The private result contains base64 `data` and an `assets` map keyed by relative
+path. HTML can include up to 64 directly referenced stylesheets, scripts and
+images from its directory tree. The entire preview is limited to 20 MiB and a
+30-second transfer timeout. Each open creates a fresh private snapshot in the
+desktop profile. Source files open as read-only text. There is no write-back.
+HTTP(S) routing, LAN commands, and mobile permissions are unchanged.
 
 ### Raster image links
 
@@ -3395,8 +3412,8 @@ including PNG, JPEG, GIF, WebP, BMP, TIFF, ICO and PNM. The GUI reads and decode
 thread, bounded to 20 MiB source bytes, 8192 pixels per side and 16 megapixels. It renders a
 normalized still PNG inside a private cached HTML document using the existing browser pane;
 animated inputs show their first frame. Filename text is escaped, and the preview has no script,
-network or Monitter IPC access. Remote task file paths retain the existing rejection; HTTP(S)
-image URLs continue to use normal browser navigation. Source files still open in the editor.
+network or Monitter IPC access. SSH images use the same decoder after transfer. HTTP(S)
+image URLs continue to use normal browser navigation. Local source files still open in the editor.
 
 ### Native document references
 
@@ -3410,8 +3427,7 @@ or unsupported Windows syntax are not reinterpreted.
 Local PDF, Office, OpenDocument, RTF and supported Apple document links open with
 the system document handler after an off-thread regular-file check. Missing files
 produce a visible error. Markdown, images, HTML and source links retain their
-existing native routing; remote task file paths remain rejected. This changes
-presentation and local link routing only and adds no IPC or LAN authority.
+existing local routing. SSH documents use the same system handler with a private copy.
 
 ### Backend owner restart
 

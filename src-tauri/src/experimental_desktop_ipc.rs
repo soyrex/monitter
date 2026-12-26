@@ -1221,7 +1221,7 @@ mod unix {
     }
     fn read_only_request(method: &str, args: &Value) -> bool {
         match method {
-            "workspace_revision" | "workspace_load" | "workspace_layouts" | "read_voice_receipt" | "read_browser_open_requests" | "read_ui_changes" | "read_native_ui_changes" | "read_native_ui_changes_v2" | "confirm_native_command" | "read_idle_runtime_status" | "read_task_messages" | "read_channel_messages" | "read_attachment_file" | "load_native_preferences" | "read_lan_status" | "get_agent_extension_assignments" | "subscribe_changes" => true,
+            "workspace_revision" | "workspace_load" | "workspace_layouts" | "read_voice_receipt" | "read_browser_open_requests" | "read_ui_changes" | "read_native_ui_changes" | "read_native_ui_changes_v2" | "confirm_native_command" | "read_idle_runtime_status" | "read_task_messages" | "read_channel_messages" | "read_attachment_file" | "read_ssh_preview" | "load_native_preferences" | "read_lan_status" | "get_agent_extension_assignments" | "subscribe_changes" => true,
             "invoke" | "pairing_host_invoke" => matches!(args["command"].as_str(), Some("get_task_captured_events" | "read_admin_activity" | "get_snapshot" | "get_ui_snapshot" | "get_ui_delta" | "get_process_metrics" | "get_task_messages" | "get_channel_messages" | "get_task_events" | "get_task_event_detail" | "get_usage_overview" | "get_task_goal" | "get_task_slash_commands" | "get_subagent_transcript" | "get_task_git_status" | "get_task_git_diff" | "list_terminals" | "read_terminal" | "get_command_capabilities")),
             _ => false,
         }
@@ -2082,7 +2082,7 @@ mod unix {
             let second: Value = client.call("read_browser_open_requests", json!({})).unwrap(); assert_eq!(first, second);
             assert!(read_only_request("read_browser_open_requests", &json!({}))); assert!(!read_only_request("ack_browser_open_request", &json!({"id":"x"})));
             let ack: Result<Value, _> = client.call("ack_browser_open_request", json!({"id":"x"})); assert!(ack.is_err());
-            for command in ["browser_open","read_browser_open_requests","ack_browser_open_request"] { let result: Result<Value, _> = client.call("invoke", json!({"command":command,"args":{}})); assert!(result.is_err()); }
+            for command in ["browser_open","read_browser_open_requests","ack_browser_open_request","read_ssh_preview"] { let result: Result<Value, _> = client.call("invoke", json!({"command":command,"args":{}})); assert!(result.is_err()); }
             drop(client); retire(root, server);
         }
         #[test]
@@ -2958,6 +2958,8 @@ pub(super) fn dispatch(backend: &BackendService, method: &str, args: Value) -> R
             if !args.as_object().is_some_and(|object| object.len() == 1 && object.contains_key("theme")) { return Err("Invalid report theme publication arguments.".into()); }
             backend.publish_report_theme(&arg::<crate::report_styles::ReportTheme>(&args, "theme")?)?; Ok(Value::Null) },
         "read_browser_open_requests" => encode(backend.read_browser_open_requests()?),
+        "read_ssh_preview" => encode(backend.read_ssh_preview(&arg::<String>(&args, "taskId")?,
+            &arg::<String>(&args, "hostId")?, &arg::<String>(&args, "path")?)?),
         "ack_browser_open_request" => { backend.ack_browser_open_request(&arg::<String>(&args, "id")?)?; Ok(Value::Null) },
         "read_idle_runtime_status" => backend.read_idle_runtime_status(),
         "confirm_native_command" => encode(backend.confirm_native_command(&arg::<String>(&args, "command")?, &arg::<Value>(&args, "args")?, &arg::<Value>(&args, "before")?)?),

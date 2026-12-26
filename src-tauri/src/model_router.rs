@@ -390,7 +390,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     rx
 }
 
-fn run_command_bounded(
+pub(crate) fn run_command_bounded(
     command: &mut Command,
     timeout: Duration,
     max_stdout: usize,
@@ -408,7 +408,7 @@ fn run_command_bounded(
     let mut child = ProcessGroupChild(
         command
             .spawn()
-            .map_err(|error| format!("Could not start local Codex CLI: {error}"))?,
+            .map_err(|error| format!("Could not start {:?}: {error}", command.get_program()))?,
     );
     let stdout_rx = child
         .0
@@ -425,7 +425,7 @@ fn run_command_bounded(
         match child
             .0
             .try_wait()
-            .map_err(|error| format!("Could not wait for local Codex CLI: {error}"))?
+            .map_err(|error| format!("Could not wait for {:?}: {error}", command.get_program()))?
         {
             Some(status) => break status,
             None if Instant::now() >= deadline => {
@@ -435,7 +435,7 @@ fn run_command_bounded(
                 } else {
                     format!("{} ms", timeout.as_millis())
                 };
-                return Err(format!("Local Codex CLI timed out after {budget}."));
+                return Err(format!("{:?} timed out after {budget}.", command.get_program()));
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }

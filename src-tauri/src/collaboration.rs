@@ -1812,7 +1812,17 @@ mod tests {
         fs::remove_file(&html).unwrap();
         assert_eq!(service.protocol(&caller.id, "browser_open", json!({"request_id":"file","url":html.to_str().unwrap()})).unwrap(), opened);
         service.mutate(None, |s| { let mut remote = s.hosts[0].clone(); remote.id = id(); remote.kind = "ssh".into(); s.tasks.iter_mut().find(|t| t.id == caller.id).unwrap().host_id = remote.id.clone(); s.hosts.push(remote); Ok(()) }).unwrap();
-        let error = service.protocol(&caller.id, "browser_open", json!({"request_id":"remote","url":"/does-not-exist.html"})).unwrap_err(); assert!(error.contains("Remote tasks"));
+        let remote = json!({"request_id":"remote","url":"file:///remote/report%20one.html#result"});
+        let queued = service.protocol(&caller.id, "browser_open", remote.clone()).unwrap();
+        assert_eq!(service.protocol(&caller.id, "browser_open", remote).unwrap(), queued);
+        let requests = service.read_browser_open_requests().unwrap();
+        let request = requests.iter().find(|r| r.id == queued["id"]).unwrap();
+        assert_eq!(request.url, "file:///remote/report%20one.html#result");
+        assert!(request.ssh_host_id.is_some());
+        assert!(service.read_ssh_preview(&caller.id, &caller.host_id, "/tmp/test.html").is_err());
+        assert!(service.read_ssh_preview("missing", request.ssh_host_id.as_deref().unwrap(), "/tmp/test.html").is_err());
+        assert!(service.protocol(&caller.id, "browser_open", json!({"request_id":"file","url":html.to_str().unwrap()})).is_err());
+        assert!(service.protocol(&caller.id, "browser_open", json!({"request_id":"bad","url":"file://other/tmp/page.html"})).is_err());
         assert!(service.protocol(&caller.id, "browser_open", json!({"request_id":"remote-web","url":"https://example.com"})).is_ok());
         service.mutate(None, |s| { s.agents.iter_mut().find(|a| a.id == agent.id).unwrap().collaboration_enabled = false; Ok(()) }).unwrap();
         assert!(service.protocol(&caller.id, "browser_open", args).is_err());

@@ -1745,7 +1745,13 @@ impl Desktop {
                         view.browser_requests_seen.retain(|id| requests.iter().any(|request| &request.id == id));
                         for request in requests {
                             if !view.browser_requests_seen.contains(&request.id) {
-                                if let Err(error) = view.open_browser_target(&request.url, request.title.as_deref(), Some(&format!("chat:{}", request.task_id)), window, cx) {
+                                let origin = format!("chat:{}", request.task_id);
+                                let result = if let Some(host) = request.ssh_host_id {
+                                    view.open_ssh_link(&request.task_id, &host, &request.url, request.title, window, cx)
+                                } else {
+                                    view.open_browser_target(&request.url, request.title.as_deref(), Some(&origin), window, cx)
+                                };
+                                if let Err(error) = result {
                                     view.window.error = Some(format!("Could not open agent browser link: {error}"));
                                 }
                                 // Retain receipt locally until the broker stops returning it.
@@ -1783,12 +1789,52 @@ impl Desktop {
     fn open_chat_browser_link(&mut self, task_id: &str, url: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let task = rows(&self.snapshot, "tasks").into_iter().find(|task| task["id"] == task_id);
         let host_id = task.as_ref().and_then(|task| task["hostId"].as_str());
-        let local = host_id.is_some_and(|id| rows(&self.snapshot, "hosts").iter()
-            .any(|host| host["id"] == id && host["kind"] == "local"));
+        let host = host_id.and_then(|id| rows(&self.snapshot, "hosts").into_iter().find(|h| h["id"] == id));
+        let local = host.as_ref().is_some_and(|h| h["kind"] == "local");
         let cwd = task.as_ref().and_then(|task| task["cwd"].as_str()).unwrap_or("");
+        let target = chat_links::resolve(url, cwd, local)?;
+        if let chat_links::Target::SshFile { path, fragment } = target {
+            let id = host_id.filter(|_| host.as_ref().is_some_and(|h| h["kind"] == "ssh"))
+                .ok_or("The task's execution host is unavailable.")?;
+            return self.fetch_ssh_link(task_id, id, path, fragment, None, window, cx);
+        }
+        self.open_chat_target(target, format!("chat:{task_id}"), None, window, cx)
+    }
+
+    fn open_ssh_link(&mut self, task_id: &str, host_id: &str, url: &str, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let chat_links::Target::SshFile { path, fragment } = chat_links::resolve(url, "", false)? else {
+            return Err("Invalid remote browser request.".into());
+        };
+        self.fetch_ssh_link(task_id, host_id, path, fragment, title, window, cx)
+    }
+
+    fn fetch_ssh_link(&mut self, task_id: &str, host_id: &str, path: String, fragment: Option<String>, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let service = self.service.clone().ok_or("Native backend is not ready.")?;
+        let (task, host) = (task_id.to_owned(), host_id.to_owned());
         let origin = format!("chat:{task_id}");
-        match chat_links::resolve(url, cwd, local)? {
-            chat_links::Target::Browser(url) => self.open_browser_target(&url, None, Some(&origin), window, cx),
+        let worker = cx.background_executor().spawn(async move {
+            let copy = service.prepare_ssh_preview(&task, &host, &path)?;
+            let title = title.or_else(|| copy.file_name()?.to_str().map(|name| format!("{name} · SSH")));
+            chat_links::preview_target(copy, fragment.as_deref()).map(|target| (target, title))
+        });
+        self.spawn_workspace(window, cx, async move |view, cx| {
+            let result = worker.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.closing || view.session_lock.read(cx).is_locked() { return; }
+                let result = result.and_then(|(target, title)| view.open_chat_target(target, origin, title, window, cx));
+                if let Err(error) = result {
+                    view.window.error = Some(format!("Could not open remote file: {error}"));
+                    cx.notify();
+                }
+            });
+        }).detach();
+        Ok(())
+    }
+
+    fn open_chat_target(&mut self, target: chat_links::Target, origin: String, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        match target {
+            chat_links::Target::SshFile { .. } => Err("The remote file has not been fetched.".into()),
+            chat_links::Target::Browser(url) => self.open_browser_target(&url, title.as_deref(), Some(&origin), window, cx),
             chat_links::Target::Markdown(path) => self.open_markdown_path(&path, Some(&origin), window, cx),
             chat_links::Target::Image(path) => {
                 let title = path.file_name().unwrap_or_default().to_string_lossy().chars().take(200).collect::<String>();
