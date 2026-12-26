@@ -1,3 +1,4 @@
+import { defaultJobs } from './gpui-jobs.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -11,7 +12,7 @@ function cargoEnvironment() {
   return {
     ...process.env,
     CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || join(ROOT, '.cargo-target', 'gpui'),
-    CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || '2',
+    CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || String(defaultJobs()),
     CARGO_PROFILE_DEV_DEBUG: process.env.CARGO_PROFILE_DEV_DEBUG || '0',
     CARGO_INCREMENTAL: process.env.CARGO_INCREMENTAL || '0',
   };

@@ -33,14 +33,18 @@ git clone --branch main --single-branch \
 cd monitter-gpui
 npm ci
 npm run build
-npm run build:gpui -- --jobs 2
-npm run dev:gpui -- --jobs 2
+npm run dev:gpui
 ```
 
 Run the optional rustup commands above after entering `monitter-gpui`, before
 building. The web build supplies assets required by the shared backend's Tauri
-context. The GUI itself is native GPUI. Two compiler jobs limit peak memory use
-on the laptop; use `--jobs 1` if the first compile exhausts memory. Keep at least
+context. The GUI itself is native GPUI. The preview command builds before launching.
+Use `npm run build:gpui`
+alone for packaging. Both default to at most two jobs, dropping to one on a
+single available CPU or below 4 GiB of Linux MemAvailable at startup. This
+heuristic limits concurrent compiler processes but cannot cap linker memory.
+Set `CARGO_BUILD_JOBS=1` to share a smaller budget across checks and packaging.
+An explicit `--jobs N` overrides the packaging default. Keep at least
 10 GiB free for a cold build, with additional room for downloaded dependencies.
 
 Debug executables are `.cargo-target/gpui/debug/monitter-gpui-desktop` and
