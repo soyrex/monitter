@@ -1,5 +1,8 @@
 //! In-memory presentation overlays. Stored settings and device preferences remain authoritative.
-use std::sync::{OnceLock, RwLock};
+use std::sync::{
+    OnceLock, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
 use serde_json::{Map, Value};
 use monitter_lib::experimental_desktop::NativeAppearance;
 
@@ -8,9 +11,16 @@ fn overlay() -> &'static RwLock<Value> {
     OVERLAY.get_or_init(|| RwLock::new(Value::Null))
 }
 
+static OVERLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generation() -> u64 {
+    OVERLAY_GENERATION.load(Ordering::Acquire)
+}
+
 pub(crate) fn set(document: Option<&monitter_lib::custom_themes::ThemeDocument>) {
     if let Ok(mut state) = overlay().write() {
         *state = document.and_then(|doc| serde_json::to_value(doc).ok()).unwrap_or(Value::Null);
+        OVERLAY_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
 

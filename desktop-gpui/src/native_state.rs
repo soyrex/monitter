@@ -8,6 +8,7 @@ use monitter_lib::{
     model::{ChannelMessage, Message, Snapshot},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ChangeSet {
@@ -32,7 +33,7 @@ pub enum ApplyResult {
 #[derive(Default, Clone)]
 pub struct NativeState {
     pub mcp_presence: BTreeMap<String,String>,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     revision: Option<String>,
 }
 fn unique(ids: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -145,12 +146,16 @@ fn apply_history_delta<T: HistoryRecord + Clone>(
 }
 impl NativeState {
     pub fn snapshot(&self) -> Option<&Snapshot> {
-        self.snapshot.as_ref()
+        self.snapshot.as_deref()
+    }
+    /// O(1) shared handle to the current typed snapshot without deep-cloning.
+    pub fn snapshot_arc(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.clone()
     }
     /// UI-only page eviction. SQLite remains authoritative and this does not
     /// change the journal revision or report authoritative message removals.
     pub fn trim_task_messages(&mut self, task_id: &str, keep: usize) -> bool {
-        let Some(snapshot) = self.snapshot.as_mut() else {
+        let Some(snapshot) = self.snapshot.as_deref() else {
             return false;
         };
         let count = snapshot.messages.scope_indices(task_id).len();
@@ -158,6 +163,7 @@ impl NativeState {
         if drop == 0 {
             return false;
         }
+        let snapshot = Arc::make_mut(self.snapshot.as_mut().expect("checked snapshot"));
         snapshot.messages.retain(|row| {
             if row.task_id == task_id && drop > 0 {
                 drop -= 1;
@@ -225,7 +231,7 @@ impl NativeState {
                         .cloned(),
                 );
             }
-            self.snapshot = Some(snapshot);
+            self.snapshot = Some(Arc::new(snapshot));
             self.revision = Some(revision);
             return ApplyResult::FullReset(changes);
         }
@@ -240,7 +246,7 @@ impl NativeState {
         {
             return ApplyResult::Gap;
         }
-        let old = self.snapshot.as_ref().unwrap();
+        let old = self.snapshot.as_deref().unwrap();
         let mut metadata = match (delta.metadata, delta.metadata_patch) {
             (Some(metadata), None) => metadata,
             (None, Some(patch)) => match patch.apply(old) {
@@ -371,7 +377,7 @@ impl NativeState {
         );
         changes.changed_channel_ids = unique(changes.changed_channel_ids);
         changes.reset_channel_ids = unique(changes.reset_channel_ids);
-        self.snapshot = Some(metadata);
+        self.snapshot = Some(Arc::new(metadata));
         self.revision = Some(revision);
         ApplyResult::Delta(changes)
     }
@@ -385,7 +391,7 @@ impl NativeState {
         }
         let snapshot = self
             .snapshot
-            .as_mut()
+            .as_deref()
             .ok_or("Native snapshot has not loaded.")?;
         if !snapshot.tasks.iter().any(|task| task.id == task_id)
             || page.messages.iter().any(|row| row.task_id != task_id)
@@ -407,6 +413,7 @@ impl NativeState {
             ..ChangeSet::default()
         };
         if !page.messages.is_empty() {
+            let snapshot = Arc::make_mut(self.snapshot.as_mut().expect("checked snapshot"));
             snapshot.messages =
                 merge_messages(snapshot.messages.iter().cloned(), page.messages, &[]).into();
         }
@@ -425,7 +432,7 @@ impl NativeState {
         }
         let snapshot = self
             .snapshot
-            .as_mut()
+            .as_deref()
             .ok_or("Native snapshot has not loaded.")?;
         if page.messages.iter().any(|message| {
             snapshot.channels.iter().any(|channel| {
@@ -434,12 +441,16 @@ impl NativeState {
         }) {
             return Err("Channel history page contains an ID from another channel.".into());
         }
-        let channel = snapshot
-            .channels
-            .iter_mut()
-            .find(|row| row.id == channel_id)
-            .ok_or("Channel no longer exists in the current snapshot.")?;
+        if !snapshot.channels.iter().any(|row| row.id == channel_id) {
+            return Err("Channel no longer exists in the current snapshot.".into());
+        }
         if !page.messages.is_empty() {
+            let snapshot = Arc::make_mut(self.snapshot.as_mut().expect("checked snapshot"));
+            let channel = snapshot
+                .channels
+                .iter_mut()
+                .find(|row| row.id == channel_id)
+                .expect("validated channel exists");
             channel.messages =
                 merge_channel(channel.messages.iter().cloned(), page.messages, &[]).into();
         }

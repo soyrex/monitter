@@ -6,8 +6,10 @@ use crate::{
     native_motion,
 };
 use gpui_kit::{App, AppContext as _, Entity, Global, SharedString, Window};
+use monitter_lib::model::Snapshot;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 const EXIT_CLEANUP_GRACE: Duration = Duration::from_millis(50);
@@ -44,6 +46,38 @@ impl Presentation {
             motion: native_motion::motion_allowed(),
         }
     }
+
+    fn from_typed_snapshot(snapshot: &Snapshot, settings: &Value, palette: Palette) -> Self {
+        let internal_agents: HashSet<&str> = snapshot
+            .agents
+            .iter()
+            .filter(|agent| agent.internal)
+            .map(|agent| agent.id.as_str())
+            .collect();
+        let mut running = HashSet::new();
+        let mut titles = HashMap::new();
+        for task in &snapshot.tasks {
+            if internal_agents.contains(task.agent_id.as_str()) {
+                continue;
+            }
+            if task.status == "running" {
+                running.insert(task.id.clone());
+            }
+            titles.insert(task.id.clone(), task.title.clone());
+        }
+        Self {
+            running,
+            titles,
+            palette,
+            animation: native_motion::ActivityAnimation::from_snapshot(
+                settings["activityAnimation"].as_str(),
+            ),
+            extent: native_motion::ActivityExtent::new(
+                settings["activityAnimationExtent"].as_i64(),
+            ),
+            motion: native_motion::motion_allowed(),
+        }
+    }
 }
 struct Entry {
     task: String,
@@ -59,6 +93,7 @@ struct Effects {
     // Pointer bookkeeping is not visual state: updating it must not notify
     // every retained pane that reads the activity presentation.
     source: std::cell::RefCell<std::rc::Weak<Value>>,
+    typed_source: std::cell::RefCell<std::sync::Weak<Snapshot>>,
     obscured: HashSet<String>,
     presentation: Option<Presentation>,
     naming: HashSet<String>,
@@ -68,12 +103,7 @@ struct Effects {
 }
 impl Global for Effects {}
 
-pub fn sync(snapshot: &Value, palette: Palette, cx: &mut App) -> bool {
-    if cx.try_global::<Effects>().is_none() {
-        cx.set_global(Effects::default());
-    }
-    cx.global::<Effects>().source.replace(std::rc::Weak::new());
-    let next = Presentation::from_snapshot(snapshot, palette);
+fn apply_presentation(next: Presentation, cx: &mut App) -> bool {
     let completed: Vec<_> = cx.global::<Effects>().pending_titles.iter()
         .filter(|(task, title)| next.titles.get(*task) == Some(*title))
         .map(|(task, _)| task.clone()).collect();
@@ -89,6 +119,16 @@ pub fn sync(snapshot: &Value, palette: Palette, cx: &mut App) -> bool {
     update_existing_fields(&next, cx);
     if !completed.is_empty() { cx.refresh_windows(); }
     true
+}
+
+pub fn sync(snapshot: &Value, palette: Palette, cx: &mut App) -> bool {
+    if cx.try_global::<Effects>().is_none() {
+        cx.set_global(Effects::default());
+    }
+    cx.global::<Effects>().source.replace(std::rc::Weak::new());
+    cx.global::<Effects>().typed_source.replace(std::sync::Weak::new());
+    let next = Presentation::from_snapshot(snapshot, palette);
+    apply_presentation(next, cx)
 }
 
 /// Immutable snapshots let ordinary redraws skip task-map construction. Local
@@ -127,10 +167,92 @@ pub fn sync_cached(snapshot: &std::rc::Rc<Value>, palette: Palette, cx: &mut App
     });
     if unchanged {
         cx.global::<Effects>().source.replace(std::rc::Rc::downgrade(snapshot));
+        cx.global::<Effects>().typed_source.replace(std::sync::Weak::new());
         return false;
     }
     let changed = sync(snapshot, palette, cx);
     cx.global::<Effects>().source.replace(std::rc::Rc::downgrade(snapshot));
+    changed
+}
+
+/// Typed `Arc<Snapshot>` fast path: avoids scanning JSON task objects while
+/// still reading effective presentation settings (including live custom theme
+/// overlays) from `settings`.
+pub fn sync_cached_typed(
+    snapshot: &Arc<Snapshot>,
+    settings: &Value,
+    palette: Palette,
+    cx: &mut App,
+) -> bool {
+    let animation = native_motion::ActivityAnimation::from_snapshot(
+        settings["activityAnimation"].as_str(),
+    );
+    let extent = native_motion::ActivityExtent::new(
+        settings["activityAnimationExtent"].as_i64(),
+    );
+    let unchanged = cx.try_global::<Effects>().is_some_and(|effects| {
+        effects.presentation.as_ref().is_some_and(|presentation| {
+            if presentation.palette != palette
+                || presentation.motion != native_motion::motion_allowed()
+                || presentation.animation != animation
+                || presentation.extent != extent
+            {
+                return false;
+            }
+            if effects
+                .typed_source
+                .borrow()
+                .ptr_eq(&Arc::downgrade(snapshot))
+            {
+                return true;
+            }
+            let has_internal = snapshot.agents.iter().any(|agent| agent.internal);
+            let internal_agents: HashSet<&str> = if has_internal {
+                snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.internal)
+                    .map(|agent| agent.id.as_str())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            let mut titles = 0usize;
+            let mut running = 0usize;
+            for task in &snapshot.tasks {
+                if has_internal && internal_agents.contains(task.agent_id.as_str()) {
+                    continue;
+                }
+                titles += 1;
+                if presentation.titles.get(&task.id).map(String::as_str) != Some(task.title.as_str())
+                {
+                    return false;
+                }
+                let active = task.status == "running";
+                running += usize::from(active);
+                if presentation.running.contains(&task.id) != active {
+                    return false;
+                }
+            }
+            titles == presentation.titles.len() && running == presentation.running.len()
+        })
+    });
+    if unchanged {
+        cx.global::<Effects>().source.replace(std::rc::Weak::new());
+        cx.global::<Effects>()
+            .typed_source
+            .replace(Arc::downgrade(snapshot));
+        return false;
+    }
+    if cx.try_global::<Effects>().is_none() {
+        cx.set_global(Effects::default());
+    }
+    cx.global::<Effects>().source.replace(std::rc::Weak::new());
+    let next = Presentation::from_typed_snapshot(snapshot, settings, palette);
+    let changed = apply_presentation(next, cx);
+    cx.global::<Effects>()
+        .typed_source
+        .replace(Arc::downgrade(snapshot));
     changed
 }
 
@@ -479,6 +601,43 @@ mod tests {
             assert!(sync_cached(&next, changed_palette, cx));
             sync_motion_value(!native_motion::motion_allowed(), cx);
             assert!(sync_cached(&next, changed_palette, cx));
+        });
+    }
+    #[gpui_kit::test]
+    fn typed_cached_activity_reuses_presentation_and_respects_overlay_settings(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let palette =
+            crate::design::palette(&serde_json::json!({}), gpui_kit::WindowAppearance::Dark);
+        cx.update(|cx| {
+            let mut snapshot = monitter_lib::model::default_snapshot();
+            snapshot.agents = serde_json::from_value(serde_json::json!([
+                {"id":"a","name":"Visible","description":"","instructions":"","provider":"codex","model":"m","hostId":"h","cwd":"/w","color":"#fff","sandbox":"read-only"},
+                {"id":"admin","name":"Admin","description":"","instructions":"","provider":"codex","model":"m","hostId":"h","cwd":"/w","color":"#fff","sandbox":"read-only","internal":true}
+            ])).unwrap();
+            snapshot.tasks = serde_json::from_value(serde_json::json!([
+                {"id":"task","agentId":"a","title":"Old","status":"running","createdAt":0,"updatedAt":1,"hostId":"h","cwd":"/w","provider":"codex","model":"m","sandbox":"read-only"},
+                {"id":"hidden","agentId":"admin","title":"Admin","status":"running","createdAt":0,"updatedAt":1,"hostId":"h","cwd":"/w","provider":"codex","model":"m","sandbox":"read-only"}
+            ])).unwrap();
+            let first = Arc::new(snapshot.clone());
+            let settings = serde_json::json!({"activityAnimation":"sparkles","activityAnimationExtent":20});
+            assert!(sync_cached_typed(&first, &settings, palette, cx));
+            let title_ptr = cx.global::<Effects>().presentation.as_ref().unwrap().titles["task"].as_ptr();
+            assert!(!cx.global::<Effects>().presentation.as_ref().unwrap().running.contains("hidden"));
+            // Same Arc + same effective settings hits O(1) Weak::ptr_eq fast path.
+            assert!(!sync_cached_typed(&first, &settings, palette, cx));
+            // Streaming updatedAt tick skips rebuilding Presentation.
+            snapshot.tasks[0].updated_at = 999;
+            let second = Arc::new(snapshot.clone());
+            assert!(!sync_cached_typed(&second, &settings, palette, cx));
+            assert_eq!(title_ptr, cx.global::<Effects>().presentation.as_ref().unwrap().titles["task"].as_ptr());
+            // Effective overlay settings change invalidates even on same typed Arc.
+            let overlay = serde_json::json!({"activityAnimation":"matrix","activityAnimationExtent":20});
+            assert!(sync_cached_typed(&second, &overlay, palette, cx));
+            // Completing a task invalidates.
+            snapshot.tasks[0].status = "completed".into();
+            let third = Arc::new(snapshot);
+            assert!(sync_cached_typed(&third, &overlay, palette, cx));
         });
     }
     #[gpui_kit::test]
