@@ -2119,8 +2119,10 @@ a rename/copy, `indexStatus`, `worktreeStatus`, and `untracked`; a file can carr
 worktree changes. Status comes from NUL-delimited porcelain output and is bounded; `truncated`
 means the returned list is incomplete. Changes-pane and composer change-summary requests may include
 `includeStats: true` on `get_task_git_status`; initial repository discovery skips this work.
-The composer requests line totals only after successful task-scoped repository detection,
-using its existing single worker and refresh budget. Unavailable counts remain unknown;
+The composer sends one request with `includeStats: true` and `detect: true` from its existing
+single worker and refresh budget: discovery failures stay silent as `{ repository: false }`, line
+totals are added only for a detected repository, and failed totals leave the plain status. Over SSH
+the status commands share one session. Unavailable counts remain unknown;
 the rail represents only reported staged and unstaged text changes.
 Each file can then include `stagedStats` and `unstagedStats`, each shaped as
 `{ additions: number | null, deletions: number | null }`. Both counts are null for

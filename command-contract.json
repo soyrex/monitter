@@ -2246,6 +2246,13 @@
           "rustType": "Option<bool>",
           "tsType": "boolean | null",
           "optional": true
+        },
+        {
+          "name": "detect",
+          "rustName": "detect",
+          "rustType": "Option<bool>",
+          "tsType": "boolean | null",
+          "optional": true
         }
       ],
       "resultRustType": "git::GitStatus",

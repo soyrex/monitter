@@ -1278,11 +1278,16 @@ pub(crate) async fn get_task_git_status(
     task_id: String,
     detector_session: String,
     include_stats: Option<bool>,
+    detect: Option<bool>,
 ) -> Result<git::GitStatus, String> {
     let service = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (task, host) = service.task_and_host(&task_id)?;
-        if include_stats.unwrap_or(false) { git::status_with_stats(&host, &task.cwd) }
+        if include_stats.unwrap_or(false) {
+            if detect.unwrap_or(false) {
+                Ok(git::detect_status_with_stats(&host, &task.cwd, &detector_session))
+            } else { git::status_with_stats(&host, &task.cwd) }
+        }
         else { Ok::<_, String>(git::detect_status(&host, &task.cwd, &detector_session)) }
     })
     .await

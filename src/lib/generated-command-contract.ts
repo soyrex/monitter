@@ -364,6 +364,7 @@ export interface CommandArgs {
   taskId: string;
   detectorSession: string;
   includeStats?: boolean | null;
+  detect?: boolean | null;
   };
   "wait_for_task_git_marker": {
   taskId: string;

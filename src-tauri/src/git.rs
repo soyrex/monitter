@@ -134,7 +134,7 @@ struct Output {
 }
 
 pub fn status(host: &Host, cwd: &str) -> Result<GitStatus, String> {
-    read_status(&mut Git::fetch(host, cwd, false))
+    read_status(&mut Git::fetch(host, cwd, false, false))
 }
 
 fn read_status(git: &mut Git) -> Result<GitStatus, String> {
@@ -164,7 +164,7 @@ fn read_status(git: &mut Git) -> Result<GitStatus, String> {
 
 /// Explicit changes-pane request; routine discovery/footer status stays cheap.
 pub fn status_with_stats(host: &Host, cwd: &str) -> Result<GitStatus, String> {
-    let mut git = Git::fetch(host, cwd, true);
+    let mut git = Git::fetch(host, cwd, false, true);
     let mut status = read_status(&mut git)?;
     add_stats(&mut git, &mut status)?;
     Ok(status)
@@ -230,6 +230,16 @@ fn parse_numstat(raw: &[u8]) -> HashMap<String, GitLineStats> {
 /// failures are intentionally represented as an absent repository: Git is an
 /// optional pane and an unavailable host must not turn into a repeating error.
 pub fn detect_status(host: &Host, cwd: &str, session: &str) -> GitStatus {
+    detect(host, cwd, session, false)
+}
+
+/// Discovery plus line statistics in one request, so an SSH refresh needs one
+/// connection. Failed statistics leave the plain status in place.
+pub fn detect_status_with_stats(host: &Host, cwd: &str, session: &str) -> GitStatus {
+    detect(host, cwd, session, true)
+}
+
+fn detect(host: &Host, cwd: &str, session: &str, stats: bool) -> GitStatus {
     let key = probe_key(host, cwd, session);
     if silent_probes()
         .lock()
@@ -237,12 +247,24 @@ pub fn detect_status(host: &Host, cwd: &str, session: &str) -> GitStatus {
     {
         return absent_status();
     }
-    match has_marker(host, cwd) {
+    let mut git = Git::fetch(host, cwd, true, stats);
+    let marker = match git.marker {
+        Some(found) => Ok(found),
+        None => has_marker(host, cwd),
+    };
+    match marker {
         Ok(false) => {
             remember_silent(&key);
             absent_status()
         }
-        Ok(true) => match status(host, cwd) {
+        Ok(true) => match read_status(&mut git) {
+            Ok(status) if stats => {
+                let mut counted = status.clone();
+                match add_stats(&mut git, &mut counted) {
+                    Ok(()) => counted,
+                    Err(_) => status,
+                }
+            }
             Ok(status) => status,
             Err(_) => {
                 remember_silent(&key);
@@ -327,6 +349,19 @@ fn local_has_marker(cwd: &str) -> bool {
         .any(|path| fs::symlink_metadata(path).is_ok())
 }
 
+fn marker_tests(cwd: &str) -> String {
+    marker_paths(cwd)
+        .iter()
+        .map(|path| {
+            format!(
+                "[ -e {} ] && exit 0",
+                runner::posix_quote(&runner::remote_path(&path.to_string_lossy()))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn has_marker(host: &Host, cwd: &str) -> Result<bool, String> {
     if cwd.trim().is_empty() {
         return Ok(false);
@@ -337,16 +372,7 @@ fn has_marker(host: &Host, cwd: &str) -> Result<bool, String> {
     if host.kind != "ssh" {
         return Err("Host kind must be local or ssh.".into());
     }
-    let tests = marker_paths(cwd)
-        .iter()
-        .map(|path| {
-            format!(
-                "[ -e {} ] && exit 0",
-                runner::posix_quote(&runner::remote_path(&path.to_string_lossy()))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    let tests = marker_tests(cwd);
     let mut command = Command::new("ssh");
     runner::add_ssh_options(&mut command, host);
     command
@@ -601,6 +627,7 @@ struct Git<'a> {
     ready: HashMap<&'static [&'static str], Output>,
     /// ssh itself failed, or never answered: retrying each command cannot help.
     unreachable: Option<(Option<ExitStatus>, Vec<u8>)>,
+    marker: Option<bool>,
 }
 
 impl<'a> Git<'a> {
@@ -610,10 +637,11 @@ impl<'a> Git<'a> {
             cwd,
             ready: HashMap::new(),
             unreachable: None,
+            marker: None,
         }
     }
 
-    fn fetch(host: &'a Host, cwd: &'a str, stats: bool) -> Self {
+    fn fetch(host: &'a Host, cwd: &'a str, marker: bool, stats: bool) -> Self {
         if host.kind != "ssh" || cwd.trim().is_empty() {
             return Self::new(host, cwd);
         }
@@ -625,26 +653,33 @@ impl<'a> Git<'a> {
         // The script goes to `sh` on stdin, so the account's login shell
         // (which may be fish or csh) never has to parse it.
         command.arg(target).arg("sh");
-        Self::fetch_with(command, host, cwd, stats)
+        Self::fetch_with(command, host, cwd, marker, stats)
     }
 
-    fn fetch_with(command: Command, host: &'a Host, cwd: &'a str, stats: bool) -> Self {
+    fn fetch_with(
+        command: Command,
+        host: &'a Host,
+        cwd: &'a str,
+        marker: bool,
+        stats: bool,
+    ) -> Self {
         let mut git = Self::new(host, cwd);
         // Unguessable, so no file name or diff can imitate a section boundary.
         let tag = uuid::Uuid::new_v4().simple().to_string();
-        let script = batch_script(&tag, cwd, stats);
+        let script = batch_script(&tag, cwd, marker, stats);
         if let Ok(output) = execute(command, BATCH_LIMIT, Some(script)) {
-            git.accept(&tag, output, stats);
+            git.accept(&tag, output, marker, stats);
         }
         git
     }
 
-    fn accept(&mut self, tag: &str, output: Output, stats: bool) {
+    fn accept(&mut self, tag: &str, output: Output, marker: bool, stats: bool) {
         // 255 is ssh's own failure status; the script itself always exits 0.
         if output.status.and_then(|status| status.code()) == Some(255)
             || (output.status.is_none() && output.stdout.is_empty())
         {
             self.unreachable = Some((output.status, output.stderr));
+            self.marker = output.stdout.is_empty().then_some(false);
         }
         let Some(sections) = split_sections(&output.stdout, tag) else {
             return;
@@ -652,6 +687,12 @@ impl<'a> Git<'a> {
         let mut sections = sections.into_iter();
         if sections.next().is_none() {
             return;
+        }
+        if marker {
+            match sections.next() {
+                Some((_, code)) => self.marker = Some(code == 0),
+                None => return,
+            }
         }
         let mut commands = vec![
             (TOPLEVEL_ARGS, 32 * 1024),
@@ -742,7 +783,7 @@ impl<'a> Git<'a> {
 /// One POSIX script for a whole refresh. Each command's stdout is followed by
 /// a NUL-framed exit code. The braces make `sh` read the complete script before
 /// running it, and keep Git from reading the rest of it as its own input.
-fn batch_script(tag: &str, cwd: &str, stats: bool) -> String {
+fn batch_script(tag: &str, cwd: &str, marker: bool, stats: bool) -> String {
     let git = |dir: &str, args: &[&str]| {
         std::iter::once(format!("git -C {dir}"))
             .chain(
@@ -755,6 +796,12 @@ fn batch_script(tag: &str, cwd: &str, stats: bool) -> String {
     };
     let dir = runner::remote_path(cwd);
     let mut script = format!("{{\nm() {{ printf '\\000{tag}%s\\000' \"$1\"; }}\nm 0\n");
+    if marker {
+        script.push_str(&format!(
+            "if ( {}; exit 1 ); then m 0; else m 1; exit 0; fi\n",
+            marker_tests(cwd)
+        ));
+    }
     script.push_str(&format!(
         "root=$({}); code=$?; printf '%s\\n' \"$root\"; m $code; [ $code = 0 ] || exit 0\n",
         git(&dir, TOPLEVEL_ARGS)
@@ -1253,7 +1300,7 @@ mod tests {
 
     /// The combined script run by a local `sh`, standing in for the remote one.
     fn batched<'a>(shell: Command, host: &'a Host, cwd: &'a str) -> Git<'a> {
-        Git::fetch_with(shell, host, cwd, true)
+        Git::fetch_with(shell, host, cwd, false, true)
     }
 
     fn shell(script: &str) -> Command {
@@ -1316,14 +1363,27 @@ mod tests {
 
         let empty = root.with_extension("empty");
         fs::create_dir_all(&empty).unwrap();
-        assert_batch_matches(&empty); // not a repository
+        assert_batch_matches(&empty); // no marker
         git(&empty, &["init", "-q"]);
         fs::write(empty.join("first.txt"), "1\n").unwrap();
         assert_batch_matches(&empty); // no commits, no upstream
         fs::remove_dir_all(empty.join(".git")).unwrap();
         fs::write(empty.join(".git"), "gitdir: /nonexistent\n").unwrap();
-        assert_batch_matches(&empty); // broken `.git` file
+        assert_batch_matches(&empty); // marker, but not a repository
         let _ = fs::remove_dir_all(empty);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batched_refresh_bounds_oversized_output_like_separate_commands() {
+        let root = repo();
+        let long = "n".repeat(200);
+        for i in 0..6_000 {
+            fs::write(root.join(format!("{long}{i}")), "").unwrap();
+        }
+        let status = status(&host(), root.to_str().unwrap()).unwrap();
+        assert!(status.truncated && !status.files.is_empty());
+        assert_batch_matches(&root);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1344,6 +1404,7 @@ mod tests {
 
         // ssh could not connect: the usual first error, and no further attempts.
         let mut git = batched(shell("echo refused >&2; exit 255"), &host, cwd);
+        assert_eq!(git.marker, Some(false));
         assert_eq!(
             counted(&mut git),
             Err("Git repository check failed: refused".into())
@@ -1389,6 +1450,7 @@ mod tests {
                 stderr: vec![],
                 truncated: false,
             },
+            false,
             false,
         );
         let status = &git.ready[STATUS_ARGS];
