@@ -2897,7 +2897,10 @@ owner-workspace approval and do not renew the device's authenticated-access poli
 Legacy relays receive no new heartbeat frames; legacy clients retain their existing
 pairing behaviour. The relay expires negotiated sockets after 45 seconds without a
 heartbeat, including apparently open stale sockets, before allowing a new socket to
-occupy the role. A room ID alone cannot displace a live peer. Cloudflare uses its
+occupy the role. The Node relay stops reading a sender while more than 2 MiB is queued for
+its receiver, and resumes below 1 MiB; a receiver that takes no bytes for 30 seconds is
+closed. While a sender is held, negotiated clients also receive unrequested
+`{"type":"pong"}` frames every 3 seconds, so clients must accept a pong they did not ask for. A room ID alone cannot displace a live peer. Cloudflare uses its
 hibernation auto-response timestamp for this lease; application payloads remain opaque.
 
 Desktop, mobile bootstrap, and owner-workspace routes coalesce foreground, online,

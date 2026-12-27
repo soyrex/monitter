@@ -112,10 +112,17 @@ function send(socket, message, sender) {
   socket.send(JSON.stringify(message));
   if (!sender || socket.sender || socket.bufferedAmount <= maxBufferedBytes) return;
   socket.sender = sender;
-  socket.lowestBuffered = socket.bufferedAmount;
+  socket.queued = socket.bufferedAmount;
+  socket.unsent = unsentBytes(socket);
   socket.progressAt = Date.now();
   blocked.add(socket);
   sender.pause();
+}
+
+// bufferedAmount only falls when a whole batch of writes completes. Node's own socket timeout
+// reads this libuv queue to see bytes leaving in between.
+function unsentBytes(socket) {
+  return socket._socket?._handle?.writeQueueSize ?? 0;
 }
 
 function release(receiver) {
@@ -142,7 +149,10 @@ function checkBlocked() {
   for (const receiver of blocked) {
     const queued = receiver.bufferedAmount;
     if (receiver.readyState !== receiver.OPEN || queued <= maxBufferedBytes / 2) { release(receiver); continue; }
-    if (queued < receiver.lowestBuffered) { receiver.lowestBuffered = queued; receiver.progressAt = now; }
+    const unsent = unsentBytes(receiver);
+    if (queued < receiver.queued || unsent < receiver.unsent) receiver.progressAt = now;
+    receiver.queued = queued;
+    receiver.unsent = unsent;
     if (now - receiver.progressAt >= stallTimeoutMs) {
       leave(receiver);
       receiver.close(1013, 'backpressure');

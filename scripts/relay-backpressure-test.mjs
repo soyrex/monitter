@@ -6,8 +6,7 @@ import { readFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import WebSocket from 'ws';
 
-// Progress is seen one whole frame at a time, so this exceeds a 2 MB frame at the test link rates.
-const STALL_MS = 5_000;
+const STALL_MS = 3_000;
 const PONG_DEADLINE_MS = 10_000; // desktop and phone clients both use this
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (predicate, ms, what) => {
@@ -113,13 +112,14 @@ await test('memory stays bounded and a receiver with no progress is closed', asy
 });
 
 await test('a slow receiver that keeps draining outlives the stall timeout', async () => {
-  const link = await slowLink(20);
+  // One 2 MB frame takes longer at 5 Mbit than the stall timeout, so progress must be seen within a frame.
+  const link = await slowLink(5);
   const { desktop, phone } = await pair(link.address().port);
   const started = Date.now();
-  flood(desktop, 18);
-  await until(() => phone.seqs.length === 18, 20_000, 'all frames');
-  assert.ok(Date.now() - started > STALL_MS);
+  flood(desktop, 5, 2_096_000);
+  await until(() => phone.seqs.length === 5 || phone.code, 40_000, 'all frames');
   assert.equal(phone.code, undefined);
+  assert.ok(Date.now() - started > 2 * STALL_MS);
   link.close();
 });
 

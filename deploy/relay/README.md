@@ -35,7 +35,9 @@ Confirm service logs contain no pairing secrets or payloads. Reboot/restart test
 must show the clients disconnected instead of silently replaying commands.
 
 Limits: 64 sockets / 32 rooms, bounded encrypted frames and buffered sends, join
-expiry, and heartbeat cleanup. This is a private first-pass deployment, not a public
+expiry, and heartbeat cleanup. A slow receiver makes the relay stop reading its
+sender; one that takes no bytes for `MONITTER_RELAY_STALL_MS` (default 30000) is
+closed. This is a private first-pass deployment, not a public
 multi-tenant hosted product. Pairing secrets remain session-only; do not expose a
 public signup flow or advertise persistent pairing. The host and domain still need
 to be selected before installation.
