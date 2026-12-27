@@ -3,10 +3,13 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +17,37 @@ use std::{
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const STATUS_LIMIT: usize = 1024 * 1024;
 const DIFF_LIMIT: usize = 512 * 1024;
+// Whole combined SSH refresh: larger than every per-command limit together.
+const BATCH_LIMIT: usize = 16 * 1024 * 1024;
+const TOPLEVEL_ARGS: &[&str] = &["rev-parse", "--show-toplevel"];
+const STATUS_ARGS: &[&str] = &[
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--branch",
+    "--renames",
+    "--untracked-files=all",
+];
+const GIT_DIR_ARGS: &[&str] = &["rev-parse", "--git-dir", "--git-common-dir"];
+const UNSTAGED_STATS_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--numstat",
+    "-z",
+    "--find-renames",
+    "--",
+];
+const STAGED_STATS_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--numstat",
+    "-z",
+    "--find-renames",
+    "--cached",
+    "--",
+];
 const FILE_LIMIT: usize = 2_000;
 const MARKER_WAIT: Duration = Duration::from_secs(5 * 60);
 
@@ -100,29 +134,14 @@ struct Output {
 }
 
 pub fn status(host: &Host, cwd: &str) -> Result<GitStatus, String> {
-    let Some(root) = repository_root(host, cwd)? else {
-        return Ok(GitStatus {
-            repository: false,
-            root: None,
-            branch: None,
-            worktree: false,
-            files: vec![],
-            truncated: false,
-        });
+    read_status(&mut Git::fetch(host, cwd, false))
+}
+
+fn read_status(git: &mut Git) -> Result<GitStatus, String> {
+    let Some(root) = git.repository_root()? else {
+        return Ok(absent_status());
     };
-    let output = run_git(
-        host,
-        cwd,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--branch",
-            "--renames",
-            "--untracked-files=all",
-        ],
-        STATUS_LIMIT,
-    )?;
+    let output = git.run(None, STATUS_ARGS, STATUS_LIMIT)?;
     if output.status.is_none() {
         return Err("Git status timed out.".into());
     }
@@ -130,7 +149,7 @@ pub fn status(host: &Host, cwd: &str) -> Result<GitStatus, String> {
         return Err(command_error("Git status failed", &output.stderr));
     }
     let (branch, mut files) = parse_status(&output.stdout);
-    let worktree = is_linked_worktree(host, cwd)?;
+    let worktree = git.is_linked_worktree()?;
     let truncated = output.truncated || files.len() > FILE_LIMIT;
     files.truncate(FILE_LIMIT);
     Ok(GitStatus {
@@ -145,11 +164,17 @@ pub fn status(host: &Host, cwd: &str) -> Result<GitStatus, String> {
 
 /// Explicit changes-pane request; routine discovery/footer status stays cheap.
 pub fn status_with_stats(host: &Host, cwd: &str) -> Result<GitStatus, String> {
-    let mut status = status(host, cwd)?;
+    let mut git = Git::fetch(host, cwd, true);
+    let mut status = read_status(&mut git)?;
+    add_stats(&mut git, &mut status)?;
+    Ok(status)
+}
+
+fn add_stats(git: &mut Git, status: &mut GitStatus) -> Result<(), String> {
     if !status.repository || status.files.is_empty() {
-        return Ok(status);
+        return Ok(());
     }
-    let root = status.root.as_deref().unwrap_or(cwd);
+    let root = status.root.clone().unwrap_or_else(|| git.cwd.into());
     for staged in [true, false] {
         if !status.files.iter().any(|file| {
             !file.untracked && if staged {
@@ -158,10 +183,8 @@ pub fn status_with_stats(host: &Host, cwd: &str) -> Result<GitStatus, String> {
                 file.worktree_status != " " && file.worktree_status != "?"
             }
         }) { continue; }
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--find-renames"];
-        if staged { args.push("--cached"); }
-        args.push("--");
-        let output = run_git(host, root, &args, STATUS_LIMIT)?;
+        let args = if staged { STAGED_STATS_ARGS } else { UNSTAGED_STATS_ARGS };
+        let output = git.run(Some(&root), args, STATUS_LIMIT)?;
         if !output.status.is_some_and(|value| value.success()) {
             return Err(command_error("Git change statistics failed", &output.stderr));
         }
@@ -173,7 +196,7 @@ pub fn status_with_stats(host: &Host, cwd: &str) -> Result<GitStatus, String> {
             else { file.unstaged_stats = stats.get(&file.path).cloned(); }
         }
     }
-    Ok(status)
+    Ok(())
 }
 
 // With -z a rename has an empty path followed by old\0new\0. Split only
@@ -485,7 +508,8 @@ pub fn diff_with_context(
     }
     let unified = format!("--unified={context_lines}");
     let scope = DiffScope::parse(scope)?;
-    let Some(root) = repository_root(host, cwd)? else {
+    let current = status(host, cwd)?;
+    let Some(root) = current.root.clone() else {
         return Ok(GitDiff {
             repository: false,
             path: None,
@@ -497,7 +521,6 @@ pub fn diff_with_context(
         });
     };
     validate_path(path)?;
-    let current = status(host, cwd)?;
     let file = current
         .files
         .iter()
@@ -569,44 +592,210 @@ pub fn diff_with_context(
     })
 }
 
-fn repository_root(host: &Host, cwd: &str) -> Result<Option<String>, String> {
-    let output = run_git(host, cwd, &["rev-parse", "--show-toplevel"], 32 * 1024)?;
-    if output.status.is_none() {
-        return Err("Git repository check timed out.".into());
-    }
-    if !output.status.is_some_and(|status| status.success()) {
-        if is_not_repository(&output.stderr) {
-            return Ok(None);
+/// The Git commands of one request. Over SSH, `fetch` runs the usual ones in a
+/// single session first. Anything that session did not deliver successfully is
+/// run on its own by `run`, so errors and limits stay those of a single command.
+struct Git<'a> {
+    host: &'a Host,
+    cwd: &'a str,
+    ready: HashMap<&'static [&'static str], Output>,
+    /// ssh itself failed, or never answered: retrying each command cannot help.
+    unreachable: Option<(Option<ExitStatus>, Vec<u8>)>,
+}
+
+impl<'a> Git<'a> {
+    fn new(host: &'a Host, cwd: &'a str) -> Self {
+        Self {
+            host,
+            cwd,
+            ready: HashMap::new(),
+            unreachable: None,
         }
-        return Err(command_error("Git repository check failed", &output.stderr));
     }
-    let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if root.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(root))
+
+    fn fetch(host: &'a Host, cwd: &'a str, stats: bool) -> Self {
+        if host.kind != "ssh" || cwd.trim().is_empty() {
+            return Self::new(host, cwd);
+        }
+        let Ok(target) = runner::ssh_target(host) else {
+            return Self::new(host, cwd);
+        };
+        let mut command = Command::new("ssh");
+        runner::add_ssh_options(&mut command, host);
+        // The script goes to `sh` on stdin, so the account's login shell
+        // (which may be fish or csh) never has to parse it.
+        command.arg(target).arg("sh");
+        Self::fetch_with(command, host, cwd, stats)
+    }
+
+    fn fetch_with(command: Command, host: &'a Host, cwd: &'a str, stats: bool) -> Self {
+        let mut git = Self::new(host, cwd);
+        // Unguessable, so no file name or diff can imitate a section boundary.
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let script = batch_script(&tag, cwd, stats);
+        if let Ok(output) = execute(command, BATCH_LIMIT, Some(script)) {
+            git.accept(&tag, output, stats);
+        }
+        git
+    }
+
+    fn accept(&mut self, tag: &str, output: Output, stats: bool) {
+        // 255 is ssh's own failure status; the script itself always exits 0.
+        if output.status.and_then(|status| status.code()) == Some(255)
+            || (output.status.is_none() && output.stdout.is_empty())
+        {
+            self.unreachable = Some((output.status, output.stderr));
+        }
+        let Some(sections) = split_sections(&output.stdout, tag) else {
+            return;
+        };
+        let mut sections = sections.into_iter();
+        if sections.next().is_none() {
+            return;
+        }
+        let mut commands = vec![
+            (TOPLEVEL_ARGS, 32 * 1024),
+            (STATUS_ARGS, STATUS_LIMIT),
+            (GIT_DIR_ARGS, 32 * 1024),
+        ];
+        if stats {
+            commands.push((UNSTAGED_STATS_ARGS, STATUS_LIMIT));
+            commands.push((STAGED_STATS_ARGS, STATUS_LIMIT));
+        }
+        for ((args, limit), (stdout, code)) in commands.into_iter().zip(sections) {
+            if code != 0 {
+                continue;
+            }
+            self.ready.insert(
+                args,
+                Output {
+                    status: Some(ExitStatus::default()),
+                    stdout: stdout[..stdout.len().min(limit)].to_vec(),
+                    stderr: Vec::new(),
+                    truncated: stdout.len() > limit,
+                },
+            );
+        }
+    }
+
+    fn run(
+        &mut self,
+        dir: Option<&str>,
+        args: &'static [&'static str],
+        limit: usize,
+    ) -> Result<Output, String> {
+        if let Some(output) = self.ready.remove(args) {
+            return Ok(output);
+        }
+        if let Some((status, stderr)) = &self.unreachable {
+            return Ok(Output {
+                status: *status,
+                stdout: Vec::new(),
+                stderr: stderr.clone(),
+                truncated: false,
+            });
+        }
+        run_git(self.host, dir.unwrap_or(self.cwd), args, limit)
+    }
+
+    fn repository_root(&mut self) -> Result<Option<String>, String> {
+        let output = self.run(None, TOPLEVEL_ARGS, 32 * 1024)?;
+        if output.status.is_none() {
+            return Err("Git repository check timed out.".into());
+        }
+        if !output.status.is_some_and(|status| status.success()) {
+            if is_not_repository(&output.stderr) {
+                return Ok(None);
+            }
+            return Err(command_error("Git repository check failed", &output.stderr));
+        }
+        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if root.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(root))
+        }
+    }
+
+    /// Linked worktrees have their own git directory under the primary
+    /// repository's `.git/worktrees/` directory. The main checkout reports its
+    /// `.git` directory directly, so this remains correct for nested task paths
+    /// and remote hosts without relying on folder-name conventions.
+    fn is_linked_worktree(&mut self) -> Result<bool, String> {
+        let output = self.run(None, GIT_DIR_ARGS, 32 * 1024)?;
+        if output.status.is_none() {
+            return Err("Git worktree check timed out.".into());
+        }
+        if !output.status.is_some_and(|status| status.success()) {
+            return Err(command_error("Git worktree check failed", &output.stderr));
+        }
+        let output_text = String::from_utf8_lossy(&output.stdout);
+        let values = output_text
+            .lines()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        Ok(values.len() == 2 && values[0] != values[1])
     }
 }
 
-/// Linked worktrees have their own git directory under the primary
-/// repository's `.git/worktrees/` directory. The main checkout reports its
-/// `.git` directory directly, so this remains correct for nested task paths
-/// and remote hosts without relying on folder-name conventions.
-fn is_linked_worktree(host: &Host, cwd: &str) -> Result<bool, String> {
-    let output = run_git(host, cwd, &["rev-parse", "--git-dir", "--git-common-dir"], 32 * 1024)?;
-    if output.status.is_none() {
-        return Err("Git worktree check timed out.".into());
+/// One POSIX script for a whole refresh. Each command's stdout is followed by
+/// a NUL-framed exit code. The braces make `sh` read the complete script before
+/// running it, and keep Git from reading the rest of it as its own input.
+fn batch_script(tag: &str, cwd: &str, stats: bool) -> String {
+    let git = |dir: &str, args: &[&str]| {
+        std::iter::once(format!("git -C {dir}"))
+            .chain(
+                std::iter::once(&"--literal-pathspecs")
+                    .chain(args)
+                    .map(|value| runner::posix_quote(value)),
+            )
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let dir = runner::remote_path(cwd);
+    let mut script = format!("{{\nm() {{ printf '\\000{tag}%s\\000' \"$1\"; }}\nm 0\n");
+    script.push_str(&format!(
+        "root=$({}); code=$?; printf '%s\\n' \"$root\"; m $code; [ $code = 0 ] || exit 0\n",
+        git(&dir, TOPLEVEL_ARGS)
+    ));
+    script.push_str(&format!("{}; m $?\n", git(&dir, STATUS_ARGS)));
+    script.push_str(&format!("{}; m $?\n", git(&dir, GIT_DIR_ARGS)));
+    if stats {
+        for args in [UNSTAGED_STATS_ARGS, STAGED_STATS_ARGS] {
+            script.push_str(&format!("{}; m $?\n", git("\"$root\"", args)));
+        }
     }
-    if !output.status.is_some_and(|status| status.success()) {
-        return Err(command_error("Git worktree check failed", &output.stderr));
+    script.push_str("exit 0\n} </dev/null\n");
+    script
+}
+
+/// `(stdout, exit code)` of every completed section; an unfinished tail is
+/// dropped. `None` if anything precedes the first boundary (a noisy shell
+/// startup file, say), because it would precede every command's output too.
+fn split_sections<'o>(raw: &'o [u8], tag: &str) -> Option<Vec<(&'o [u8], i32)>> {
+    let boundary = [&[0], tag.as_bytes()].concat();
+    let mut sections = Vec::new();
+    let mut start = 0;
+    while let Some(found) = raw[start..]
+        .windows(boundary.len())
+        .position(|window| window == boundary)
+    {
+        let code_start = start + found + boundary.len();
+        let Some(length) = raw[code_start..].iter().position(|byte| *byte == 0) else {
+            break;
+        };
+        let code = std::str::from_utf8(&raw[code_start..code_start + length])
+            .ok()?
+            .parse()
+            .ok()?;
+        sections.push((&raw[start..start + found], code));
+        start = code_start + length + 1;
     }
-    let output_text = String::from_utf8_lossy(&output.stdout);
-    let values = output_text
-        .lines()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    Ok(values.len() == 2 && values[0] != values[1])
+    sections
+        .first()
+        .is_some_and(|(stdout, _)| stdout.is_empty())
+        .then_some(sections)
 }
 
 fn run_git(host: &Host, cwd: &str, args: &[&str], limit: usize) -> Result<Output, String> {
@@ -629,23 +818,49 @@ fn run_git(host: &Host, cwd: &str, args: &[&str], limit: usize) -> Result<Output
     } else {
         return Err("Host kind must be local or ssh.".into());
     };
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    execute(command, limit, None)
+}
+
+/// Run with bounded output. Each command gets `COMMAND_TIMEOUT`; a script gets
+/// that long between bytes of output, because every command in it reports when
+/// it finishes.
+fn execute(mut command: Command, limit: usize, input: Option<String>) -> Result<Output, String> {
     command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .map_err(|_| "Could not start Git for this task.".to_string())?;
+    let scripted = input.is_some();
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A few kilobytes at most. A failed write shows up as a failed ssh.
+        let _ = stdin.write_all(input.as_bytes());
+    }
     let stdout = child.stdout.take().ok_or("Could not read Git output.")?;
     let stderr = child.stderr.take().ok_or("Could not read Git errors.")?;
-    let stdout_receiver = read_limited(stdout, limit);
+    let received = Arc::new(AtomicUsize::new(0));
+    let stdout_receiver = read_limited(stdout, limit, received.clone());
     // Git's diagnostic stream only needs enough room for a useful user-facing error.
-    let stderr_receiver = read_limited(stderr, 16 * 1024);
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let stderr_receiver = read_limited(stderr, 16 * 1024, Arc::default());
+    let mut deadline = Instant::now() + COMMAND_TIMEOUT;
+    let last_deadline = Instant::now() + COMMAND_TIMEOUT * 6;
+    let mut seen = 0;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|_| "Could not read Git status.")? {
             break Some(status);
+        }
+        if scripted {
+            let now_seen = received.load(Ordering::Relaxed);
+            if now_seen != seen {
+                seen = now_seen;
+                deadline = (Instant::now() + COMMAND_TIMEOUT).min(last_deadline);
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -673,6 +888,7 @@ fn run_git(host: &Host, cwd: &str, args: &[&str], limit: usize) -> Result<Output
 fn read_limited<R: Read + Send + 'static>(
     mut reader: R,
     limit: usize,
+    received: Arc<AtomicUsize>,
 ) -> std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -683,6 +899,7 @@ fn read_limited<R: Read + Send + 'static>(
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
+                    received.fetch_add(read, Ordering::Relaxed);
                     let remaining = limit.saturating_sub(output.len());
                     let kept = read.min(remaining);
                     output.extend_from_slice(&buffer[..kept]);
@@ -1029,9 +1246,153 @@ mod tests {
         remote.kind = "ssh".into();
         remote.address = "127.0.0.1".into();
         remote.port = 1;
-        let error = repository_root(&remote, "/tmp").unwrap_err();
+        let error = Git::new(&remote, "/tmp").repository_root().unwrap_err();
         assert!(error.contains("Git repository check failed"), "{error}");
         assert!(!is_not_repository(error.as_bytes()));
+    }
+
+    /// The combined script run by a local `sh`, standing in for the remote one.
+    fn batched<'a>(shell: Command, host: &'a Host, cwd: &'a str) -> Git<'a> {
+        Git::fetch_with(shell, host, cwd, true)
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    fn counted(git: &mut Git) -> Result<serde_json::Value, String> {
+        let mut status = read_status(git)?;
+        add_stats(git, &mut status)?;
+        Ok(serde_json::to_value(status).unwrap())
+    }
+
+    /// The combined script must give what the one-command-each path gives.
+    fn assert_batch_matches(cwd: &Path) {
+        let cwd = cwd.to_str().unwrap();
+        let host = host();
+        let mut git = batched(Command::new("sh"), &host, cwd);
+        let separate = status_with_stats(&host, cwd).map(|s| serde_json::to_value(s).unwrap());
+        if separate.as_ref().is_ok_and(|s| s["repository"] == true) {
+            assert_eq!(git.ready.len(), 5, "every command answered by the script: {cwd}");
+        }
+        assert_eq!(counted(&mut git), separate, "{cwd}");
+        assert!(git.ready.len() <= 2, "only unneeded statistics may be left over");
+    }
+
+    #[test]
+    fn batched_refresh_matches_separate_commands() {
+        let root = repo();
+        assert_batch_matches(&root);
+        fs::create_dir_all(root.join("nested dir")).unwrap();
+        for name in [
+            "it's $HOME `x` \"q\".txt",
+            "line\nbreak\ttab.txt",
+            "back\\slash;rm -rf.txt",
+            "nested dir/-dash [a]*.txt",
+        ] {
+            fs::write(root.join(name), "one\n").unwrap();
+        }
+        assert_batch_matches(&root);
+        git(&root, &["add", "-A"]);
+        git(&root, &["mv", "rename-source.txt", "renamed\nfile.txt"]);
+        fs::write(root.join("line\nbreak\ttab.txt"), "two\nthree\n").unwrap();
+        fs::write(root.join("binary.bin"), [0, 1, 0]).unwrap();
+        git(&root, &["add", "binary.bin"]);
+        fs::write(root.join("untracked file"), "new\n").unwrap();
+        assert_batch_matches(&root);
+        assert_batch_matches(&root.join("nested dir"));
+        git(&root, &["config", "diff.relative", "true"]);
+        assert_batch_matches(&root.join("nested dir"));
+        git(&root, &["commit", "-qm", "more"]);
+        git(&root, &["checkout", "-q", "--detach"]);
+        assert_batch_matches(&root);
+
+        let linked = root.with_extension("it's a worktree");
+        git(&root, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+        assert_batch_matches(&linked);
+        let _ = fs::remove_dir_all(linked);
+
+        let empty = root.with_extension("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert_batch_matches(&empty); // not a repository
+        git(&empty, &["init", "-q"]);
+        fs::write(empty.join("first.txt"), "1\n").unwrap();
+        assert_batch_matches(&empty); // no commits, no upstream
+        fs::remove_dir_all(empty.join(".git")).unwrap();
+        fs::write(empty.join(".git"), "gitdir: /nonexistent\n").unwrap();
+        assert_batch_matches(&empty); // broken `.git` file
+        let _ = fs::remove_dir_all(empty);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_that_fails_or_is_cut_off_leaves_the_rest_to_single_commands() {
+        let root = repo();
+        fs::write(root.join("base.txt"), "changed\n").unwrap();
+        let cwd = root.to_str().unwrap();
+        let host = host();
+        let expected = serde_json::to_value(status_with_stats(&host, cwd).unwrap()).unwrap();
+
+        // Output before the script's first boundary, and no `sh` or `git` at all.
+        for command in ["echo motd; exec sh", "exit 127", "PATH=/nonexistent; . /dev/stdin"] {
+            let mut git = batched(shell(command), &host, cwd);
+            assert!(git.ready.is_empty() && git.unreachable.is_none(), "{command}");
+            assert_eq!(counted(&mut git), Ok(expected.clone()), "{command}");
+        }
+
+        // ssh could not connect: the usual first error, and no further attempts.
+        let mut git = batched(shell("echo refused >&2; exit 255"), &host, cwd);
+        assert_eq!(
+            counted(&mut git),
+            Err("Git repository check failed: refused".into())
+        );
+
+        // Connection lost after the plain status: completed sections are kept.
+        let complete = batched(Command::new("sh"), &host, cwd);
+        let status_length = complete.ready[STATUS_ARGS].stdout.len();
+        let cut = format!("sh | head -c {}; echo lost >&2; exit 255", status_length + 250);
+        let mut git = batched(shell(&cut), &host, cwd);
+        assert!(git.ready.contains_key(STATUS_ARGS));
+        assert!(!git.ready.contains_key(STAGED_STATS_ARGS));
+        let status = read_status(&mut git);
+        if let Ok(mut status) = status {
+            assert_eq!(
+                add_stats(&mut git, &mut status),
+                Err("Git change statistics failed: lost".into())
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_sections_are_bounded_and_split_only_on_the_random_boundary() {
+        let raw = b"\0tag0\0## main\0 M a\0\0tag0\0partial";
+        let sections = split_sections(raw, "tag").unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[1], (&b"## main\0 M a\0"[..], 0));
+        assert!(split_sections(b"noise\0tag0\0", "tag").is_none());
+        assert!(split_sections(b"", "tag").is_none());
+
+        let host = host();
+        let mut git = Git::new(&host, "/");
+        let mut stdout = b"\0t0\0".to_vec();
+        stdout.extend_from_slice(b"/r\n\0t0\0");
+        stdout.extend(std::iter::repeat_n(b'x', STATUS_LIMIT + 1));
+        stdout.extend_from_slice(b"\0t0\0");
+        git.accept(
+            "t",
+            Output {
+                status: Some(ExitStatus::default()),
+                stdout,
+                stderr: vec![],
+                truncated: false,
+            },
+            false,
+        );
+        let status = &git.ready[STATUS_ARGS];
+        assert!(status.truncated && status.stdout.len() == STATUS_LIMIT);
     }
 
     #[test]
