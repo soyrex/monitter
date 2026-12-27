@@ -448,33 +448,110 @@ pub fn open_writer_connection(path: &std::path::Path) -> Result<Connection, Sqli
     Ok(conn)
 }
 
-/// Inspect through an `O_NOFOLLOW` descriptor before changing permissions.
-/// Existing hardlinks, devices and FIFOs are rejected without modification.
+/// Make `path` a private (`0600`) regular file, or reject it unmodified.
+/// Symlinks, hardlinks, devices, FIFOs and files owned by others are refused.
+///
+/// This runs on the database and its sidecars while SQLite connections in this
+/// process have them open. POSIX drops *all* of a process's `fcntl` locks on a
+/// file when *any* descriptor for it is closed, so this must never open and
+/// close an ordinary descriptor on an existing file: SQLite would silently lose
+/// its locks, and another process could then truncate `-shm` under our mapping
+/// (SIGBUS) or write the database concurrently (corruption).
 fn secure_regular_file(path: &std::path::Path, create: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    if !create
-        && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(());
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .mode(0o600);
+    // Serialises creation with other openers in this process: nobody can reach
+    // SQLite for a new file until the creating descriptor has been closed.
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if create {
-        opts.create(true);
+        create_private_file(path)?;
     }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() }
+    match tighten_existing_file(path) {
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Create a missing file as `0600`. `O_EXCL` guarantees the descriptor closed
+/// here belongs to a file that did not exist, so no connection had locked it.
+fn create_private_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
     {
+        // The umask may have removed owner bits from the requested mode.
+        Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o600)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn require_private_regular_file(meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SQLite may unlink a sidecar between our lookup and this check.
+    if meta.is_file() && meta.nlink() == 0 {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "work-log file is not private regular file",
         ));
     }
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// An `O_PATH` descriptor pins the inode for both the check and the change, and
+/// closing it leaves `fcntl` locks alone. `fchmod` refuses such descriptors, so
+/// the change goes through `/proc/self/fd`, which resolves to the pinned inode.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn tighten_existing_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    require_private_regular_file(&meta)?;
+    if meta.mode() & 0o7777 != 0o600 {
+        std::fs::set_permissions(
+            format!("/proc/self/fd/{}", file.as_raw_fd()),
+            std::fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    Ok(())
+}
+
+/// Without `O_PATH`, work on the path and open nothing. If the name is swapped
+/// after the check, `AT_SYMLINK_NOFOLLOW` still keeps a symlink's target
+/// untouched; any other swap needs write access to our `0700` directory.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn tighten_existing_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    require_private_regular_file(&meta)?;
+    if meta.mode() & 0o7777 != 0o600 {
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `name` is a live nul-terminated path.
+        let status = unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                0o600,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     Ok(())
 }
 
