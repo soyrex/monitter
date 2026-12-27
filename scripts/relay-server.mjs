@@ -9,7 +9,8 @@ const maxFrameBytes = 2 * 1024 * 1024;
 const maxMessagesPerWindow = Number(process.env.MONITTER_RELAY_RATE_LIMIT || 0);
 const rateWindowMs = 10_000;
 // Above this much queued for a receiver, stop reading from its sender until half of it has drained.
-const maxBufferedBytes = 2 * 1024 * 1024;
+// The desktop gives up a write that takes no bytes for 10 s, so keep this small: it sets how long a hold lasts.
+const maxBufferedBytes = 1024 * 1024;
 // Hard limit per receiver: the threshold, the frame that crossed it, and what was already read.
 const maxQueuedBytes = maxBufferedBytes + maxFrameBytes + 1024 * 1024;
 const stallTimeoutMs = Number(process.env.MONITTER_RELAY_STALL_MS || 30_000);
