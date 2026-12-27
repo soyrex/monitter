@@ -8,7 +8,14 @@ const host = process.env.MONITTER_RELAY_HOST || '127.0.0.1';
 const maxFrameBytes = 2 * 1024 * 1024;
 const maxMessagesPerWindow = Number(process.env.MONITTER_RELAY_RATE_LIMIT || 0);
 const rateWindowMs = 10_000;
+// Above this much queued for a receiver, stop reading from its sender until half of it has drained.
 const maxBufferedBytes = 2 * 1024 * 1024;
+// Hard limit per receiver: the threshold, the frame that crossed it, and what was already read.
+const maxQueuedBytes = maxBufferedBytes + maxFrameBytes + 1024 * 1024;
+const stallTimeoutMs = Number(process.env.MONITTER_RELAY_STALL_MS || 30_000);
+const drainCheckMs = 100;
+// Below the clients' 10 s pong deadline.
+const heldPongMs = 3_000;
 const maxConnections = 64;
 const maxRooms = 32;
 const joinTimeoutMs = 10_000;
@@ -17,6 +24,7 @@ const relayHeartbeatCapability = 'relay-heartbeat-v1';
 const relayHeartbeatLeaseMs = 45_000;
 const leaseCheckMs = 5_000;
 const rooms = new Map();
+const blocked = new Set(); // receivers whose sender is paused
 const pairings = new Map(), pairingRates = new Map();
 function pairingOrigin(value) {
   if (!value) return null;
@@ -78,6 +86,9 @@ function leave(socket) {
   if (!joined) return;
   const room = rooms.get(joined);
   room?.delete(socket);
+  // Neither this socket's sender nor a receiver it was filling may stay held.
+  release(socket);
+  for (const receiver of blocked) if (receiver.sender === socket) release(receiver);
   if (room?.size) for (const peer of room) send(peer, { type: 'peer_left' });
   else rooms.delete(joined);
   socket.room = undefined;
@@ -95,10 +106,58 @@ function pruneExpiredRoom(room, now = Date.now()) {
   }
 }
 
-function send(socket, message) {
+function send(socket, message, sender) {
   if (socket.readyState !== socket.OPEN) return;
-  if (socket.bufferedAmount > maxBufferedBytes) return socket.close(1013, 'backpressure');
+  if (socket.bufferedAmount > maxQueuedBytes) return socket.close(1013, 'backpressure');
   socket.send(JSON.stringify(message));
+  if (!sender || socket.sender || socket.bufferedAmount <= maxBufferedBytes) return;
+  socket.sender = sender;
+  socket.lowestBuffered = socket.bufferedAmount;
+  socket.progressAt = Date.now();
+  blocked.add(socket);
+  sender.pause();
+}
+
+function release(receiver) {
+  const sender = receiver.sender;
+  if (!sender) return;
+  receiver.sender = undefined;
+  blocked.delete(receiver);
+  // Its replies were not read while it was paused, so restart both liveness clocks.
+  sender.alive = true;
+  sender.lastHeartbeatAt = Date.now();
+  sender.resume();
+}
+
+// A paused sender's pings are not read, and a pong for a slow receiver queues behind its data.
+// An extra pong every few seconds keeps both within the clients' deadline.
+function heldPong(socket, now) {
+  if (!socket.heartbeatNegotiated || now - (socket.heldPongAt || 0) < heldPongMs) return;
+  socket.heldPongAt = now;
+  send(socket, { type: 'pong' });
+}
+
+function checkBlocked() {
+  const now = Date.now();
+  for (const receiver of blocked) {
+    const queued = receiver.bufferedAmount;
+    if (receiver.readyState !== receiver.OPEN || queued <= maxBufferedBytes / 2) { release(receiver); continue; }
+    if (queued < receiver.lowestBuffered) { receiver.lowestBuffered = queued; receiver.progressAt = now; }
+    if (now - receiver.progressAt >= stallTimeoutMs) {
+      leave(receiver);
+      receiver.close(1013, 'backpressure');
+      setTimeout(() => receiver.terminate(), 2_000).unref();
+      continue;
+    }
+    // Protocol pongs may be stuck behind the backlog, and the desktop puts off its next ping on
+    // every pong, so hold both liveness clocks open.
+    for (const peer of [receiver, receiver.sender]) {
+      peer.alive = true;
+      peer.lastHeartbeatAt = now;
+    }
+    heldPong(receiver, now);
+    heldPong(receiver.sender, now);
+  }
 }
 
 wss.on('connection', socket => {
@@ -144,7 +203,7 @@ wss.on('connection', socket => {
     }
     // The relay only routes bounded opaque protocol frames; it never decrypts or logs them.
     if (!message || !['hello', 'secure'].includes(message.type)) return socket.close(1008, 'invalid frame');
-    for (const peer of rooms.get(socket.room) || []) if (peer !== socket) send(peer, message);
+    for (const peer of rooms.get(socket.room) || []) if (peer !== socket) send(peer, message, socket);
   });
   socket.on('close', () => { clearTimeout(joinTimer); leave(socket); });
   socket.on('error', () => { clearTimeout(joinTimer); leave(socket); });
@@ -163,7 +222,8 @@ const leaseCleanup = setInterval(() => {
     leave(socket); socket.close(1008, 'heartbeat timeout');
   }
 }, leaseCheckMs);
-wss.on('close', () => { clearInterval(heartbeat); clearInterval(leaseCleanup); });
+const drainCheck = setInterval(checkBlocked, drainCheckMs);
+wss.on('close', () => { clearInterval(heartbeat); clearInterval(leaseCleanup); clearInterval(drainCheck); });
 wss.on('listening', () => {
   const address = wss.address();
   if (!address || typeof address === 'string') throw new Error('Relay did not bind a TCP address.');

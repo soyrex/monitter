@@ -48,6 +48,7 @@
     "test:hermes-bridge": "python3 scripts/test-hermes-bridge.py",
     "test:controller": "node scripts/controller-protocol-test.mjs",
     "test:remote": "node scripts/secure-transport-run.mjs",
+    "test:relay": "node scripts/relay-backpressure-test.mjs",
     "test:owner-appearance": "node scripts/owner-appearance-run.mjs",
     "test:owner-relay-ui": "node scripts/owner-relay-ui-run.mjs",
     "test:companion-voice": "node scripts/companion-voice-test.mjs",
