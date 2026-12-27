@@ -17,5 +17,7 @@ pub mod export;
 pub mod query;
 pub mod retention;
 
+#[cfg(all(test, unix))]
+mod lock_tests;
 #[cfg(test)]
 mod performance;
