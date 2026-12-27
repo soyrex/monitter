@@ -809,3 +809,56 @@ fn work_log_clear_new_fork_and_handoff_preparation_keep_authoritative_context() 
     );
     // Preparation is tested separately from send: no model/provider was invoked.
 }
+
+/// The in-memory lookup must agree with the SQLite scan it replaced, including
+/// after a reopen leaves an old lineage detail cold.
+#[test]
+fn work_log_lineage_from_resident_history_matches_the_database() {
+    let profile = Profile::new();
+    let service = Service::open(None, profile.0.clone()).unwrap();
+    let names = ["none", "one", "latest wins", "malformed", "buried"];
+    let ids: Vec<String> = names.iter().map(|name| task(&service, name).id).collect();
+    let event = |task: &str, kind: &str, detail: String| {
+        std::sync::Arc::new(crate::model::RunEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            task_id: task.into(),
+            kind: kind.into(),
+            title: kind.into(),
+            detail: detail.into(),
+            created_at: 1,
+        })
+    };
+    let lineage = |kind: &str| serde_json::json!({"kind":kind,"sourceTaskId":"source","sourceThroughMessageId":"m","lineageRootTaskId":"root"}).to_string();
+    service
+        .mutate(None, |s| {
+            s.events.push(event(&ids[1], "contextLineage", lineage("fork")));
+            s.events.push(event(&ids[2], "contextLineage", lineage("derived")));
+            s.events.push(event(&ids[2], "contextLineage", lineage("handoff")));
+            s.events.push(event(&ids[3], "contextLineage", lineage("fork")));
+            s.events.push(event(&ids[3], "contextLineage", "not json {".into()));
+            s.events.push(event(&ids[4], "contextLineage", lineage("fork")));
+            for _ in 0..crate::resident_history::EVENT_WINDOW + 200 {
+                s.events.push(event(&ids[4], "tool", "{}".into()));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let check = |service: &Arc<Service>| {
+        let data = service.committed_data().unwrap();
+        for id in ids.iter().map(String::as_str).chain(["missing"]) {
+            assert_eq!(
+                service.work_log_lineage_in(&data.snapshot, id).unwrap(),
+                service.store.work_log_lineage(id).unwrap(),
+                "{id}"
+            );
+        }
+    };
+    check(&service);
+    drop(service);
+    let reopened = Service::open(None, profile.0.clone()).unwrap();
+    let data = reopened.committed_data().unwrap();
+    let buried = data.snapshot.events.iter().find(|e| e.task_id == ids[4] && e.kind == "contextLineage").unwrap();
+    assert!(data.snapshot.events.payload_is_cold(&buried.id), "fixture must exercise the cold path");
+    check(&reopened);
+    assert_eq!(reopened.work_log_lineage_in(&data.snapshot, &ids[4]).unwrap().0.as_deref(), Some("fork"));
+}

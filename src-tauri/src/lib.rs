@@ -4,6 +4,7 @@ mod tool_call_lifecycle_tests;
 mod accepted_dispatch_tests;
 #[cfg(test)]
 mod acp_boundary_tests;
+mod captured_index;
 mod acp_collaboration;
 mod acp_discovery;
 #[cfg(test)]
@@ -3773,7 +3774,7 @@ impl Service {
         let derived:Vec<_>=candidate.snapshot.tasks.iter().filter(|t|t.parent_task_id.is_some() && !previous.snapshot.tasks.iter().any(|p|p.id==t.id)).cloned().collect();
         for task in derived {
             let parent=task.parent_task_id.as_deref().unwrap();
-            let root=self.store.work_log_lineage(parent).ok().and_then(|l|l.3).unwrap_or_else(||parent.into());
+            let root=self.work_log_lineage_in(&previous.snapshot,parent).ok().and_then(|l|l.3).unwrap_or_else(||parent.into());
             candidate.snapshot.events.push(Arc::new(RunEvent{id:id(),task_id:task.id,kind:"contextLineage".into(),title:"Derived chat lineage".into(),detail:serde_json::json!({"kind":"derived","sourceTaskId":parent,"lineageRootTaskId":root}).to_string().into(),created_at:now()}));
         }
 
@@ -6415,7 +6416,7 @@ impl Service {
             parent_task_id: Some(source.id.clone()), channel_id: None, project_id: source.project_id.clone(),
             cwd: Some(source.cwd.clone()), model_settings: None, sandbox: None,
         })?;
-        let lineage_root=self.store.work_log_lineage(&source.id)?.3.unwrap_or_else(||source.id.clone());
+        let lineage_root=self.work_log_lineage_in(&self.committed_data()?.snapshot,&source.id)?.3.unwrap_or_else(||source.id.clone());
         let brief = Self::handoff_brief(&source, &messages, input.note.as_deref());
         self.mutate_data(Some(source.id.clone()), |data| {
             data.snapshot.events.push(Arc::new(RunEvent { id:id(),task_id:target.id.clone(),kind:"contextLineage".into(),title:"Handoff context lineage".into(),detail:serde_json::json!({"kind":"handoff","lineageRootTaskId":lineage_root,"sourceTaskId":source.id,"sourceThroughMessageId":messages.last().map(|m|&m.id)}).to_string().into(),created_at:now() }));
@@ -6482,7 +6483,7 @@ impl Service {
             model_settings: input.model_settings,
             sandbox: same_agent.then_some(source.sandbox.clone()),
         })?;
-        let lineage_root=self.store.work_log_lineage(&source.id)?.3.unwrap_or_else(||source.id.clone());
+        let lineage_root=self.work_log_lineage_in(&self.committed_data()?.snapshot,&source.id)?.3.unwrap_or_else(||source.id.clone());
         self.mutate_data(Some(target.id.clone()), |data| {
             data.snapshot.events.push(Arc::new(RunEvent {id:id(),task_id:target.id.clone(),kind:"contextLineage".into(),title:"Fork context lineage".into(),detail:serde_json::json!({"kind":"fork","lineageRootTaskId":lineage_root,"sourceTaskId":source.id,"sourceThroughMessageId":input.through_message_id}).to_string().into(),created_at:now()}));
             for message in &copied {
