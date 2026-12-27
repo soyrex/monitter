@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use monitter_lib::experimental_desktop::DesktopService;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::{rc::Rc, sync::Arc};
 
 #[path = "completion_feedback.rs"]
@@ -173,47 +173,127 @@ fn rows_ref<'a>(v: &'a Value, key: &str) -> &'a [Value] {
         .map(Vec::as_slice)
         .unwrap_or_default()
 }
-pub(crate) fn records(snapshot: &Value, parent: &str) -> Vec<Value> {
-    let sessions = rows_ref(snapshot, "subagentSessions");
-    let collaborations = rows_ref(snapshot, "collaborations");
-    let native_thread_by_task: HashMap<&str, &str> = rows_ref(snapshot, "tasks")
-        .iter()
-        .filter_map(|task| Some((task["id"].as_str()?, task["nativeSessionId"].as_str()?)))
-        .collect();
-    let collab_by_id: HashMap<String, &Value> = collaborations
-        .iter()
-        .filter(|item| field(item, "kind") == "delegation")
-        .map(|item| (field(item, "id"), item))
-        .collect();
-    let mut result = Vec::new();
-    let mut visited_parents = std::collections::HashSet::from([parent.to_owned()]);
-    let mut represented = std::collections::HashSet::new();
-    let mut visited_sessions = std::collections::HashSet::new();
-    let mut pending = vec![parent.to_owned()];
+/// One sub-agent below a parent task: a persisted session, or a delegation that
+/// no session represents.
+enum Child<'a> {
+    Session(&'a Value, Option<&'a Value>),
+    Delegation(&'a Value, &'a str),
+}
 
-    while let Some(parent_id) = pending.pop() {
-        for session in sessions
+/// Sessions and delegations grouped by parent task, built once per snapshot so
+/// that walking a parent only visits its own rows.
+struct ChildIndex<'a> {
+    native_thread_by_task: HashMap<&'a str, &'a str>,
+    collab_by_id: HashMap<&'a str, &'a Value>,
+    sessions: HashMap<&'a str, Vec<&'a Value>>,
+    delegations: HashMap<&'a str, Vec<&'a Value>>,
+}
+
+fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+impl<'a> ChildIndex<'a> {
+    fn new(snapshot: &'a Value) -> Self {
+        let native_thread_by_task = rows_ref(snapshot, "tasks")
             .iter()
-            .filter(|session| field(session, "parentTaskId") == parent_id)
-        {
-            // Older backends may have persisted the parent's own Codex thread
-            // as a child. Compare exact thread identity against its actual
-            // parent task; paths and elapsed time do not establish ownership.
-            if session["source"] == "codex"
-                && session["agentThreadId"].as_str().filter(|thread| !thread.is_empty())
-                    .is_some_and(|thread| native_thread_by_task.get(parent_id.as_str()) == Some(&thread))
-            {
+            .filter_map(|task| Some((task["id"].as_str()?, task["nativeSessionId"].as_str()?)))
+            .collect();
+        let mut sessions: HashMap<&str, Vec<&Value>> = HashMap::new();
+        for session in rows_ref(snapshot, "subagentSessions") {
+            sessions.entry(str_field(session, "parentTaskId")).or_default().push(session);
+        }
+        let mut collab_by_id = HashMap::new();
+        let mut delegations: HashMap<&str, Vec<&Value>> = HashMap::new();
+        for item in rows_ref(snapshot, "collaborations") {
+            if str_field(item, "kind") != "delegation" {
                 continue;
             }
-            let session_id = field(session, "id");
-            if !visited_sessions.insert(session_id.clone()) {
-                continue;
+            collab_by_id.insert(str_field(item, "id"), item);
+            delegations.entry(str_field(item, "fromTaskId")).or_default().push(item);
+        }
+        Self { native_thread_by_task, collab_by_id, sessions, delegations }
+    }
+
+    /// Visit every sub-agent below `parent`, including nested ones, once each.
+    fn walk(&self, parent: &'a str, mut visit: impl FnMut(Child<'a>)) {
+        let mut visited_parents = HashSet::from([parent]);
+        let mut represented = HashSet::new();
+        let mut visited_sessions = HashSet::new();
+        let mut pending = vec![parent];
+
+        while let Some(parent_id) = pending.pop() {
+            for &session in self.sessions.get(parent_id).into_iter().flatten() {
+                // Older backends may have persisted the parent's own Codex thread
+                // as a child. Compare exact thread identity against its actual
+                // parent task; paths and elapsed time do not establish ownership.
+                if session["source"] == "codex"
+                    && session["agentThreadId"].as_str().filter(|thread| !thread.is_empty())
+                        .is_some_and(|thread| self.native_thread_by_task.get(parent_id) == Some(&thread))
+                {
+                    continue;
+                }
+                if !visited_sessions.insert(str_field(session, "id")) {
+                    continue;
+                }
+                let collaboration_id = str_field(session, "collaborationId");
+                if !collaboration_id.is_empty() {
+                    represented.insert(collaboration_id);
+                }
+                let collaboration = self.collab_by_id.get(collaboration_id).copied();
+                if let Some(child_task) = collaboration
+                    .and_then(|value| value["toTaskId"].as_str())
+                    .filter(|value| !value.is_empty())
+                {
+                    if visited_parents.insert(child_task) {
+                        pending.push(child_task);
+                    }
+                }
+                visit(Child::Session(session, collaboration));
             }
-            let collaboration_id = field(session, "collaborationId");
-            if !collaboration_id.is_empty() {
-                represented.insert(collaboration_id.clone());
+            for &collaboration in self.delegations.get(parent_id).into_iter().flatten() {
+                let id = str_field(collaboration, "id");
+                if represented.contains(id) {
+                    continue;
+                }
+                let child_task = str_field(collaboration, "toTaskId");
+                if !child_task.is_empty() && visited_parents.insert(child_task) {
+                    pending.push(child_task);
+                }
+                represented.insert(id);
+                visit(Child::Delegation(collaboration, parent_id));
             }
-            let collaboration = collab_by_id.get(&collaboration_id);
+        }
+    }
+}
+
+/// `records(snapshot, parent).len()` for every parent with sub-agents, without
+/// building the records.
+pub(crate) fn child_counts(snapshot: &Value) -> HashMap<String, usize> {
+    let index = ChildIndex::new(snapshot);
+    let parents: HashSet<&str> = index
+        .sessions
+        .keys()
+        .chain(index.delegations.keys())
+        .copied()
+        .filter(|id| !id.is_empty())
+        .collect();
+    parents
+        .into_iter()
+        .map(|id| {
+            let mut count = 0;
+            index.walk(id, |_| count += 1);
+            (id.to_owned(), count)
+        })
+        .collect()
+}
+
+pub(crate) fn records(snapshot: &Value, parent: &str) -> Vec<Value> {
+    let index = ChildIndex::new(snapshot);
+    let collab_by_id = &index.collab_by_id;
+    let mut result = Vec::new();
+    index.walk(parent, |child| match child {
+        Child::Session(session, collaboration) => {
             let mut item = session.clone();
             if item["prompt"].is_null() {
                 if let Some(value) = collaboration {
@@ -236,25 +316,9 @@ pub(crate) fn records(snapshot: &Value, parent: &str) -> Vec<Value> {
             item["agentId"] = collaboration
                 .map(|value| value["toAgentId"].clone())
                 .unwrap_or(Value::Null);
-            if let Some(child_task) = item["taskId"].as_str().filter(|value| !value.is_empty()) {
-                if visited_parents.insert(child_task.to_owned()) {
-                    pending.push(child_task.to_owned());
-                }
-            }
             result.push(item);
         }
-        for collaboration in collaborations {
-            if field(collaboration, "kind") != "delegation"
-                || field(collaboration, "fromTaskId") != parent_id
-                || represented.contains(&field(collaboration, "id"))
-            {
-                continue;
-            }
-            let child_task = field(collaboration, "toTaskId");
-            if !child_task.is_empty() && visited_parents.insert(child_task.clone()) {
-                pending.push(child_task.clone());
-            }
-            represented.insert(field(collaboration, "id"));
+        Child::Delegation(collaboration, parent_id) => {
             result.push(json!({
                 "id":format!("collaboration:{}",field(collaboration,"id")),
                 "source":"collaboration", "parentTaskId":parent_id,
@@ -265,7 +329,7 @@ pub(crate) fn records(snapshot: &Value, parent: &str) -> Vec<Value> {
                 "agentId":collaboration["toAgentId"]
             }));
         }
-    }
+    });
 
     let tasks = rows_ref(snapshot, "tasks");
     let agents = rows_ref(snapshot, "agents");
@@ -276,7 +340,7 @@ pub(crate) fn records(snapshot: &Value, parent: &str) -> Vec<Value> {
         let task = tasks
             .iter()
             .find(|task| field(task, "id") == field(item, "taskId"));
-        let collaboration = collab_by_id.get(&field(item, "collaborationId"));
+        let collaboration = collab_by_id.get(field(item, "collaborationId").as_str());
         let agent_id = task
             .map(|task| field(task, "agentId"))
             .filter(|value| !value.is_empty())
@@ -2327,3 +2391,7 @@ mod visor_menu_state_tests {
         assert!(!menus.subagents && !menus.plan && !menus.detail && !menus.last_plan);
     }
 }
+
+#[cfg(test)]
+#[path = "collaboration_child_walk_tests.rs"]
+mod child_walk_tests;

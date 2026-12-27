@@ -265,7 +265,7 @@ impl OverviewModel {
     }
     #[cfg(test)]
     fn from_snapshot_at(snapshot: &Value, now: i64) -> Self {
-        Self::from_indexed_snapshot_at(snapshot, &child_counts(snapshot), now)
+        Self::from_indexed_snapshot_at(snapshot, &crate::collaboration::child_counts(snapshot), now)
     }
     fn from_indexed_snapshot(snapshot: &Value, child_counts: &HashMap<String, usize>) -> Self {
         Self::from_indexed_snapshot_at(
@@ -604,29 +604,6 @@ fn attach_parents(snapshot: &Value, cards: &mut [Card]) {
         card.workspace_id = group.2.clone(); card.workspace_name = group.3.clone();
         card.workspace_path = group.4.clone();
     }
-}
-fn child_counts(snapshot: &Value) -> HashMap<String, usize> {
-    // Reuse Watch's exact native/routed deduplication only for delegation parents.
-    let parents: HashSet<_> = rows(snapshot, "subagentSessions")
-        .iter()
-        .map(|s| text(s, "parentTaskId"))
-        .chain(
-            rows(snapshot, "collaborations")
-                .iter()
-                .filter(|c| text(c, "kind") == "delegation")
-                .map(|c| text(c, "fromTaskId")),
-        )
-        .filter(|id| !id.is_empty())
-        .collect();
-    parents
-        .into_iter()
-        .map(|id| {
-            (
-                id.to_owned(),
-                crate::collaboration::records(snapshot, id).len(),
-            )
-        })
-        .collect()
 }
 fn relevant_changed(previous: &Value, next: &Value) -> bool {
     [
@@ -1502,7 +1479,7 @@ impl ActivityOverview {
             }
             if relevant_changed(&self.snapshot, &snapshot) {
                 if child_inputs_changed(&self.snapshot, &snapshot) {
-                    self.child_counts = child_counts(&snapshot);
+                    self.child_counts = crate::collaboration::child_counts(&snapshot);
                 }
                 self.model_revision = self.model_revision.wrapping_add(1);
                 self.model = OverviewModel::from_indexed_snapshot(&snapshot, &self.child_counts);
