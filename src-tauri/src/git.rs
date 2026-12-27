@@ -355,7 +355,7 @@ fn marker_tests(cwd: &str) -> String {
         .map(|path| {
             format!(
                 "[ -e {} ] && exit 0",
-                runner::posix_quote(&runner::remote_path(&path.to_string_lossy()))
+                runner::remote_path(&path.to_string_lossy())
             )
         })
         .collect::<Vec<_>>()
@@ -484,16 +484,7 @@ fn wait_local_for_marker_poll(cwd: &str) -> Result<bool, String> {
 }
 
 fn wait_remote_for_marker(host: &Host, cwd: &str) -> Result<bool, String> {
-    let tests = marker_paths(cwd)
-        .iter()
-        .map(|path| {
-            format!(
-                "[ -e {} ] && exit 0",
-                runner::posix_quote(&runner::remote_path(&path.to_string_lossy()))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    let tests = marker_tests(cwd);
     let mut command = Command::new("ssh");
     runner::add_ssh_options(&mut command, host);
     command
@@ -1300,7 +1291,7 @@ mod tests {
 
     /// The combined script run by a local `sh`, standing in for the remote one.
     fn batched<'a>(shell: Command, host: &'a Host, cwd: &'a str) -> Git<'a> {
-        Git::fetch_with(shell, host, cwd, false, true)
+        Git::fetch_with(shell, host, cwd, true, true)
     }
 
     fn shell(script: &str) -> Command {
@@ -1324,6 +1315,7 @@ mod tests {
         if separate.as_ref().is_ok_and(|s| s["repository"] == true) {
             assert_eq!(git.ready.len(), 5, "every command answered by the script: {cwd}");
         }
+        assert_eq!(git.marker, Some(local_has_marker(cwd)), "{cwd}");
         assert_eq!(counted(&mut git), separate, "{cwd}");
         assert!(git.ready.len() <= 2, "only unneeded statistics may be left over");
     }
@@ -1455,6 +1447,35 @@ mod tests {
         );
         let status = &git.ready[STATUS_ARGS];
         assert!(status.truncated && status.stdout.len() == STATUS_LIMIT);
+    }
+
+    #[test]
+    fn remote_marker_tests_find_git_through_a_shell() {
+        let base = std::env::temp_dir().join(format!("monitter-git-shell-{}", uuid::Uuid::new_v4()));
+        let finds = |cwd: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("{}; exit 1", marker_tests(cwd)))
+                .env("HOME", &base)
+                .current_dir(&base)
+                .status()
+                .unwrap()
+                .success()
+        };
+        // A `.git` above the temporary directory counts too.
+        let above = local_has_marker(std::env::temp_dir().to_str().unwrap());
+        for name in ["plain", "with space", "it's $HOME `x`", "a'; touch injected; '"] {
+            let folder = base.join(name).join("nested");
+            fs::create_dir_all(&folder).unwrap();
+            let cwd = folder.to_str().unwrap();
+            assert_eq!(finds(cwd), above, "{name}");
+            assert!(!finds(&format!("~/{name}/nested")), "{name}");
+            fs::create_dir(base.join(name).join(".git")).unwrap();
+            assert!(finds(cwd), "{name}");
+            assert!(finds(&format!("~/{name}/nested")), "{name}");
+        }
+        assert!(!base.join("injected").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
