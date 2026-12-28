@@ -444,24 +444,19 @@ fn start_status_worker(
         .name("monitter-composer-git-status".into())
         .stack_size(GIT_WORKER_STACK_SIZE)
         .spawn(move || {
-            // Preserve cheap/silent non-repository detection. Only a confirmed
-            // repository requests the existing bounded aggregate line statistics.
+            // Silent non-repository detection and line statistics in one request.
+            // A persistent server older than `detect` answers the same request
+            // with an error where detection would be silent.
             let result = service
                 .invoke(
                     "get_task_git_status",
-                    json!({"taskId":task_id,"detectorSession":detector_session}),
+                    json!({"taskId":task_id,"detectorSession":detector_session,"includeStats":true,"detect":true}),
                 )
-                .map(|status| {
-                    if status["repository"] == true {
-                        service
-                            .invoke(
-                                "get_task_git_status",
-                                json!({"taskId":task_id,"includeStats":true}),
-                            )
-                            .unwrap_or(status)
-                    } else {
-                        status
-                    }
+                .or_else(|_| {
+                    service.invoke(
+                        "get_task_git_status",
+                        json!({"taskId":task_id,"detectorSession":detector_session}),
+                    )
                 });
             let _ = sender.send(result);
         })

@@ -2746,11 +2746,13 @@ impl Service {
             }
             "get_task_git_status" => {
                 let (task, host) = self.task_and_host(&arg::<String>(&args, "taskId")?)?;
-                if args["includeStats"].as_bool().unwrap_or(false) {
-                    value(git::status_with_stats(&host, &task.cwd)?)
+                let session = args.get("detectorSession").and_then(|v| v.as_str()).unwrap_or("");
+                if !args["includeStats"].as_bool().unwrap_or(false) {
+                    value(git::detect_status(&host, &task.cwd, session))
+                } else if args["detect"].as_bool().unwrap_or(false) {
+                    value(git::detect_status_with_stats(&host, &task.cwd, session))
                 } else {
-                    value(git::detect_status(&host, &task.cwd,
-                        args.get("detectorSession").and_then(|v| v.as_str()).unwrap_or("")))
+                    value(git::status_with_stats(&host, &task.cwd)?)
                 }
             }
             "get_task_git_diff" => {
