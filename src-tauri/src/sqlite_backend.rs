@@ -28,6 +28,7 @@ pub(crate) type StateRef<'a> = (
 pub(crate) struct Database {
     connection: Mutex<Connection>,
     path: PathBuf,
+    captured: Mutex<crate::captured_index::CapturedIndex>,
 }
 
 impl Database {
@@ -94,6 +95,7 @@ impl Database {
             Ok(Self {
                 connection: Mutex::new(connection),
                 path: sqlite_path.clone(),
+                captured: Default::default(),
             })
         })();
         if result.is_err() {
@@ -129,6 +131,7 @@ impl Database {
         Ok(Self {
             connection: Mutex::new(connection),
             path: sqlite_path,
+            captured: Default::default(),
         })
     }
 
@@ -247,6 +250,8 @@ impl Database {
         let last:Option<String>=c.query_row("SELECT id FROM entities WHERE collection='messages' AND task_id=?1 AND json_extract(payload,'$.role') IN ('user','assistant') AND position>coalesce((SELECT max(position) FROM entities WHERE collection='messages' AND task_id=?1 AND json_extract(payload,'$.role')='system' AND json_extract(payload,'$.text')='Context Cleared'),-1) ORDER BY position DESC LIMIT 1",[task],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
         Ok((marker.or(first),last))
     }
+    /// The unindexed original, kept as the oracle for `Service::work_log_lineage_in`.
+    #[cfg(test)]
     pub(crate) fn work_log_lineage(&self,task:&str)->Result<(Option<String>,Option<String>,Option<String>,Option<String>),String>{
         let c=self.lock()?;
         let raw:Option<String>=c.query_row("SELECT json_extract(payload,'$.detail') FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload,'$.kind')='contextLineage' ORDER BY position DESC LIMIT 1",[task],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
@@ -528,25 +533,30 @@ impl Database {
         let next = before - events.len() as i64;
         Ok(crate::lan_sync::TaskEventsPage { events, next_before: (next > 0).then_some(next) })
     }
+    #[cfg(test)]
+    pub(crate) fn captured_stamp(&self, task_id: &str) -> Option<(i64, i64)> {
+        self.captured.lock().unwrap().stamp(task_id)
+    }
     pub(crate) fn captured_event_page(&self,task_id:&str,before:Option<i64>,limit:Option<u32>)->Result<crate::lan_sync::TaskEventsPage,String> {
         let connection=self.lock()?;
-        let count:i64=connection.prepare("SELECT count(*) FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation'").map_err(|e|e.to_string())?.query_row([task_id],|row|row.get(0)).map_err(|e|e.to_string())?;
+        let mut index=self.captured.lock().map_err(|_| "Captured event index unavailable.".to_string())?;
+        let positions=index.positions(&connection,task_id)?;
+        let count=positions.len() as i64;
         let before=before.unwrap_or(count).clamp(0,count);
         let limit=limit.unwrap_or(60).clamp(1,crate::lan_sync::MAX_EVENT_PAGE as u32);
         if before == 0 { return Ok(crate::lan_sync::TaskEventsPage { events: Vec::new(), next_before: None }); }
         let limit = i64::from(limit).min(before);
         let mut statement = connection.prepare(
-            "SELECT payload FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation' AND position <= (SELECT position FROM entities WHERE collection='events' AND task_id=?1 AND json_extract(payload, '$.kind')='codexObservation' ORDER BY position LIMIT 1 OFFSET ?3) ORDER BY position DESC LIMIT ?2",
+            "SELECT payload FROM entities INDEXED BY entities_collection_task_position WHERE collection='events' AND task_id=?1 AND position=?2",
         ).map_err(|e| e.to_string())?;
-        let rows = statement.query_map(params![task_id, limit, before-1], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
         let mut events = Vec::new();
         let mut used = 0;
         // Decode one durable body at a time; a page never retains all of its
         // potentially large source payloads before applying the byte budget.
-        for row in rows.take(before as usize) {
+        for &position in positions[(before-limit) as usize..before as usize].iter().rev() {
             if used >= crate::lan_sync::MAX_EVENT_PAGE_DETAIL_BYTES { break; }
-            let event: RunEvent = serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let row: String = statement.query_row(params![task_id, position], |row| row.get(0)).map_err(|e| e.to_string())?;
+            let event: RunEvent = serde_json::from_str(&row).map_err(|e| e.to_string())?;
             let available = crate::lan_sync::MAX_EVENT_PAGE_DETAIL_BYTES - used;
             // A typed fact is indivisible. Leave this row for the next page
             // rather than returning invalid JSON or advancing past it.

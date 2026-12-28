@@ -6,6 +6,8 @@ mod legacy_store;
 mod migration;
 #[path = "sqlite_backend.rs"]
 mod sqlite_backend;
+#[cfg(test)]
+pub(crate) use sqlite_backend::Database as TestDatabase;
 
 use crate::{
     attachments::StoredAttachment,
@@ -99,6 +101,8 @@ impl Store {
     pub(crate) fn task_message(&self, task_id: &str, message_id: &str) -> Result<crate::model::Message, String> {
         self.database.task_message(task_id, message_id)
     }
+    #[cfg(test)]
+    pub(crate) fn captured_stamp(&self, task_id: &str) -> Option<(i64, i64)> { self.database.captured_stamp(task_id) }
     pub(crate) fn task_captured_events(&self,task_id:&str,before:Option<i64>,limit:Option<u32>)->Result<crate::lan_sync::TaskEventsPage,String>{self.database.captured_event_page(task_id,before,limit)}
     pub(crate) fn task_events(&self,task_id:&str,before:Option<i64>,limit:Option<u32>)->Result<crate::lan_sync::TaskEventsPage,String>{self.database.event_page(task_id,before,limit)}
     pub(crate) fn voice_queue_linked(&self, task_id: &str, row_id: &str) -> Result<bool, String> { self.database.voice_queue_linked(task_id, row_id) }
@@ -240,6 +244,7 @@ impl Store {
     pub(crate) fn work_log_active_context(&self,run:&str)->Result<Option<crate::work_log::ContextRef>,String>{self.database.work_log_active_context(run)}
     pub(crate) fn work_log_segment_through(&self,reference:&crate::work_log::ContextRef)->Result<Option<String>,String>{self.database.work_log_segment_through(reference)}
     pub(crate) fn work_log_context_anchors(&self,task:&str)->Result<(Option<String>,Option<String>),String>{self.database.work_log_context_anchors(task)}
+    #[cfg(test)]
     pub(crate) fn work_log_lineage(&self,task:&str)->Result<(Option<String>,Option<String>,Option<String>,Option<String>),String>{self.database.work_log_lineage(task)}
     pub(crate) fn work_log_stats(&self)->Result<(u64,u64,Option<String>),String>{self.database.work_log_stats()}
     pub(crate) fn work_log_grants_json(&self)->Result<Option<String>,String>{self.database.work_log_grants_json()}

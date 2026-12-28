@@ -55,7 +55,7 @@ impl Service {
             let host = data.task_hosts.get(task_id).ok_or("Host unavailable.")?;
             let identity = self.store.work_log_identity()?;
             let anchors = self.store.work_log_context_anchors(task_id)?;
-            let lineage = self.store.work_log_lineage(task_id)?;
+            let lineage = self.work_log_lineage_in(&data.snapshot, task_id)?;
             let mut lifecycle = self
                 .work_log_lifecycle
                 .lock()
@@ -79,6 +79,35 @@ impl Service {
         if result.is_err() {
             self.work_log_degraded("sourceRegistration");
         }
+    }
+    /// Derived/handoff/fork provenance, without scanning the task's events in
+    /// SQLite. `snapshot` must be committed state. Lineage rows are control
+    /// records, so resident history never omits one; only an old one's detail
+    /// may be cold.
+    pub(crate) fn work_log_lineage_in(
+        &self,
+        snapshot: &crate::model::Snapshot,
+        task_id: &str,
+    ) -> Result<(Option<String>, Option<String>, Option<String>, Option<String>), String> {
+        let event = snapshot
+            .events
+            .scope_indices(task_id)
+            .iter()
+            .rev()
+            .map(|&index| &snapshot.events[index])
+            .find(|event| event.kind == "contextLineage");
+        let detail = match event {
+            Some(event) if snapshot.events.payload_is_cold(&event.id) => {
+                self.store.event_by_id(&event.id)?.map(|event| event.detail)
+            }
+            event => event.map(|event| event.detail.clone()),
+        };
+        let value: serde_json::Value = detail
+            .and_then(|detail| serde_json::from_str(&detail).ok())
+            .unwrap_or_default();
+        let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        let root = text("lineageRootTaskId").unwrap_or_else(|| task_id.into());
+        Ok((text("kind"), text("sourceTaskId"), text("sourceThroughMessageId"), Some(root)))
     }
     pub(crate) fn work_log_degraded(&self, reason: &str) {
         if let Ok(mut health) = self.work_log_health.lock() {
